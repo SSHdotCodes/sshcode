@@ -43,6 +43,8 @@ export function MenuBarStatusCoordinator() {
       now,
       visits,
       connectionPhase: (environmentId) => presentationById.get(environmentId)?.connection.phase,
+      connectionChecking: (environmentId) =>
+        presentationById.get(environmentId)?.connection.checking === true,
       snoozes: (environmentId) =>
         serverConfigs.get(environmentId)?.environment.capabilities.threadSnooze === true,
       isHidden: (thread) =>

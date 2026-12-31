@@ -194,4 +194,5 @@ hold the shortcut for 1.2 seconds. This requires keyboard repeat.
 
 In **Settings → Chats → Confirmations → Quit shortcut**, choose **Direct** for a
 single press or **Double press** for two presses within 500 milliseconds.
-Choosing **Quit** from the application menu always quits immediately.
+Choosing **Quit** from the application menu skips the shortcut delay. If a
+workflow may still be unsaved, SSHCode asks before quitting either way.

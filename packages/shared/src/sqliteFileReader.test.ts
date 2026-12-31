@@ -126,7 +126,26 @@ it.live("fails for a missing file without creating it, and still reads the next 
 
     const error = yield* Effect.flip(words(file("missing.db")));
     assert.equal(error._tag, "SqliteFileReadError");
+    assert.isTrue(error.notFound);
     assert.isFalse(yield* fs.exists(file("missing.db")));
     assert.deepEqual(yield* words(file("log.db")), ["first"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses a symbolic link when noFollow is set", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = yield* temporaryFolder;
+    const write = yield* writeLog(file("real.db"));
+    write("secret");
+    yield* fs.symlink(file("real.db"), file("link.db"));
+
+    const error = yield* Effect.flip(
+      readSqliteFile<{ word: string }>(file("link.db"), "SELECT word FROM log", [], {
+        noFollow: true,
+      }),
+    );
+    assert.equal(error._tag, "SqliteFileReadError");
+    assert.isUndefined(error.notFound);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - A real folder beside the harness.
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -7,7 +10,6 @@ import {
   EventId,
   IsoDateTime,
   MessageId,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -38,6 +40,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import { DelegateTaskAnswer } from "./agentAnswers.ts";
 import { isChatLinkedForBot } from "../bots/botsRuntime.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -139,7 +142,7 @@ const catalog: ReadonlyArray<ServerProvider> = [
   },
 ];
 
-const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 const decodeModelResult = Schema.decodeUnknownEffect(ThreadModelUpdateResult);
 
 interface SendHooks {
@@ -1760,6 +1763,10 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             ).toBeUndefined();
 
             const otherRepo = `${harness.cwd}-other-project`;
+            NodeFS.mkdirSync(otherRepo, { recursive: true });
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => NodeFS.rmSync(otherRepo, { recursive: true, force: true })),
+            );
             const traversalRepo = `${harness.cwd}/../escaped-repo`;
 
             for (const caller of [sharedRootId, sharedSubId, linkedLeftId]) {
@@ -1994,7 +2001,7 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
   );
 
   it.live(
-    "allows an unshared lead's delegate_task to attach loose and subfolder brief files while refusing guest-shared callers and unrelated chat attachments",
+    "allows an unshared lead's delegate_task to attach loose and subfolder brief files while refusing linked callers and unrelated chat attachments",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -2132,7 +2139,7 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             });
             expect(declaredFailure(leadUnrelated)).toMatchObject({ code: "invalid_request" });
 
-            // 3. Guest-shared caller attaching the same brief files or unrelated chat attachment is refused.
+            // 3. A linked caller attaching the same brief files or unrelated chat attachment is refused.
             for (const [idx, forbidden] of [subfolderBrief, looseBrief, unrelatedPng].entries()) {
               const sharedDenied = yield* invoke(sharedRootId, "delegate_task", {
                 clientRequestId: `shared-denied-${idx}`,
@@ -2146,7 +2153,7 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
               });
             }
 
-            // 4. Guest-shared caller can still attach its own workspace file and its own <threadSegment>-<uuid>.png.
+            // 4. A linked caller can still attach its own workspace file and its own <threadSegment>-<uuid>.png.
             const sharedOwnAllowed = yield* invoke(sharedRootId, "delegate_task", {
               clientRequestId: "shared-own-allowed",
               task: "Read own files.",
@@ -2157,7 +2164,7 @@ describe("SEC-14: linked chats stay inside their own thread tree", () => {
             expect(declaredFailure(sharedOwnAllowed)).toBeUndefined();
             expect(sharedOwnAllowed.isError).toBe(false);
 
-            // 5. t3_thread_send matches the same rule for unshared lead vs guest-shared caller.
+            // 5. t3_thread_send matches the same rule for unshared lead vs linked caller.
             const leadSendOk = yield* invoke(ownUnsharedId, "t3_thread_send", {
               clientRequestId: "lead-send-briefs",
               threadId: leadChildId,

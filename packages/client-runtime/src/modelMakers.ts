@@ -187,7 +187,7 @@ export interface MakerGroup<T extends ModelRouteSource> {
 export const OTHER_MAKER_ID = "other";
 
 /** Family → maker. Families not listed here are grouped under Other. */
-const MAKERS: ReadonlyArray<ModelMaker & { readonly families: ReadonlyArray<string> }> = [
+export const MAKERS: ReadonlyArray<ModelMaker & { readonly families: ReadonlyArray<string> }> = [
   { id: "openai", label: "OpenAI", families: ["codex"], icon: { driver: "codex" }, monogram: "O" },
   {
     id: "anthropic",
@@ -549,7 +549,7 @@ export function canonicalModelId(source: ModelRouteSource, family: string | null
   return /\d/.test(fromName) && !/\s/.test(source.name.trim()) ? fromName : fromSlug;
 }
 
-const GATEWAY_LABELS: Readonly<Record<string, string>> = {
+export const GATEWAY_LABELS: Readonly<Record<string, string>> = {
   openrouter: "OpenRouter",
   "opencode-go": "OpenCode Go",
   opencode: "OpenCode Zen",

@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { useAtomValue } from "@effect/atom-react";
 import {
   combinableRingDrivers,
@@ -37,6 +38,7 @@ const SHOWN_AS: ReadonlyArray<{ readonly value: UsageShownAs; readonly label: st
  * whether the sidebar draws them as bars.
  */
 export function UsageRingsSettingRow() {
+  const accountName = useAccountName();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const now = useNowMinuteMs();
   const { usageRings, usageShownAs } = useSharedChoices();
@@ -92,7 +94,10 @@ export function UsageRingsSettingRow() {
         <div className="grid grid-cols-1 gap-x-6 gap-y-2 pb-3 pt-1 sm:grid-cols-2">
           {plans.map((plan) => {
             const provider = PROVIDER_DISPLAY_NAMES[plan.driver] ?? String(plan.driver);
-            const name = plan.pool.label ?? provider;
+            const name =
+              plan.pool.label === null
+                ? provider
+                : accountName(plan.pool.key, plan.pool.label, plan.driver);
             return (
               <label
                 key={plan.pool.key}

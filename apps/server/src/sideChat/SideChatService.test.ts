@@ -9,6 +9,8 @@ import {
   sideChatKindForDriver,
   ThreadId,
   type OrchestrationV2HistoricalMessage,
+  type OrchestrationV2StoredEvent,
+  type RuntimeMode,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   type SideChatSubscribeInput,
@@ -56,6 +58,7 @@ const settled = (service: SideChatService.SideChatService["Service"]) =>
 const makeHarness = Effect.fnUntraced(function* (
   driver: "antigravity" | "claudeAgent" | "codex",
   stallOpen = false,
+  runtimeMode: RuntimeMode = "full-access",
 ) {
   const questions = yield* Queue.unbounded<{
     readonly prompt: string;
@@ -66,6 +69,7 @@ const makeHarness = Effect.fnUntraced(function* (
     readonly finish: Deferred.Deferred<string, ProviderAdapter.ProviderAdapterProtocolError>;
   }>();
   const interrupted = yield* Deferred.make<void>();
+  const modeEvents = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
   const opening = yield* Deferred.make<void>();
   const sessionId = ProviderSessionId.make("main");
   let runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime | undefined;
@@ -163,6 +167,8 @@ const makeHarness = Effect.fnUntraced(function* (
         ),
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadEventSequence: () => Effect.succeed(10),
+      streamStoredEventsFrom: () => Stream.fromEffectRepeat(Queue.take(modeEvents)),
       getThreadRecords: (id) =>
         Effect.succeed({
           turnItems: [...turnItems],
@@ -171,7 +177,7 @@ const makeHarness = Effect.fnUntraced(function* (
             deletedAt: deleted && id === threadId ? "2026-01-01T00:00:00Z" : null,
             activeProviderThreadId: ProviderThreadId.make("provider-thread"),
             modelSelection: { instanceId: ProviderInstanceId.make(driver), model },
-            runtimeMode: "full-access",
+            runtimeMode,
             interactionMode,
             lineage: { relationshipToParent: "subagent" },
           },
@@ -195,6 +201,7 @@ const makeHarness = Effect.fnUntraced(function* (
       deleted = true;
     },
     questions,
+    modeEvents,
     interrupted,
     opening,
     replaceProgram,
@@ -325,6 +332,31 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       if (driver !== "antigravity")
         expect(current.modelSelection?.options?.[0]?.value).toBe("xhigh");
       expect(current.runtimePolicy?.interactionMode).toBe("plan");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+  it.effect("only Claude requires a running side answer to end on tighter permissions", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(driver, false, "auto");
+      const service = yield* harness.openService;
+      yield* service.open({ threadId, prompt: "question" });
+      yield* Queue.take(harness.questions);
+      const current = yield* harness.current();
+      if (driver !== "claudeAgent") {
+        expect(current.permissionsTightened).toBeUndefined();
+        return;
+      }
+      expect(current.permissionsTightened).toBeDefined();
+      for (const runtimeMode of ["auto", "full-access", "approval-required"] as const) {
+        yield* Queue.offer(harness.modeEvents, {
+          event: {
+            type: "thread.runtime-mode-updated",
+            threadId,
+            payload: { runtimeMode, interactionMode: "default" },
+          },
+        } as OrchestrationV2StoredEvent);
+      }
+      yield* current.permissionsTightened!;
+      expect(yield* Queue.size(harness.modeEvents)).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
   it.effect("also bounds a harness that never opens", () =>

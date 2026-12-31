@@ -8,6 +8,7 @@
  * `T3CODE_SERVER_BROWSER_SANDBOX=0` launches without it.
  */
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isDiskFullMessage } from "@t3tools/shared/diskFull";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -87,7 +88,62 @@ export class PreviewBrowserLibrariesError extends Schema.TaggedError<PreviewBrow
   }
 }
 
+/** Chrome is installed, but this start of it failed for a reason no host setup fixes. */
+export class PreviewBrowserStartError extends Schema.TaggedError<PreviewBrowserStartError>()(
+  "PreviewBrowserStartError",
+  { detail: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `The browser could not start: ${this.detail} Try again.`;
+  }
+}
+
 export type PreviewBrowserHostError = PreviewBrowserSandboxError | PreviewBrowserLibrariesError;
+
+export const DISK_FULL =
+  "The disk is full on the computer this chat runs on. Free some space there.";
+
+/** Whether a full disk is behind a failure, however deep the file system's own error sits. */
+export const isDiskFull = (cause: unknown, depth = 0): boolean => {
+  if (depth > 5 || typeof cause !== "object" || cause === null) return false;
+  const { code, message, cause: inner, reason } = cause as Record<string, unknown>;
+  return (
+    code === "ENOSPC" ||
+    code === "EDQUOT" ||
+    (typeof message === "string" && isDiskFullMessage(message)) ||
+    isDiskFull(inner, depth + 1) ||
+    isDiskFull(reason, depth + 1)
+  );
+};
+
+/** What Chrome itself printed, without the process, time and source line it puts in front. */
+const CHROME_OUTPUT = /^\[pid=\d+\]\[err\] (?:\[[^\]]*\] ?)?(.+)$/gm;
+
+/**
+ * Playwright's launch error in words a person can use. Its first line says that a
+ * page was closed, although none was open yet; the reason is in the log below it.
+ */
+export const startFailure = (cause: unknown): PreviewBrowserStartError => {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  const printed = [...text.matchAll(CHROME_OUTPUT)].at(-1)?.[1]?.trim().slice(0, 300);
+  const exit = /<process did exit: exitCode=(\S+), signal=(\S+)>/.exec(text);
+  const timeout = /Timeout (\d+)ms exceeded/.exec(text)?.[1];
+  const detail = isDiskFull(cause)
+    ? DISK_FULL
+    : /\bspawn .+ (?:EACCES|ENOEXEC|ENOENT)\b|executable doesn't exist/.test(text)
+      ? "Its program file is missing or damaged."
+      : printed !== undefined
+        ? `Chrome said "${printed}".`
+        : timeout !== undefined
+          ? `Chrome gave no answer within ${Math.round(Number(timeout) / 1000)} seconds.`
+          : exit
+            ? `Chrome ended at once (${exit[2] === "null" ? `exit code ${exit[1]}` : exit[2]}).`
+            : `${text
+                .split("\n")[0]!
+                .replace(/^browserType\.\w+: /, "")
+                .slice(0, 300)}.`;
+  return new PreviewBrowserStartError({ detail, cause });
+};
 
 const MISSING_LIBRARY = /^\s*(\S+) => not found$/gm;
 /** glibc's loader abort, naming the first library it could not load. */

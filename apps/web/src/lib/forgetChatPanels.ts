@@ -60,7 +60,11 @@ export function forgetChatPanels(isGone: (threadKey: string) => boolean): void {
     isGone,
   );
   forgetDiffFolders((key) => key.startsWith("diff:") && isGone(key.slice("diff:".length)));
-  forget(useDiffPanelStore, ["byThreadKey", "branchBaseRefByThreadKey"], isGone);
+  forget(
+    useDiffPanelStore,
+    ["byThreadKey", "branchBaseRefByThreadKey", "reviewedByThreadKey"],
+    isGone,
+  );
   forget(
     useTerminalUiStateStore,
     ["terminalUiStateByThreadKey", "suppressedTerminalIdsByThreadKey"],

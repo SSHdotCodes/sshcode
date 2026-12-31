@@ -1,5 +1,6 @@
 import { useRecoveredQueuedEdits } from "../components/chat/recoveredQueuedEdits";
 import { useDiffCommentDrafts } from "../components/diffs/diffCommentDrafts";
+import { useFileCommentDrafts } from "../components/files/fileCommentDrafts";
 import { usePullRequestReviewStore } from "../components/pullRequest/pullRequestReviewStore";
 import {
   applyComposerDraftFromOtherWindow,
@@ -18,6 +19,7 @@ function onStorage(event: StorageEvent): void {
       usePendingUserInputDraftStore,
       usePullRequestReviewStore,
       useDiffCommentDrafts,
+      useFileCommentDrafts,
     ])
       if (event.key === store.persist.getOptions().name) void store.persist.rehydrate();
 }

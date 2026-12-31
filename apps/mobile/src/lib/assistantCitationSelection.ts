@@ -13,7 +13,10 @@ import {
   splitCodexArtifactTemplateMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
 import { compactGithubMarkdownLinks } from "@t3tools/shared/githubLinks";
-import { expandAbbreviatedInlineCodePaths } from "@t3tools/shared/markdownLinks";
+import {
+  expandAbbreviatedInlineCodePaths,
+  markdownWithSpacedFileLinks,
+} from "@t3tools/shared/markdownLinks";
 import { parseMarkdownDocument, type MarkdownNode } from "./markdownDocument";
 import { splitMarkdownImageGroups, type MarkdownImageGroupSegment } from "./markdownImageGroups";
 
@@ -74,10 +77,12 @@ function renderedText(node: MarkdownNode): string {
 
 // The text-changing rewrites the native view applies before it draws (EnrichedMarkdownText).
 function displayedMarkdown(markdown: string): string {
-  return compactGithubMarkdownLinks(expandAbbreviatedInlineCodePaths(markdown));
+  return compactGithubMarkdownLinks(
+    markdownWithSpacedFileLinks(expandAbbreviatedInlineCodePaths(markdown)),
+  );
 }
 
-function assistantCitationText(markdown: string): string {
+export function assistantCitationText(markdown: string): string {
   return renderedText(parseMarkdownDocument(displayedMarkdown(markdown)));
 }
 

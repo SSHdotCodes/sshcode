@@ -383,6 +383,7 @@ it.effect("queues a monitor notice agy refused while an approval was pending", (
         request("session/prompt"),
         {
           type: "emit_inbound",
+          label: "monitor-refused",
           frame: {
             kind: "response",
             method: "session/prompt",
@@ -463,7 +464,16 @@ it.effect("queues a monitor notice agy refused while an approval was pending", (
           { type: "dispatch", command: create! },
           { type: "dispatch", command: first!, await: false, key: "first" },
           { type: "await_run_steerable", threadId, runId: firstRunId },
+          {
+            type: "await_run_turn_item",
+            threadId,
+            runId: firstRunId,
+            itemType: "approval_request",
+          },
           { type: "dispatch", command: monitor! },
+          // Dispatch commits before the provider sees the notice. Keep the approval
+          // pending until the replay peer has received and refused the steer.
+          { type: "release_replay_gate", label: "monitor-refused" },
           {
             type: "respond_to_next_runtime_request",
             threadId,

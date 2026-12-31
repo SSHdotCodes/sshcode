@@ -1,13 +1,16 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   createComposerSyncAtoms,
+  draftConflictAtom,
   syncableDrafts,
 } from "@t3tools/client-runtime/state/composer-sync";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { ComposerDraftTarget, EnvironmentId } from "@t3tools/contracts";
 import { useEffect } from "react";
 import {
   applySyncedNewDraft,
   applySyncedThreadDraft,
+  receiveDraftChoice,
+  refreshSavedComposerDraft,
   useComposerDraftStore,
 } from "../composerDraftStore";
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -21,6 +24,8 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
   const enabled = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.composerDraftSync;
   useEffect(() => {
     if (!enabled) return;
+    const draftKey = (target: ComposerDraftTarget) =>
+      typeof target === "string" ? environmentId + ":" + target : target.draftId;
     const session = sync.connect(appAtomRegistry, environmentId, {
       read: () =>
         syncableDrafts(
@@ -43,8 +48,8 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
               : undefined;
           },
         ),
-      conflictKey: (target) =>
-        typeof target === "string" ? environmentId + ":" + target : target.draftId,
+      conflictKey: draftKey,
+      refresh: (target) => refreshSavedComposerDraft(draftKey(target)),
       apply: (target, text) => {
         if (typeof target === "string")
           applySyncedThreadDraft({ environmentId, threadId: target }, text);
@@ -79,6 +84,12 @@ function EnvironmentDrafts({ environmentId }: { environmentId: EnvironmentId }) 
 
 export function DraftSyncCoordinator() {
   const { environments } = useEnvironments();
+  useEffect(() => {
+    const stored = (event: StorageEvent) =>
+      receiveDraftChoice(event, (key) => appAtomRegistry.get(draftConflictAtom(key))?.other);
+    window.addEventListener("storage", stored);
+    return () => window.removeEventListener("storage", stored);
+  }, []);
   return environments.map(({ environmentId }) => (
     <EnvironmentDrafts key={environmentId} environmentId={environmentId} />
   ));

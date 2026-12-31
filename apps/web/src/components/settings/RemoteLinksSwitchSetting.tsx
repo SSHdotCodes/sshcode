@@ -34,7 +34,7 @@ export function RemoteLinksSwitchRow({
   return (
     <SettingsRow
       title="Link chats with other computers"
-      description="Lets a chat here join a chat on another computer by invite. Off until you turn it on."
+      description={`Lets a chat here join a chat on another computer by invite.${enabled ? "" : " Off until you turn it on."}`}
       control={
         <Switch
           checked={enabled}

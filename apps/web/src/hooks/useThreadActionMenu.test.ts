@@ -20,6 +20,7 @@ function deferred<T>() {
 const OWN_CHAT = { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null };
 
 const state = vi.hoisted(() => ({
+  hidden: false,
   granted: new Set<string>(),
   lineage: {} as object,
   runtime: null as object | null,
@@ -157,6 +158,11 @@ vi.mock("../components/Sidebar.snooze", () => ({
   snoozeWakeDescription: () => "later",
 }));
 vi.mock("./useCopyToClipboard", () => ({
+  writeTextToClipboard: async (text: string) => {
+    state.copied = text;
+    recordEffect("copy");
+    return true;
+  },
   useCopyToClipboard: () => ({
     copyToClipboard: (text: string) => {
       state.copied = text;
@@ -168,9 +174,12 @@ vi.mock("./useHandleNewThread", () => ({
   useNewThreadHandler: () => async () => recordEffect("draft"),
 }));
 vi.mock("./useSettings", () => ({
+  clientSettingsHydrated: () => true,
+  getClientSettings: () => ({ screenRecordingPrivacy: state.hidden }),
   useClientSettingsHydrated: () => true,
   useClientSettings: (select: (settings: unknown) => unknown) =>
     select({
+      screenRecordingPrivacy: state.hidden,
       confirmThreadDelete: true,
       confirmThreadArchive: true,
       timestampFormat: "12-hour",
@@ -213,6 +222,7 @@ const createMenu = () =>
   });
 
 beforeEach(() => {
+  state.hidden = false;
   state.granted = new Set(["primary"]);
   state.effects = [];
   state.lineage = OWN_CHAT;
@@ -303,6 +313,30 @@ describe("thread menu permissions", () => {
     createMenu().openMenu(position);
     expect(labels()).toContain("All 18 subagents on one page");
   });
+
+  it.each([
+    ["copy-branch", "main"],
+    ["copy-path", "/worktrees/app-made"],
+  ] as const)(
+    "hides the branch in the menu but copies the real one on %s",
+    async (action, copied) => {
+      state.hidden = true;
+      createMenu().openMenu(position);
+      const branch = () =>
+        state.show.mock.calls.at(-1)![0].find((item) => item.id === "new-thread-on-branch")?.label;
+      const masked = branch();
+      expect(masked).toMatch(/^New chat on Branch \w+$/);
+      state.hidden = false;
+      const choice = deferred<ThreadActionMenuId | null>();
+      state.show.mockReturnValue(choice.promise);
+      createMenu().openMenu(position);
+      expect(branch()).toBe("New chat on main");
+      state.hidden = true;
+      choice.resolve(action);
+      await state.completed.promise;
+      expect(state.copied).toBe(copied);
+    },
+  );
 
   it("copies the path of a chat's project, also one that the header does not name", async () => {
     // Bug covered: a chat in a folder the app made said it had no path to copy, though the

@@ -1,3 +1,5 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import type { ProjectScript, ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { SettingsIcon } from "lucide-react";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -17,6 +19,8 @@ export function ProjectActionsList({
   disabled: boolean;
   onEdit: (script: ProjectScript) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   if (scripts.length === 0)
     return (
       <p className="px-3 py-2 text-base text-muted-foreground sm:px-4 sm:text-sm">
@@ -24,6 +28,7 @@ export function ProjectActionsList({
       </p>
     );
   return scripts.map((script) => {
+    const name = privateLabel("Tool", script.name, script.name);
     const shortcutLabel = shortcutLabelForCommand(keybindings, commandForProjectScript(script.id));
     return (
       <SettingsRow
@@ -32,7 +37,9 @@ export function ProjectActionsList({
         title={
           <span className="flex min-w-0 items-center gap-2">
             <ScriptIcon icon={script.icon} className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 truncate">{script.name}</span>
+            <span className="min-w-0 truncate" onCopy={copyHiddenField(hidden, script.name)}>
+              {name}
+            </span>
             {script.runOnWorktreeCreate ? (
               <span className="shrink-0 rounded-sm border border-border/60 px-1.5 py-px text-2xs font-normal text-muted-foreground">
                 setup
@@ -50,7 +57,14 @@ export function ProjectActionsList({
             ) : null}
           </span>
         }
-        description={<code className="block max-w-full truncate font-mono">{script.command}</code>}
+        description={
+          <code
+            className="block max-w-full truncate font-mono"
+            onCopy={copyHiddenField(hidden, script.command)}
+          >
+            {hidden ? "Command hidden" : script.command}
+          </code>
+        }
         control={
           <>
             {shortcutLabel ? (
@@ -60,7 +74,7 @@ export function ProjectActionsList({
               <Button
                 size="icon-xs"
                 variant="ghost-muted"
-                aria-label={`Edit ${script.name}`}
+                aria-label={`Edit ${name}`}
                 disabled={disabled}
                 onClick={() => onEdit(script)}
               >

@@ -98,7 +98,8 @@ export const startup = Promise.resolve().then(() => globalThis.onStarted(Shared(
           },
         },
       },
-      server: { host: "127.0.0.1", port: 0 },
+      // Poll every 20 ms so macOS FSEvents latency or dropped reports cannot stall or drop the edit.
+      server: { host: "127.0.0.1", port: 0, watch: { usePolling: true, interval: 20 } },
     });
     await server.listen();
     for (const [file, code] of await bundled) {
@@ -143,7 +144,10 @@ console.log("App started with React refresh ready.");`,
 });
 
 it("hot updates Tailwind classes when a source file changes in bundled dev", async () => {
-  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-tailwind-"));
+  // Without the real path, macOS file watchers under /var -> /private/var can miss or miskey edits.
+  const root = await NodeFSP.realpath(
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-tailwind-")),
+  );
   const events = new NodeEvents.EventEmitter();
   let server: Awaited<ReturnType<typeof createServer>> | undefined;
   let socket: WebSocket | undefined;
@@ -191,7 +195,8 @@ it("hot updates Tailwind classes when a source file changes in bundled dev", asy
           },
         },
       ],
-      server: { host: "127.0.0.1", port: 0 },
+      // Poll every 20 ms so macOS FSEvents latency or dropped reports cannot stall or drop the edit.
+      server: { host: "127.0.0.1", port: 0, watch: { usePolling: true, interval: 20 } },
     });
     await server.listen();
     const address = server.httpServer?.address();
@@ -222,7 +227,7 @@ it("hot updates Tailwind classes when a source file changes in bundled dev", asy
         ) {
           events.emit("ready");
         } else if (message.type === "bundled-dev-update") {
-          events.emit("updated");
+          events.emit("updated", message);
         }
       }
     });
@@ -231,8 +236,26 @@ it("hot updates Tailwind classes when a source file changes in bundled dev", asy
     const entry = await fetch(`http://127.0.0.1:${address.port}/assets/index.js`);
     expect(entry.headers.get("content-type")).toContain("javascript");
     await entry.text();
+    expect(css).toContain("margin: 13px");
 
-    const updated = NodeEvents.EventEmitter.once(events, "updated");
+    // Ignore any earlier update before the edited source file triggers a Tailwind rebuild.
+    const updated = new Promise<void>((resolve, reject) => {
+      const onError = (error: unknown) => {
+        cleanup();
+        reject(error);
+      };
+      const onUpdate = () => {
+        if (!css.includes("margin: 137px")) return;
+        cleanup();
+        resolve();
+      };
+      const cleanup = () => {
+        events.off("error", onError);
+        events.off("updated", onUpdate);
+      };
+      events.on("error", onError);
+      events.on("updated", onUpdate);
+    });
     await NodeFSP.writeFile(NodePath.join(root, "main.ts"), source.replace("13px", "137px"));
     await updated;
     expect(css).toContain("margin: 137px");

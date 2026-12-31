@@ -4,6 +4,7 @@ import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime"
 import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import {
   teamBoardRepoLatestPostId,
+  teamBoardRepositoryOf,
   formatTeamBoardMembers,
   formatTeamBoardPushTime,
   formatTeamBoardRanges,
@@ -73,6 +74,7 @@ import {
 } from "react";
 
 import { useKeptMessage } from "~/hooks/useKeptMessage";
+import { setKeptText } from "~/hooks/useKeptText";
 import { useKeptWhileClosing } from "~/hooks/useKeptWhileClosing";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { cn } from "~/lib/utils";
@@ -120,7 +122,10 @@ function useAuthorLine(author: TeamBoardPost["author"], drivers: Drivers) {
           modelOptions: info.modelOptions,
           provider,
         }).modelLabel;
-  return { ...teamBoardAuthorLine(author, info, modelLabel), info, provider };
+  const line = teamBoardAuthorLine(author, info, modelLabel);
+  const label = usePrivacyLabel();
+  const name = author.taskId && !author.user ? label("Chat", author.taskId, line.name) : line.name;
+  return { ...line, name, info, provider };
 }
 
 /** The live board, which board notes in the chat open, and the header menu's past pushes. */
@@ -201,7 +206,7 @@ function TeamBoardHistoryPanel(props: {
               >
                 <span className="min-w-0 flex-1 space-y-0.5">
                   <span className="block truncate text-sm text-foreground">
-                    {formatTeamBoardMembers(push.members)}
+                    <PushMembers members={push.members} />
                   </span>
                   <span className="block truncate text-xs text-muted-foreground tabular-nums">
                     {formatTeamBoardPushTime(push)}
@@ -239,6 +244,7 @@ function TeamBoardHistoryPanel(props: {
 
 /** "Team board · sshcode ▾": which live repository's board shows, with two or more live. */
 function RepoPicker(props: { readonly threadRef: ScopedThreadRef }) {
+  const label = usePrivacyLabel();
   const choice = useAtomValue(teamBoardEnvironment.repoChoiceAtom(props.threadRef));
   const pick = useAtomSet(teamBoardEnvironment.pickedRepoAtom(props.threadRef));
   if (choice === null) {
@@ -256,7 +262,7 @@ function RepoPicker(props: { readonly threadRef: ScopedThreadRef }) {
             size="xs"
             variant="ghost"
             data-team-board-repo-picker="true"
-            aria-label={`Team board for ${choice.chosen.name}. Choose a repository.`}
+            aria-label={`Team board for ${label("Project", choice.chosen.id, choice.chosen.name)}. Choose a repository.`}
           />
         }
       >
@@ -264,14 +270,16 @@ function RepoPicker(props: { readonly threadRef: ScopedThreadRef }) {
         <span aria-hidden className="text-muted-foreground/60">
           ·
         </span>
-        <span className="min-w-0 truncate">{choice.chosen.name}</span>
+        <span className="min-w-0 truncate">
+          {label("Project", choice.chosen.id, choice.chosen.name)}
+        </span>
         <ChevronDownIcon aria-hidden />
       </MenuTrigger>
       <MenuPopup align="start">
         <MenuRadioGroup value={choice.chosen.id} onValueChange={(value) => pick(String(value))}>
           {choice.repos.map((repo) => (
             <MenuRadioItem key={repo.id} value={repo.id} closeOnClick>
-              {repo.name}
+              {label("Project", repo.id, repo.name)}
             </MenuRadioItem>
           ))}
         </MenuRadioGroup>
@@ -325,15 +333,19 @@ function TeamBoardPanel(props: {
   const summary = useAtomValue(teamBoardEnvironment.summaryAtom(ref));
   const choice = useAtomValue(teamBoardEnvironment.repoChoiceAtom(ref));
   const repo = live ? (choice?.chosen.id ?? null) : null;
-  // A reply belongs to the repository it was picked in.
-  const [replyState, setReplyState] = useState<{
-    readonly repo: string | null;
-    readonly post: TeamBoardPost;
-  } | null>(null);
-  const replyTo = replyState?.repo === repo ? replyState.post : null;
+  // Even the only live board can be replaced between reading it and posting.
+  // Keep the chat key last so deleting the chat forgets its drafts too.
+  const pushId = details?.pushId ?? repo;
+  // Words belong to the repository and outlast a push. A reply is to a post of this push.
+  const boxOf = (id: string | null) =>
+    id === null
+      ? `team-board:${scopedThreadKey(ref)}`
+      : `team-board-${encodeURIComponent(id)}:${scopedThreadKey(ref)}`;
+  const box = boxOf(pushId && teamBoardRepositoryOf(pushId));
+  const replyBox = `reply-${boxOf(pushId)}`;
   const setReplyTo = useCallback(
-    (post: TeamBoardPost | null) => setReplyState(post === null ? null : { repo, post }),
-    [repo],
+    (post: TeamBoardPost) => setKeptText(replyBox, post.id),
+    [replyBox],
   );
   // Reading a repository marks only its newest post seen; the dot stays while another has news.
   const latestPostId = live ? teamBoardRepoLatestPostId(summary, repo) : undefined;
@@ -355,7 +367,7 @@ function TeamBoardPanel(props: {
         details?.posts?.find((post) => post.author.taskId === taskId)?.author.name ||
         "Subagent";
   const canPost = useAtomValue(teamBoardEnvironment.permissionAtom(ref.environmentId));
-  const writable = live && details?.active === true;
+  const writable = live && details?.active === true && (repo === null || repo === pushId);
   const holds = useAtomValue(teamBoardEnvironment.holdsAtom(ref));
   return (
     <BoardPeople value={people}>
@@ -431,11 +443,13 @@ function TeamBoardPanel(props: {
         )}
         {writable ? (
           <TeamBoardComposer
+            key={box}
+            box={box}
+            replyBox={replyBox}
             threadRef={ref}
-            repo={repo}
+            repo={pushId}
             canPost={canPost}
-            replyTo={replyTo}
-            onClearReply={() => setReplyTo(null)}
+            posts={details.posts}
             drivers={drivers}
           />
         ) : null}
@@ -445,6 +459,11 @@ function TeamBoardPanel(props: {
 }
 
 /** When a past push ran and who was on it; the team gives way before the time does. */
+function PushMembers({ members }: { members: ReadonlyArray<string> }) {
+  const label = usePrivacyLabel();
+  return formatTeamBoardMembers(members.map((name) => label("Chat", name, name)));
+}
+
 function PushMetadata(props: { readonly push: TeamBoardPush }) {
   return (
     <p
@@ -455,7 +474,9 @@ function PushMetadata(props: { readonly push: TeamBoardPush }) {
       <span aria-hidden className="shrink-0 text-muted-foreground/60">
         ·
       </span>
-      <span className="min-w-0 truncate">{formatTeamBoardMembers(props.push.members)}</span>
+      <span className="min-w-0 truncate">
+        <PushMembers members={props.push.members} />
+      </span>
       <span aria-hidden className="shrink-0 text-muted-foreground/60">
         ·
       </span>
@@ -473,6 +494,7 @@ function PostsTab(props: {
   readonly drivers: Drivers;
   readonly onReply: ((post: TeamBoardPost) => void) | null;
 }) {
+  const label = usePrivacyLabel();
   const rows = teamBoardRows(props.snapshot.posts ?? [], {
     filter: props.filter,
     taskId: props.taskId,
@@ -511,7 +533,7 @@ function PostsTab(props: {
       {rows.length === 0 ? (
         <p className="px-3 py-6 text-center text-xs text-muted-foreground">
           {props.agentName !== null && props.filter === "all"
-            ? `No posts from ${props.agentName} yet.`
+            ? `No posts from ${label("Chat", props.taskId ?? props.agentName, props.agentName)} yet.`
             : "Nothing here yet."}
         </p>
       ) : (
@@ -598,7 +620,9 @@ function PostRow(props: {
   const { post } = props;
   const { onOpen } = use(BoardPeople);
   const kind = teamBoardKind(post.kind);
+  const label = usePrivacyLabel();
   const conflict = post.conflict;
+  const owner = conflict?.owner;
   const line = useAuthorLine(post.author, props.drivers);
   const open = onOpen === null || line.open === null ? null : () => onOpen(line.open!);
   const openFromRow = (event: MouseEvent<HTMLDivElement>) => {
@@ -682,13 +706,25 @@ function PostRow(props: {
           {post.text}
         </p>
         {conflict ? (
-          <p className="text-xs text-warning-foreground">{teamBoardOverlapLabel(conflict)}</p>
+          <p className="text-xs text-warning-foreground">
+            {teamBoardOverlapLabel({
+              ...conflict,
+              file: label("File", conflict.file, conflict.file),
+              owner: owner?.taskId
+                ? { ...owner, name: label("Chat", owner.taskId, owner.name) }
+                : conflict.owner,
+            })}
+          </p>
         ) : null}
         {post.files?.length || post.commit ? (
           <div className="flex flex-wrap gap-1">
             {post.commit ? <FileChip label={post.commit} path={`Commit ${post.commit}`} /> : null}
             {post.files?.map((file) => (
-              <FileChip key={file} label={fileChipLabel(file)} path={file} />
+              <FileChip
+                key={file}
+                label={label("File", file, fileChipLabel(file))}
+                path={label("File", file, file)}
+              />
             ))}
           </div>
         ) : null}
@@ -719,13 +755,14 @@ function FilesTab(props: {
   readonly agentName: string | null;
   readonly drivers: Drivers;
 }) {
+  const privateLabel = usePrivacyLabel();
   if (props.files.length === 0) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <p className="px-3 py-6 text-center text-xs text-muted-foreground">
           {props.agentName === null
             ? "No file is being edited by two subagents."
-            : `${props.agentName} shares no files yet.`}
+            : `${privateLabel("Chat", props.agentName, props.agentName)} shares no files yet.`}
         </p>
       </div>
     );
@@ -737,7 +774,7 @@ function FilesTab(props: {
           <li key={file.path} className="space-y-1.5 px-3 py-2" data-team-board-file={file.path}>
             <div className="flex min-w-0 items-center gap-2">
               <span className="flex min-w-0 flex-1 font-mono text-xs text-foreground">
-                <MiddleTruncate value={file.path} />
+                <MiddleTruncate value={privateLabel("File", file.path, file.path)} />
               </span>
               {file.willConflict === true ? (
                 <span className="shrink-0 rounded-sm bg-warning/14 px-1.5 py-px text-2xs font-medium text-warning-foreground">
@@ -802,6 +839,7 @@ function RosterRow(props: {
   /** Files each member holds now, from the presence feed (live frames carry no presence). */
   readonly holds?: ReadonlyMap<string, number>;
 }) {
+  const label = usePrivacyLabel();
   if (props.roster.length === 0) return null;
   return (
     <div className="h-10 shrink-0 border-b border-border/60">
@@ -813,6 +851,7 @@ function RosterRow(props: {
           className="flex h-full w-max min-w-full items-center gap-1.5 px-3"
         >
           {props.roster.map((chip) => {
+            const name = label("Chat", chip.member.id, chip.name);
             const selected = props.selected === chip.member.id;
             const detail = teamBoardHoldsLabel(props.holds?.get(chip.member.id) ?? chip.holds);
             return (
@@ -820,7 +859,7 @@ function RosterRow(props: {
                 key={chip.member.id}
                 type="button"
                 aria-pressed={selected}
-                aria-label={[chip.name, STATE_LABEL[chip.state], detail].filter(Boolean).join(", ")}
+                aria-label={[name, STATE_LABEL[chip.state], detail].filter(Boolean).join(", ")}
                 data-team-board-member={chip.member.id}
                 onClick={() => props.onSelect(selected ? null : chip.member.id)}
                 className={cn(
@@ -845,7 +884,7 @@ function RosterRow(props: {
                   />
                 </span>
                 <span className="max-w-[9rem] shrink-0 truncate font-medium text-foreground">
-                  {chip.name}
+                  {name}
                 </span>
                 {detail ? (
                   <span className="min-w-0 truncate text-2xs text-muted-foreground">{detail}</span>
@@ -866,8 +905,13 @@ function Addressee(props: { readonly post: TeamBoardPost; readonly drivers: Driv
   const member = to?.kind === "member" ? teamBoardAddressedMember(members, props.post) : undefined;
   const author = { name: to?.name ?? "", ...(member ? { taskId: member.id } : {}) };
   const line = useAuthorLine(author, props.drivers);
+  const label = usePrivacyLabel();
   if (to === null) return null;
-  const name = member ? line.name : to.name;
+  const name = member
+    ? line.name
+    : to.kind === "member"
+      ? label("Chat", to.name, to.name)
+      : to.name;
   return (
     <Tooltip>
       <TooltipTrigger
@@ -962,20 +1006,17 @@ function UnconfirmedPost({ environmentId }: { readonly environmentId: Environmen
 }
 
 function TeamBoardComposer(props: {
+  readonly box: string;
+  readonly replyBox: string;
   readonly threadRef: ScopedThreadRef;
-  /** With two or more live repositories, the one this post goes to. */
   readonly repo: string | null;
   readonly canPost: boolean;
-  readonly replyTo: TeamBoardPost | null;
-  readonly onClearReply: () => void;
+  readonly posts: TeamBoardSnapshot["posts"];
   readonly drivers: Drivers;
 }) {
-  const {
-    text: draft,
-    setText: setDraft,
-    sendOnce,
-    clearSent,
-  } = useKeptMessage(`team-board:${scopedThreadKey(props.threadRef)}`);
+  const { text: draft, setText: setDraft, sendOnce, clearSent } = useKeptMessage(props.box);
+  const reply = useKeptMessage(props.replyBox);
+  const replyTo = reply.text ? props.posts?.find((post) => post.id === reply.text) : undefined;
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<ReactNode>(null);
   const post = useAtomCommand(teamBoardEnvironment.post, {
@@ -984,7 +1025,12 @@ function TeamBoardComposer(props: {
   });
   const parsed = parseTeamBoardDraft(draft);
   const lengthError = teamBoardDraftError(draft);
-  const canSend = props.canPost && !pending && parsed.text.length > 0 && lengthError === null;
+  const canSend =
+    props.canPost &&
+    !pending &&
+    parsed.text.length > 0 &&
+    lengthError === null &&
+    (!reply.text || replyTo !== undefined);
   const send = async () => {
     if (!canSend) return;
     setPending(true);
@@ -993,7 +1039,7 @@ function TeamBoardComposer(props: {
       threadId: props.threadRef.threadId,
       text: parsed.text,
       ...(props.repo === null ? {} : { repo: props.repo }),
-      ...(props.replyTo ? { replyTo: props.replyTo.id } : {}),
+      ...(replyTo ? { replyTo: replyTo.id } : {}),
       ...(parsed.decision ? { decision: true } : {}),
     };
     // Sent again after a lost answer, it is the same post.
@@ -1005,8 +1051,7 @@ function TeamBoardComposer(props: {
     );
     setPending(false);
     if (result._tag === "Success") {
-      clearSent();
-      props.onClearReply();
+      if (clearSent()) reply.clearSent();
     } else if (isUnanswered(result)) {
       setError(<UnconfirmedPost environmentId={props.threadRef.environmentId} />);
     } else {
@@ -1027,17 +1072,23 @@ function TeamBoardComposer(props: {
   };
   return (
     <div className="border-t border-border/60 px-3 py-2" data-team-board-composer="true">
-      {props.replyTo ? (
+      {reply.text ? (
         <div className="mb-1 flex items-center gap-1 text-2xs text-muted-foreground">
           <ReplyIcon aria-hidden className="size-3" />
           <span className="min-w-0 truncate">
-            Replying to <AuthorName author={props.replyTo.author} drivers={props.drivers} />
+            {replyTo ? (
+              <>
+                Replying to <AuthorName author={replyTo.author} drivers={props.drivers} />
+              </>
+            ) : (
+              "That post is gone. Cancel the reply to message the team."
+            )}
           </span>
           <Button
             size="icon-tiny"
             variant="ghost"
             aria-label="Cancel reply"
-            onClick={props.onClearReply}
+            onClick={() => reply.setText("")}
           >
             <XIcon />
           </Button>

@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("./assets/notification-completion.mp3", () => ({ default: "completion.mp3" }));
 vi.mock("./assets/notification-input.mp3", () => ({ default: "input.mp3" }));
 
-import { notificationSoundPlays } from "./threadNotifications";
+import { messagePreviewLine } from "@t3tools/shared/messagePreview";
+
+import { notificationSoundPlays, replyStart } from "./threadNotifications";
 
 describe("notificationSoundPlays", () => {
   it("pings for a chat that needs the user whenever sound is on", () => {
@@ -30,6 +32,25 @@ describe("notificationSoundPlays", () => {
         expect(
           notificationSoundPlays({ notificationMode, notificationSoundEvents: "all" }, kind),
         ).toBe(false);
+  });
+});
+
+describe("replyStart", () => {
+  it.each([
+    ["ghp_madeUp0123456789abcdefABCDEF0123", "ghp_m"],
+    ["postgres://me:hunter2secret@db.example.com/x", "hunter2"],
+  ])("leaves no part of %s, wherever the server cut the line", (secret, part) => {
+    for (let before = 0; before < 120; before++) {
+      const line = messagePreviewLine(`${"a".repeat(before)} ${secret} ${"and so on ".repeat(30)}`);
+      expect(replyStart(line)).not.toContain(part);
+    }
+  });
+
+  it("keeps an ending of the reply's own, and words of a language without spaces", () => {
+    expect(replyStart("Still working on it…")).toBe("Still working on it…");
+    expect(replyStart("修".repeat(119) + "…")).toBe("修".repeat(119) + "…");
+    expect(replyStart(messagePreviewLine("x".repeat(400)))).toBe("");
+    expect(replyStart(null)).toBe("");
   });
 });
 
@@ -82,6 +103,15 @@ describe("playNotificationSound", () => {
     allowed = true;
     unlockNotificationAudio();
     await playNotificationSound("input", () => true);
+    expect(played).toEqual(["input"]);
+  });
+
+  it("still plays for the other question if the first was answered before decoding", async () => {
+    const { playNotificationSound } = await import("./threadNotifications");
+    await Promise.all([
+      playNotificationSound("input", () => false),
+      playNotificationSound("input", () => true),
+    ]);
     expect(played).toEqual(["input"]);
   });
 

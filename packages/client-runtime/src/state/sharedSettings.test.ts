@@ -128,6 +128,7 @@ describe("pickSharedServerSettings", () => {
     expect(
       Object.keys(pickSharedServerSettings(DEFAULT_SERVER_SETTINGS, restartCapabilities)).sort(),
     ).toEqual([
+      "announcedResets",
       "autoResumeLimitedThreads",
       "chatListTabsEnabled",
       "continueThreadsAfterServerUpdate",
@@ -137,6 +138,7 @@ describe("pickSharedServerSettings", () => {
       "snoozeLimitedThreads",
       "sourceControlWritingStyle",
       "textGenerationModelSelection",
+      "watchAnnouncedResets",
     ]);
   });
 });

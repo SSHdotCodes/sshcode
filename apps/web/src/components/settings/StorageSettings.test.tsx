@@ -39,10 +39,11 @@ vi.mock("../../state/server", async () => {
   const { Atom } = await import("effect/reactivity");
   const report = Atom.make(() => ({ _tag: "Success", value: state.report, waiting: false }));
   const allowed = Atom.make(true);
+  const readOnly = Atom.make(false);
   return {
     serverEnvironment: {
       storageCleanupReport: () => report,
-      runStorageCleanup: { permissionAtom: () => allowed },
+      runStorageCleanup: { permissionAtom: (id: string) => (id === "viewer" ? readOnly : allowed) },
     },
   };
 });
@@ -57,7 +58,7 @@ vi.mock("./SettingsScopeContext", () => ({
         environment: {
           capabilities: {
             storageCleanup: true,
-            storageCleanupRun: true,
+            storageCleanupRun: environmentId !== "older",
             worktreeKeptPaths: true,
             ...(state.maintenanceSupported ? { storageMaintenance: true } : {}),
             settledWorktreeCleanup: true,
@@ -70,7 +71,7 @@ vi.mock("./SettingsScopeContext", () => ({
     return {
       scope: { kind: "environment" },
       environments: computers,
-      connectedEnvironments: computers,
+      connectedEnvironments: computers.filter((computer) => computer.environmentId !== "away"),
       targets: computers.map(({ serverConfig }) => ({
         settings: serverConfig.settings,
         sources: { worktreeCleanup: "environment" },
@@ -682,3 +683,64 @@ it("accepts exact paths in the worktree and leaves invalid paths for correction"
   await type("");
   expect(state.update).toHaveBeenLastCalledWith({ storageCleanup: { keptPaths: "" } });
 });
+
+it("says what Delete now deletes on each computer before it is pressed", async () => {
+  state.computers = ["env", "other"];
+  state.other = state.settings;
+  state.settings = {
+    ...state.settings,
+    storageCleanup: {
+      ...state.settings.storageCleanup,
+      worktreeOnMerge: true,
+      worktreeAfterDays: 30,
+      logsAfterDays: 1,
+    },
+    projectSettingsOverrides: {
+      shop: {
+        worktreeCleanup: {
+          mode: "custom",
+          rules: { ...state.settings.storageCleanup, worktreeUnchanged: true },
+        },
+      },
+    },
+  } as never;
+  await render();
+  expect(container.textContent).toContain(
+    "Deletes merged worktrees, worktrees inactive for 30 days, rotated logs older than 1 day, and worktrees by the own rules of 1 project.",
+  );
+  expect(container.textContent).toContain("No rule is on.");
+});
+
+it.each([
+  [[], []],
+  [["env"], ["env"]],
+  [["env", "other"], ["env"]],
+  [["other", "viewer"], []],
+  [
+    ["env", "other", "away", "viewer", "older", "work"],
+    ["env", "work"],
+  ],
+] as const)(
+  "only runs Delete now on named computers with an active rule (%j)",
+  async (computers, expected) => {
+    state.computers = [...computers];
+    state.other = state.settings;
+    state.settings = {
+      ...state.settings,
+      storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 2 },
+    };
+    state.run.mockResolvedValue({ _tag: "Success", value: { entries: [] } });
+    const button = await render();
+    if (computers.length === 0) {
+      expect(button).toBeUndefined();
+      return;
+    }
+    expect(button.disabled).toBe(expected.length === 0);
+    await act(async () => button.click());
+    expect(state.run.mock.calls.map(([request]) => request.environmentId)).toEqual(expected);
+    if (computers.length === 6) {
+      expect(container.textContent).toContain("viewer: Read-only");
+      expect(container.textContent).toContain("older: Update SSHCode");
+    }
+  },
+);

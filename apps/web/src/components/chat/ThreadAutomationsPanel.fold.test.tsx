@@ -14,6 +14,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 vi.mock("../../state/session", () => ({ readEnvironmentScope: () => true }));
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("../../hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("../../hooks/useSettings", () => ({ usePrimarySettings: () => "12-hour" }));
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinute: () => "2026-12-16T03:00" }));
 vi.mock("../../state/server", () => ({
@@ -103,7 +104,7 @@ it("keeps automations visible through an interruption and shows genuine load err
     );
   });
   expect(text()).toContain("Overnight Astra");
-  expect(text()).not.toContain("Could not load automations");
+  expect(text()).not.toContain("Could not load scheduled tasks");
 
   await act(async () => {
     registry.set(tasksAtom, AsyncResult.success({ tasks: [once("Reconnected", 1, "never")] }));
@@ -116,7 +117,7 @@ it("keeps automations visible through an interruption and shows genuine load err
       AsyncResult.failure(Cause.combine(Cause.interrupt(), Cause.fail(new Error("Access denied")))),
     );
   });
-  expect(text()).toContain("Could not load automations");
+  expect(text()).toContain("Could not load scheduled tasks");
   expect(text()).toContain("Access denied");
 });
 
@@ -156,6 +157,14 @@ it("marks a failed run for the owner and never folds it", async () => {
   expect(text()).toContain("Nightly export");
   expect(text()).toContain("Failed");
   expect(text()).not.toContain("Morning summary");
+});
+
+it("tells a held routine apart from one sent to a bot", async () => {
+  tasks = [{ ...once("Daily check", -1, "succeeded"), lastRunHeldByBot: true }];
+  await render();
+  await act(async () => renderer.root.findByProps({ "aria-expanded": false }).props.onClick());
+  expect(text()).toContain("Held while the bot was paused");
+  expect(text()).not.toContain("Last sent");
 });
 
 it("reports a scheduled message as sent even when the agent can still fail", async () => {

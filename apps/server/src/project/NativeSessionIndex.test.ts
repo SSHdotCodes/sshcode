@@ -1,10 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { NativeSessionError, ProviderInstanceId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import { NativeSessionIndex } from "./NativeSessionIndex.ts";
+import { NativeSessionIndex, readNativeSessionTail } from "./NativeSessionIndex.ts";
 
 it.layer(NodeServices.layer)("NativeSessionIndex", (it) => {
   it.effect("replays a cursor without skipping a page and keeps provider instances distinct", () =>
@@ -40,9 +43,11 @@ it.layer(NodeServices.layer)("NativeSessionIndex", (it) => {
         );
       }
       expect(first.sessions[0]?.head.nativeId).toBe("new");
-      const second = yield* Effect.promise(() =>
-        index.discover({ limit: 1, cursor: first.nextCursor! }, roots),
+      const readSecond = () => index.discover({ limit: 1, cursor: first.nextCursor! }, roots);
+      const [second, overlappingRetry] = yield* Effect.promise(() =>
+        Promise.all([readSecond(), readSecond()]),
       );
+      expect(overlappingRetry).toEqual(second);
       const retry = yield* Effect.promise(() =>
         index.discover({ limit: 1, cursor: first.nextCursor! }, roots),
       );
@@ -66,5 +71,30 @@ it.layer(NodeServices.layer)("NativeSessionIndex", (it) => {
         new Set(["first", "second"]),
       );
     }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "refuses a FIFO without waiting in readNativeSessionTail",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "native-session-fifo-" });
+        const fifo = path.join(directory, "pipe.jsonl");
+        NodeChildProcess.execFileSync("mkfifo", [fifo]);
+
+        const error = yield* Effect.tryPromise(() =>
+          readNativeSessionTail({
+            directory,
+            filePath: fifo,
+            provider: "claudeAgent",
+            providerInstanceId: ProviderInstanceId.make("claude-1"),
+            mtimeMs: 0,
+            size: 0,
+          }),
+        ).pipe(Effect.flip);
+        expect(error.cause).toBeInstanceOf(NativeSessionError);
+      }),
+    3000,
   );
 });

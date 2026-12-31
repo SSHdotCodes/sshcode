@@ -24,7 +24,11 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
-import { registerBotRoutineGate } from "../bots/botsRuntime.ts";
+import {
+  registerBotRoutineGate,
+  resetBotsRuntimeForTests,
+  setBotThreads,
+} from "../bots/botsRuntime.ts";
 import * as ServerConfig from "../config.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -1124,4 +1128,244 @@ it.effect("history follows the actual run when a one-shot steers a busy chat", (
       assert.equal(history.runStatus, "failed");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect.each(["sent", "held"] as const)(
+  "Send again finishes an early one-time message %s before its result could be saved",
+  (delivery) =>
+    Effect.gen(function* () {
+      let deliveries = 0;
+      let paused = delivery === "held";
+      setBotThreads({ active: true, threads: new Map() });
+      registerBotRoutineGate(() =>
+        Effect.sync(() => {
+          if (paused) deliveries++;
+          return paused;
+        }),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(resetBotsRuntimeForTests));
+      const layer = serviceLayer(() => Effect.die("unexpected launch"), {
+        getThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
+        sendToThread: () =>
+          Effect.sync(() => {
+            deliveries++;
+            return {} as never;
+          }),
+      });
+      const sql = yield* SqlClient.SqlClient;
+      const id = input.id!;
+      yield* Effect.gen(function* () {
+        const service = yield* Tasks.ScheduledTaskService;
+        yield* service.upsert({
+          ...input,
+          threadId: ThreadId.make("bot"),
+          schedule: { type: "once", runAt: "2027-01-01T10:00:00.000Z" },
+        });
+        yield* sql`
+          CREATE TRIGGER full_disk BEFORE UPDATE ON scheduled_tasks
+          WHEN OLD.last_run_status = 'running'
+          BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END
+        `;
+        yield* Effect.flip(service.runNow({ id, commandId: CommandId.make("send-now") }));
+        assert.equal(deliveries, 1);
+      }).pipe(Effect.provide(layer));
+      yield* sql`DROP TRIGGER full_disk`;
+      paused = !paused;
+      yield* TestClock.adjust("10 minutes");
+      yield* Effect.gen(function* () {
+        const service = yield* Tasks.ScheduledTaskService;
+        assert.equal((yield* service.list()).tasks[0]?.lastRunStatus, "failed");
+        const before = yield* service.listRuns({ id });
+        const retry = { id, commandId: CommandId.make("send-again") };
+        for (let i = 0; i < 2; i++) {
+          assert.include((yield* service.runNow(retry)).task, {
+            lastRunStatus: "succeeded",
+            lastRunError: null,
+            lastRunAt: before.runs[0]!.dispatchedAt,
+            nextRunAt: null,
+            runCount: 1,
+          });
+        }
+        assert.equal(deliveries, 1);
+        assert.deepEqual(yield* service.listRuns({ id }), before);
+        assert.equal(
+          (yield* service.list()).tasks[0]?.lastRunHeldByBot,
+          delivery === "held" ? true : undefined,
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect.each(["interval", "once"] as const)(
+  "a retried %s routine already held by a bot stays delivered after resume",
+  (type) =>
+    Effect.gen(function* () {
+      let paused = true;
+      let sent = 0;
+      let held = 0;
+      setBotThreads({ active: true, threads: new Map() });
+      registerBotRoutineGate(() =>
+        Effect.sync(() => {
+          if (paused) held++;
+          return paused;
+        }),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(resetBotsRuntimeForTests));
+      const layer = serviceLayer(() => Effect.die("unexpected launch"), {
+        getThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
+        sendToThread: () =>
+          Effect.sync(() => {
+            sent++;
+            return {} as never;
+          }),
+      });
+      const press = { id: input.id!, commandId: CommandId.make("press") };
+      yield* Effect.gen(function* () {
+        const service = yield* Tasks.ScheduledTaskService;
+        yield* service.upsert({
+          ...input,
+          threadId: ThreadId.make("bot"),
+          schedule:
+            type === "once"
+              ? { type, runAt: "2027-01-01T10:00:00.000Z" }
+              : { type, everyMs: 3600000 },
+        });
+        yield* service.runNow(press);
+        assert.equal(held, 1);
+        assert.include((yield* service.list()).tasks[0], {
+          lastRunStatus: "succeeded",
+          lastRunError: null,
+          lastRunHeldByBot: true,
+        });
+        assert.include((yield* service.listRuns({ id: press.id })).runs[0], {
+          dispatchStatus: "dispatched",
+          error: null,
+          heldByBot: true,
+        });
+      }).pipe(Effect.provide(layer));
+      paused = false;
+      yield* Effect.gen(function* () {
+        const service = yield* Tasks.ScheduledTaskService;
+        const { task } = yield* service.runNow(press);
+        assert.equal(sent, 0);
+        assert.equal(task.runCount, 1);
+        assert.isTrue(task.lastRunHeldByBot);
+        if (type === "interval") {
+          yield* service.runNow({ ...press, commandId: CommandId.make("another") });
+          assert.equal(sent, 1);
+          const reply = yield* service.runNow(press);
+          assert.equal(reply.task.runCount, 2);
+          assert.isUndefined(reply.task.lastRunHeldByBot);
+          assert.equal(sent, 1);
+        }
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect(
+  "history points to the scheduled run with an open card and clears it after the answer",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("reports");
+      const runs: {
+        id: RunId;
+        userMessageId: MessageId;
+        status: string;
+        completedAt: DateTime.Utc;
+      }[] = [];
+      const requests = [
+        { nodeId: "ask", kind: "user_input", status: "pending" },
+        { nodeId: "confirm", kind: "command", status: "pending" },
+      ];
+      const layer = serviceLayer(() => Effect.die("unexpected launch"), {
+        sendToThread: ({ messageId }) =>
+          Effect.gen(function* () {
+            const run = {
+              id: RunId.make("report-" + runs.length),
+              userMessageId: messageId,
+              status: "completed",
+              completedAt: yield* DateTime.now,
+            };
+            runs.push(run);
+            return { threadId, run } as never;
+          }),
+        getThreadRecords: () =>
+          Effect.sync(
+            () =>
+              ({
+                thread: { id: threadId },
+                runs,
+                nodes: [
+                  { id: "ask", runId: runs[0]?.id },
+                  { id: "confirm", runId: runs[1]?.id },
+                ],
+                runtimeRequests: requests,
+              }) as never,
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* Tasks.ScheduledTaskService;
+        const { task } = yield* service.upsert({
+          ...input,
+          threadId,
+          schedule: { type: "interval", everyMs: 3600000 },
+        });
+        for (let day = 0; day < 3; day++) yield* service.runNow({ id: task.id });
+        assert.include((yield* service.list()).tasks[0], { lastRunId: runs[2]!.id });
+        const open = () =>
+          service
+            .listRuns({ id: task.id })
+            .pipe(Effect.map(({ runs }) => runs.map((r) => r.needs)));
+        assert.deepEqual(yield* open(), [undefined, "approval", "input"]);
+        requests[0]!.status = "resolved";
+        assert.deepEqual(yield* open(), [undefined, "approval", undefined]);
+        requests[1]!.status = "cancelled";
+        assert.deepEqual(yield* open(), [undefined, undefined, undefined]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);
+
+it.effect("Send again finishes a one-time message that a restart cut after sending", () =>
+  Effect.gen(function* () {
+    const attempts: Array<{ commandId: CommandId; messageId: MessageId }> = [];
+    const layer = serviceLayer(() => Effect.die("unexpected launch"), {
+      getThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
+      sendToThread: ({ commandId, messageId }) =>
+        Effect.sync(() => {
+          attempts.push({ commandId, messageId });
+          return {} as never;
+        }),
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      yield* service.upsert({
+        ...input,
+        threadId: ThreadId.make("chat"),
+        schedule: { type: "once", runAt: "2027-01-01T10:00:00.000Z" },
+      });
+      const [saved] = yield* sql<{ schedule_json: string; next_run_at: string }>`
+          SELECT schedule_json, next_run_at FROM scheduled_tasks
+        `;
+      yield* service.runNow({ id: input.id!, commandId: CommandId.make("early") });
+      // The server stops after the history says "sent" and before the schedule's own row does.
+      yield* sql`
+          UPDATE scheduled_tasks SET last_run_status = 'running', run_count = 0,
+            next_run_at = ${saved!.next_run_at}, schedule_json = ${saved!.schedule_json}
+        `;
+    }).pipe(Effect.provide(layer));
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      assert.include((yield* service.list()).tasks[0], { lastRunStatus: "failed" });
+      yield* service.runNow({ id: input.id!, commandId: CommandId.make("again") });
+      assert.include((yield* service.list()).tasks[0], {
+        lastRunStatus: "succeeded",
+        nextRunAt: null,
+        runCount: 1,
+      });
+      // The history already says it was sent: only the schedule's own row was left to finish.
+      yield* service.runNow({ id: input.id!, commandId: CommandId.make("another") });
+      assert.equal(attempts.length, 1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );

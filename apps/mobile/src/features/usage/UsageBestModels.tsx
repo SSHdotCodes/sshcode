@@ -336,7 +336,7 @@ export function UsageBestModels(props: {
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
 }) {
   const [now] = useState(() => Date.now());
-  const { picks, table } = useModelPicks(props.selectedEnvironmentIds, now);
+  const { picks, table } = useModelPicks(props.selectedEnvironmentIds, now, "cards");
   const { width: screenWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   // Wide enough to read, narrow enough that the next card peeks in.

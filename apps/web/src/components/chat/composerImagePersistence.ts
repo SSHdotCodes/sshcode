@@ -3,7 +3,9 @@ import type {
   PersistedComposerImageAttachment,
 } from "../../composerDraftStore";
 import { readFileAsDataUrl } from "../../lib/imageCompression";
+import { isPictureKept } from "../../unsentAttachments";
 
+/** What a draft saves of its pictures: their names, and also their bytes when nothing else has them. */
 export async function serializeComposerImages(
   images: ReadonlyArray<ComposerImageAttachment>,
   persistedAttachments: ReadonlyArray<PersistedComposerImageAttachment>,
@@ -14,8 +16,9 @@ export async function serializeComposerImages(
   const staged = await Promise.all(
     images.map(async (image) => {
       try {
-        const dataUrl =
-          existingPersistedById.get(image.id)?.dataUrl ?? (await readFileAsDataUrl(image.file));
+        const dataUrl = (await isPictureKept(image.id))
+          ? ""
+          : existingPersistedById.get(image.id)?.dataUrl || (await readFileAsDataUrl(image.file));
         return {
           id: image.id,
           name: image.name,

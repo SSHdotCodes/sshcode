@@ -16,6 +16,8 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../hooks/usePrivacyMode", () => ({
   usePrivacyMode: () => state.privacy,
+  privateNameNow: (kind: string, _identity: string, label: string) =>
+    state.privacy ? `${kind} hidden` : label,
   usePrivacyLabel: () => (kind: string, _identity: string, label: string) =>
     state.privacy ? `${kind} hidden` : label,
 }));
@@ -95,12 +97,14 @@ it("keeps machine choices usable when the combined row's workspace is locked", a
 });
 
 it.each([
-  ["local", null, "/tmp/project"],
-  ["worktree", null, null],
-  ["worktree", "/tmp/worktree", "/tmp/worktree"],
+  ["local", null, "/tmp/project", false],
+  ["local", null, "/tmp/project", true],
+  ["worktree", null, null, false],
+  ["worktree", "/tmp/worktree", "/tmp/worktree", false],
 ] as const)(
   "copies only an existing workspace path with mode %s and worktree %s",
-  async (envMode, worktreePath, copiedPath) => {
+  async (envMode, worktreePath, copiedPath, hidden) => {
+    state.privacy = hidden;
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     state.worktreePath = worktreePath;
     state.showContextMenu.mockClear();
@@ -139,6 +143,7 @@ it.each([
     } finally {
       await act(async () => root.unmount());
       container.remove();
+      state.privacy = false;
       state.worktreePath = "/tmp/worktree";
       vi.unstubAllGlobals();
     }

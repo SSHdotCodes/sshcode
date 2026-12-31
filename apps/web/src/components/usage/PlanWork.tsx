@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import type { PlanWork, PlanWorkRow } from "@t3tools/client-runtime/state/plan-work";
 import { formatReadTime } from "@t3tools/shared/usageLimits";
 import { Link } from "@tanstack/react-router";
@@ -10,7 +11,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /** Rows shown before asking for more. */
 const FIRST_ROWS = 6;
-const longDay = new Intl.DateTimeFormat("en-US", {
+const longDay = localDateTimeFormatter("en-US", {
   weekday: "long",
   month: "short",
   day: "numeric",

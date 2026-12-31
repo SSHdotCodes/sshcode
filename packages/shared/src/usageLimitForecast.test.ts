@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off -- Local wall-clock instants keep the phrasing the same in every zone.
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind, type ServerProviderUsageWindow } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -7,7 +7,9 @@ import {
   bankedResetTip,
   borrowedPoolForecast,
   describeBankedResetTip,
+  describeExpiringAllowances,
   describeLimitForecast,
+  expiringAllowances,
   headlineWindows,
   limitForecast,
   limitPeriodKey,
@@ -542,5 +544,140 @@ describe("bankedResetTip", () => {
       at(13, 10),
     )!;
     expect(describeLimitForecast(soon, at(13, 10)).text).toMatch(/\b(AM|PM)\b/i);
+  });
+});
+
+describe("allowance about to go unused", () => {
+  const at = (day: number, hour: number, minute = 0) =>
+    new Date(2026, 11, day, hour, minute).getTime();
+  const now = at(18, 18);
+  const clock = (ms: number) => {
+    const date = new Date(ms);
+    return `${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
+  };
+  const window = (
+    usedPercent: number,
+    resetsAt: number,
+    extra: Partial<ServerProviderUsageWindow> = {},
+  ): ServerProviderUsageWindow => ({
+    id: "weekly",
+    kind: "weekly",
+    label: "Weekly",
+    usedPercent,
+    windowDurationMins: 7 * 24 * 60,
+    resetsAt: new Date(resetsAt).toISOString(),
+    ...extra,
+  });
+  const night = at(19, 3);
+  const find = (...windows: ServerProviderUsageWindow[]) =>
+    expiringAllowances("claudeAgent", { windows }, now);
+
+  it.each<[string, ServerProviderUsageWindow[], number | null]>([
+    ["much left a night before the reset", [window(38, night)], 62],
+    ["the same two days before it", [window(38, at(20, 18))], null],
+    ["after the reset", [window(38, now)], null],
+    ["little left", [window(80, night)], null],
+    [
+      "what is left goes at the last hour's pace",
+      [window(38, night, { recentPercentPerHour: 6 })],
+      null,
+    ],
+    ["a busy week that stands still now", [window(70, night, { recentUsageFlat: true })], 30],
+    ["a session limit", [window(0, night, { kind: "session" })], null],
+    ["a display-only allowance", [window(0, night, { informational: true })], null],
+    [
+      "a week with room in a month that is spent",
+      [
+        window(38, night),
+        window(100, at(28, 0), { id: "monthly", kind: "monthly", limited: true }),
+      ],
+      null,
+    ],
+    [
+      "one model's room beside the whole account's",
+      [window(5, night, { id: "opus", label: "Opus", modelIds: ["opus"] }), window(90, night)],
+      null,
+    ],
+    [
+      "limits that only exist per model",
+      [window(5, night, { id: "opus", label: "Opus", modelIds: ["opus"] })],
+      95,
+    ],
+  ])("knows %s", (_, windows, left) => {
+    expect(find(...windows).map(({ what }) => what)).toEqual(
+      left === null ? [] : [expect.objectContaining({ kind: "limit", leftPercent: left })],
+    );
+  });
+
+  it("names a period by its reset, so readings that wobble do not repeat the notice", () => {
+    const [first] = find(window(38, night));
+    const [again] = find(window(41, night + 20_000));
+    const [nextWeek] = expiringAllowances(
+      "claudeAgent",
+      { windows: [window(38, night + 7 * 24 * 60 * 60_000)] },
+      now + 7 * 24 * 60 * 60_000,
+    );
+    expect(again?.key).toBe(first?.key);
+    expect(nextWeek?.key).not.toBe(first?.key);
+  });
+
+  it("mentions a banked reset in its last day", () => {
+    const limits = (expiresAt: number) => ({
+      windows: [window(30, at(21, 3))],
+      resetCredits: { availableCount: 1, nextExpiresAt: new Date(expiresAt).toISOString() },
+    });
+    const [banked] = expiringAllowances("codex", limits(at(19, 14)), now);
+    expect(banked).toMatchObject({ at: at(19, 14), what: { kind: "bankedReset" } });
+    expect(expiringAllowances("codex", limits(at(20, 14)), now)).toEqual([]);
+    expect(
+      describeExpiringAllowances([{ account: "Codex", allowance: banked! }], now, clock),
+    ).toEqual({
+      title: "Codex: banked reset expires soon",
+      description:
+        "The banked reset expires tomorrow afternoon, before Monday's reset. Use it before then, best once Codex is nearly out.",
+    });
+    // A banked reset expiring on a half-hour mark keeps the same key across seconds of wobble.
+    const halfHour = at(19, 14, 30);
+    const [early] = expiringAllowances("codex", limits(halfHour - 2_000), now);
+    const [late] = expiringAllowances("codex", limits(halfHour + 2_000), now);
+    expect(early?.key).toBe(late?.key);
+  });
+
+  it("says one account in full and several in a line each, soonest first", () => {
+    const [work] = find(window(38, night));
+    const [home] = find(window(60, at(18, 23)));
+    const [banked] = expiringAllowances(
+      "codex",
+      {
+        windows: [window(30, at(21, 3))],
+        resetCredits: { availableCount: 1, nextExpiresAt: new Date(at(19, 14)).toISOString() },
+      },
+      now,
+    );
+    expect(describeExpiringAllowances([], now, clock)).toBeNull();
+    expect(describeExpiringAllowances([{ account: "Work", allowance: work! }], now, clock)).toEqual(
+      {
+        title: "Work \u00b7 Weekly: 62% left",
+        description: "It resets around 3:00. What is left then is lost.",
+      },
+    );
+    expect(
+      describeExpiringAllowances(
+        [
+          { account: "Codex", allowance: banked! },
+          { account: "Work", allowance: work! },
+          { account: "Home", allowance: home! },
+        ],
+        now,
+        clock,
+      ),
+    ).toEqual({
+      title: "3 allowances expire soon",
+      description: [
+        "Home: 40% left until 23:00",
+        "Work: 62% left until 3:00",
+        "Codex: banked reset until tomorrow 14:00",
+      ].join("\n"),
+    });
   });
 });

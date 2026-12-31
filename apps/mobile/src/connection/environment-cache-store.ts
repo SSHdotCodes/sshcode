@@ -5,14 +5,13 @@ import {
   makeStoredShellSnapshotEncoder,
   makeThreadCacheWriteOrder,
 } from "@t3tools/client-runtime/platform";
-import { type EnvironmentId, type ServerConfig, VcsListRefsResult } from "@t3tools/contracts";
+import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 
 import * as MobileDatabase from "../persistence/mobile-database";
 import {
@@ -44,16 +43,11 @@ import {
   encodeStoredServerConfig,
   decodeStoredServerConfig,
 } from "./server-config-cache";
-const VCS_REFS_CACHE_SCHEMA_VERSION = 1;
-const StoredVcsRefs = Schema.Struct({
-  schemaVersion: Schema.Literal(VCS_REFS_CACHE_SCHEMA_VERSION),
-  environmentId: Schema.String,
-  cwd: Schema.String,
-  refs: VcsListRefsResult,
-});
-
-const decodeStoredVcsRefs = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredVcsRefs));
-const encodeStoredVcsRefs = Schema.encodeEffect(Schema.fromJsonString(StoredVcsRefs));
+import {
+  VCS_REFS_CACHE_SCHEMA_VERSION,
+  decodeStoredVcsRefs,
+  encodeStoredVcsRefs,
+} from "./vcs-refs-cache";
 
 type CacheOperation = Persistence.ConnectionPersistenceError["operation"];
 

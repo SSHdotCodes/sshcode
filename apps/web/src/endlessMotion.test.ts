@@ -41,6 +41,16 @@ function keyframes() {
 }
 
 describe("animations that never end", () => {
+  it("moves the Board paint by exactly one picture every 30th of a second", () => {
+    const line = css.split("@utility session-box-paintline {")[1]!.split("@utility")[0]!;
+    const [, seconds, frames] = /session-box-wet-paint ([\d.]+)s steps\((\d+)\)/.exec(line)!;
+    expect(Number(frames)).toBe(78);
+    expect(Number(frames) / Number(seconds)).toBe(30);
+    expect(line).toContain(`height: ${Number(frames) * 100}%`);
+    // A stationary mask around an animation adds a render pass per visible card.
+    expect(line.split("&::before")[0]).not.toMatch(/mask[-:]/);
+  });
+
   it("run on the compositor", () => {
     const endless = Array.from(css.matchAll(/animat[\w-]*\s*:\s*([^;}]*\binfinite\b[^;}]*)/g))
       .flatMap((match) => match[1]!.split(/[\s,()]+/))
@@ -52,5 +62,17 @@ describe("animations that never end", () => {
     // One such loop redraws the window at the display's full rate for as long as it is in view.
     expect(painted).toEqual([]);
     expect(endless).toContain("session-box-wet-paint");
+  });
+
+  it("are not watched turn by turn", () => {
+    const watchers = NodeFS.readdirSync(source, { recursive: true, encoding: "utf8" })
+      .filter((file) => /\.tsx?$/.test(file) && !/\.test\.|unheardAnimationLoops/.test(file))
+      .filter((file) =>
+        /onAnimationIteration|animationiteration/.test(
+          NodeFS.readFileSync(NodePath.join(source, file), "utf8"),
+        ),
+      );
+    // The event never comes (see lib/unheardAnimationLoops.ts). Use a timer.
+    expect(watchers).toEqual([]);
   });
 });

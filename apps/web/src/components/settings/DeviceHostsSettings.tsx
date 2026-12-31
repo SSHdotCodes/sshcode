@@ -1,4 +1,5 @@
-import { usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { usePrivateComputers, usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
@@ -28,6 +29,7 @@ import { deviceHostConnectionKey } from "./deviceHostConnectionChecks";
 export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null }) {
   const settingsScope = useSettingsScope();
   const { scope } = settingsScope;
+  const label = usePrivacyLabel();
   const environments = usePrivateComputers(settingsScope.environments);
   const connectedEnvironments = usePrivateComputers(settingsScope.connectedEnvironments);
   const canConfigure = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
@@ -85,6 +87,11 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
           type: "error",
           title: "Device hosts not saved on all computers",
           description: failed.join("\n"),
+          data: {
+            whenNamesHidden: {
+              description: `${failed.length} of ${targets.length} computers failed.`,
+            },
+          },
         });
       }
     } finally {
@@ -94,7 +101,7 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
   // One Remove reaches every selected computer, whichever name it stands under.
   const removeHost = async (host: SshDeviceHostConfig) => {
     const from = environments.map((environment) => environment.label).join(", ");
-    const message = `Remove ${host.label}?\nIts simulators and emulators are no longer available on ${from}.`;
+    const message = `Remove ${label("Computer", host.id, host.label)}?\nIts simulators and emulators are no longer available on ${from}.`;
     const confirmed =
       (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
     if (confirmed) await save(host, true);
@@ -145,7 +152,20 @@ export function DeviceHostsSettings(props: { environmentId: EnvironmentId | null
                     const failed = targets.filter(
                       (target) => results[target.environmentId]?.status === "failed",
                     );
+                    const name = privacyLabel(true, "Computer", host.id, host.label);
                     toastManager.add({
+                      data: {
+                        whenNamesHidden: {
+                          title: failed.length
+                            ? `${name}: ${failed.length} of ${targets.length} computers failed`
+                            : `${name}: connection checks passed`,
+                          ...(failed.length
+                            ? {
+                                description: `Could not connect from ${failed.map((target) => privacyLabel(true, "Computer", target.environmentId, target.label)).join(", ")}.`,
+                              }
+                            : {}),
+                        },
+                      },
                       type: failed.length ? "error" : "success",
                       title: failed.length
                         ? `${host.label}: ${failed.length} of ${targets.length} computers failed`
@@ -198,6 +218,8 @@ function DeviceHostList({
   checks: ReturnType<typeof useHostConnectionChecks>["checks"];
   testConnection: ReturnType<typeof useHostConnectionChecks>["testConnection"];
 }) {
+  const label = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const { state } = useDeviceState(environmentId);
   const retry = useAtomCommand(deviceEnvironment.list);
   const [retrying, setRetrying] = useState<string | null>(null);
@@ -209,6 +231,7 @@ function DeviceHostList({
         </p>
       ) : null}
       {hosts.map((host) => {
+        const name = label("Computer", host.id, host.label);
         const status = state.hostStatuses[host.id];
         const check = checks[deviceHostConnectionKey(host)]?.[environmentId];
         const platforms =
@@ -238,7 +261,7 @@ function DeviceHostList({
           >
             <div className="min-w-0 flex-1">
               <div className="flex min-w-0 items-center gap-2">
-                <p className="truncate text-sm font-medium">{host.label}</p>
+                <p className="truncate text-sm font-medium">{name}</p>
                 {platforms
                   .filter((platform) => platform.available)
                   .map((platform) => (
@@ -268,10 +291,16 @@ function DeviceHostList({
                     </Tooltip>
                   ))}
               </div>
-              <p className="truncate text-xs text-muted-foreground">{host.target}</p>
+              <p className="truncate text-xs text-muted-foreground">
+                {label("Site", host.target, host.target)}
+              </p>
               <DeviceToolVersions
                 owner={environmentLabel}
-                error={state.hosts.find((value) => value.id === host.id)?.toolInspectionError}
+                error={
+                  hidden
+                    ? undefined
+                    : state.hosts.find((value) => value.id === host.id)?.toolInspectionError
+                }
                 tools={
                   state.hosts.find((value) => value.id === host.id)?.tools ??
                   (check?.status === "connected" ? check.tools : undefined)
@@ -284,7 +313,7 @@ function DeviceHostList({
                 <div className="mt-1" role="status">
                   <details className="text-xs text-destructive">
                     <summary>Connection failed</summary>
-                    <p className="mt-1 whitespace-pre-wrap break-words">{error}</p>
+                    {!hidden && <p className="mt-1 whitespace-pre-wrap break-words">{error}</p>}
                   </details>
                 </div>
               ) : null}
@@ -305,7 +334,7 @@ function DeviceHostList({
                     size="icon-sm"
                     variant="ghost-muted"
                     disabled={busy}
-                    aria-label={host.label + " options"}
+                    aria-label={name + " options"}
                   />
                 }
               >

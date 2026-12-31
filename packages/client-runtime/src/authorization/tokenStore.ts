@@ -18,6 +18,16 @@ export class RemoteDpopAccessToken extends Schema.Class<RemoteDpopAccessToken>(
   accessToken: Schema.String,
   expiresAtEpochMs: Schema.Number,
   dpopThumbprint: Schema.String,
+  /** True when issued directly by the computer while T3 Connect had not answered yet. */
+  directSignIn: Schema.optionalKey(Schema.Boolean),
+}) {}
+
+/** Definite refusal from T3 Connect, remembered across restarts until T3 Connect says yes. */
+export class RelayDirectSignInRefusal extends Schema.Class<RelayDirectSignInRefusal>(
+  "@t3tools/client-runtime/authorization/RelayDirectSignInRefusal",
+)({
+  environmentId: EnvironmentId,
+  accountId: Schema.String,
 }) {}
 
 export class RemoteDpopAccessTokenStore extends Context.Service<
@@ -28,6 +38,15 @@ export class RemoteDpopAccessTokenStore extends Context.Service<
     ) => Effect.Effect<Option.Option<RemoteDpopAccessToken>, ConnectionAttemptError>;
     readonly put: (token: RemoteDpopAccessToken) => Effect.Effect<void, ConnectionAttemptError>;
     readonly remove: (environmentId: EnvironmentId) => Effect.Effect<void, ConnectionAttemptError>;
+    readonly getRelayRefusal?: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<Option.Option<RelayDirectSignInRefusal>, ConnectionAttemptError>;
+    readonly putRelayRefusal?: (
+      refusal: RelayDirectSignInRefusal,
+    ) => Effect.Effect<void, ConnectionAttemptError>;
+    readonly removeRelayRefusal?: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@t3tools/client-runtime/authorization/tokenStore/RemoteDpopAccessTokenStore") {}
 

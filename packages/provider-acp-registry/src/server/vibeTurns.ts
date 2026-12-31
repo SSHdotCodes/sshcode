@@ -7,6 +7,7 @@ import type {
   AcpAdapterV2Flavor,
 } from "@t3tools/provider-acp/server/adapter";
 import { sessionUpdateIsReplay } from "@t3tools/provider-acp/server/runtimeModel";
+import { satisfiesSemverRange } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
@@ -15,6 +16,9 @@ import * as Equal from "effect/Equal";
  * prompt. It only sends the output of such a turn.
  */
 export const vibeOwnTurns = {
+  // Starting in 3.2 Vibe subtracts the counters at prompt start. Older replies include prior turns.
+  reportsPerTurnPromptUsage: (agent) =>
+    agent?.name === "@mistralai/mistral-vibe" && satisfiesSemverRange(agent.version, "^3.2.0"),
   enablePostSettleContinuation: true,
   wakeOnDetachedRequest: true,
   wakeOnProviderRetry: true,

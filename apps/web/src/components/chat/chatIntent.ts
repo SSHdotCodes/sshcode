@@ -1,22 +1,27 @@
 type Prepare = (key: string) => (() => void) | undefined;
 let prepare: Prepare | undefined;
+let active: { key: string; stop: () => void } | undefined;
+
+/** Once the route is listening for the same messages, only it needs to draw the chat. */
+export function stopPreparingChat(key: string) {
+  if (active?.key === key) active.stop();
+}
 
 /** The chat surface listens only while it is on screen. */
 export function onChatIntent(listener: Prepare) {
-  let stop: (() => void) | undefined;
   prepare = (key) => {
-    stop?.();
+    active?.stop();
     const release = listener(key);
-    stop = release;
-    return () => {
-      if (release === stop) {
-        stop?.();
-        stop = undefined;
-      }
+    const stop = () => {
+      if (active?.stop !== stop) return;
+      active = undefined;
+      release?.();
     };
+    if (release) active = { key, stop };
+    return stop;
   };
   return () => {
-    stop?.();
+    active?.stop();
     prepare = undefined;
   };
 }

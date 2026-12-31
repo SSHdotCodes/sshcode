@@ -2,6 +2,7 @@ import type { UsageTokenTotals } from "@t3tools/contracts";
 import {
   isModelCostUnknown,
   type CategoryCost,
+  type InstanceTotals,
   type ModelTotals,
   type SpeedCost,
 } from "@t3tools/shared/usageMerge";
@@ -12,6 +13,25 @@ export function sortModelsByTokens(models: readonly ModelTotals[]) {
   return models.toSorted(
     (left, right) => right.totalTokens - left.totalTokens || right.costUsd - left.costUsd,
   );
+}
+
+/** Largest first by the figure on show, so the list reads the same way as its numbers. */
+export function sortInstances(
+  instances: readonly InstanceTotals[],
+  metric: "cost" | "tokens",
+): readonly InstanceTotals[] {
+  return instances.toSorted((left, right) =>
+    metric === "tokens"
+      ? right.totalTokens - left.totalTokens || right.costUsd - left.costUsd
+      : right.costUsd - left.costUsd || right.totalTokens - left.totalTokens,
+  );
+}
+
+/** Whether an account's dollars leave out more of its tokens than they cover. */
+export function isMostlyUnpriced(models: readonly ModelTotals[]): boolean {
+  const total = models.reduce((sum, model) => sum + model.totalTokens, 0);
+  const unpriced = models.reduce((sum, model) => sum + model.unpricedTokens, 0);
+  return unpriced > total / 2;
 }
 
 /**

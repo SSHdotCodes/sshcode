@@ -2,9 +2,12 @@ import {
   ConnectionCatalogDocument,
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  decodeWholeConnectionCatalog,
   salvageConnectionCatalog,
+  UNREADABLE_CONNECTION_CATALOG_NOTICE,
 } from "@t3tools/client-runtime/platform";
 import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import type { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -15,6 +18,7 @@ import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 import { migrateLegacyConnectionCatalog } from "./migration";
 
 export const CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1";
+export const DAMAGED_CONNECTION_CATALOG_KEY = `${CONNECTION_CATALOG_KEY}.damaged`;
 export const LEGACY_CONNECTIONS_KEY = "t3code.connections";
 
 function catalogError(operation: string, cause: unknown) {
@@ -25,14 +29,7 @@ function catalogError(operation: string, cause: unknown) {
 }
 
 const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
-const decodeConnectionCatalogDocument = Schema.decodeEffect(ConnectionCatalogDocumentJson);
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
-
-const decodeCatalog = Effect.fn("mobile.connectionStorage.decodeCatalog")(function* (raw: string) {
-  return yield* decodeConnectionCatalogDocument(raw).pipe(
-    Effect.mapError((cause) => catalogError("decode", cause)),
-  );
-});
 
 const encodeCatalog = Effect.fn("mobile.connectionStorage.encodeCatalog")(function* (
   catalog: ConnectionCatalogDocumentType,
@@ -46,10 +43,44 @@ interface CatalogStore {
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   readonly update: (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+    requireSaved?: EnvironmentId,
   ) => Effect.Effect<void, ConnectionTransientError>;
 }
 
-export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(function* () {
+export interface MakeMobileCatalogStoreOptions {
+  readonly onUnreadable?: (notice: string) => void;
+}
+
+const pendingCatalogNotices = new Set<string>();
+const catalogNoticeListeners = new Set<(notice: string) => void>();
+
+function reportUnreadableConnectionCatalog(notice: string): void {
+  if (catalogNoticeListeners.size === 0) {
+    pendingCatalogNotices.add(notice);
+    return;
+  }
+  for (const listener of catalogNoticeListeners) {
+    listener(notice);
+  }
+}
+
+export function subscribeConnectionCatalogNotices(listener: (notice: string) => void): () => void {
+  catalogNoticeListeners.add(listener);
+  if (pendingCatalogNotices.size > 0) {
+    const queued = [...pendingCatalogNotices];
+    pendingCatalogNotices.clear();
+    for (const notice of queued) {
+      listener(notice);
+    }
+  }
+  return () => {
+    catalogNoticeListeners.delete(listener);
+  };
+}
+
+export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(function* (
+  options?: MakeMobileCatalogStoreOptions,
+) {
   const storage = yield* MobileSecureStorage.MobileSecureStorage;
   const getItem = (key: string) =>
     storage.getItem(key).pipe(Effect.mapError((cause) => catalogError("load", cause)));
@@ -59,6 +90,15 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
     storage.removeItem(key).pipe(Effect.mapError((cause) => catalogError("delete", cause)));
   const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
+  let damagedRaw: string | null = null;
+  let toldUnreadable = false;
+  const notifyUnreadable = () => {
+    if (toldUnreadable) return;
+    toldUnreadable = true;
+    (options?.onUnreadable ?? reportUnreadableConnectionCatalog)(
+      UNREADABLE_CONNECTION_CATALOG_NOTICE,
+    );
+  };
 
   const loadLegacyCatalog = Effect.fn("mobile.connectionStorage.loadLegacyCatalog")(function* () {
     const legacyRaw = yield* getItem(LEGACY_CONNECTIONS_KEY);
@@ -88,22 +128,20 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
     }
     const raw = yield* getItem(CONNECTION_CATALOG_KEY);
     let catalog: ConnectionCatalogDocumentType;
-    if (raw !== null && raw.trim() !== "") {
-      catalog = yield* decodeCatalog(raw).pipe(
-        Effect.catch((error) => {
-          // As on the Mac: the saved list stays until a real change.
-          const salvaged = salvageConnectionCatalog(raw);
-          if (salvaged !== null)
-            return Effect.logWarning(
-              "Leaving out the unreadable part of the mobile connection catalog",
-              error,
-            ).pipe(Effect.as(salvaged));
-          return Effect.logWarning("Discarding corrupt mobile connection catalog", error).pipe(
-            Effect.andThen(deleteItem(CONNECTION_CATALOG_KEY)),
-            Effect.andThen(loadLegacyCatalog()),
-          );
-        }),
-      );
+    // Even a truncated value means migration already ran. The old list can be stale.
+    if (raw !== null) {
+      const whole = decodeWholeConnectionCatalog(raw);
+      if (Option.isSome(whole)) {
+        catalog = whole.value;
+      } else {
+        damagedRaw = raw;
+        const salvaged = salvageConnectionCatalog(raw);
+        if (salvaged === null) notifyUnreadable();
+        yield* Effect.logWarning("Could not read the whole mobile connection catalog.", {
+          computers: salvaged?.targets.length ?? 0,
+        });
+        catalog = salvaged ?? EMPTY_CONNECTION_CATALOG_DOCUMENT;
+      }
     } else {
       catalog = yield* loadLegacyCatalog();
     }
@@ -112,14 +150,44 @@ export const make = Effect.fn("mobile.connectionStorage.makeCatalogStore")(funct
   });
 
   const read = lock.withPermits(1)(loadUnlocked());
+  const keepDamaged = Effect.fnUntraced(function* (raw: string) {
+    // A previous repair can be the only copy of a different list. Reuse our own
+    // copy if the app stopped or the main write failed after the backup finished.
+    for (let index = 0; ; index++) {
+      const key =
+        index === 0 ? DAMAGED_CONNECTION_CATALOG_KEY : `${DAMAGED_CONNECTION_CATALOG_KEY}.${index}`;
+      const saved = yield* getItem(key);
+      if (saved === raw) return;
+      if (saved === null) return yield* setItem(key, raw);
+    }
+  });
   const update: CatalogStore["update"] = Effect.fn("mobile.connectionStorage.updateCatalog")(
-    function* (transform) {
+    function* (transform, requireSaved) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
-          const next = transform(yield* loadUnlocked());
+          const current = yield* loadUnlocked();
+          // A live connection can still report addresses after the user removes the computer.
+          if (
+            requireSaved !== undefined &&
+            !current.targets.some((target) => target.environmentId === requireSaved)
+          ) {
+            return yield* new ConnectionTransientError({
+              reason: "remote-unavailable",
+              detail: "This computer is no longer in the saved list.",
+            });
+          }
+          const next = transform(current);
           const encoded = yield* encodeCatalog(next);
-          yield* setItem(CONNECTION_CATALOG_KEY, encoded);
-          yield* Ref.set(state, Option.some(next));
+          if (damagedRaw !== null) yield* keepDamaged(damagedRaw);
+          // Once started, the native write cannot be cancelled. Keep the lock until
+          // the next edit can see what actually reached storage.
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* setItem(CONNECTION_CATALOG_KEY, encoded);
+              damagedRaw = null;
+              yield* Ref.set(state, Option.some(next));
+            }),
+          );
         }),
       );
     },

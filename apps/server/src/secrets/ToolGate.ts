@@ -242,7 +242,7 @@ export function makeToolGate(transport?: Send, now = () => performance.now()) {
   const models = new Map<string, ModelGrant>();
   const registered = new Map<string, string>();
   const sockets = new Set<NodeNet.Socket>();
-  const pipes = new Map<NodeStream.Duplex, Grant>();
+  const pipes = new Map<NodeStream.Duplex, Grant & { end?: (() => void) | undefined }>();
   const shutdowns = new Set<() => void>();
   const scopes = new Map<string, symbol>();
   const scopeKey = (thread: string, instance: string) => thread + "\0" + instance;
@@ -271,7 +271,8 @@ export function makeToolGate(transport?: Send, now = () => performance.now()) {
     for (const [stream, grant] of pipes)
       if (invalid(grant)) {
         refresh.add(grant.thread);
-        stream.destroy();
+        if (grant.end) grant.end();
+        else stream.destroy();
       }
     for (const [token, model] of models)
       if (invalid(model)) {
@@ -401,8 +402,9 @@ export function makeToolGate(transport?: Send, now = () => performance.now()) {
     refreshed: (thread: string) => {
       refresh.delete(thread);
     },
-    guard(stream: NodeStream.Duplex, grant: Grant) {
-      pipes.set(stream, grant);
+    /** `end` closes the stream in place of a plain destroy once its grant no longer holds. */
+    guard(stream: NodeStream.Duplex, grant: Grant, end?: () => void) {
+      pipes.set(stream, { ...grant, end });
       stream.once("close", () => pipes.delete(stream));
     },
     onClose(fn: () => void) {

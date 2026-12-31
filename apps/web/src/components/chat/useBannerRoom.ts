@@ -1,4 +1,5 @@
 import { useLayoutEffect, useState } from "react";
+import { type StoreApi, useStore } from "zustand";
 
 import { observeResize } from "~/lib/observeResize";
 
@@ -11,11 +12,10 @@ import { observeResize } from "~/lib/observeResize";
 export function useBannerRoom(
   bannerLane: HTMLElement | null,
   chatKey: string,
-  /** The timeline's own latest answer, which it gives before a change of it has rendered. */
-  readOverflows: () => boolean,
-  overflows: boolean,
+  overflow: StoreApi<boolean>,
 ): number {
   const [height, setHeight] = useState(0);
+  const overflows = useStore(overflow, (value) => height > 0 && value);
   const [clearedChat, setClearedChat] = useState<string | null>(null);
 
   useLayoutEffect(() => {
@@ -27,8 +27,9 @@ export function useBannerRoom(
 
   useLayoutEffect(() => {
     if (height === 0) setClearedChat(null);
-    else if (!readOverflows()) setClearedChat(chatKey);
-  }, [chatKey, height, overflows, readOverflows]);
+    // The list can report a newer measurement earlier in this same commit.
+    else if (!overflow.getState()) setClearedChat(chatKey);
+  }, [chatKey, height, overflow, overflows]);
 
   return clearedChat === chatKey ? height : 0;
 }

@@ -1,7 +1,7 @@
 import { VirtualizedFile, type File as FileInstance, type PostRenderPhase } from "@pierre/diffs";
 import { useCallback, useState } from "react";
 
-import { resolveCenteredFileLineScrollTop } from "./fileLineReveal";
+import { fileLineCount, resolveCenteredFileLineScrollTop } from "./fileLineReveal";
 import { FILE_LINK_REVEAL_ATTRIBUTE } from "./fileSurfaceChrome";
 
 // Shared by the read-only and annotated surfaces, so it is generic over annotation metadata.
@@ -10,20 +10,6 @@ export type FilePostRender = <LAnnotation>(
   instance: FileInstance<LAnnotation, undefined>,
   phase: PostRenderPhase,
 ) => void;
-
-function clampFileLine(contents: string, requestedLine: number): number {
-  let lineCount = 1;
-  for (let index = 0; index < contents.length; index += 1) {
-    const character = contents.charCodeAt(index);
-    if (character === 10) {
-      lineCount += 1;
-    } else if (character === 13) {
-      lineCount += 1;
-      if (contents.charCodeAt(index + 1) === 10) index += 1;
-    }
-  }
-  return Math.min(Math.max(1, requestedLine), lineCount);
-}
 
 function updateFileLinkReveal(fileContainer: HTMLElement, line: number | null): void {
   const root = fileContainer.shadowRoot ?? fileContainer;
@@ -128,10 +114,8 @@ export function useFileLineReveal(
         return;
       }
 
-      const contents = instance.file?.contents;
-      const targetLine =
-        revealLine === null || contents === undefined ? null : clampFileLine(contents, revealLine);
-      updateFileLinkReveal(fileContainer, targetLine);
+      // A shorter file can scroll to its end, but only the requested line is a match.
+      updateFileLinkReveal(fileContainer, revealLine);
 
       if (!(instance instanceof VirtualizedFile)) return;
 
@@ -261,16 +245,15 @@ export function useFileLineReveal(
           // and wrongly mark the request handled.
           const currentContents = instance.file?.contents;
           const line =
-            currentContents === undefined ? null : clampFileLine(currentContents, requestedLine);
+            currentContents === undefined
+              ? null
+              : Math.max(1, Math.min(requestedLine, fileLineCount(currentContents)));
           const targetTop = line === null ? null : resolveScrollTarget(line, above);
           if (currentContents === undefined || line === null || targetTop === null) {
             if (attempt < REVEAL_MAX_ATTEMPTS) scheduleReveal(attempt + 1);
             return;
           }
-          updateFileLinkReveal(
-            fileContainer,
-            revealLine === null ? null : clampFileLine(currentContents, revealLine),
-          );
+          updateFileLinkReveal(fileContainer, revealLine);
 
           scrollContainer.scrollTop = targetTop;
           state.handledRequestId = revealRequestId;

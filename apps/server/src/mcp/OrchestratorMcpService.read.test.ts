@@ -267,6 +267,35 @@ const stores = [
   },
 ];
 
+it.effect("reads a page even if an unrelated old run is unreadable", () =>
+  Effect.gen(function* () {
+    const { read } = yield* makeHarness(smallItems, false, [
+      boundedRun(1, "completed"),
+      boundedRun(2, "running"),
+      boundedRun(4, "completed"),
+      boundedRun(5, "completed"),
+      { ...boundedRun(7, "completed"), status: "queued" },
+    ]);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
+      WHERE thread_id = ${threadId} AND ordinal = 1`;
+    for (const runLimit of [0, 1, 2]) {
+      const result = yield* read({ runLimit });
+      expect(result.thread).toMatchObject({
+        runCount: 5,
+        latestRunId: "run:mcp-read:7",
+        activeRunId: "run:mcp-read:2",
+        status: "running",
+      });
+      expect(result.recentRuns?.map((run) => run.ordinal)).toEqual([7, 5].slice(0, runLimit));
+    }
+    // Asking for the damaged run itself must still report the error.
+    expect(yield* Effect.flip(read({ runLimit: 5 }))).toMatchObject({
+      code: "orchestration_error",
+    });
+  }).pipe(Effect.provide(layerSqlite)),
+);
+
 it.effect("the thread read tool omits private appearance from a decorated chat", () =>
   Effect.gen(function* () {
     const { read } = yield* makeHarness(smallItems);
@@ -637,11 +666,9 @@ it.effect.each(stores)(
         input: { query: "mode" },
         output: { blob: "y".repeat(5_000) },
       };
-      const compactToolText = JSON.stringify({
-        toolName: toolPayload.toolName,
-        input: toolPayload.input,
-        output: toolPayload.output,
-      });
+      const compactToolText = `search ${JSON.stringify(toolPayload.input)}\n${JSON.stringify(
+        toolPayload.output,
+      )}`;
       const messages = [
         item(0, splitText),
         ...Array.from({ length: 19 }, (_, index) => item(index + 1, pageText)),
@@ -737,7 +764,8 @@ it.effect.each(stores)(
 
       expect(compactToolText.length).toBeGreaterThan(4_000);
       expect(compactToolText.length).toBeLessThan(20_000);
-      expect(compactToolText.includes("\n")).toBe(false);
+      // One line break, between what was asked and what came back: no indentation.
+      expect(compactToolText.split("\n")).toHaveLength(2);
       const toolChunk = yield* read({ itemId: tool.id });
       expect(toolChunk.items[0]).toMatchObject({
         type: "dynamic_tool",
@@ -761,6 +789,55 @@ it.effect.each(stores)(
       });
       const toolContractMax = yield* read({ itemId: tool.id, maxCharsPerItem: 50_000 });
       expect(toolContractMax.items[0]?.text).toBe(compactToolText);
+    }).pipe(Effect.provide(layerStore)),
+);
+
+it.effect.each(stores)(
+  "$name: shows a tool call as what was asked and what the tool wrote",
+  ({ layerStore }) =>
+    Effect.gen(function* () {
+      const data = { rows: [{ name: 'a "b"' }], total: 1 };
+      const calls: ReadonlyArray<readonly [unknown, string]> = [
+        // What a tool wrote stands as it is, without the escapes of JSON around it.
+        ['line "one"\nline two', '\nline "one"\nline two'],
+        [{ content: [{ type: "text", text: '{"a":"b"}' }] }, '\n{"a":"b"}'],
+        [
+          [
+            { type: "text", text: "first" },
+            { type: "text", text: "second" },
+          ],
+          "\nfirst\nsecond",
+        ],
+        [
+          { content: [{ type: "text", text: "No such file" }], isError: true },
+          "\nFailed: No such file",
+        ],
+        // An MCP tool sends one answer twice; it is shown once.
+        [
+          { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data },
+          `\n${JSON.stringify(data)}`,
+        ],
+        // Anything else keeps every field.
+        [
+          { content: [{ type: "text", text: "short" }], structuredContent: data },
+          `\n${JSON.stringify({ content: [{ type: "text", text: "short" }], structuredContent: data })}`,
+        ],
+        [data, `\n${JSON.stringify(data)}`],
+        [{ content: [], isError: true }, '\n{"content":[],"isError":true}'],
+        // One that still runs has no answer yet.
+        [null, ""],
+      ];
+      const { read } = yield* makeHarness(
+        calls.map(([output], index) =>
+          dynamicToolItem(index, { toolName: "mcp__files__look", input: { path: "a" }, output }),
+        ),
+      );
+      const page = yield* read({ view: "activity", fromEnd: false });
+      expect(page.items.map((row) => row.text)).toEqual(
+        calls.map(([, text]) => `mcp__files__look {"path":"a"}${text}`),
+      );
+      const found = yield* read({ query: "such file", view: "activity" });
+      expect(found.items.map((row) => row.position)).toEqual([3]);
     }).pipe(Effect.provide(layerStore)),
 );
 

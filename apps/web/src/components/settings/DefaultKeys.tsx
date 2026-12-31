@@ -1,4 +1,6 @@
-import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { useAccountName } from "../../hooks/useAccountName";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { ApiKeyExpiryPicker } from "../chat/ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -9,6 +11,9 @@ import {
 } from "@t3tools/contracts";
 import {
   availableProjectKeys,
+  connectionNames,
+  keyNameLabel,
+  keySiteLabel,
   activeKeyApprovals,
   approvalHost,
   keyUsageLines,
@@ -23,6 +28,8 @@ import {
   wipeKeyEdit,
   projectMacNotice,
   projectMacPasteNotice,
+  proposalLine,
+  keyOfOneComputer,
   type KeyDraft,
   type ProjectKeyRowView,
 } from "@t3tools/client-runtime/secret-request";
@@ -41,6 +48,7 @@ import {
   DialogPanel,
   DialogFooter,
 } from "../ui/dialog";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { SecretInput } from "./SecretInput";
 
 type Props = {
@@ -65,6 +73,7 @@ function EditDefault({
   edit: Editor;
   close: () => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   const [now] = useState(Date.now);
   const [draft, set] = useState(() => projectDraft(edit.row, keys, edit.extra));
   const [secret, setSecret] = useState("");
@@ -100,12 +109,16 @@ function EditDefault({
     mac && (draft.original?.macManaged || (draft.kind === "saved" && picked?.macManaged))
       ? mac
       : undefined;
+  const hidden = usePrivacyMode();
+  const accountName = useAccountName();
+  const hideAccount = hidden && !!edit.row?.key.account && !edit.extra;
   const currentExpiry = draft.kind === "paste" ? null : modalExpiry(picked, pickedId);
   const previous = draft.expiry ? draft.expiry.previous : currentExpiry;
-  const proxy =
+  const proxyConnection =
     draft.kind === "saved"
       ? picked?.connections?.find((c) => c.kind === "api" && c.providerProxy)
       : undefined;
+  const proxy = proxyConnection && connectionNames(proxyConnection, hidden);
   const commit = async (remove = false) => {
     if (!allowed || pending.current) return;
     if (onMac && !remove && draft.kind === "paste") return fail(projectMacPasteNotice);
@@ -146,9 +159,13 @@ function EditDefault({
   };
   if (!allowed) return null;
   const paste = draft.kind === "paste";
+  const keyName = keyNameLabel(hidden && !!edit.row?.key.custom, draft.name);
+  const providerTitle = edit.row?.key.custom
+    ? accountName(edit.row.item?.id ?? edit.row.key.provider, draft.provider.title)
+    : draft.provider.title;
   const title = draft.custom
     ? "Add provider"
-    : draft.provider.title + (draft.extra ? " account" : " default");
+    : providerTitle + (draft.extra ? " account" : " default");
   return (
     <Dialog
       open
@@ -205,33 +222,34 @@ function EditDefault({
               <label className="block">
                 Account name
                 <Input
-                  value={draft.account}
+                  value={
+                    hideAccount && edit.row
+                      ? privateLabel(
+                          "Account",
+                          edit.row.item?.id ?? edit.row.key.provider,
+                          draft.account,
+                        )
+                      : draft.account
+                  }
+                  readOnly={hideAccount}
+                  onCopy={copyHiddenField(hideAccount, draft.account)}
                   maxLength={48}
                   onChange={(e) => update({ account: e.target.value })}
                 />
               </label>
             ) : null}
-            <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant={!paste ? "secondary" : "outline"}
-                aria-pressed={!paste}
-                onClick={() => {
-                  setSecret("");
-                  update({ kind: "saved" });
-                }}
-              >
-                Saved keys
-              </Button>
-              <Button
-                size="sm"
-                variant={paste ? "secondary" : "outline"}
-                aria-pressed={paste}
-                onClick={() => update({ kind: "paste" })}
-              >
-                Paste new key
-              </Button>
-            </div>
+            <ToggleGroup
+              aria-label="Where the key comes from"
+              value={[paste ? "paste" : "saved"]}
+              onValueChange={([kind]) => {
+                if (kind !== "saved" && kind !== "paste") return;
+                if (kind === "saved") setSecret("");
+                update({ kind });
+              }}
+            >
+              <Toggle value="saved">Saved keys</Toggle>
+              <Toggle value="paste">Paste new key</Toggle>
+            </ToggleGroup>
             {paste ? (
               <>
                 {modal ? (
@@ -247,7 +265,9 @@ function EditDefault({
                   <label className="block">
                     Saved key name
                     <Input
-                      value={draft.name}
+                      readOnly={keyName !== draft.name}
+                      onCopy={copyHiddenField(keyName !== draft.name, draft.name)}
+                      value={keyName}
                       onChange={(e) => update({ name: e.target.value.toUpperCase() })}
                     />
                   </label>
@@ -275,7 +295,8 @@ function EditDefault({
                       <option value="">Choose a key…</option>
                       {idChoices.map((item) => (
                         <option key={item.id} value={item.id} disabled={item.id === draft.selected}>
-                          {item.name} · {projectExpiry(item, now).expiry}
+                          {keyNameLabel(hidden, item.name, item.id)} ·{" "}
+                          {projectExpiry(item, now).expiry}
                         </option>
                       ))}
                     </select>
@@ -295,15 +316,14 @@ function EditDefault({
                         value={item.id}
                         disabled={item.id === draft.selectedTokenId}
                       >
-                        {item.name} · {projectExpiry(item, now).expiry}
+                        {keyNameLabel(hidden, item.name, item.id)} ·{" "}
+                        {projectExpiry(item, now).expiry}
                       </option>
                     ))}
                   </select>
                 </label>
                 {!choices.length || (modal && !idChoices.length) ? (
-                  <p className="text-muted-foreground">
-                    No eligible keys here. Paste a new key or manage existing keys on the Mac.
-                  </p>
+                  <p className="text-muted-foreground">No saved key fits here. Paste a new one.</p>
                 ) : null}
               </>
             )}
@@ -326,11 +346,11 @@ function EditDefault({
             ) : null}
             <p className="wrap-anywhere text-xs text-muted-foreground">
               {provider
-                ? "Project requests go to " + provider.origin + "."
+                ? "Project requests go to " + keySiteLabel(hidden, provider.origin) + "."
                 : "Enter a trusted HTTPS address."}
               {proxy
-                ? " Your approved proxy on " +
-                  proxy.device +
+                ? " Your approved proxy" +
+                  (picked && keyOfOneComputer(picked) ? "" : " on " + proxy.device) +
                   " receives the key at " +
                   proxy.target +
                   "."
@@ -380,7 +400,14 @@ function EditDefault({
 }
 
 export function ProjectActivity({ item }: { item: ApiKeyMetadata }) {
-  const lines = keyUsageLines(item);
+  const privateLabel = usePrivacyLabel();
+  const lines = keyUsageLines({
+    ...item,
+    projectUsage: item.projectUsage?.map((row) => ({
+      ...row,
+      name: privateLabel("Project", row.projectId, row.name),
+    })),
+  });
   return lines.length || item.projectUsageUnavailable ? (
     <div className="my-2 space-y-1 text-xs text-muted-foreground">
       <p>Project requests through SSHCode</p>
@@ -440,6 +467,7 @@ function AccessList({
       <h3 className="text-sm font-medium">Key approvals</h3>
       <div className="mt-1 divide-y divide-border/60">
         {approvals.map((a) => {
+          const keys = privateLabel("Key", a.keys, a.keys);
           const title = privateLabel(a.paths.length > 0 ? "Project" : "Chat", a.id, a.title);
           return (
             <div key={a.id} className="flex items-center justify-between gap-3 py-2">
@@ -449,7 +477,7 @@ function AccessList({
                   <span className="ml-2 text-xs text-muted-foreground">{a.scope}</span>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {a.keys} · {a.date}
+                  {keys} · {a.date}
                 </p>
                 {a.paths.map((path) => (
                   <p key={path} className="text-xs text-muted-foreground">
@@ -461,7 +489,7 @@ function AccessList({
                 <Button
                   size="xs"
                   variant="outline"
-                  aria-label={"Revoke " + a.keys + " for " + title}
+                  aria-label={"Revoke " + keys + " for " + title}
                   disabled={pending !== null}
                   onClick={() => void remove(a)}
                 >
@@ -494,6 +522,18 @@ export function DefaultKeys({
   const [edit, setEdit] = useState<Editor | null>(null);
   const allowed = useAtomValue(serverEnvironment.saveApiKey.permissionAtom(environmentId));
   const [open, toggle] = useState<string | null>(null);
+  const accountName = useAccountName();
+  const hidden = usePrivacyMode();
+  const rowTitle = (row: ProjectKeyRowView) => {
+    if (!hidden) return row.title;
+    const id = row.item?.id ?? row.key.provider;
+    const provider = row.key.custom ? accountName(id, row.provider.title) : row.provider.title;
+    return row.key.account ? provider + " · " + accountName(id, row.key.account) : provider;
+  };
+  const keyLabel = (row: ProjectKeyRowView) => {
+    const name = projectKeyLabel(row);
+    return row.item && name && !row.incomplete ? keyNameLabel(hidden, name, row.item.id) : name;
+  };
   const expiring = rows.filter((r) => r.warning && !r.key.account);
   const [showMore, setMore] = useState(false);
   const { chosen, more } = providerSections(rows);
@@ -505,10 +545,10 @@ export function DefaultKeys({
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
           <div className="min-w-0 flex-1 text-sm">
             <div className="flex flex-wrap items-baseline gap-x-2">
-              <span className="font-medium">{row.title}</span>
+              <span className="font-medium">{rowTitle(row)}</span>
               {item ? (
                 <>
-                  <span className="wrap-anywhere font-mono text-xs">{projectKeyLabel(row)}</span>
+                  <span className="wrap-anywhere font-mono text-xs">{keyLabel(row)}</span>
                   <span
                     className={
                       row.warning
@@ -531,16 +571,21 @@ export function DefaultKeys({
             {item?.originalMacCopy ? (
               <p className="text-xs text-muted-foreground">Managed on Mac</p>
             ) : null}
-            {item?.proposals?.length ? (
-              <p className="text-xs text-warning-foreground">Connection requested</p>
-            ) : null}
+            {item?.proposals?.map((proposal) => (
+              <p
+                key={JSON.stringify(proposal.connection)}
+                className="wrap-anywhere text-xs text-warning-foreground"
+              >
+                {proposalLine(proposal, !!item && keyOfOneComputer(item), hidden)}. Review it above.
+              </p>
+            ))}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {item ? (
               <Button
                 size="xs"
                 variant="ghost"
-                aria-label={"Manage " + row.title}
+                aria-label={"Manage " + rowTitle(row)}
                 aria-expanded={open === item.id}
                 onClick={() => toggle(open === item.id ? null : item.id)}
               >
@@ -551,7 +596,7 @@ export function DefaultKeys({
               <Button
                 size="xs"
                 variant="outline"
-                aria-label={(item ? "Change " : "Choose ") + row.title}
+                aria-label={(item ? "Change " : "Choose ") + rowTitle(row)}
                 onClick={() => setEdit({ row })}
               >
                 {item ? "Change" : "Choose"}
@@ -561,7 +606,7 @@ export function DefaultKeys({
               <Button
                 size="xs"
                 variant="ghost"
-                aria-label={"Add " + row.title + " account"}
+                aria-label={"Add " + rowTitle(row) + " account"}
                 onClick={() => setEdit({ row, extra: true })}
               >
                 + Account
@@ -595,7 +640,7 @@ export function DefaultKeys({
           key={r.item?.id}
           className="mt-2 wrap-anywhere text-xs text-warning-foreground"
         >
-          {r.title} · {projectKeyLabel(r)} · {r.expiry}
+          {rowTitle(r)} · {keyLabel(r)} · {r.expiry}
         </p>
       ))}
       <div className="mt-2 divide-y divide-border/60">

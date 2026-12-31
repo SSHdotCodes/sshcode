@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 
 import * as KeyedLock from "./KeyedLock.ts";
@@ -62,6 +63,42 @@ describe("KeyedLock", () => {
       assert.deepStrictEqual(both, new Set(["a", "b"]));
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(holders);
+    }),
+  );
+
+  it.effect("cancelling a traced waiter during handoff leaves the next command free to run", () =>
+    Effect.gen(function* () {
+      const lock = yield* KeyedLock.make<string>("test.wait");
+      // Yield at successive steps between waking the waiter and starting its command.
+      for (let step = 1; step <= 12; step++) {
+        let handingOver = false;
+        let steps = 0;
+        const scheduler = new (class extends Scheduler.MixedScheduler {
+          override shouldYield() {
+            return handingOver && ++steps === step;
+          }
+        })();
+        const release = yield* Deferred.make<void>();
+        const first = yield* lock
+          .withLock("chat", Deferred.await(release))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        const waiter = yield* lock
+          .withLock("chat", Effect.void)
+          .pipe(
+            Effect.provideService(Scheduler.Scheduler, scheduler),
+            Effect.forkChild({ startImmediately: true }),
+          );
+        const last = yield* lock
+          .withLock("chat", Effect.succeed("sent"))
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        handingOver = true;
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(first);
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(waiter);
+        assert.equal(yield* Fiber.join(last), "sent");
+      }
+      assert.deepStrictEqual(yield* lock.activeKeys, []);
     }),
   );
 

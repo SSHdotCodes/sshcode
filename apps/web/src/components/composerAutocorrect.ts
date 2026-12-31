@@ -35,6 +35,8 @@ export interface ComposerAutocorrector {
     signal?: AbortSignal,
   ) => Promise<ComposerAutocorrectFix | "skipped" | null>;
   readonly learnWord: (word: string) => void;
+  /** Somebody types: get ready for the word. */
+  readonly typing?: () => void;
 }
 
 export interface ComposerAutocorrectOptions {
@@ -741,6 +743,7 @@ export const ComposerAutocorrectExtension = Extension.create<
             return value ? fixDecorations(value, state.doc) : null;
           },
           handleTextInput(view, from, to, text) {
+            if (storage.enabled) options.getCorrector()?.typing?.();
             if (from !== to || !WORD_BOUNDARY.test(text) || view.composing) return false;
             if (!storage.enabled) return false;
             const word = findWordBefore(view.state, from);

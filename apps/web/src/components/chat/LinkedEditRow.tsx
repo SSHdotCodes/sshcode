@@ -1,3 +1,5 @@
+import { copyHiddenField } from "../../lib/copyHiddenField";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import type {
@@ -25,6 +27,10 @@ export function LinkedEditRow({
   readonly environmentId: EnvironmentId;
 }) {
   const { linkId, editId, peer } = item.linkedEdit;
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const name = hidden ? label("Chat", linkId, peer) : peer;
+  const pathLabel = (path: string) => label("File", path, path);
   const threadId = item.threadId;
   const allowed = useAtomValue(
     serverEnvironment.threadLinksEdits.permissionAtom(environmentId, {
@@ -38,7 +44,7 @@ export function LinkedEditRow({
   const [available, setAvailable] = useState<boolean | null>(null);
   const [undone, setUndone] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | readonly string[] | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const revision = turnItemDetailRevision(item);
   const detail = useTurnItemDetail(
@@ -76,9 +82,7 @@ export function LinkedEditRow({
     if (result._tag !== "Success") {
       setError("Could not undo the linked edit.");
     } else if (result.value.conflicts?.length) {
-      setError(
-        `Changed since this edit: ${result.value.conflicts.join(", ").replace(/\p{Cf}/gu, "")}`,
-      );
+      setError(result.value.conflicts);
     } else {
       setAvailable(result.value.available);
       if ((result.value.undone ?? 0) > 0) setUndone(true);
@@ -90,12 +94,13 @@ export function LinkedEditRow({
       aria-label="Linked edit"
       className="grid gap-2 rounded-lg border border-border p-3 text-sm"
     >
-      <div className="font-medium">{item.title ?? `Edited by linked chat “${peer}”`}</div>
+      <div className="font-medium">
+        {(!hidden ? item.title : null) ?? `Edited by linked chat “${name}”`}
+      </div>
       <div className="break-all text-xs text-muted-foreground">
-        {(item.changes?.map(({ path }) => path).join(", ") ?? item.fileName).replace(
-          /\p{Cf}/gu,
-          "",
-        )}
+        {(
+          item.changes?.map(({ path }) => pathLabel(path)).join(", ") ?? pathLabel(item.fileName)
+        ).replace(/\p{Cf}/gu, "")}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {item.diffStr || item.diffOmitted ? (
@@ -119,7 +124,7 @@ export function LinkedEditRow({
               disabled={busy}
               onClick={() => void undo("undo-all")}
             >
-              Undo all from “{peer}”
+              Undo all from “{name}”
             </Button>
           </>
         ) : null}
@@ -130,13 +135,26 @@ export function LinkedEditRow({
         ) : null}
       </div>
       {diffOpen ? (
-        <pre className="max-h-64 overflow-auto rounded bg-muted p-2 text-xs">
-          {diff ?? (detail.isPending ? "Loading diff…" : "Diff unavailable.")}
+        <pre
+          onCopy={diff ? copyHiddenField(hidden, diff) : undefined}
+          className="max-h-64 overflow-auto rounded bg-muted p-2 text-xs"
+        >
+          {hidden && diff
+            ? diff.replace(
+                /^(--- a\/|\+\+\+ b\/)(.+)$/gm,
+                (_line, prefix: string, path: string) => prefix + pathLabel(path),
+              )
+            : (diff ?? (detail.isPending ? "Loading diff…" : "Diff unavailable."))}
         </pre>
       ) : null}
       {error === null ? null : (
         <p role="alert" className="text-xs text-destructive">
-          {error}
+          {typeof error === "string"
+            ? error
+            : `Changed since this edit: ${error
+                .map(pathLabel)
+                .join(", ")
+                .replace(/\p{Cf}/gu, "")}`}
         </p>
       )}
     </section>

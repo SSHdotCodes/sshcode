@@ -1,3 +1,6 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { usePullRequestNames } from "./pullRequestNames";
+import { usePullRequestPerson } from "./pullRequestNames";
 import type { PreviewCard as PreviewCardPrimitive } from "@base-ui/react/preview-card";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, PullRequestRef } from "@t3tools/contracts";
@@ -85,19 +88,15 @@ export function PullRequestLinkPreview({
         })
       : link;
   const detail = detailQuery.data;
+  const names = usePullRequestNames(detail);
+  const person = usePullRequestPerson(detail?.author ?? null);
+  const privateLabel = usePrivacyLabel();
   const showCard = detail !== null || (detailQuery.error !== null && fallback !== undefined);
   const showUrlTooltip = open && detailQuery.error !== null && !showCard;
   const state =
     detail === null
       ? null
       : resolvePullRequestState({ state: detail.state, isDraft: detail.isDraft });
-  const authorLabel =
-    detail?.author === null
-      ? "ghost"
-      : detail?.author.name && detail.author.name !== detail.author.login
-        ? `${detail.author.name} (@${detail.author.login})`
-        : (detail?.author.login ?? null);
-
   return (
     <PreviewCard open={open} onOpenChange={setOpen} actionsRef={previewActionsRef}>
       <Tooltip
@@ -112,7 +111,7 @@ export function PullRequestLinkPreview({
           delay={350}
           closeDelay={120}
         />
-        <TooltipPopup side="top">{originalUrl}</TooltipPopup>
+        <TooltipPopup side="top">{privateLabel("PR", originalUrl, originalUrl)}</TooltipPopup>
       </Tooltip>
       {showCard ? (
         <PreviewCardPopup align="center" className="w-80 max-w-[calc(100vw-2rem)]">
@@ -122,7 +121,7 @@ export function PullRequestLinkPreview({
             ) : (
               <div className="min-w-0">
                 <div className="flex min-w-0 items-center gap-1.5 text-2xs text-muted-foreground">
-                  <span className="min-w-0 truncate">{detail.repository}</span>
+                  <span className="min-w-0 truncate">{names.repository}</span>
                   <span className="shrink-0">#{detail.number}</span>
                   <span aria-hidden>·</span>
                   {state === null ? null : (
@@ -133,11 +132,11 @@ export function PullRequestLinkPreview({
                   )}
                 </div>
                 <p className="mt-1 text-sm font-medium leading-snug text-foreground text-pretty">
-                  {detail.title}
+                  {names.title}
                 </p>
                 <div className="mt-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                   <PullRequestActorAvatar actor={detail.author} className="size-4" />
-                  <span className="min-w-0 truncate">{authorLabel}</span>
+                  <span className="min-w-0 truncate">{person.tooltip}</span>
                   <span aria-hidden>·</span>
                   <span className="shrink-0">
                     opened <RelativeTimeLabel at={detail.createdAt} />

@@ -4,6 +4,7 @@ import { CHAT_TAB_NAME_MAX_LENGTH } from "@t3tools/contracts";
 import { type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { selectFromStart } from "../../lib/selectFromStart";
 import { observeResize } from "~/lib/observeResize";
 import {
   handleHorizontalWheel,
@@ -302,7 +303,7 @@ function ChatTabInlineInput(props: {
       value={value}
       maxLength={CHAT_TAB_NAME_MAX_LENGTH}
       size={Math.max(6, value.length + 1)}
-      onFocus={(event) => event.currentTarget.select()}
+      onFocus={(event) => selectFromStart(event.currentTarget)}
       onChange={(event) => setValue(event.currentTarget.value)}
       onBlur={() => finish(true)}
       onKeyDown={(event) => {

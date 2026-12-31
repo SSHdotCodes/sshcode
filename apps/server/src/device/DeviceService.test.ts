@@ -609,6 +609,27 @@ it.effect.each([
   }).pipe(Effect.scoped),
 );
 
+it.effect("does not report a running emulator as powered off after its panel closed", () =>
+  Effect.gen(function* () {
+    const { service, requests } = yield* fixture();
+    yield* service.configure({ enabled: true });
+    const threadId = ThreadId.make("power-off");
+    const deviceId = DeviceId.make("Pixel_API_35");
+    const open = service.open({ threadId, deviceId, platform: "android" });
+    const powerOff = service.close({ threadId, deviceId, shutdown: true });
+    yield* open;
+    yield* service.close({ threadId, deviceId });
+    yield* service.close({ threadId, deviceId });
+    const error = yield* Effect.flip(powerOff);
+    expect(error.message).toContain("No device was turned off");
+    expect(requests.some((url) => url.endsWith("/shutdown"))).toBe(false);
+    yield* open;
+    yield* powerOff;
+    yield* powerOff;
+    expect(requests.filter((url) => url.endsWith("/shutdown"))).toHaveLength(1);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("waits for an emulator that takes half a minute to stop", () =>
   Effect.gen(function* () {
     const { service } = yield* fixture(

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { useNavigate } from "@tanstack/react-router";
@@ -14,6 +15,7 @@ import {
   isFinishedOnceTask,
   scheduledTaskRunAction,
 } from "@t3tools/client-runtime/scheduled-message";
+import { HELD_BOT_ROUTINE } from "@t3tools/client-runtime/scheduled-task-history";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -58,7 +60,11 @@ const FOLDED_PAGE_COUNT = 12;
 function deliveryLabel(task: ScheduledTask, nowMs: number) {
   if (task.lastRunStatus === "never") return null;
   if (task.lastRunStatus === "running") return "Sending";
-  const sent = task.lastRunStatus === "succeeded" ? "Last sent" : "Couldn't send";
+  const sent = task.lastRunHeldByBot
+    ? HELD_BOT_ROUTINE
+    : task.lastRunStatus === "succeeded"
+      ? "Last sent"
+      : "Couldn't send";
   return task.lastRunAt ? `${sent} ${pastLabel(task.lastRunAt, nowMs)}` : sent;
 }
 
@@ -79,6 +85,7 @@ export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }) {
+  const privateLabel = usePrivacyLabel();
   const canOperate = useAtomValue(
     serverEnvironment.runScheduledTaskNow.permissionAtom(props.environmentId),
   );
@@ -133,7 +140,7 @@ export function ThreadAutomationsPanel(props: {
     });
     setBusyTaskId(null);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure("Could not update automation", squashAtomCommandFailure(result));
+      reportFailure("Could not update scheduled task", squashAtomCommandFailure(result));
     }
   };
 
@@ -152,11 +159,12 @@ export function ThreadAutomationsPanel(props: {
     );
     setBusyTaskId(null);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure("Could not run automation", squashAtomCommandFailure(result));
+      reportFailure("Could not run scheduled task", squashAtomCommandFailure(result));
     }
   };
 
   const row = (task: ScheduledTask) => {
+    const title = privateLabel("Task", task.id, task.title);
     const status = threadAutomationStatus(task, nowMs);
     const schedule = scheduleLabel(task.schedule, timestampFormat, task.nextRunAt);
     const delivery = deliveryLabel(task, nowMs);
@@ -185,9 +193,7 @@ export function ThreadAutomationsPanel(props: {
         </span>
         <Tooltip>
           <TooltipTrigger delay={200} render={<div className="min-w-0 flex-1" />}>
-            <span className="block truncate text-sm font-medium text-foreground/80">
-              {task.title}
-            </span>
+            <span className="block truncate text-sm font-medium text-foreground/80">{title}</span>
             {/* Touch has no hover to swap the time for the controls: it reads on a second line. */}
             <span className="hidden truncate text-2xs text-muted-foreground [@media(hover:none)]:block">
               {status.label ? `${status.label} · ${schedule}` : schedule}
@@ -195,7 +201,7 @@ export function ThreadAutomationsPanel(props: {
           </TooltipTrigger>
           <TooltipPopup side="left">
             <div className="flex flex-col gap-0.5">
-              <span className="text-foreground">{task.title}</span>
+              <span className="text-foreground">{title}</span>
               <span className="text-muted-foreground">
                 {schedule}
                 {task.enabled ? "" : " · paused"}
@@ -231,7 +237,7 @@ export function ThreadAutomationsPanel(props: {
                     size="icon-xs"
                     variant="ghost"
                     part="icon"
-                    aria-label={`Edit ${task.title}`}
+                    aria-label={`Edit ${title}`}
                     onClick={() =>
                       void navigate({
                         to: "/settings/scheduled-tasks",
@@ -243,7 +249,7 @@ export function ThreadAutomationsPanel(props: {
                   </ThreadDetailsControl>
                 }
               />
-              <TooltipPopup>Edit automation</TooltipPopup>
+              <TooltipPopup>Edit scheduled task</TooltipPopup>
             </Tooltip>
             {/* A webhook task runs from its URL; there is no request to run it with. */}
             {runAction === null ? null : (
@@ -254,7 +260,7 @@ export function ThreadAutomationsPanel(props: {
                       size="icon-xs"
                       variant="ghost"
                       part="icon"
-                      aria-label={`Run ${task.title} now`}
+                      aria-label={`Run ${title} now`}
                       disabled={
                         !canOperate ||
                         busyTaskId !== null ||
@@ -275,7 +281,7 @@ export function ThreadAutomationsPanel(props: {
                 size="sm"
                 checked={task.enabled}
                 disabled={!canOperate || busyTaskId !== null}
-                aria-label={task.enabled ? `Pause ${task.title}` : `Resume ${task.title}`}
+                aria-label={task.enabled ? `Pause ${title}` : `Resume ${title}`}
                 onCheckedChange={(enabled) => void toggleEnabled(task, enabled)}
               />
             )}
@@ -288,7 +294,7 @@ export function ThreadAutomationsPanel(props: {
   return (
     <ThreadDetailsSection
       headingId="thread-details-automations-heading"
-      title="Automations"
+      title="Scheduled tasks"
       data-thread-automations-panel
       actions={
         <Tooltip>
@@ -316,7 +322,7 @@ export function ThreadAutomationsPanel(props: {
     >
       {tasksQuery.error !== null ? (
         <p className="px-2.5 py-1.5 text-2xs text-destructive">
-          Could not load automations: {tasksQuery.error}
+          Could not load scheduled tasks: {tasksQuery.error}
         </p>
       ) : null}
 

@@ -6,14 +6,18 @@ import {
   ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
   StoredOrchestrationShellSnapshot,
   decodeOrDiscardOrchestrationCache,
+  putRelayRefusalInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeCatalogValue,
   removeConnectionFromCatalog,
+  removeRelayRefusalFromCatalog,
   setConnectionEnabledInCatalog,
   setRoutesInCatalog,
   replaceCatalogValue,
+  decodeWholeConnectionCatalog,
   salvageConnectionCatalog,
+  UNREADABLE_CONNECTION_CATALOG_NOTICE,
   Persistence,
   makeStoredServerConfigEncoder,
   makeStoredShellSnapshotEncoder,
@@ -31,6 +35,7 @@ import {
   gitHubRoutingPermissionFor,
 } from "@t3tools/client-runtime/connection";
 import { makeFastEffectDecoder } from "@t3tools/client-runtime/rpc/fast-codec";
+import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { EnvironmentId, ServerConfig, ThreadId, VcsListRefsResult } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -284,6 +289,7 @@ function writeDatabaseValueOnConnection(
   key: IDBValidKey,
   value: unknown,
   expected?: string | null,
+  backupKey?: string,
 ) {
   return Effect.callback<void | "changed", ConnectionTransientError>((resume) => {
     try {
@@ -311,8 +317,12 @@ function writeDatabaseValueOnConnection(
         changed = (typeof request.result === "string" ? request.result : null) !== expected;
         if (changed) return;
         try {
+          // A stale tab or a failed commit must leave neither a replacement nor
+          // an extra copy using up the space needed for the next attempt.
+          if (backupKey !== undefined && expected !== null) store.add(expected, backupKey);
           store.put(value, key);
         } catch (cause) {
+          transaction.abort();
           resume(Effect.fail(catalogError("write", cause)));
         }
       });
@@ -598,15 +608,24 @@ export function lastMessagePreviewFromItems(
         ? (entry.item as {
             readonly type?: unknown;
             readonly text?: unknown;
+            readonly attachments?: unknown;
             readonly linkedPeer?: { readonly title?: unknown };
           } | null)
         : null;
     if (item?.type !== "assistant_message" && item?.type !== "user_message") continue;
     if (typeof item.text !== "string" || item.text.trim() === "") continue;
     const peerTitle = item.type === "user_message" ? item.linkedPeer?.title : undefined;
+    const files = Array.isArray(item.attachments) ? item.attachments.length : 0;
+    // Files sent without a word carry a text for the agent, which is not the user's.
+    const text =
+      item.type === "user_message" && typedMessageText(item.text, Array(files)) === ""
+        ? files === 1
+          ? "1 attachment"
+          : `${files} attachments`
+        : item.text;
     return {
       role: item.type === "user_message" ? "user" : "assistant",
-      text: item.text.slice(0, PREVIEW_TEXT_LIMIT),
+      text: text.slice(0, PREVIEW_TEXT_LIMIT),
       ...(typeof peerTitle === "string" ? { linkedPeerTitle: peerTitle } : {}),
     };
   }
@@ -671,12 +690,6 @@ function lastRouteCacheKey(environmentId: EnvironmentId) {
   return `${environmentId}:#last-route`;
 }
 
-const decodeCatalog = Effect.fn("web.connectionStorage.decodeCatalog")(function* (raw: string) {
-  return yield* decodeConnectionCatalogDocument(raw).pipe(
-    Effect.mapError((cause) => catalogError("decode", cause)),
-  );
-});
-
 const encodeCatalog = Effect.fn("web.connectionStorage.encodeCatalog")(function* (
   catalog: ConnectionCatalogDocumentType,
 ) {
@@ -691,10 +704,39 @@ export interface CatalogBackend {
   readonly write: (
     raw: string,
     expected?: string | null,
+    keepOriginal?: boolean,
   ) => Effect.Effect<void | "changed", ConnectionTransientError>;
-  readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
   /** Changes last as long as this window: `write` does nothing, so `read` never shows them. */
   readonly keepsChangesInWindow?: true;
+  /** Called once when the saved list is damaged and could not be read. */
+  readonly onUnreadable?: (notice: string) => void;
+}
+
+const pendingCatalogNotices = new Set<string>();
+const catalogNoticeListeners = new Set<(notice: string) => void>();
+
+function reportUnreadableConnectionCatalog(notice: string): void {
+  if (catalogNoticeListeners.size === 0) {
+    pendingCatalogNotices.add(notice);
+    return;
+  }
+  for (const listener of catalogNoticeListeners) {
+    listener(notice);
+  }
+}
+
+export function subscribeConnectionCatalogNotices(listener: (notice: string) => void): () => void {
+  catalogNoticeListeners.add(listener);
+  if (pendingCatalogNotices.size > 0) {
+    const queued = [...pendingCatalogNotices];
+    pendingCatalogNotices.clear();
+    for (const notice of queued) {
+      listener(notice);
+    }
+  }
+  return () => {
+    catalogNoticeListeners.delete(listener);
+  };
 }
 
 export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
@@ -706,8 +748,8 @@ export function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   }
   return {
     ...saved,
-    write: (raw, expected) =>
-      Effect.tap(saved.write(raw, expected), (result) =>
+    write: (...args) =>
+      Effect.tap(saved.write(...args), (result) =>
         result === "changed"
           ? Effect.void
           : Effect.sync(() => postToOtherWindows({ type: "connections-changed" })),
@@ -746,12 +788,19 @@ function makeSavedCatalogBackend(database: DatabaseHandle): CatalogBackend {
     read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
       Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
-    write: (raw, expected) =>
+    write: (raw, expected, keepOriginal) =>
       withDatabase(database, (opened) =>
-        writeDatabaseValueOnConnection(opened, CATALOG_STORE_NAME, CATALOG_KEY, raw, expected),
+        writeDatabaseValueOnConnection(
+          opened,
+          CATALOG_STORE_NAME,
+          CATALOG_KEY,
+          raw,
+          expected,
+          keepOriginal
+            ? `${CATALOG_KEY}:corrupt:${Date.now()}:${crypto.getRandomValues(new Uint32Array(1))[0]}`
+            : undefined,
+        ),
       ),
-    quarantine: (raw) =>
-      writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
 }
 
@@ -760,6 +809,7 @@ interface CatalogStore {
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   readonly update: (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
+    requireSaved?: EnvironmentId,
   ) => Effect.Effect<void, ConnectionTransientError>;
 }
 
@@ -768,45 +818,42 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
 ) {
   const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
+  let toldUnreadable = false;
+  const notifyUnreadable = () => {
+    if (toldUnreadable) return;
+    toldUnreadable = true;
+    (backend.onUnreadable ?? reportUnreadableConnectionCatalog)(
+      UNREADABLE_CONNECTION_CATALOG_NOTICE,
+    );
+  };
 
-  /** The catalog as it is saved now, or none when nothing is saved. */
+  /**
+   * The catalog as it is saved now, or none when nothing is saved. A damaged catalog is never
+   * overwritten on read. A later save keeps the original alongside the replacement.
+   */
   const readSaved = Effect.fn("web.connectionStorage.readSavedCatalog")(function* (
     raw: string | null,
-  ) {
-    if (raw === null || raw.trim() === "") return Option.none<ConnectionCatalogDocumentType>();
-    return yield* decodeCatalog(raw).pipe(
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const salvaged = salvageConnectionCatalog(raw);
-          const readable = salvaged ?? EMPTY_CONNECTION_CATALOG_DOCUMENT;
-          yield* Effect.logWarning("Dropping the unreadable part of the web connection catalog.", {
-            error: error.message,
-            computers: readable.targets.length,
-          });
-          if (backend.quarantine !== undefined) {
-            yield* backend.quarantine(raw).pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("Could not quarantine the corrupt web connection catalog.", {
-                  error: cause.message,
-                }),
-              ),
-            );
-          } else if (salvaged !== null) {
-            // With no copy of the unreadable part, the saved list stays until a real change.
-            return readable;
-          }
-          yield* backend.write(yield* encodeCatalog(readable), raw).pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Could not persist the recovered web connection catalog.", {
-                error: cause.message,
-              }),
-            ),
-          );
-          return readable;
-        }),
-      ),
-      Effect.asSome,
-    );
+  ): Effect.fn.Return<
+    {
+      readonly document: Option.Option<ConnectionCatalogDocumentType>;
+      readonly keepOriginal: boolean;
+    },
+    never
+  > {
+    if (raw === null) {
+      return { document: Option.none<ConnectionCatalogDocumentType>(), keepOriginal: false };
+    }
+    const whole = decodeWholeConnectionCatalog(raw);
+    if (Option.isSome(whole)) return { document: whole, keepOriginal: false };
+    const salvaged = salvageConnectionCatalog(raw);
+    if (salvaged === null) notifyUnreadable();
+    yield* Effect.logWarning("Could not read the whole web connection catalog.", {
+      computers: salvaged?.targets.length ?? 0,
+    });
+    return {
+      document: Option.some(salvaged ?? EMPTY_CONNECTION_CATALOG_DOCUMENT),
+      keepOriginal: true,
+    };
   });
 
   const loadUnlocked = Effect.fn("web.connectionStorage.loadCatalog")(function* () {
@@ -814,17 +861,15 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     if (Option.isSome(cached)) {
       return cached.value;
     }
-    const catalog = Option.getOrElse(
-      yield* readSaved(yield* backend.read),
-      () => EMPTY_CONNECTION_CATALOG_DOCUMENT,
-    );
+    const { document } = yield* readSaved(yield* backend.read);
+    const catalog = Option.getOrElse(document, () => EMPTY_CONNECTION_CATALOG_DOCUMENT);
     yield* Ref.set(state, Option.some(catalog));
     return catalog;
   });
 
   const read = lock.withPermits(1)(loadUnlocked());
   const update: CatalogStore["update"] = Effect.fn("web.connectionStorage.updateCatalog")(
-    function* (transform) {
+    function* (transform, requireSaved) {
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
           // A failed refresh must stop the write. The cached list may still include a
@@ -832,9 +877,22 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
           const loaded = yield* loadUnlocked();
           while (true) {
             const raw = backend.keepsChangesInWindow ? null : yield* backend.read;
-            const saved = yield* readSaved(raw);
-            const next = transform(Option.getOrElse(saved, () => loaded));
-            const result = yield* backend.write(yield* encodeCatalog(next), raw);
+            const { document: saved, keepOriginal } = yield* readSaved(raw);
+            const current = Option.getOrElse(saved, () => loaded);
+            // A live connection can still report addresses before a removal in
+            // another window reaches us. Check again on every write retry.
+            if (
+              requireSaved !== undefined &&
+              ((!backend.keepsChangesInWindow && raw === null) ||
+                !current.targets.some((target) => target.environmentId === requireSaved))
+            ) {
+              return yield* new ConnectionTransientError({
+                reason: "remote-unavailable",
+                detail: "This computer is no longer in the saved list.",
+              });
+            }
+            const next = transform(current);
+            const result = yield* backend.write(yield* encodeCatalog(next), raw, keepOriginal);
             if (result === "changed") continue;
             yield* Ref.set(state, Option.some(next));
             return;
@@ -862,7 +920,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
           // The message is just a hint. A later registration or a failed read wins.
           const raw = yield* backend.read;
           if (raw === null) return false;
-          const saved = yield* decodeCatalog(raw);
+          const saved = yield* decodeConnectionCatalogDocument(raw);
           if (saved.targets.some((target) => target.environmentId === environmentId)) return false;
           yield* Ref.update(
             state,
@@ -1021,7 +1079,7 @@ export const layer = Layer.effectContext(
           .pipe(Effect.mapError((cause) => persistenceError("register-connection", cause))),
       setRoutes: (environmentId, routes) =>
         catalog
-          .update((document) => setRoutesInCatalog(document, environmentId, routes))
+          .update((document) => setRoutesInCatalog(document, environmentId, routes), environmentId)
           .pipe(Effect.mapError((cause) => persistenceError("set-connection-routes", cause))),
       remove: (environmentId) =>
         catalog
@@ -1047,10 +1105,19 @@ export const layer = Layer.effectContext(
           ),
         ),
       put: (profile) =>
-        catalog.update((document) => ({
-          ...document,
-          profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, profile),
-        })),
+        catalog.update(
+          (document) => ({
+            ...document,
+            profiles: replaceCatalogValue(
+              document.profiles,
+              (value) => value.connectionId,
+              profile,
+            ),
+          }),
+          profile._tag === "BearerConnectionProfile" && profile.learned
+            ? profile.environmentId
+            : undefined,
+        ),
       remove: (connectionId) =>
         catalog.update((document) => ({
           ...document,
@@ -1107,6 +1174,20 @@ export const layer = Layer.effectContext(
             environmentId,
           ),
         })),
+      getRelayRefusal: (environmentId) =>
+        catalog.read.pipe(
+          Effect.map((document) =>
+            Option.fromUndefinedOr(
+              document.relayDirectSignInRefusals?.find(
+                (refusal) => refusal.environmentId === environmentId,
+              ),
+            ),
+          ),
+        ),
+      putRelayRefusal: (refusal) =>
+        catalog.update((document) => putRelayRefusalInCatalog(document, refusal)),
+      removeRelayRefusal: (environmentId) =>
+        catalog.update((document) => removeRelayRefusalFromCatalog(document, environmentId)),
     });
     const writeOrder = makeThreadCacheWriteOrder();
     const threadEncoders = new Map<string, ReturnType<typeof makeStoredThreadSnapshotEncoder>>();

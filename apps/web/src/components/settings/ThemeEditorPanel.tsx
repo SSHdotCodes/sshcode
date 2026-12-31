@@ -1,3 +1,5 @@
+import { useThemeName } from "./ThemeName";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { MousePointer2Icon, PaintbrushIcon, PlusIcon, XIcon } from "lucide-react";
 import { ChevronDown, ChevronUp } from "lucide";
 import {
@@ -314,6 +316,9 @@ export function ThemeEditorPanel({
   restoreTheme: () => void;
 }) {
   const isEditing = editingTheme !== null;
+  const themeName = useThemeName();
+  const hideNames = usePrivacyMode();
+  const namedSource = editingTheme ?? (seedName ? seedTheme : null);
   const [name, setName] = useState("");
   const [pickedAppearance, setPickedAppearance] = useState<ThemeAppearance>(initialAppearance);
   const [isAdvanced, setIsAdvanced] = useState(false);
@@ -477,10 +482,10 @@ export function ThemeEditorPanel({
   // had it (adding one is a create-with-same-name away).
   const appearanceLockReason = (appearance: ThemeAppearance): string | null => {
     if (editableAppearances && !editableAppearances.includes(appearance)) {
-      return `“${editingTheme?.label}” has no ${appearance} palette. Create a theme with the same name to add one.`;
+      return `“${editingTheme && themeName(editingTheme)}” has no ${appearance} palette. Create a theme with the same name to add one.`;
     }
     if (!isEditing && takenAppearances.includes(appearance)) {
-      return `“${mergeTarget?.label}” already has a ${appearance} palette.`;
+      return `“${mergeTarget && themeName(mergeTarget)}” already has a ${appearance} palette.`;
     }
     return null;
   };
@@ -847,7 +852,9 @@ export function ThemeEditorPanel({
         const editedModes = getThemeModes(editingTheme);
         const collision = editedModes.find((mode) => takenAppearances.includes(mode));
         if (collision) {
-          setError(`“${mergeTarget.label}” already has a ${collision} palette. Pick another name.`);
+          setError(
+            `“${themeName(mergeTarget)}” already has a ${collision} palette. Pick another name.`,
+          );
           return;
         }
         mergedAppearance = editedModes[0] ?? null;
@@ -907,7 +914,7 @@ export function ThemeEditorPanel({
       } else if (mergeTarget) {
         if (takenAppearances.includes(activeAppearance)) {
           setError(
-            `“${mergeTarget.label}” already has light and dark palettes. Pick another name.`,
+            `“${themeName(mergeTarget)}” already has light and dark palettes. Pick another name.`,
           );
           return;
         }
@@ -1005,7 +1012,8 @@ export function ThemeEditorPanel({
           setError(null);
         }}
         placeholder={isEditing ? "Theme name" : "e.g. Aurora"}
-        value={name}
+        readOnly={hideNames && !!namedSource}
+        value={hideNames && namedSource ? themeName(namedSource, name) : name}
       />
     </label>
   );
@@ -1325,7 +1333,7 @@ export function ThemeEditorPanel({
             <Button disabled={!name.trim()} size="sm" onClick={handleSubmit}>
               {isEditing ? (
                 mergeTarget ? (
-                  `Merge into “${mergeTarget.label}”`
+                  `Merge into “${themeName(mergeTarget)}”`
                 ) : (
                   "Save changes"
                 )

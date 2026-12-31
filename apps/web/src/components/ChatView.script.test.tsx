@@ -12,18 +12,21 @@ import {
   RunId,
   type ProjectScript,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
-import { act, type ComponentProps } from "react";
+import { act, useEffect, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "../diffPanelStore";
 import { reconcilePreviewServerSessions } from "../previewStateStore";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../rightPanelLayout";
 import { useRightPanelStore } from "../rightPanelStore";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { makeThreadFixture } from "../test-fixtures";
+import { deferred } from "../test/deferred";
 import ChatView from "./ChatView";
 import type { RightPanelTabs } from "./RightPanelTabs";
 
@@ -38,7 +41,16 @@ const project = {
   scripts: [],
 };
 const state = vi.hoisted(() => ({
-  sent: [] as Array<{ readonly terminalId?: string; readonly data?: string }>,
+  failClose: false,
+  focusedShells: null as string[] | null,
+  drawer: null as null | {
+    onCloseTerminal: (id: string, end?: { status: "exited" | "closed"; shellId: string }) => void;
+  },
+  sent: [] as Array<{
+    readonly terminalId?: string;
+    readonly data?: string;
+    readonly expectedShellId?: string;
+  }>,
   sessions: [] as ReadonlyArray<unknown>,
   panel: null as unknown as {
     readonly onRunProjectScript: (script: ProjectScript) => void;
@@ -56,6 +68,7 @@ const state = vi.hoisted(() => ({
 vi.mock("../state/entities", async (load) => ({
   ...(await load<typeof import("../state/entities")>()),
   useThreadBootstrap: () => bootstrap,
+  useThreadShell: () => thread,
   useProject: () => project,
   useServerConfig: () => state.config,
   useEnvironmentSupportsServerBrowser: () => state.config !== null,
@@ -78,22 +91,40 @@ vi.mock("../state/use-atom-command", async (load) => ({
   ...(await load<typeof import("../state/use-atom-command")>()),
   useAtomCommand: () => async (command: { readonly input: (typeof state.sent)[number] }) => {
     state.sent.push(command.input);
-    return AsyncResult.success({});
+    if (state.failClose && command.input && "deleteHistory" in command.input)
+      return AsyncResult.failure(Cause.fail(new Error("Connection lost")));
+    return AsyncResult.success({ shellId: "opened" });
   },
 }));
 vi.mock("./chat/ChatHeader", () => ({ ChatHeader: () => null }));
 vi.mock("./chat/ChatComposer", () => ({ ChatComposer: () => null }));
 vi.mock("./RightPanelTabs", () => ({
-  RightPanelTabs: (props: typeof state.tabs) => {
+  RightPanelTabs: (props: typeof state.tabs & { children: ReactNode }) => {
     state.tabs = props;
-    return null;
+    return state.focusedShells ? props.children : null;
   },
 }));
 vi.mock("~/localApi", async (load) => ({
   ...(await load<typeof import("~/localApi")>()),
   readLocalApi: () => ({ dialogs: { confirm: state.confirm } }),
 }));
-vi.mock("./LazyThreadTerminalDrawer", () => ({ default: () => null }));
+vi.mock("./LazyThreadTerminalDrawer", () => ({
+  default: function Terminal(
+    props: NonNullable<typeof state.drawer> & {
+      mode?: string;
+      visible: boolean;
+      activeTerminalId: string;
+      focusRequestId: number;
+    },
+  ) {
+    if (props.mode !== "panel") state.drawer = props;
+    // As in the renderer, a new request hands the keyboard to this terminal.
+    useEffect(() => {
+      if (props.visible) state.focusedShells?.push(props.activeTerminalId);
+    }, [props.visible, props.activeTerminalId, props.focusRequestId]);
+    return null;
+  },
+}));
 vi.mock("./chat/ThreadDetailsPanel", () => ({
   ThreadDetailsPanel: (props: typeof state.panel) => {
     state.panel = props;
@@ -128,7 +159,13 @@ afterEach(async () => {
   await act(async () => root.unmount());
   useRightPanelStore.setState({ byThreadKey: {} });
   useDiffPanelStore.setState({ byThreadKey: {}, branchBaseRefByThreadKey: {} });
-  useTerminalUiStateStore.setState({ terminalUiStateByThreadKey: {} });
+  useTerminalUiStateStore.setState({
+    terminalUiStateByThreadKey: {},
+    suppressedTerminalIdsByThreadKey: {},
+  });
+  state.failClose = false;
+  state.focusedShells = null;
+  state.drawer = null;
   state.config = null;
   state.environments = null;
   vi.unstubAllGlobals();
@@ -163,6 +200,7 @@ async function runAction() {
   );
   const typed = state.sent.find((input) => input.data !== undefined)!;
   expect(typed.data).toBe("pnpm test\r");
+  expect(typed.expectedShellId).toBe("opened");
   const [drawer] = Object.values(useTerminalUiStateStore.getState().terminalUiStateByThreadKey);
   return { terminalId: typed.terminalId, drawer };
 }
@@ -189,16 +227,178 @@ it.each([
   });
 });
 
+it.each(["closed", "exited"] as const)("only cleans up its own shell after %s", async (status) => {
+  state.sessions = [session("term-1")];
+  useTerminalUiStateStore.getState().newTerminal(threadRef, "term-1");
+  await show();
+  state.sent.length = 0;
+  await act(async () => state.drawer!.onCloseTerminal("term-1", { status, shellId: "first" }));
+  expect(state.sent.filter((input) => input.terminalId)).toEqual(
+    status === "closed"
+      ? []
+      : [
+          {
+            threadId: thread.id,
+            terminalId: "term-1",
+            expectedShellId: "first",
+            deleteHistory: true,
+          },
+        ],
+  );
+  expect(
+    useTerminalUiStateStore.getState().terminalUiStateByThreadKey[scopedThreadKey(threadRef)]
+      ?.terminalOpen,
+  ).toBeFalsy();
+});
+
+it("a lost close acknowledgement cannot type into the terminal or hide it from the next list", async () => {
+  state.sessions = [session("term-1")];
+  useTerminalUiStateStore.getState().newTerminal(threadRef, "term-1");
+  await show();
+  state.sent.length = 0;
+  state.failClose = true;
+  await act(async () => state.drawer!.onCloseTerminal("term-1"));
+  expect(state.sent.filter((input) => input.terminalId)).toEqual([
+    { threadId: thread.id, terminalId: "term-1", deleteHistory: true },
+  ]);
+  await act(async () =>
+    useTerminalUiStateStore.getState().reconcileTerminalIds(threadRef, ["term-1"]),
+  );
+  expect(
+    useTerminalUiStateStore.getState().terminalUiStateByThreadKey[scopedThreadKey(threadRef)]
+      ?.terminalIds,
+  ).toEqual(["term-1"]);
+});
+
 const openTabs = () =>
   useRightPanelStore
     .getState()
     .byThreadKey[scopedThreadKey(threadRef)]?.surfaces.map((surface) => surface.id) ?? [];
+
+const toggleDrawer = () =>
+  act(async () => {
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "j", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+
+it("only hands the keyboard to the requested shell when restoring a maximized terminal tab", async () => {
+  state.sessions = [session("drawer"), session("side")];
+  state.focusedShells = [];
+  useTerminalUiStateStore.getState().newTerminal(threadRef, "drawer");
+  const panels = useRightPanelStore.getState();
+  panels.openTerminal(threadRef, "side");
+  panels.setMaximized(threadRef, true);
+  await show();
+  state.focusedShells.length = 0;
+  await toggleDrawer();
+  expect(state.focusedShells).toEqual(["drawer"]);
+});
+
+it.each([
+  ["sheet", false],
+  ["sheet", true],
+  ["maximized", false],
+  ["maximized", true],
+  ["inline", false],
+] as const)(
+  "reveals the terminal beside or behind a %s panel (already open: %s)",
+  async (mode, alreadyOpen) => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: mode === "sheet" && query === RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    state.sessions = [session("term-1")];
+    if (alreadyOpen) useTerminalUiStateStore.getState().newTerminal(threadRef, "term-1");
+    const panels = useRightPanelStore.getState();
+    panels.open(threadRef, "files");
+    panels.setMaximized(threadRef, mode === "maximized");
+    await show();
+    const drawer = () =>
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey[scopedThreadKey(threadRef)];
+    await toggleDrawer();
+    const panel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)]!;
+    expect(panel.isOpen).toBe(mode !== "sheet");
+    expect(panel.maximized).toBeFalsy();
+    expect(openTabs()).toEqual(["files"]);
+    expect(drawer()).toMatchObject({ terminalOpen: true, terminalIds: ["term-1"] });
+    await toggleDrawer();
+    expect(drawer()?.terminalOpen).toBe(false);
+  },
+);
+
+it("keeps both panes when a terminal splits while its close confirmation is open", async () => {
+  state.sessions = ["term-1", "term-2"].map((id) => ({
+    ...session(id),
+    state: { summary: { shellId: "shell-" + id, label: id } },
+  }));
+  const panel = useRightPanelStore.getState();
+  panel.openTerminal(threadRef, "term-1");
+  await show();
+  const answer = deferred<boolean>();
+  state.confirm.mockReset().mockReturnValueOnce(answer.promise);
+  state.sent.length = 0;
+  await act(async () => state.tabs.onCloseAllSurfaces());
+  expect(state.confirm).toHaveBeenCalledOnce();
+  await act(async () => panel.splitTerminal(threadRef, "terminal:term-1", "term-2"));
+  await act(async () => answer.resolve(true));
+  expect(openTabs()).toEqual(["terminal:term-1"]);
+  expect(state.sent.filter((input) => "deleteHistory" in input)).toEqual([]);
+});
+
+it("closes the other chosen tabs when one of them ended by itself during the question", async () => {
+  state.sessions = ["term-1", "term-2"].map((id) => ({
+    ...session(id),
+    state: { summary: { shellId: "shell-" + id, label: id } },
+  }));
+  const panel = useRightPanelStore.getState();
+  panel.openTerminal(threadRef, "term-1");
+  panel.openTerminal(threadRef, "term-2");
+  panel.open(threadRef, "diff");
+  await show();
+  const answer = deferred<boolean>();
+  state.confirm.mockReset().mockReturnValueOnce(answer.promise);
+  await act(async () => state.tabs.onCloseAllSurfaces());
+  expect(state.confirm).toHaveBeenCalledOnce();
+  await act(async () => panel.closeTerminal(threadRef, "terminal:term-1", "term-1"));
+  await act(async () => answer.resolve(true));
+  expect(openTabs()).toEqual([]);
+});
+
+it("a confirmation for one shell cannot close another that took its number", async () => {
+  const list = (shellId: string) => {
+    state.sessions = [
+      { ...session("term-1"), state: { summary: { shellId, label: "Terminal 1" } } },
+    ];
+    return show();
+  };
+  useRightPanelStore.getState().openTerminal(threadRef, "term-1");
+  await list("original");
+  let confirm!: (answer: boolean) => void;
+  state.confirm.mockReset().mockReturnValueOnce(
+    new Promise((resolve) => {
+      confirm = resolve;
+    }),
+  );
+  state.sent.length = 0;
+  await act(async () => state.tabs.onCloseAllSurfaces());
+  expect(state.confirm).toHaveBeenCalledOnce();
+  await list("replacement");
+  await act(async () => confirm(true));
+  expect(state.sent.filter((input) => input.terminalId)).toEqual([]);
+  expect(openTabs()).toEqual(["terminal:term-1"]);
+});
 
 it.each([
   ["Close others", "onCloseOtherSurfaces", ["files"]],
   ["Close to the right", "onCloseSurfacesToRight", ["files"]],
   ["Close all", "onCloseAllSurfaces", []],
 ] as const)("%s asks once before it ends terminals", async (_label, action, left) => {
+  state.sessions = ["term-1", "term-2"].map((id) => ({
+    ...session(id),
+    state: { summary: { shellId: "shell-" + id, label: "" } },
+  }));
   const panel = useRightPanelStore.getState();
   panel.open(threadRef, "files");
   panel.openTerminal(threadRef, "term-1");
@@ -218,7 +418,10 @@ it.each([
   state.confirm.mockResolvedValue(true);
   await close();
   expect(openTabs()).toEqual(left);
-  expect(ended()).toMatchObject([{ terminalId: "term-1" }, { terminalId: "term-2" }]);
+  expect(ended()).toMatchObject([
+    { terminalId: "term-1", expectedShellId: "shell-term-1" },
+    { terminalId: "term-2", expectedShellId: "shell-term-2" },
+  ]);
 });
 
 it("Close others asks nothing when no terminal goes", async () => {

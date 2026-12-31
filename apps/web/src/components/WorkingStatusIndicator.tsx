@@ -42,17 +42,21 @@ export function workingStrip() {
 
 const styles = `@keyframes working-strip { to { transform: translateX(-100%); } }
   @media (prefers-reduced-motion: no-preference) {
-    [data-working-indicator] > svg {
+    [data-working-indicator][data-in-sight] > span {
       animation: working-strip ${LOOP_MS}ms steps(${WORKING_STRIP_FRAMES}) infinite;
-      animation-play-state: var(--visible-animation-state, paused);
     }
   }`;
+
+/** Out of sight the strip has no animation. A paused one still has a drawing layer, and lifts the
+ * rest of its row into another, which the main thread goes through in every frame it draws. */
+const watchSpinner = (spinner: HTMLSpanElement | null) =>
+  observeVisibleAnimation(spinner, (visible) => spinner?.toggleAttribute("data-in-sight", visible));
 
 /**
  * A strip of pictures that the compositor moves on by one picture at a time. One animation per
  * spinner is the point: the main thread goes through every running animation in every frame it
  * draws, so eight moving dashes in each working row made typing and scrolling slower the more
- * chats were working. The shared observer stops hidden rows.
+ * chats were working.
  */
 export function WorkingStatusIndicator({ className }: { readonly className?: string }) {
   return (
@@ -62,29 +66,30 @@ export function WorkingStatusIndicator({ className }: { readonly className?: str
         {styles}
       </style>
       <span
-        ref={observeVisibleAnimation}
+        ref={watchSpinner}
         data-working-indicator=""
         className={cn("relative block size-6 overflow-hidden", className)}
         aria-hidden="true"
       >
-        <svg
-          viewBox={`0 0 ${WORKING_STRIP_FRAMES * 24} 24`}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          style={{
-            position: "absolute",
-            inset: "0 auto auto 0",
-            width: `${WORKING_STRIP_FRAMES * 100}%`,
-            maxWidth: "none",
-            height: "100%",
-          }}
+        {/* Chromium can move the strip on the compositor when its transform belongs to
+            an HTML box. Moving the SVG itself wakes the main thread at every refresh. */}
+        <span
+          className="absolute top-0 left-0 h-full"
+          style={{ width: `${WORKING_STRIP_FRAMES * 100}%` }}
         >
-          {workingStrip().map(({ opacity, d }) => (
-            <path key={opacity} d={d} strokeOpacity={opacity} />
-          ))}
-        </svg>
+          <svg
+            className="block size-full max-w-none"
+            viewBox={`0 0 ${WORKING_STRIP_FRAMES * 24} 24`}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+          >
+            {workingStrip().map(({ opacity, d }) => (
+              <path key={opacity} d={d} strokeOpacity={opacity} />
+            ))}
+          </svg>
+        </span>
       </span>
     </>
   );

@@ -118,26 +118,34 @@ function credentialKey(value: unknown): string | undefined {
 }
 
 /**
- * The caller has already checked that the file is there. The key stays in the
- * returned value and is never logged. A failure, including a lock or a file
- * that is not a database, is unreadable.
+ * Opens the database directly without following symlinks, so a missing file is
+ * distinguished from an unreadable or symlinked one without a separate exists check.
+ * The key stays in the returned value and is never logged.
  */
 const readStoredGoCredential = Effect.fn("readStoredGoCredential")(
   function* (filename: string): Effect.fn.Return<StoredGoCredential, SqliteFileReadError> {
     const [table] = yield* readSqliteFile(
       filename,
       "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'credential'",
+      [],
+      { noFollow: true },
     );
     if (table === undefined) return { _tag: "Missing" };
     const [row] = yield* readSqliteFile<{ readonly value: unknown }>(
       filename,
       SELECTED_GO_CREDENTIAL,
+      [],
+      { noFollow: true },
     );
     if (row === undefined) return { _tag: "Empty" };
     const key = credentialKey(row.value);
     return key === undefined ? { _tag: "Unusable" } : { _tag: "Key", key };
   },
-  Effect.orElseSucceed((): StoredGoCredential => ({ _tag: "Unread" })),
+  Effect.catch((error) =>
+    Effect.succeed<StoredGoCredential>(
+      error.notFound === true ? { _tag: "Missing" } : { _tag: "Unread" },
+    ),
+  ),
 );
 
 const readLegacyGoKey = Effect.fn("readLegacyGoKey")(function* (input: {
@@ -278,24 +286,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
     const dataDirectory = yield* resolveDataDirectory(input.environment);
     const path = yield* Path.Path;
     const databasePath = path.isAbsolute(filename) ? filename : path.join(dataDirectory, filename);
-    const fs = yield* FileSystem.FileSystem;
-    // Do not follow a link onto some other account's database.
-    const linked = yield* fs
-      .readLink(databasePath)
-      .pipe(Effect.as(true), Effect.catchTags({ PlatformError: () => Effect.succeed(false) }));
-    if (linked) {
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "probeFailed",
-        message: UNREADABLE_MESSAGE,
-      });
-    }
-
-    // A missing file is not a failure: a new official install still has auth.json.
-    const present = yield* fs.exists(databasePath);
-    const stored = present
-      ? yield* readStoredGoCredential(databasePath)
-      : ({ _tag: "Missing" } as const);
+    const stored = yield* readStoredGoCredential(databasePath);
     if (stored._tag === "Unread") {
       return makeUnavailableUsageLimits({
         checkedAt,

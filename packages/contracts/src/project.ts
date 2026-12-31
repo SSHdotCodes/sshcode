@@ -6,6 +6,7 @@ import { ModelSelection } from "./modelSelection.ts";
 import {
   ClientRequestId,
   CommandId,
+  ExactPath,
   ForwardCompatibleUnion,
   isUnknownUnionMember,
   IsoDateTime,
@@ -19,8 +20,8 @@ import {
 
 const PROJECT_SEARCH_ENTRIES_MAX_LIMIT = 200;
 const PROJECT_SEARCH_CONTENTS_MAX_LIMIT = 500;
-const PROJECT_WRITE_FILE_PATH_MAX_LENGTH = 512;
-const PROJECT_READ_FILE_PATH_MAX_LENGTH = 512;
+// As long as a path can be on Linux. A Mac stops at 1024.
+const PROJECT_FILE_PATH_MAX_LENGTH = 4096;
 
 export const ProjectScriptIcon = Schema.Literals([
   "play",
@@ -255,7 +256,7 @@ export const ProjectSearchEntriesInput = Schema.Struct({
 export type ProjectSearchEntriesInput = typeof ProjectSearchEntriesInput.Type;
 
 export const ProjectEntry = Schema.Struct({
-  path: TrimmedNonEmptyString,
+  path: ExactPath,
   kind: ProjectEntryKind,
   ignored: Schema.optional(Schema.Boolean),
 });
@@ -267,6 +268,9 @@ export const ProjectSearchEntriesResult = Schema.Struct({
 });
 export type ProjectSearchEntriesResult = typeof ProjectSearchEntriesResult.Type;
 
+export const PROJECT_FILE_FILTER_MAX_LENGTH = 256;
+const FilePatterns = Schema.String.check(Schema.isMaxLength(PROJECT_FILE_FILTER_MAX_LENGTH));
+
 export const ProjectSearchContentsInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   // Whitespace is significant in content queries (" foo", regex trailing
@@ -276,6 +280,7 @@ export const ProjectSearchContentsInput = Schema.Struct({
   caseSensitive: Schema.Boolean,
   wholeWord: Schema.Boolean,
   useRegex: Schema.Boolean,
+  fileFilters: Schema.optional(Schema.Struct({ include: FilePatterns, exclude: FilePatterns })),
 });
 export type ProjectSearchContentsInput = typeof ProjectSearchContentsInput.Type;
 
@@ -286,7 +291,7 @@ export const ProjectContentMatchRange = Schema.Struct({
 export type ProjectContentMatchRange = typeof ProjectContentMatchRange.Type;
 
 export const ProjectContentMatch = Schema.Struct({
-  path: TrimmedNonEmptyString,
+  path: ExactPath,
   lineNumber: PositiveInt,
   lineContent: Schema.String,
   matchRanges: Schema.Array(ProjectContentMatchRange),
@@ -296,6 +301,8 @@ export type ProjectContentMatch = typeof ProjectContentMatch.Type;
 export const ProjectSearchContentsResult = Schema.Struct({
   matches: Schema.Array(ProjectContentMatch),
   truncated: Schema.Boolean,
+  // An older computer can accept the request but ignore the new fields.
+  fileFiltersApplied: Schema.optional(Schema.Literal(true)),
   regexFallbackError: Schema.optional(Schema.String),
 });
 export type ProjectSearchContentsResult = typeof ProjectSearchContentsResult.Type;
@@ -304,7 +311,7 @@ export const ProjectListEntriesInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   // Present for immediate filesystem children, including ignored entries; empty means root.
   // Omitted preserves the indexed recursive listing used by older clients.
-  directoryPath: Schema.optional(TrimmedString),
+  directoryPath: Schema.optional(Schema.String),
 });
 export type ProjectListEntriesInput = typeof ProjectListEntriesInput.Type;
 
@@ -450,9 +457,11 @@ export const ProjectReadFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   /** A save conflict needs to identify the entire file, even beyond the preview. */
   includeTruncatedRevision: Schema.optionalKey(Schema.Literal(true)),
+  /** This client shows text stored in another encoding, and never saves over it. */
+  anyEncoding: Schema.optionalKey(Schema.Literal(true)),
   // Workspace-relative, or an absolute host path for a file outside the
   // workspace. Only workspace-relative paths can be written back.
-  relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
+  relativePath: ExactPath.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
@@ -460,11 +469,13 @@ export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 export const ProjectFileRevision = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
 
 export const ProjectReadFileResult = Schema.Struct({
-  relativePath: TrimmedNonEmptyString,
+  relativePath: ExactPath,
   contents: Schema.String,
   byteLength: NonNegativeInt,
   truncated: Schema.Boolean,
   revision: Schema.optionalKey(ProjectFileRevision),
+  /** Set when the file is not plain UTF-8, such as "UTF-16". Saving the contents would change it. */
+  encoding: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
@@ -575,7 +586,7 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
 
 const projectWriteTarget = {
   cwd: TrimmedNonEmptyString,
-  relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  relativePath: ExactPath.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
   /** Write only while the file still has this revision, so nobody else's change is lost. */
   ifRevision: Schema.optionalKey(ProjectFileRevision),
 };
@@ -614,10 +625,87 @@ export const ProjectWriteFileResult = Schema.Struct({
   conflict: Schema.optionalKey(
     Schema.Struct({ revision: Schema.optionalKey(ProjectFileRevision) }),
   ),
-  relativePath: TrimmedNonEmptyString,
+  relativePath: ExactPath,
   revision: Schema.optionalKey(ProjectFileRevision),
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
+
+const ProjectEntryPath = ExactPath.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH));
+
+/** One change to a file or folder of a project, by the person. It never writes over another one. */
+export const ProjectChangeEntryInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  change: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("create"),
+      path: ProjectEntryPath,
+      entryKind: ProjectEntryKind,
+    }),
+    /** Renames it, or takes it to another folder, which is made if it is missing. */
+    Schema.Struct({
+      kind: Schema.Literal("move"),
+      path: ProjectEntryPath,
+      to: ProjectEntryPath,
+    }),
+    Schema.Struct({ kind: Schema.Literal("duplicate"), path: ProjectEntryPath }),
+    /** Keeps the entry under this new UUID for some days, so that a delete without an answer can be taken back too. */
+    Schema.Struct({
+      kind: Schema.Literal("delete"),
+      path: ProjectEntryPath,
+      deletedId: TrimmedNonEmptyString,
+    }),
+    Schema.Struct({
+      kind: Schema.Literal("restore"),
+      path: ProjectEntryPath,
+      deletedId: TrimmedNonEmptyString,
+    }),
+  ]),
+});
+export type ProjectChangeEntryInput = typeof ProjectChangeEntryInput.Type;
+
+export const ProjectChangeEntryResult = Schema.Struct({
+  /** Where the entry is now. For a delete, where it was. */
+  path: ExactPath,
+});
+export type ProjectChangeEntryResult = typeof ProjectChangeEntryResult.Type;
+
+export const ProjectChangeEntryFailure = Schema.Literals([
+  "exists",
+  "gone",
+  "outside",
+  "git_data",
+  "inside_itself",
+  "failed",
+]);
+export type ProjectChangeEntryFailure = typeof ProjectChangeEntryFailure.Type;
+
+/** What a person reads when an entry was not changed. */
+const projectChangeEntryFailureMessage: Record<ProjectChangeEntryFailure, string> = {
+  exists: "There is already something with this name. Choose another name.",
+  gone: "It is not there any more. It may have been renamed, moved or deleted.",
+  outside: "This place is outside the project's folder. Choose one inside it.",
+  git_data: "Git keeps its own data there. Use Git to change it.",
+  inside_itself: "A folder cannot go into itself. Choose another place.",
+  failed:
+    "Nothing was changed. Check that the disk is not full and that SSHCode is allowed to write there.",
+};
+
+export class ProjectChangeEntryError extends Schema.TaggedError<ProjectChangeEntryError>()(
+  "ProjectChangeEntryError",
+  {
+    failure: ProjectChangeEntryFailure,
+    message: TrimmedNonEmptyString,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  static because(failure: ProjectChangeEntryFailure, cause?: unknown) {
+    return new ProjectChangeEntryError({
+      failure,
+      message: projectChangeEntryFailureMessage[failure],
+      ...(cause === undefined ? {} : { cause }),
+    });
+  }
+}
 
 /** The environment's Scratch project, created on first request. */
 export const ProjectEnsureScratchResult = Schema.Struct({

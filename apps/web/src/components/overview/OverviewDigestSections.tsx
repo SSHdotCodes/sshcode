@@ -1,3 +1,4 @@
+import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -27,6 +28,7 @@ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { useUiStateStore } from "../../uiStateStore";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { useClockTimeFormatter } from "../../hooks/useClockTimeFormatter";
 import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useEnvironment } from "../../state/environments";
 import { useProjects, useServerConfigs } from "../../state/entities";
@@ -53,6 +55,7 @@ const MARK_TONES = {
   act: "bg-warning-foreground",
   working: "bg-info-foreground",
   finished: "bg-success-foreground",
+  away: "bg-muted-foreground",
   stopped: "bg-destructive-foreground",
 } as const;
 
@@ -239,8 +242,12 @@ function OverviewJob({
   const open = useOpenOverviewChat();
   const { shell, environmentId } = row;
   const hidden = usePrivacyMode();
-  const label = useEnvironment(environmentId)?.label ?? null;
-  const machine = namesComputers ? label : null;
+  const environment = useEnvironment(environmentId);
+  const machine = (namesComputers && environment?.label) || null;
+  // What a computer that is away or being checked said last may be over by now.
+  const away = working
+    ? connectionWorkStatus(environment?.connection.phase, environment?.connection.checking === true)
+    : null;
   const configs = useServerConfigs();
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const input =
@@ -264,27 +271,33 @@ function OverviewJob({
     ? (data ?? (answered?.askedAt === askedAt ? answered.data : undefined))
     : undefined;
   const reportedAt = overviewReportAt(row, history);
-  const minute = useNowSecond(working, (ms) => overviewMinute(ms, row.at, reportedAt));
+  const minute = useNowSecond(working && !away, (ms) => overviewMinute(ms, row.at, reportedAt));
   const localLastVisitedAt = useUiStateStore((state) =>
     shell.lastVisitedAt === undefined
       ? state.threadLastVisitedAtById[scopedThreadKey(scopeThreadRef(environmentId, shell.id))]
       : undefined,
   );
+  const formatClockTime = useClockTimeFormatter();
   const job = overviewJob(
     row,
     working,
-    Math.max(now, opened, working ? minute : 0),
+    // Opening gives a more precise time within the minute, unless the clock went back.
+    Math.max(now, opened < now + 60_000 ? opened : 0, working ? minute : 0),
     since,
     hidden,
     machine,
     history,
     localLastVisitedAt,
+    formatClockTime,
   );
   const title = privacyLabel(hidden, "Chat", shell.id, shell.title);
+  const current = away ? connectionWorkLabel(away) : job.current;
+  const time = away ? null : job.time;
+  const currentTone = away ? "text-muted-foreground" : "font-medium text-info-foreground";
   const footer = job.note !== "" || job.expandable;
   const mark = (
     <OverviewStateMark
-      tone={working ? "working" : "finished"}
+      tone={away ? "away" : working ? "working" : "finished"}
       entry={entry}
       modelSelection={shell.modelSelection}
     />
@@ -322,11 +335,11 @@ function OverviewJob({
             <span
               className={cn(
                 "min-w-0 flex-1 truncate text-xs",
-                job.current ? "font-medium text-info-foreground" : "text-muted-foreground",
+                current ? currentTone : "text-muted-foreground",
               )}
             >
               {/* What the list already knows, so forty rows ask the server for nothing. */}
-              {job.current || job.excerpt || (hidden ? null : row.detail)}
+              {current || job.excerpt || (hidden ? null : row.detail)}
             </span>
             {computer ? (
               <span className="w-[14%] shrink-0 truncate text-right text-xs text-muted-foreground">
@@ -334,7 +347,7 @@ function OverviewJob({
               </span>
             ) : null}
             <span className="w-12 shrink-0 text-end text-xs tabular-nums text-muted-foreground">
-              {job.time}
+              {time}
             </span>
           </button>
           <button
@@ -386,7 +399,7 @@ function OverviewJob({
           ) : null}
           <span className="ml-auto flex shrink-0 items-center gap-2 text-xs tabular-nums text-muted-foreground">
             {job.isNew ? <span className="font-medium text-info-foreground">New</span> : null}
-            {job.time}
+            {time}
           </span>
           <ChevronRightIcon
             aria-hidden
@@ -403,9 +416,7 @@ function OverviewJob({
             {expanded ? job.latest.text : job.excerpt}
           </span>
         ) : null}
-        {job.current ? (
-          <span className="pl-5.5 text-xs font-medium text-info-foreground">{job.current}</span>
-        ) : null}
+        {current ? <span className={cn("pl-5.5 text-xs", currentTone)}>{current}</span> : null}
       </button>
       {/* Where it runs and when it last spoke; a row with neither keeps no empty line. */}
       {footer ? (

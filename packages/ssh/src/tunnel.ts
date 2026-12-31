@@ -343,10 +343,14 @@ function answersOnLoopback(port) {
 })().catch(() => process.exit(1));
 `;
 
-const REMOTE_WAIT_READY_SCRIPT = `const http = require("node:http");
+const REMOTE_WAIT_READY_SCRIPT = `const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 const timeoutMs = Number.parseInt(process.argv[3] ?? "", 10);
 const probeTimeoutMs = Number.parseInt(process.argv[4] ?? "", 10);
+const rawPid = process.env.T3_WAIT_READY_PID ?? "";
+const watchedPid = rawPid === "" ? null : Number.parseInt(rawPid, 10);
 if (!Number.isInteger(port) || !Number.isInteger(timeoutMs) || !Number.isInteger(probeTimeoutMs)) {
   process.exit(1);
 }
@@ -356,6 +360,33 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// A newly spawned server that crashes is still an unreaped child of launch.sh
+// while wait_ready runs, so kill -0 alone reports it alive as a zombie.
+function watchedPidAlive() {
+  if (watchedPid === null || !Number.isInteger(watchedPid) || watchedPid <= 0) {
+    return true;
+  }
+  try {
+    process.kill(watchedPid, 0);
+  } catch (error) {
+    return Boolean(error && error.code !== "ESRCH");
+  }
+  try {
+    const stat = fs.readFileSync("/proc/" + watchedPid + "/stat", "utf8");
+    return !/\\) [ZX] /.test(stat);
+  } catch {}
+  try {
+    const result = spawnSync("ps", ["-o", "stat=", "-p", String(watchedPid)], { encoding: "utf8" });
+    if (result.status === 0 && typeof result.stdout === "string") {
+      const state = result.stdout.trim();
+      if (state === "" || state.startsWith("Z")) {
+        return false;
+      }
+    }
+  } catch {}
+  return true;
+}
+
 function probe() {
   return new Promise((resolve) => {
     const request = http.get(
@@ -363,6 +394,7 @@ function probe() {
         hostname: "127.0.0.1",
         port,
         path: "/",
+        agent: false,
         timeout: probeTimeoutMs,
       },
       (response) => {
@@ -378,13 +410,20 @@ function probe() {
       resolve(false);
     });
     request.once("error", () => resolve(false));
+    request.once("close", () => resolve(false));
   });
 }
 
 (async () => {
   while (Date.now() < deadline) {
+    if (!watchedPidAlive()) {
+      process.exit(1);
+    }
     if (await probe()) {
-      process.exit(0);
+      process.exit(watchedPidAlive() ? 0 : 1);
+    }
+    if (!watchedPidAlive()) {
+      process.exit(1);
     }
     await sleep(100);
   }
@@ -1129,10 +1168,10 @@ NODE
 }
 wait_ready() {
   if [ "$T3_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper wait-ready "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@"
+    T3_WAIT_READY_PID="\${2:-}" "$RUNNER_FILE" __ssh-helper wait-ready "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@"
     return
   fi
-  node - "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
+  T3_WAIT_READY_PID="\${2:-}" node - "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
 @@T3_WAIT_READY_SCRIPT@@
 NODE
 }
@@ -1243,9 +1282,14 @@ elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && server_running "$REMOTE_PI
     REMOTE_PID=""
     REMOTE_PORT=""
     REMOTE_MANAGED=""
-  elif ! wait_ready "@@T3_READY_TIMEOUT_MS@@"; then
-    printf 'Remote SSHCode server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
-    exit 1
+  elif ! wait_ready "@@T3_READY_TIMEOUT_MS@@" "$REMOTE_PID" || ! server_running "$REMOTE_PID"; then
+    if server_running "$REMOTE_PID"; then
+      printf 'Remote SSHCode server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
+      exit 1
+    fi
+    REMOTE_PID=""
+    REMOTE_PORT=""
+    REMOTE_MANAGED=""
   fi
 else
   REMOTE_PID=""
@@ -1267,7 +1311,7 @@ if [ -z "$REMOTE_PORT" ]; then
   printf '%s\\n' "$REMOTE_PID" >"$PID_FILE"
   printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
   printf 'managed\\n' >"$MANAGED_FILE"
-  if ! wait_ready "@@T3_READY_TIMEOUT_MS@@"; then
+  if ! wait_ready "@@T3_READY_TIMEOUT_MS@@" "$REMOTE_PID" || ! server_running "$REMOTE_PID"; then
     printf 'Remote SSHCode server did not become ready on 127.0.0.1:%s.\\n' "$REMOTE_PORT" >&2
     if [ -s "$LOG_FILE" ]; then
       tail -n 80 "$LOG_FILE" >&2 2>/dev/null || true

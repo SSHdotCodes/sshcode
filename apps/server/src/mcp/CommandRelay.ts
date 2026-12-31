@@ -14,7 +14,9 @@ import type {
   McpCommandHost,
   McpProviderSessionConfig,
 } from "@t3tools/provider-core/server/mcpSession";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import type * as Cause from "effect/Cause";
@@ -56,6 +58,8 @@ const IDLE_MS = 60_000;
 /** An agent that never listens for messages may only be quiet, so its server waits longer. */
 const QUIET_CLIENT_IDLE_MS = 10 * 60_000;
 const MAX_BACKLOG = 256;
+/** A server whose list never ends must not hold a count forever. */
+export const MAX_LIST_PAGES = 100;
 /** JSON-RPC request body cap; large enough for images, bounded against memory exhaustion. */
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const BODY_READ_TIMEOUT = "30 seconds";
@@ -118,9 +122,20 @@ const CREDENTIAL_VARIABLE =
 const digest = (value: unknown) =>
   NodeCrypto.createHash("sha256").update(encodeJson(value)).digest("hex");
 
-class CommandServerError extends Schema.TaggedError<CommandServerError>()("CommandServerError", {
-  message: Schema.String,
-}) {}
+/** Values a server's words must not carry into a chat or a saved list. */
+const secretsOf = (transport: McpStdioTransport, environment: NodeJS.ProcessEnv) => [
+  ...transport.env.flatMap((v) => (v.sensitive ? [v.value] : [])),
+  ...Object.entries(environment).flatMap(([key, value]) =>
+    value !== undefined && value.length > 5 && CREDENTIAL_VARIABLE.test(key) ? [value] : [],
+  ),
+];
+
+export class CommandServerError extends Schema.TaggedError<CommandServerError>()(
+  "CommandServerError",
+  {
+    message: Schema.String,
+  },
+) {}
 
 type Outbox = Queue.Queue<string, Cause.Done>;
 const event = (message: Message) => `event: message\ndata: ${encodeJson(message)}\n\n`;
@@ -143,6 +158,7 @@ interface Connection {
   readonly answer: (id: MessageId, message: Message) => void;
   readonly closed: () => boolean;
   readonly close: () => void;
+  readonly stopped: Effect.Effect<void>;
 }
 
 /** One agent connection to an address, with the process it uses. */
@@ -197,6 +213,11 @@ export class CommandRelay extends Context.Service<
     ) => Effect.Effect<McpProviderSessionConfig>;
     /** Stops a session's servers. Without an id, every session of the thread. */
     readonly close: (threadId: string, providerSessionId?: string) => Effect.Effect<void>;
+    /** Starts a command once in the user's home folder, counts the tools it offers and stops it. */
+    readonly countTools: (
+      name: string,
+      transport: McpStdioTransport,
+    ) => Effect.Effect<number, CommandServerError>;
     readonly handle: (
       owner: string,
       address: string,
@@ -211,6 +232,8 @@ export const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const directory = path.join((yield* ServerConfig.ServerConfig).stateDir, "mcp-catalogs");
+  const hostEnvironment = yield* HostProcess.Environment;
+  const home = yield* HostProcess.HomeDirectory;
   const scope = yield* Effect.scope;
   const run = Effect.runForkWith(yield* Effect.context<never>());
   const owners = new Map<string, Owner>();
@@ -234,6 +257,7 @@ export const make = Effect.gen(function* () {
   ) {
     const processScope = yield* Scope.fork(scope);
     const pending = new Map<MessageId, Deferred.Deferred<Message, CommandServerError>>();
+    const stopped = Deferred.makeUnsafe<void>();
     let closed = false;
     let errors = "";
     const command = yield* resolveSpawnCommand(transport.command, transport.args, { env });
@@ -242,7 +266,13 @@ export const make = Effect.gen(function* () {
       ? command
       : yield* agentScope.wrap({ command: command.command, args: command.args, name: "mcp", env });
     const failed = (what: string) => {
-      const detail = redact(errors.trim(), secrets, transport.env).slice(-400);
+      // Keep the reason when a Node stack trace alone would fill the whole notice.
+      const diagnostic = redact(errors.trim(), secrets, transport.env);
+      const headline =
+        diagnostic.length > 400
+          ? diagnostic.match(/^\w*Error(?: \[\w+\])?: .+(?=\r?\n[ \t]+at )/gm)?.at(-1)
+          : undefined;
+      const detail = headline?.slice(0, 400) ?? diagnostic.slice(-400);
       return new CommandServerError({
         message: `The MCP server "${name}" ${what}${detail === "" ? "." : `: ${detail}`}`,
       });
@@ -290,6 +320,7 @@ export const make = Effect.gen(function* () {
               : Effect.void,
           ),
           Effect.ignore,
+          Effect.ensuring(Deferred.succeed(stopped, undefined)),
         ),
       );
     };
@@ -361,8 +392,36 @@ export const make = Effect.gen(function* () {
         if (reply !== undefined) Deferred.doneUnsafe(reply, Effect.succeed(message));
       },
       closed: () => closed,
+      stopped: Deferred.await(stopped),
       close: () => end("stopped"),
     } satisfies Connection;
+  });
+
+  /** Introduces a client to a process just started, and returns what the server answers. */
+  const greet = Effect.fn("CommandRelay.greet")(function* (
+    connection: Connection,
+    server: Server,
+    secrets: ReadonlyArray<string>,
+    params: Fields,
+  ) {
+    const reply = yield* connection
+      .ask({ jsonrpc: "2.0", id: nextId(), method: "initialize", params })
+      .pipe(
+        Effect.timeoutOrElse({
+          duration: START_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new CommandServerError({
+                message: `The MCP server "${server.name}" did not answer within 60 seconds of its start.`,
+              }),
+            ),
+        }),
+      );
+    if (reply.result === undefined)
+      return yield* new CommandServerError({
+        message: `The MCP server "${server.name}" refused to start: ${redact(String(reply.error?.message ?? "no reason given"), secrets, server.transport.env)}`,
+      });
+    return reply.result;
   });
 
   /** To the call it belongs to, else the open event stream, else the next of either. */
@@ -450,25 +509,14 @@ export const make = Effect.gen(function* () {
     client.process = connection;
     return yield* Effect.gen(function* () {
       if (client.closed || address.closed) return yield* ended;
-      const reply = yield* connection
-        .ask({ jsonrpc: "2.0", id: nextId(), method: "initialize", params: client.hello.params! })
-        .pipe(
-          Effect.timeoutOrElse({
-            duration: START_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
-                new CommandServerError({
-                  message: `The MCP server "${address.server.name}" did not answer within 60 seconds of its start.`,
-                }),
-              ),
-          }),
-        );
-      if (reply.result === undefined)
-        return yield* new CommandServerError({
-          message: `The MCP server "${address.server.name}" refused to start: ${redact(String(reply.error?.message ?? "no reason given"), address.secrets, address.server.transport.env)}`,
-        });
-      client.handshake = reply.result;
-      client.live ||= speaksFirst(reply.result);
+      const handshake = yield* greet(
+        connection,
+        address.server,
+        address.secrets,
+        client.hello.params!,
+      );
+      client.handshake = handshake;
+      client.live ||= speaksFirst(handshake);
       connection.send({ jsonrpc: "2.0", method: "notifications/initialized" });
       if (client.logging !== undefined) connection.send({ ...client.logging, id: nextId() });
       ready = true;
@@ -853,6 +901,58 @@ export const make = Effect.gen(function* () {
         for (const [id, owner] of owners)
           if (owner.threadId === threadId && (providerSessionId ?? id) === id) closeOwner(id);
       }),
+    countTools: Effect.fn("CommandRelay.countTools")(function* (name, transport) {
+      // What every agent gets: without the credentials this server itself runs with.
+      const agent = yield* mergeProviderInstanceEnvironment(undefined, hostEnvironment);
+      const environment = { ...agent, ...mcpServerVariableRecord(transport.env) };
+      const server = { name, transport, cwd: home, environment };
+      const secrets = secretsOf(transport, environment).filter((secret) => secret !== "");
+      return yield* Effect.acquireUseRelease(
+        connect(server, secrets, () => {}),
+        (connection) =>
+          Effect.gen(function* () {
+            const handshake = yield* greet(connection, server, secrets, {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "SSHCode", version: "1" },
+            });
+            connection.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+            if (!offers(handshake, "tools")) return 0;
+            let count = 0;
+            let params: Fields = {};
+            for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+              const { result, error } = yield* connection.ask({
+                jsonrpc: "2.0",
+                id: nextId(),
+                method: "tools/list",
+                params,
+              });
+              if (result === undefined || !Array.isArray(result.tools))
+                return yield* new CommandServerError({
+                  message: `The MCP server "${name}" could not list its tools: ${redact(String(error?.message ?? "no reason given"), secrets, transport.env)}`,
+                });
+              count += result.tools.length;
+              if (typeof result.nextCursor !== "string") return count;
+              params = { cursor: result.nextCursor };
+            }
+            return yield* new CommandServerError({
+              message: `The MCP server "${name}" never finished listing its tools.`,
+            });
+          }).pipe(
+            Effect.timeoutOrElse({
+              duration: START_TIMEOUT,
+              orElse: () =>
+                Effect.fail(
+                  new CommandServerError({
+                    message: `The MCP server "${name}" did not finish within 60 seconds.`,
+                  }),
+                ),
+            }),
+          ),
+        // A slot is free only once the process and its children have stopped.
+        (connection) => Effect.andThen(Effect.sync(connection.close), connection.stopped),
+      );
+    }),
     relay: Effect.fn("CommandRelay.relay")(function* (session, host, projectId) {
       const { tools, threadId, providerSessionId } = session;
       if (tools === undefined) return session;
@@ -896,12 +996,7 @@ export const make = Effect.gen(function* () {
             server: { name, transport, cwd: host.cwd, environment },
             secrets: [
               session.authorizationHeader.replace(/^Bearer /, ""),
-              ...transport.env.flatMap((v) => (v.sensitive ? [v.value] : [])),
-              ...Object.entries(environment).flatMap(([key, value]) =>
-                value !== undefined && value.length > 5 && CREDENTIAL_VARIABLE.test(key)
-                  ? [value]
-                  : [],
-              ),
+              ...secretsOf(transport, environment),
             ].filter((secret) => secret !== ""),
             catalogKey,
             clients: new Map(),

@@ -1,29 +1,34 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+const navigate = vi.hoisted(() => vi.fn());
 vi.mock("@tanstack/react-router", () => ({
-  useNavigate: () => () => {},
+  useNavigate: () => navigate,
   useParams: () => null,
 }));
-vi.mock("../state/server", async () => {
+vi.mock("../state/server", async (importOriginal) => {
   const { Atom } = await import("effect/reactivity");
   const { DEFAULT_RESOLVED_KEYBINDINGS } = await import("@t3tools/shared/keybindings");
-  return { primaryServerKeybindingsAtom: Atom.make(DEFAULT_RESOLVED_KEYBINDINGS) };
+  return {
+    ...(await importOriginal<typeof import("../state/server")>()),
+    primaryServerKeybindingsAtom: Atom.make(DEFAULT_RESOLVED_KEYBINDINGS),
+  };
 });
 /** The palette's own chunk, which arrives when the test says so. */
-const chunk = vi.hoisted(() => {
+function makeChunk() {
   let arrive = () => {};
   const arrived = new Promise<void>((resolve) => (arrive = resolve));
   return { arrived, arrive };
-});
-vi.mock("../lib/lazyWithPreload", async () => {
-  const { lazy, Suspense } = await import("react");
+}
+let chunk: ReturnType<typeof makeChunk>;
+vi.mock("../lib/lazyWithPreload", async (importOriginal) => {
+  const { lazy, Suspense, useState } = await import("react");
   const { CommandDialogPopup } = await import("./ui/command");
   type Props = { readonly opening: number; readonly returnFocusTarget: Element | null };
-  const Dialog = lazy(async () => {
+  const load = async () => {
     await chunk.arrived;
     return {
       default: ({ opening, returnFocusTarget }: Props) => (
@@ -36,17 +41,19 @@ vi.mock("../lib/lazyWithPreload", async () => {
         </CommandDialogPopup>
       ),
     };
-  });
+  };
+  function LazyDialog(props: Props) {
+    // React.lazy caches even a resolved import. Give each host a fresh first opening.
+    const [Dialog] = useState(() => lazy(load));
+    return (
+      <Suspense fallback={null}>
+        <Dialog {...props} />
+      </Suspense>
+    );
+  }
   return {
-    lazyWithPreload: () =>
-      Object.assign(
-        (props: Props) => (
-          <Suspense fallback={null}>
-            <Dialog {...props} />
-          </Suspense>
-        ),
-        { preload: () => {} },
-      ),
+    ...(await importOriginal<typeof import("../lib/lazyWithPreload")>()),
+    lazyWithPreload: () => Object.assign(LazyDialog, { preload: () => {} }),
   };
 });
 
@@ -57,12 +64,17 @@ import {
   respondToConfirmDialog,
 } from "../confirmDialog";
 import { CommandPalette } from "./CommandPaletteHost";
+import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 
 let root: Root;
 let container: HTMLDivElement;
-const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 80)));
+// Past the two focus frames, still before the delayed idle work.
+const settle = () => act(() => vi.advanceTimersByTimeAsync(80));
 
 beforeEach(async () => {
+  navigate.mockClear();
+  chunk = makeChunk();
+  vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -81,6 +93,91 @@ afterEach(async () => {
   await act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it("opens Notes from the composer without turning on italics, leaving Ctrl+I to the editor", async () => {
+  await act(() =>
+    root.render(
+      <CommandPalette>
+        <ComposerPromptEditor
+          editorRef={createRef<ComposerPromptEditorHandle>()}
+          value="snacks"
+          cursor={6}
+          richTextEnabled
+          contextRecords={new Map()}
+          skills={[]}
+          disabled={false}
+          placeholder=""
+          onChange={() => {}}
+          onPaste={() => {}}
+        />
+      </CommandPalette>,
+    ),
+  );
+  const field = container.querySelector<HTMLElement & { editor: import("@tiptap/core").Editor }>(
+    ".tiptap",
+  )!;
+  await act(async () => void field.editor.commands.selectAll());
+  const press = (shiftKey: boolean, repeat = false) =>
+    act(async () => {
+      field.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: shiftKey ? "I" : "i",
+          code: "KeyI",
+          keyCode: 73,
+          ctrlKey: true,
+          shiftKey,
+          repeat,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+  await press(true);
+  await press(true, true);
+  expect(navigate).toHaveBeenCalledExactlyOnceWith({ to: "/notes" });
+  expect(field.querySelector("em")).toBeNull();
+  await press(false);
+  expect(field.querySelector("em")?.textContent).toContain("snacks");
+  expect(navigate).toHaveBeenCalledOnce();
+});
+
+it("opens Notes when Command-Shift-I is pressed on a child control inside the rich composer", async () => {
+  await act(() =>
+    root.render(
+      <CommandPalette>
+        <ComposerPromptEditor
+          editorRef={createRef<ComposerPromptEditorHandle>()}
+          value="- [ ] check task"
+          cursor={16}
+          richTextEnabled
+          contextRecords={new Map()}
+          skills={[]}
+          disabled={false}
+          placeholder=""
+          onChange={() => {}}
+          onPaste={() => {}}
+        />
+      </CommandPalette>,
+    ),
+  );
+  const checkbox = container.querySelector<HTMLInputElement>('.tiptap input[type="checkbox"]')!;
+  checkbox.focus();
+  await act(async () => {
+    checkbox.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "I",
+        code: "KeyI",
+        keyCode: 73,
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(navigate).toHaveBeenCalledExactlyOnceWith({ to: "/notes" });
 });
 
 it("can be left with Escape before its chunk arrives, and takes the keyboard once it does", async () => {
@@ -111,7 +208,7 @@ it("keeps the keyboard while the app behind it is not inert yet", async () => {
   container.querySelector<HTMLElement>("[aria-label=Composer]")!.focus();
   expect(document.activeElement?.getAttribute("aria-label")).toBe("Search");
 
-  await act(() => new Promise((resolve) => setTimeout(resolve, 800)));
+  await act(() => vi.advanceTimersByTimeAsync(800));
   expect(container.querySelector("[inert]")).not.toBeNull();
   await act(() =>
     document.activeElement!.dispatchEvent(
@@ -122,10 +219,15 @@ it("keeps the keyboard while the app behind it is not inert yet", async () => {
   expect(container.querySelector("[inert]")).toBeNull();
 });
 
-it("reopens during a fade with an empty search and the original focus target", async () => {
+it("reopens during a fade with an empty search and the original focus target", async ({
+  onTestFinished,
+}) => {
   // jsdom has no animations, so the closed palette would be gone at once.
   const fading = { finished: new Promise(() => {}), pending: false, playState: "running" };
   Element.prototype.getAnimations = () => [fading as unknown as Animation];
+  onTestFinished(() => {
+    Reflect.deleteProperty(Element.prototype, "getAnimations");
+  });
   await act(async () => chunk.arrive());
   const opener = document.activeElement;
   await act(() => openCommandPalette());
@@ -193,9 +295,11 @@ it("stays open while its shortcut is held", async () => {
   expect(document.querySelector("[data-command-palette]")).not.toBeNull();
 });
 
-it("waits until an open question is answered, which would lie above it", async () => {
+it("waits until an open question is answered, which would lie above it", async ({
+  onTestFinished,
+}) => {
   await act(async () => chunk.arrive());
-  const unregister = registerConfirmDialogHost();
+  onTestFinished(registerConfirmDialogHost());
   const answer = requestConfirmDialog("Close terminal?");
   const pressShortcut = () =>
     act(async () =>
@@ -212,7 +316,6 @@ it("waits until an open question is answered, which would lie above it", async (
   await pressShortcut();
   await settle();
   expect(document.querySelector("[data-command-palette]")).not.toBeNull();
-  unregister();
 });
 
 it("releases the palette for a command that leaves the current page", async () => {

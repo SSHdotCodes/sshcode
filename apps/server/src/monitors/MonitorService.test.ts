@@ -1,6 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { beforeEach, vi } from "vite-plus/test";
 import { ThreadId } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -27,6 +30,11 @@ const input = {
   command: "watch",
   description: "Build",
 };
+
+beforeEach(() => {
+  const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+  return () => kill.mockRestore();
+});
 
 const makeProcess = Effect.gen(function* () {
   const stdout = yield* Queue.unbounded<readonly [string, Deferred.Deferred<void>], Cause.Done>();
@@ -55,7 +63,7 @@ const makeProcess = Effect.gen(function* () {
   });
   return {
     handle: ChildProcessSpawner.makeHandle({
-      pid: ChildProcessSpawner.ProcessId(1),
+      pid: ChildProcessSpawner.ProcessId(4194300),
       exitCode: Deferred.await(exit),
       isRunning: Effect.sync(() => !released),
       kill: () => release,
@@ -116,6 +124,118 @@ const withMonitor = <A, E, R>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 describe("MonitorService", () => {
+  it.effect("an ordinary Linux monitor warns when memory ran out in a shared group", () =>
+    withMonitor((service, child) =>
+      Effect.gen(function* () {
+        yield* service.start({ ...input, wakeOn: false });
+        yield* child.finish(0);
+        const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+        expect(event?.notification.summary).toContain("possibly in another job");
+        expect(event?.text).toContain("memory ran out");
+        expect(event?.text).toContain("exited with code 0");
+      }),
+    ).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        wrap: ({ command, args, name }) =>
+          Effect.succeed({ command, args, jobMemory: { unit: name } }),
+        jobOom: ({ unit }) => Effect.succeed(unit === "monitor" ? "shared" : undefined),
+      }),
+    ),
+  );
+
+  it.effect("a monitor stopped while its memory is checked says only that it was stopped", () =>
+    Effect.gen(function* () {
+      const checkStarted = yield* Deferred.make<void>();
+      const releaseCheck = yield* Deferred.make<void>();
+      const event = yield* withMonitor((service, child) =>
+        Effect.gen(function* () {
+          const { monitorId } = yield* service.start({ ...input, wakeOn: false });
+          yield* child.finish(0);
+          yield* Deferred.await(checkStarted);
+          const stopping = yield* Effect.forkChild(service.stop(threadId, monitorId));
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseCheck, undefined);
+          yield* Fiber.join(stopping);
+          const [ev] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          return ev!;
+        }),
+      ).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          wrap: ({ command, args }) =>
+            Effect.succeed({ command, args, jobMemory: { unit: "t3code-monitor-1.scope" } }),
+          jobOom: () =>
+            Deferred.succeed(checkStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseCheck)),
+              Effect.as("job" as const),
+            ),
+        }),
+      );
+      expect(event.notification.outcome).toBe("cancelled");
+      expect(event.notification.summary).toBe("Build: stopped");
+    }),
+  );
+
+  it.live("a monitor its chat may no longer run does not blame memory after a restart", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "denied-monitor-" });
+      const config = yield* ServerConfig.ServerConfig.pipe(
+        Effect.provide(ServerConfig.layerTest(process.cwd(), dir)),
+      );
+      yield* fs.makeDirectory(config.stateDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(config.stateDir, "monitors.json"),
+        JSON.stringify({
+          version: 1,
+          monitors: [
+            {
+              monitorId: "monitor:11111111-1111-4111-8111-111111111111",
+              threadId,
+              command: "echo hi",
+              description: "Watch CI",
+              cwd: process.cwd(),
+              startedAt: 1000,
+              timeoutMs: null,
+              persistent: true,
+              restartable: true,
+              silenceMs: null,
+              sequence: 0,
+              delivered: [],
+              watcherMemory: { unit: "t3code-monitor-abc.scope", sharedAtStart: 0 },
+            },
+          ],
+        }),
+      );
+      const spawner = ChildProcessSpawner.make(() => Effect.die("should not spawn"));
+      const event = yield* Effect.gen(function* () {
+        const service = yield* MonitorService.MonitorService;
+        yield* service.recover(() => Effect.succeed("denied"));
+        const [ev] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+        return ev!;
+      }).pipe(
+        Effect.provide(
+          MonitorService.layer.pipe(
+            Layer.provide(Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner)),
+            Layer.provide(Layer.succeed(ServerConfig.ServerConfig, config)),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          jobOom: () => Effect.succeed("shared" as const),
+        }),
+      );
+      expect(event.notification.summary).toBe(
+        "Watch CI: stopped because this chat no longer has full access",
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([
     [false, 0],
     [false, 7],
@@ -460,6 +580,75 @@ describe("MonitorService", () => {
         expect(yield* service.list(threadId)).toEqual([]);
       }),
     ),
+  );
+
+  it.effect.each(["sleep", "overdue", "set back", "set ahead"] as const)(
+    "keeps the original monitor timeout through a clock change (%s)",
+    (change) =>
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock;
+        const asleep = change === "sleep" || change === "overdue";
+        let shift = 0;
+        const now = () => clock.currentTimeMillisUnsafe() + shift;
+        yield* withMonitor((service, child) =>
+          Effect.gen(function* () {
+            yield* service.start({
+              ...input,
+              timeoutMs: 3_600_000,
+              ...(change !== "set back" ? { expectMinutes: 20 } : {}),
+              wakeOn: false,
+            });
+            yield* child.stdout("watching\n");
+            // A sleeping computer's clock and uptime advance, its process timers stand still.
+            // A corrected clock jumps alone.
+            yield* TestClock.adjust("1 minute");
+            shift =
+              change === "overdue"
+                ? 30 * 60_000
+                : change === "set back"
+                  ? -365 * 86_400_000
+                  : 9 * 3_600_000;
+            const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+            yield* service.events.pipe(
+              Stream.runForEach((event) => Queue.offer(events, event)),
+              Effect.forkChild,
+            );
+            if (change === "set ahead") {
+              // The job really ran for two minutes, then for half an hour.
+              yield* TestClock.adjust("1 minute");
+              expect(child.released()).toBe(false);
+              expect(yield* Queue.size(events)).toBe(0);
+              yield* TestClock.adjust("28 minutes");
+              const event = yield* Queue.take(events);
+              expect(event.notification.summary).toContain("still running after 30 min");
+            }
+            yield* TestClock.adjust(
+              change === "set back"
+                ? "59 minutes"
+                : change === "set ahead"
+                  ? "30 minutes"
+                  : "1 minute",
+            );
+            expect(child.released()).toBe(change !== "overdue");
+            expect(yield* Queue.size(events)).toBe(1);
+            const event = yield* Queue.take(events);
+            if (change === "overdue") {
+              expect(event.notification.summary).toContain("still running after 32 min");
+              yield* service.stopThread(threadId);
+            } else expect(event.notification.summary).toBe("Build: timed out");
+          }),
+        ).pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillisUnsafe: now,
+            currentTimeMillis: Effect.sync(now),
+          }),
+          Effect.provideService(
+            MonitorService.HostUptime,
+            Effect.sync(() => clock.currentTimeMillisUnsafe() + (asleep ? shift : 0)),
+          ),
+        );
+      }),
   );
 
   it.effect("times out and releases the process before the final notice", () =>

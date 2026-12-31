@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
 
+import {
+  captureAssistantTextSelection,
+  resolveAssistantCitationRange,
+} from "../lib/assistantTextSelection";
 import { EnvironmentId, type AuthEnvironmentScope } from "@t3tools/contracts";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -15,6 +19,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   chatMarkdownClipboardPayload,
+  serializeTableElementForChat,
   serializeTableElementToCsv,
   serializeTableElementToHtml,
 } from "../markdown-clipboard";
@@ -25,7 +30,15 @@ import { WebsiteLetterTile } from "./WebsiteLetterTile";
 import { toastManager } from "./ui/toast";
 import { setMarkdownTaskChecked } from "./files/filePreviewMode";
 
-vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+const privacy = vi.hoisted(() => ({ hidden: false }));
+vi.mock("~/hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    ...(await import("~/test/namesShown")),
+    usePrivacyMode: () => privacy.hidden,
+    usePrivacyLabel: () => privacyLabel.bind(null, privacy.hidden),
+  };
+});
 vi.mock("../hooks/useFileMetadata", () => ({ useFileMetadata: () => null }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
 vi.mock("./chat/MermaidDiagram", () => ({
@@ -485,6 +498,47 @@ describe("ChatMarkdown streaming", () => {
       expect(parsed).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows and copies colored output without the terminal codes and never runs it", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const writeText = vi.fn(async (_text: string) => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const source = "\u001b[1;32mPASS\u001b[0m  reader";
+    const text = "```bash\n" + source + "\n```";
+    try {
+      await getSyntaxHighlighterPromise("bash");
+      for (const isStreaming of [true, false]) {
+        await act(async () =>
+          root.render(
+            <ChatMarkdown
+              cwd={undefined}
+              text={isStreaming ? text.slice(0, -4) : text}
+              isStreaming={isStreaming}
+              onRunShellCommand={vi.fn()}
+            />,
+          ),
+        );
+        const output = container.querySelector("pre")!;
+        expect(output.textContent).toBe("PASS  reader\n");
+        expect(output.querySelector("span")?.style.color).toBeTruthy();
+        const selection = window.getSelection()!;
+        selection.selectAllChildren(container.querySelector(".chat-markdown")!);
+        expect(chatMarkdownClipboardPayload(selection)?.text).toBe("PASS  reader");
+        expect(container.querySelector('[aria-label="Run in terminal"]')).toBeNull();
+      }
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('[aria-label="Copy code"]')!.click(),
+      );
+      expect(writeText).toHaveBeenCalledWith("PASS  reader");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
       vi.unstubAllGlobals();
     }
   });
@@ -1138,6 +1192,46 @@ describe("ChatMarkdown skill chips", () => {
 });
 
 describe("ChatMarkdown file option chips", () => {
+  it("links file locations in an answer without changing the copied sentence", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      const text = "Read \"src/a b/file.ts:12:4\" and 'src/b.ts:7'. Start at src/c.ts:28.";
+      const links = () => [...host.querySelectorAll("[data-markdown-file-link]")];
+      for (const isStreaming of [true, false]) {
+        await act(async () =>
+          root.render(
+            <ChatMarkdown cwd="/sample" plainValues text={text} isStreaming={isStreaming} />,
+          ),
+        );
+        expect(links().map((link) => link.textContent)).toEqual([
+          "file.ts · L12:C4",
+          "b.ts · L7",
+          "c.ts · L28",
+        ]);
+        const selection = window.getSelection()!;
+        selection.selectAllChildren(host.querySelector(".chat-markdown")!);
+        const copy = chatMarkdownClipboardPayload(selection)!;
+        expect(copy.text).toBe(text);
+        expect(new DOMParser().parseFromString(copy.html, "text/html").body.textContent).toBe(text);
+      }
+      const other =
+        "See [src/a.ts:2](https://docs.test), example.com:443 and v1.0:42. Ambiguous src/a b/file.ts:12.\n\n```text\nsrc/a.ts:5\n```";
+      await act(async () => root.render(<ChatMarkdown cwd="/sample" plainValues text={other} />));
+      expect(links()).toHaveLength(0);
+      await act(async () =>
+        root.render(<ChatMarkdown cwd="/sample" plainValues externalContent text={text} />),
+      );
+      expect(links()).toHaveLength(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the fallback button text selectable", () => {
     const html = renderToStaticMarkup(
       <ChatMarkdown cwd="/tmp/project" text="[Source](/tmp/project/src/main.ts)" />,
@@ -1677,6 +1771,35 @@ it("opens a disclosure only when find selects a match inside it", async () => {
     expect(highlights.get("t3-thread-find-active")?.size).toBe(1);
   } finally {
     await act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows a closed diagram while later paragraphs stream and keeps it when the answer ends", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    const source = "```mermaid\ngraph TD; A-->B";
+    const complete = source + "\n```\n\nThe next step";
+    await getSyntaxHighlighterPromise("mermaid");
+    const draw = async (text: string, isStreaming: boolean) =>
+      act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} text={text} isStreaming={isStreaming} />),
+      );
+    const diagram = () => container.querySelector('svg[aria-label="Diagram"]');
+    await draw(source, true);
+    expect(diagram()).toBeNull();
+    expect(container.querySelector("pre")?.textContent).toContain("A-->B");
+    await draw(complete, true);
+    const rendered = diagram();
+    expect(rendered).not.toBeNull();
+    await draw(complete + " is ready.", false);
+    expect(diagram()).toBe(rendered);
+  } finally {
+    await act(async () => root.unmount());
     container.remove();
     vi.unstubAllGlobals();
   }
@@ -2659,6 +2782,124 @@ it("renders assistant inline values as prose and copies their authored markdown"
   }
 });
 
+it("quotes prose, one copy of the formula and the code without its controls", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const source = document.createElement("div");
+  source.dataset.assistantCitationSource = "sample";
+  document.body.append(source);
+  const root = createRoot(source);
+  try {
+    await Promise.all([
+      import("remark-math"),
+      import("./chat/MathTypeset"),
+      getSyntaxHighlighterPromise("ts"),
+    ]);
+    const text =
+      'Read $x^2$.\nCheck `src/a.ts`\n\n```ts title="demo.ts"\nconst a = 1;\n\n  run(a);\n```\n\nDone.';
+    await act(async () => root.render(<ChatMarkdown cwd="/sample" text={text} lineBreaks />));
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(source);
+    const captured = captureAssistantTextSelection(source, selection)!;
+    expect(captured.selector.text).toBe(
+      "Read x^2.\nCheck src/a.ts\nconst a = 1;\n\n  run(a);\nDone.",
+    );
+    const legacy = resolveAssistantCitationRange(source, {
+      ...captured.selector,
+      text: "Read x^2.\nCheck a.ts\nconst a = 1;\n\n  run(a);\nDone.",
+    });
+    expect(legacy?.startContainer).toBe(captured.range.startContainer);
+    expect(legacy?.endContainer).toBe(captured.range.endContainer);
+    const found = resolveAssistantCitationRange(source, captured.selector)!;
+    expect(found.startContainer).toBe(captured.range.startContainer);
+    expect(found.endContainer).toBe(captured.range.endContainer);
+  } finally {
+    await act(async () => root.unmount());
+    source.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("quotes a selection in a drawn formula and returns to the visible equation", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const source = document.createElement("div");
+  source.dataset.assistantCitationSource = "sample";
+  document.body.append(source);
+  const root = createRoot(source);
+  try {
+    await Promise.all([import("remark-math"), import("./chat/MathTypeset")]);
+    await act(async () =>
+      root.render(<ChatMarkdown cwd="/sample" text="Speed $x^2 + y^2$ today." />),
+    );
+    const drawn = source.querySelector(".katex-html .mathnormal")!.firstChild!;
+    const selection = window.getSelection()!;
+    selection.setBaseAndExtent(drawn, 0, drawn, 1);
+    const quote = captureAssistantTextSelection(source, selection);
+    expect(quote?.selector.text).toBe("x^2 + y^2");
+    expect(resolveAssistantCitationRange(source, quote!.selector)?.intersectsNode(drawn)).toBe(
+      true,
+    );
+    selection.setBaseAndExtent(drawn, 1, source.querySelector("p")!.firstChild!, 0);
+    expect(captureAssistantTextSelection(source, selection)?.selector.text).toBe("Speed x^2 + y^2");
+  } finally {
+    await act(async () => root.unmount());
+    source.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps an emoji at the start of a link intact on the rich clipboard", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    const label = "👩🏽‍💻 Guide";
+    await act(async () =>
+      root.render(<ChatMarkdown cwd={undefined} text={`[${label}](https://docs.test/guide)`} />),
+    );
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(host);
+    const { html } = chatMarkdownClipboardPayload(selection)!;
+    const pasted = new TextDecoder().decode(new TextEncoder().encode(html));
+    expect(
+      new DOMParser().parseFromString(pasted, "text/html").querySelector("a")?.textContent,
+    ).toBe(label);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("reads escaped brackets in a link label literally beside real math", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await Promise.all([import("remark-math"), import("./chat/MathTypeset")]);
+    const text = "Read [notes \\[v2\\]](https://docs.test/guide). Compare \\[x^2\\].";
+    for (const isStreaming of [true, false]) {
+      await act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} text={text} isStreaming={isStreaming} />),
+      );
+      const link = container.querySelector("a")!;
+      expect(link.textContent).toBe("notes [v2]");
+      expect(link.href).toBe("https://docs.test/guide");
+      expect(container.querySelectorAll("[data-markdown-math]")).toHaveLength(1);
+      const selection = window.getSelection()!;
+      selection.selectAllChildren(container.querySelector(".chat-markdown")!);
+      expect(chatMarkdownClipboardPayload(selection)?.text).toContain(
+        "[notes [v2]](https://docs.test/guide)",
+      );
+    }
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("renders complete math while leaving prices, shell variables and streaming partials as text", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");
@@ -2856,4 +3097,333 @@ it("keeps the punctuation after a file chip on the chip's line", () => {
     link,
     text(" runs."),
   ]);
+});
+
+it("keeps generated file and web chips private with the original links and copy text", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const url = "https://github.com/zuqowner/zuqrepo/pull/239";
+  const site = "https://zuqsite.invalid/team";
+  const text = [
+    url,
+    site,
+    "[Source](/repo/zuqfolder/zuqfile.ts)",
+    '```ts title="src/zuqtitle.ts"\nconst x = 1;\n```',
+  ].join("\n\n");
+  try {
+    privacy.hidden = true;
+    await act(async () => root.render(<ChatMarkdown cwd="/repo" text={text} />));
+    expect(container.textContent).not.toMatch(/zuq/i);
+    expect(container.querySelector('[aria-label*="zuq" i]')).toBeNull();
+    expect(container.querySelector<HTMLAnchorElement>("a")!.href).toBe(url);
+    expect(container.querySelector<HTMLAnchorElement>("a")!.dataset.markdownCopy).toBe(url);
+    expect(
+      container.querySelector("[data-markdown-file-link]")?.getAttribute("data-markdown-copy"),
+    ).toContain("zuqfile.ts");
+  } finally {
+    privacy.hidden = false;
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+describe("selections and file locations in rendered answers", () => {
+  const show = async (text: string, props: { isStreaming?: boolean } = {}) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () =>
+      root.render(
+        <div data-timeline-row-id="row">
+          <div data-thread-find-text>
+            <ChatMarkdown cwd="/sample" plainValues lineBreaks text={text} {...props} />
+          </div>
+        </div>,
+      ),
+    );
+    const close = async () => {
+      window.getSelection()!.removeAllRanges();
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    };
+    return { host, close };
+  };
+  const chips = (host: HTMLElement) =>
+    [...host.querySelectorAll("[data-markdown-file-link]")].map((chip) => chip.textContent);
+
+  it("tells two files of the same name apart, as it does for inline code", async () => {
+    const { host, close } = await show(
+      "Compare apps/web/src/index.ts:12 and apps/server/src/index.ts:3 now.",
+    );
+    try {
+      expect(chips(host)).toEqual(["index.ts · web/src · L12", "index.ts · server/src · L3"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("does not link the tail of a path whose folder has two spaces", async () => {
+    const { host, close } = await show("Open /Users/me/My Cool Project/src/a.ts:12 first.");
+    try {
+      expect(chips(host)).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("links a location at the end of a finished paragraph while the answer goes on", async () => {
+    const { host, close } = await show(
+      "The bug is in src/deep/a.ts:12\n\n- src/one.ts:3\n- src/two.ts:4\n\nLater words follow here.",
+      { isStreaming: true },
+    );
+    try {
+      expect(chips(host)).toEqual(["a.ts · L12", "one.ts · L3", "two.ts · L4"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("links locations in formatted prose without nesting links or changing commands", async () => {
+    const command = "./node_modules/.bin/vitest src/foo.test.ts:12";
+    const { host, close } = await show(
+      [
+        "## Check src/start.ts:12:",
+        "Read **src/next.kt:12-20**、src/third.py:5。",
+        "| Location |\n|---|\n| src/end.go:15 |",
+        "`" + command + "` [**src/file.ts:3**](https://example.test)",
+        "~~~ts\nsrc/example.ts:2\n~~~",
+      ].join("\n\n"),
+    );
+    try {
+      expect(chips(host)).toEqual([
+        "start.ts · L12",
+        "next.kt · L12–20",
+        "third.py · L5",
+        "end.go · L15",
+      ]);
+      expect(host.textContent).toContain(command);
+      expect(host.querySelector("a [data-markdown-file-link]")).toBeNull();
+    } finally {
+      await close();
+    }
+  });
+
+  it("defers only the unfinished location at the very end", async () => {
+    const { host, close } = await show(
+      "Read `src/first.ts:12`\n\n- src/middle.ts:13\n- src/last.ts:1",
+      { isStreaming: true },
+    );
+    try {
+      expect(chips(host)).toEqual(["first.ts · L12", "middle.ts · L13"]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("disambiguates prose beside inline code but ignores a duplicate inside a fence", async () => {
+    const { host, close } = await show(
+      "Open src/web/index.ts:7 and `src/api/index.ts:4` plus src/web/main.ts:5.\n\n```text\nsrc/api/main.ts:3\n```",
+    );
+    try {
+      expect(chips(host)).toEqual([
+        "index.ts · src/web · L7",
+        "index.ts · src/api · L4",
+        "main.ts · L5",
+      ]);
+    } finally {
+      await close();
+    }
+  });
+  it("pastes file locations from a table as paths in every text format", async () => {
+    const { host, close } = await show(
+      "| File |\n| --- |\n| src/main.ts:12 |\n| `test/main.ts:6` |",
+    );
+    try {
+      const table = host.querySelector("table")!;
+      expect(serializeTableElementToCsv(table)).toBe("File\nsrc/main.ts:12\ntest/main.ts:6");
+      const html = new DOMParser().parseFromString(serializeTableElementToHtml(table), "text/html");
+      expect([...html.querySelectorAll("td")].map((cell) => cell.textContent)).toEqual([
+        "src/main.ts:12",
+        "test/main.ts:6",
+      ]);
+      const aligned = serializeTableElementForChat(table).text;
+      expect(aligned).toContain("src/main.ts:12");
+      expect(aligned).toContain("test/main.ts:6");
+    } finally {
+      await close();
+    }
+  });
+
+  it("quotes and copies a chip with its written path even when only the label was selected", async () => {
+    const path = "src/deep/a.ts:12-20";
+    for (const text of [path, "`" + path + "`"]) {
+      const { host, close } = await show("Before " + text + " afterwards.");
+      try {
+        host.dataset.assistantCitationSource = "source";
+        const chip = host.querySelector("[data-markdown-file-link]")!;
+        const label = chip.querySelector('[data-slot="context-chip-label"]') ?? chip;
+        const selection = window.getSelection()!;
+        selection.selectAllChildren(label);
+        const copy = chatMarkdownClipboardPayload(selection)!;
+        expect(copy.text).toBe(text);
+        expect(new DOMParser().parseFromString(copy.html, "text/html").body.textContent).toBe(path);
+        const quote = captureAssistantTextSelection(host, selection)!.selector;
+        expect(quote.text).toBe(path);
+        expect(resolveAssistantCitationRange(host, quote)?.toString()).toBe(chip.textContent);
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  it("resolves the written paths and the short labels older quotes saved", async () => {
+    const text = "Compare apps/web/src/index.ts:12 and apps/server/src/index.ts:3 now.";
+    const { host, close } = await show(text);
+    try {
+      host.dataset.assistantCitationSource = "source";
+      const selection = window.getSelection()!;
+      selection.selectAllChildren(host.querySelector("p")!);
+      expect(captureAssistantTextSelection(host, selection)?.selector.text).toBe(text);
+      const displayed = host.querySelector("p")!.textContent!;
+      for (const previous of [text, displayed, "Compare index.ts · L12 and index.ts · L3 now."]) {
+        const range = resolveAssistantCitationRange(host, {
+          text: previous,
+          start: 0,
+          end: previous.length,
+          prefix: "",
+          suffix: "",
+        });
+        expect(range?.toString()).toBe(displayed);
+      }
+    } finally {
+      await close();
+    }
+  });
+  it("finds older quotes mixing an unshortened sentence and a backtick label", async () => {
+    const { host, close } = await show("See src/deep/a.ts:3 then `src/deep/b.ts:12`.");
+    try {
+      const previous = "See src/deep/a.ts:3 then b.ts · L12.";
+      expect(
+        resolveAssistantCitationRange(host, {
+          text: previous,
+          start: 0,
+          end: previous.length,
+          prefix: "",
+          suffix: "",
+        })?.toString(),
+      ).toBe(host.querySelector("p")!.textContent);
+    } finally {
+      await close();
+    }
+  });
+
+  it("leaves out a chip when the drag stops just before its first letter", async () => {
+    const { host, close } = await show("See src/deep/a.ts:3 please.");
+    try {
+      const selection = window.getSelection()!;
+      selection.setBaseAndExtent(
+        host.querySelector("p")!.firstChild!,
+        0,
+        host.querySelector('[data-slot="context-chip-label"]')!.firstChild!,
+        0,
+      );
+      expect(chatMarkdownClipboardPayload(selection)?.text).toBe("See");
+    } finally {
+      await close();
+    }
+  });
+
+  it("marks every match that Find counts in a sentence with a file location", async () => {
+    const text = "The bug is in src/deep/a.ts:12 and src/deep/b.ts:40.";
+    const { host, close } = await show(text);
+    try {
+      const segments =
+        searchableMessageSegments({ role: "assistant", text, streaming: false }, "/sample") ?? [];
+      for (const query of ["src/deep", "deep", "a.ts:12", "L12"])
+        expect([query, collectThreadFindRanges(host, query).length]).toEqual([
+          query,
+          segments.reduce((sum, part) => sum + countThreadSearchOccurrences(part, query), 0),
+        ]);
+    } finally {
+      await close();
+    }
+  });
+
+  it("finds the written location or its visible label only once per chip", async () => {
+    const text =
+      "Try **src/deep/a.ts:12** and `src/deep/b.ts:12`.\n\n~~~console\n\u001b[31mFAIL\u001b[0m\n~~~";
+    const { host, close } = await show(text);
+    try {
+      const segments =
+        searchableMessageSegments({ role: "assistant", text, streaming: false }, "/sample") ?? [];
+      for (const [query, count] of [
+        ["src/deep", 2],
+        ["deep", 2],
+        ["a.ts:12", 1],
+        ["a.ts", 1],
+        ["L12", 2],
+        ["12", 2],
+        ["FAIL", 1],
+        ["31m", 0],
+        ["Try a.ts · L12 and b.ts", 1],
+      ] as const) {
+        const ranges = collectThreadFindRanges(host, query);
+        expect(ranges, query).toHaveLength(count);
+        expect(
+          segments.reduce((sum, part) => sum + countThreadSearchOccurrences(part, query), 0),
+          query,
+        ).toBe(count);
+        if (query === "src/deep")
+          expect(ranges.map(({ range }) => range.toString())).toEqual(["a.ts · L12", "b.ts · L12"]);
+      }
+    } finally {
+      await close();
+    }
+  });
+  it.each(["two beta", "child two"])(
+    "triple-clicks a loose list without taking the next paragraph (%s)",
+    async (item) => {
+      const { host, close } = await show(
+        "- one alpha\n- two beta\n- three gamma\n\n- [ ] parent\n  - child one\n  - child two\n- [x] done",
+      );
+      try {
+        const all = Array.from(host.querySelectorAll("li,p"));
+        const first = all.find((e) => e.firstChild?.nodeValue === item)!;
+        const next = Array.from(host.querySelectorAll("li > p")).find(
+          (p) => p.textContent?.trim() === (item === "child two" ? "done" : "three gamma"),
+        )!;
+        const selection = window.getSelection()!;
+        selection.setBaseAndExtent(first.firstChild!, 0, next, 0);
+        expect(chatMarkdownClipboardPayload(selection)?.text).toBe("- " + item);
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  // Chrome ends a triple-click at the start of the next block.
+  it.each([
+    ["two", "- two"],
+    ["child two", "- child two"],
+  ])("copies only the item a triple-click selects (%s)", async (item, copied) => {
+    const { host, close } = await show(
+      "- one\n- two\n- three\n\n1. first\n\n- [ ] parent\n  - child one\n  - child two\n- [x] done",
+    );
+    try {
+      const nodes: Text[] = [];
+      const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode())
+        if (node.textContent!.trim()) nodes.push(node as Text);
+      const at = nodes.findIndex((node) => node.data.trim() === item);
+      const selection = window.getSelection()!;
+      selection.setBaseAndExtent(nodes[at]!, 0, nodes[at + 1]!.parentElement!, 0);
+      expect(chatMarkdownClipboardPayload(selection)?.text).toBe(copied);
+    } finally {
+      await close();
+    }
+  });
 });

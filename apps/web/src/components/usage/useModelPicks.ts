@@ -1,4 +1,6 @@
+import { isOutOfReach } from "@t3tools/client-runtime/connection";
 import { usageLoadingState } from "@t3tools/client-runtime/state/usage-progress";
+import { createModelPickGuidanceAtom } from "@t3tools/client-runtime/state/model-picks";
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId, USAGE_CONTRACT_VERSION, type UsageProviderKind } from "@t3tools/contracts";
 import {
@@ -13,10 +15,17 @@ import { Atom } from "effect/reactivity";
 import { useMemo } from "react";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { environmentPresentations } from "../../state/presentation";
-import { subagentRankingsEnvironment } from "../../state/server";
+import { serverEnvironment, subagentRankingsEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { useUsage } from "../../state/usage";
 import { useBenchmarkTable } from "./useBenchmarkTable";
 import { PROVIDER_PRESENTATION } from "./usageProviders";
+
+const guidanceAtom = createModelPickGuidanceAtom(
+  serverEnvironment,
+  environmentPresentations,
+  environmentSession,
+);
 
 /** Every selected environment's grades in one atom, so the hook count never changes. */
 const rankingsAtom = Atom.family((key: string) =>
@@ -36,8 +45,13 @@ export function useModelPicks(
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
   hiddenProviders: ReadonlySet<UsageProviderKind>,
   now: number,
+  purpose: "cards" | "suggestion" = "suggestion",
 ) {
   const window = useMemo(() => makeWindow(PICKS_WINDOW_DAYS), []);
+  // Opening a composer should not start a month of report queries.
+  const { guidance, pending } = useAtomValue(
+    guidanceAtom(purpose === "cards" ? window.sinceDay : null),
+  );
   const { selectedEnvironments, shown } = useUsage(window, selectedEnvironmentIds, hiddenProviders);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const environmentKey = selectedEnvironments
@@ -77,6 +91,7 @@ export function useModelPicks(
           ],
     );
     return buildModelPicks({
+      ...guidance,
       environments,
       contractVersion: USAGE_CONTRACT_VERSION,
       hiddenProviders,
@@ -96,6 +111,7 @@ export function useModelPicks(
     });
   }, [
     effort,
+    guidance,
     hiddenProviders,
     now,
     planPrices,
@@ -107,8 +123,14 @@ export function useModelPicks(
     window,
   ]);
 
-  const progress = usageLoadingState(selectedEnvironments);
+  const progress = usageLoadingState(
+    selectedEnvironments.filter((environment) => {
+      const connection = presentations.get(environment.environmentId)?.connection;
+      return connection === undefined || !isOutOfReach(connection);
+    }),
+  );
   const loading =
+    pending ||
     progress.everyProvider ||
     [...progress.providers].some((provider) => !hiddenProviders.has(provider));
   return { picks, providers, table, shown, loading };

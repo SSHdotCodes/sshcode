@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -222,6 +223,52 @@ it.effect.each([false, true])(
       yield* sql`PRAGMA max_page_count = 1000000`;
       yield* sql.withTransaction(insert);
       assert.equal((yield* sql`SELECT * FROM full_probe`).length, 1);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each(["nested", "ordinary", "values", "direct"] as const)(
+  "a lost transaction cannot save a later %s write or report a successful commit",
+  (path) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE saved (id INTEGER PRIMARY KEY)`;
+      const write = (id: number) => {
+        if (path === "direct")
+          return SqliteClient.direct(
+            sql,
+            (db) => db.run("INSERT OR ROLLBACK INTO saved VALUES (?)", id),
+            asSqlError,
+          ).pipe(Effect.asVoid);
+        const statement = sql`INSERT OR ROLLBACK INTO saved VALUES (${id})`;
+        if (path === "nested") return sql.withTransaction(statement).pipe(Effect.asVoid);
+        return path === "values"
+          ? statement.values.pipe(Effect.asVoid)
+          : statement.pipe(Effect.asVoid);
+      };
+      const exit = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO saved VALUES (1)`;
+            // Like SQLITE_FULL, OR ROLLBACK ends even the outer transaction.
+            const error = yield* Effect.flip(write(1));
+            assert.equal(yield* Effect.flip(write(2)), error);
+          }),
+        )
+        .pipe(Effect.exit);
+      const ids = sql<{ id: number }>`SELECT id FROM saved`.pipe(
+        Effect.map((rows) => rows.map((row) => row.id)),
+      );
+      assert.deepEqual(yield* ids, []);
+      assert.isTrue(Exit.hasFails(exit));
+      // Catching a normal constraint violation leaves this transaction open.
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO saved VALUES (3)`;
+          yield* sql`INSERT INTO saved VALUES (3)`.pipe(Effect.flip);
+          yield* write(4);
+        }),
+      );
+      assert.deepEqual(yield* ids, [3, 4]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -1482,6 +1529,7 @@ const withCheckpointClient = <A, E>(
     sql: SqlClient.SqlClient,
     filename: string,
   ) => Effect.Effect<A, E, SqlClient.SqlClient | FileSystem.FileSystem>,
+  options?: { readonly workerFirst: boolean },
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -1490,6 +1538,7 @@ const withCheckpointClient = <A, E>(
     const filename = path.join(directory, "state.sqlite");
     return yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      if (options?.workerFirst) yield* checkpointWorkerReply(startedWorkers.at(-1)!);
       yield* sql`PRAGMA journal_mode = WAL`;
       return yield* use(sql, filename);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, checkpointWorker: true })));
@@ -1993,28 +2042,35 @@ it.effect("a failed direct statement stops the work and fails with its SqlError"
 it.effect.each(["run", "get"] as const)(
   "a direct write outside a transaction starts a checkpoint when one is due (%s)",
   (method) =>
-    withCheckpointClient((sql) =>
-      Effect.gen(function* () {
-        const worker = startedWorkers.at(-1)!;
-        yield* sql`CREATE TABLE pages(payload BLOB)`;
-        yield* SqliteClient.direct(
-          sql,
-          (db) =>
-            void db[method](`
+    withCheckpointClient(
+      (sql) =>
+        Effect.gen(function* () {
+          const worker = startedWorkers.at(-1)!;
+          // A barrier would request a checkpoint itself, masking a missed wake from the direct write.
+          const replies = yield* Queue.unbounded<void>();
+          worker.on("message", () => Queue.offerUnsafe(replies, undefined));
+          yield* sql`CREATE TABLE pages(payload BLOB)`;
+          yield* Queue.take(replies);
+          yield* SqliteClient.direct(
+            sql,
+            (db) =>
+              void db[method](`
             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
             INSERT INTO pages(payload) SELECT randomblob(4000) FROM n
             ${method === "get" ? "RETURNING rowid" : ""}
           `),
-          asSqlError,
-        );
-        yield* checkpointWorkerReply(worker);
-        const wal = yield* sql<{
-          readonly log: number;
-          readonly checkpointed: number;
-        }>`PRAGMA wal_checkpoint(NOOP)`;
-        assert.isAbove(wal[0]!.log, 1000);
-        assert.equal(wal[0]!.checkpointed, wal[0]!.log);
-      }),
+            asSqlError,
+          );
+          yield* Queue.take(replies);
+          const wal = yield* sql<{
+            readonly log: number;
+            readonly checkpointed: number;
+          }>`PRAGMA wal_checkpoint(NOOP)`;
+          assert.isAbove(wal[0]!.log, 1000);
+          assert.equal(wal[0]!.checkpointed, wal[0]!.log);
+        }),
+      // The worker may open a new database before the writer switches it to WAL.
+      { workerFirst: true },
     ),
 );
 

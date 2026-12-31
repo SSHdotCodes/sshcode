@@ -14,13 +14,25 @@ interface Props extends ThreadTerminalDrawerProps {
   readonly sessionsPending?: boolean;
 }
 
-function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRequestId }: Props) {
+interface LoadingProps extends Props {
+  onShellFocusChange?: (focused: boolean) => void;
+}
+
+function TerminalLoadingShell({
+  mode,
+  height,
+  threadRef,
+  visible = true,
+  focusRequestId,
+  autoFocus = true,
+  onShellFocusChange,
+}: LoadingProps) {
   const shell = useRef<HTMLElement>(null);
   const canOperateTerminal = useEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope);
   useLayoutEffect(() => {
-    if (visible && canOperateTerminal) shell.current?.focus({ preventScroll: true });
+    if (autoFocus && visible && canOperateTerminal) shell.current?.focus({ preventScroll: true });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each focus request must reclaim the pending shell.
-  }, [visible, canOperateTerminal, focusRequestId]);
+  }, [autoFocus, visible, canOperateTerminal, focusRequestId]);
   return (
     <aside
       ref={shell}
@@ -38,6 +50,11 @@ function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRe
           ? { height: "100%", flex: 1 }
           : { height, minHeight: 180, maxHeight: "75vh" }
       }
+      onFocus={() => onShellFocusChange?.(true)}
+      onBlur={(event) => {
+        // Leaving the window blurs the shell too, but it stays the active element.
+        if (document.activeElement !== event.currentTarget) onShellFocusChange?.(false);
+      }}
       onKeyDown={(event) => {
         // Drop input until the renderer is ready; keep Tab and modified shortcuts available.
         if (event.key !== "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -51,7 +68,7 @@ function TerminalLoadingShell({ mode, height, threadRef, visible = true, focusRe
   );
 }
 
-export const TerminalDrawer = lazyWithPreload<Props>(
+export const TerminalDrawer = lazyWithPreload<LoadingProps>(
   () => import("./ThreadTerminalDrawer").then((module) => module.default),
   (props) => <TerminalLoadingShell {...props} />,
 );
@@ -68,10 +85,19 @@ export function prepareTerminal() {
 export default function LazyThreadTerminalDrawer(props: Props) {
   const needed = props.visible !== false || props.terminalIds.length > 0;
   const [activated, setActivated] = useState(needed);
+  const [releasedRequest, setReleasedRequest] = useState<number | null>(null);
   if (needed && !activated) setActivated(true);
   if (!needed && !activated) return null;
+  // Loading the session list and the renderer may replace the shell twice.
+  // Only a new focus request should undo a click back into the message box.
+  const drawerProps = {
+    ...props,
+    autoFocus: props.autoFocus !== false && releasedRequest !== props.focusRequestId,
+    onShellFocusChange: (focused: boolean) =>
+      setReleasedRequest(focused ? null : props.focusRequestId),
+  };
   if (props.sessionsPending && props.terminalIds.length === 0) {
-    return <TerminalLoadingShell {...props} />;
+    return <TerminalLoadingShell {...drawerProps} />;
   }
-  return <TerminalDrawer {...props} />;
+  return <TerminalDrawer {...drawerProps} />;
 }

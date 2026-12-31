@@ -15,11 +15,16 @@ import {
   TurnItemId,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import { isOrchestrationV2TurnItemVisible } from "@t3tools/shared/orchestrationV2Timeline";
 
+import { publishAppMonitors } from "../monitors/appMonitorCounts.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -375,6 +380,183 @@ it.effect("uses the same reconciliation path to cancel runtime requests during s
     }
   }).pipe(Effect.provide(layer));
 });
+
+it.effect.each(["shutdown", "startup"] as const)(
+  "a %s tells the running turn which long commands went on and which were cut",
+  (trigger) => {
+    const threadId = ThreadId.make("thread_long_commands");
+    const runId = RunId.make("run_long_commands");
+    const providerThreadId = ProviderThreadId.make("provider_thread_long_commands");
+    const providerInstanceId = ProviderInstanceId.make("claude");
+    const events: Array<
+      Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]["events"][number]
+    > = [];
+    const command = (id: string) => ({
+      id: TurnItemId.make(id),
+      runId,
+      nodeId: null,
+      providerThreadId,
+      type: "command_execution",
+      status: "running",
+      title: id,
+      input: `./${id}.sh`,
+    });
+    const projection = {
+      thread: { id: threadId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver: ProviderDriverKind.make("claude"),
+          providerInstanceId,
+          status: "active",
+          ownerNodeId: null,
+          pendingBackgroundTasks: [
+            {
+              kind: "command",
+              taskId: "child-shell",
+              parentTaskId: "agent",
+              description: "Training",
+            },
+            { kind: "subagent", taskId: "agent-2" },
+            { kind: "command", taskId: "second-child", parentTaskId: "agent-2" },
+          ],
+        },
+      ],
+      runs: [
+        {
+          id: runId,
+          ordinal: 1,
+          status: "running",
+          startedAt: DateTime.makeUnsafe(0),
+          providerInstanceId,
+          providerThreadId,
+        },
+      ],
+      attempts: [],
+      providerTurns: [],
+      checkpointScopes: [],
+      checkpoints: [],
+      nodes: [],
+      subagents: [],
+      messages: [],
+      turnItems: ["kept", "cut", "short"].map(command),
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getNextTurnItemOrdinal: () => Effect.succeed(1),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () => Effect.succeed(projection),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              events.push(...input.events);
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            unsettledSteers: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            created_at, updated_at, payload_json)
+        VALUES (${threadId}, 'project', 'Train', 'claudeAgent', 'full-access', 'default',
+          '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z', '{}')
+      `;
+      const began = { kept: "00:08:00", cut: "00:06:00", short: "00:19:00" };
+      for (const [id, time] of Object.entries(began))
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items
+            (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${id}, ${threadId}, ${runId}, 1, 'command_execution', 'running',
+            '1970-01-01T00:00:00.000Z', ${JSON.stringify({
+              startedAt: `1970-01-01T${time}.000Z`,
+              input: `./${id}.sh`,
+            })})
+        `;
+      publishAppMonitors([
+        {
+          monitorId: "monitor:1",
+          threadId,
+          description: "kept",
+          durable: true,
+          adoptedFrom: ["kept"],
+        },
+        {
+          monitorId: "monitor:2",
+          threadId,
+          description: "Training",
+          durable: true,
+          adoptedFrom: ["child-shell"],
+        },
+        {
+          monitorId: "monitor:3",
+          threadId,
+          description: "Build",
+          durable: true,
+          adoptedFrom: ["second-child"],
+        },
+      ]);
+      yield* TestClock.setTime(20 * 60_000);
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(trigger);
+      const told = events.flatMap((event) =>
+        event.type === "run.background-work-cancelled"
+          ? event.payload.restartCancelledBackgroundWork
+          : [],
+      );
+      // A command of a few seconds is not worth a word, and after a crash nobody knows the end.
+      assert.deepEqual(
+        told.map(({ id, monitorId, ranSeconds }) => ({ id, monitorId, ranSeconds })),
+        [
+          {
+            id: "kept",
+            monitorId: "monitor:1",
+            ranSeconds: trigger === "shutdown" ? 720 : undefined,
+          },
+          {
+            id: "cut",
+            monitorId: undefined,
+            ranSeconds: trigger === "shutdown" ? 840 : undefined,
+          },
+          { id: "child-shell", monitorId: "monitor:2", ranSeconds: undefined },
+          { id: "agent-2", monitorId: undefined, ranSeconds: undefined },
+          { id: "second-child", monitorId: "monitor:3", ranSeconds: undefined },
+        ],
+      );
+      assert.deepEqual(
+        events.flatMap((event) =>
+          event.type === "turn-item.updated" && event.payload.type === "command_execution"
+            ? [[String(event.payload.id), event.payload.output]]
+            : [],
+        ),
+        [
+          ["kept", "The command goes on as a background job."],
+          ["cut", "The command's result was lost when the provider process ended."],
+          ["short", "The command's result was lost when the provider process ended."],
+        ],
+      );
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => publishAppMonitors([]))),
+      Effect.provide(layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    );
+  },
+);
 
 it.effect(
   "preserves a replayable waiting run while cancelling its process-bound background work",

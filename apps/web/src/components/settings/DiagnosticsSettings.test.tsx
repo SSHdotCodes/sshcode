@@ -88,6 +88,8 @@ it("doesn't say nothing was found when nothing could be read", async () => {
   await show();
   expect(text()).toContain("The connection was lost.");
   expect(text()).toContain("Live processes could not be read.");
+  expect(text()).toContain("Resource samples could not be read.");
+  expect(document.querySelector("table")).toBeNull();
   expect(text()).toContain("Traces could not be read.");
   expect(text()).not.toMatch(/No [a-z ]+ found/);
   expect(text()).not.toContain("Checking");

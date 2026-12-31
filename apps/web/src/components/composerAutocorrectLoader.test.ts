@@ -52,3 +52,16 @@ it("asks an old server without the request less and less often", async () => {
   await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
   expect(read.mock.calls.length).toBeLessThan(60);
 });
+
+it("uses the first words at once and replaces them once, across two open editors", async () => {
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce({ words: [{ word: "quick", count: 2 }], refreshing: true })
+    .mockResolvedValue(words);
+  loader.refreshComposerPersonalWords("one", read);
+  loader.refreshComposerPersonalWords("one", read);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(corrector.setPersonalWords).toHaveBeenNthCalledWith(1, new Map([["quick", 2]]));
+  expect(corrector.setPersonalWords).toHaveBeenLastCalledWith(new Map([["agy", 7]]));
+});

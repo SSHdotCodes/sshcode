@@ -115,6 +115,8 @@ import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrid
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as MonitorDelivery from "./monitors/MonitorDelivery.ts";
 import * as ApiKeyHttp from "./secrets/ApiKeyHttp.ts";
+import { readRestartReview } from "./orchestration-v2/RestartReview.ts";
+import { keptCommandChat } from "./secrets/KeptCommandChat.ts";
 import { countWorkingThreads } from "./orchestration-v2/WorkingThreads.ts";
 import * as WorkingThreadsHttp from "./orchestration-v2/WorkingThreadsHttp.ts";
 import * as CommandRelay from "./mcp/CommandRelay.ts";
@@ -154,6 +156,8 @@ import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as AnnouncedResets from "./provider/AnnouncedResets.ts";
+import * as XPostReader from "./xPost/XPostReader.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
@@ -694,6 +698,14 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
   }),
 );
 
+// The first projection store is shared by every later reader. Build it with the same
+// stores that receive edits and deletions, or it keeps private copies for the server's lifetime.
+export const layerThreadShells = ProjectionStoreV2.layer.pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(BoxFaces.layer, ChatTabs.layer, ChatControls.layer, ScheduledTaskShells.layer),
+  ),
+);
+
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   AgentAwarenessRelay.layer,
   MonitorDelivery.layer,
@@ -822,14 +834,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       CodexInstallation.CodexInstallation.layer,
     ),
   ),
-  Layer.provideMerge(
-    Layer.mergeAll(
-      BoxFaces.layer,
-      ChatTabs.layer,
-      ChatControls.layer,
-      ScheduledTaskShells.layer.pipe(Layer.provide(layerPersistence)),
-    ),
-  ),
+  Layer.provideMerge(layerThreadShells.pipe(Layer.provide(layerPersistence))),
 );
 
 const layerRuntimeCoreDependenciesWithBoxNamer = Layer.mergeAll(
@@ -1047,6 +1052,9 @@ const layerMakeServer = Layer.unwrap(
         }
 
         const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+        const keyChatContext =
+          yield* Effect.context<Effect.Services<ReturnType<typeof keptCommandChat>>>();
+        const reviewContext = yield* Effect.context<Effect.Services<typeof readRestartReview>>();
         const control = yield* ControlListener.startOptional({
           runtimeStatePath: config.serverRuntimeStatePath,
           desktop: config.mode === "desktop",
@@ -1062,6 +1070,11 @@ const layerMakeServer = Layer.unwrap(
             Effect.provideService(SqlClient.SqlClient, yield* SqlClient.SqlClient),
             Effect.provideService(References.TracerEnabled, false),
           ),
+          restartReview: readRestartReview.pipe(
+            Effect.provideContext(reviewContext),
+            Effect.provideService(References.TracerEnabled, false),
+          ),
+          keyChat: (chatId) => keptCommandChat(chatId).pipe(Effect.provideContext(keyChatContext)),
         });
         const state = yield* makePersistedServerRuntimeState({
           config,
@@ -1328,6 +1341,7 @@ const layerMakeServer = Layer.unwrap(
     const layerServerApplication = Layer.mergeAll(
       // Discard unused forks before runtime shutdown closes the provider connections.
       layerBackgroundCompactionWorker,
+      AnnouncedResets.layer.pipe(Layer.provide(XPostReader.layer)),
       layerRoutes,
       layerHttpListening,
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),

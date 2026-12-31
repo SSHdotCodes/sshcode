@@ -5,6 +5,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function PullRequestCopyableCode({
   value,
+  shown = value,
   target,
   copyLabel,
   copiedLabel,
@@ -13,6 +14,8 @@ export function PullRequestCopyableCode({
   onError,
 }: {
   readonly value: string;
+  /** What the screen shows of it, while names are hidden. */
+  readonly shown?: string;
   readonly target: string;
   readonly copyLabel: string;
   readonly copiedLabel: string;
@@ -46,7 +49,7 @@ export function PullRequestCopyableCode({
             isCopied ? "opacity-0" : "opacity-100",
           )}
         >
-          {value}
+          {shown}
         </code>
         <span
           aria-hidden="true"
@@ -59,7 +62,7 @@ export function PullRequestCopyableCode({
         </span>
       </TooltipTrigger>
       <TooltipPopup variant="code" side={tooltipSide}>
-        {`${isCopied ? "Copied" : copyLabel}: ${value}`}
+        {`${isCopied ? "Copied" : copyLabel}: ${shown}`}
       </TooltipPopup>
     </Tooltip>
   );

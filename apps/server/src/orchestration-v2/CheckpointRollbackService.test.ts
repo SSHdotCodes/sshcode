@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
+  CheckpointRef,
   CheckpointScopeId,
   NodeId,
   type OrchestrationV2ThreadProjection,
@@ -575,6 +576,7 @@ it.effect.each([
   { restoreFiles: false, shared: "worktree" },
   { restoreFiles: true, shared: "historical" },
   { restoreFiles: false, shared: "none", targetOrdinal: 1 },
+  { restoreFiles: false, shared: "none", targetOrdinal: 1, interruptedRun: true },
   {
     restoreFiles: false,
     shared: "none",
@@ -688,6 +690,7 @@ it.effect.each([
           id: checkpointId,
           scopeId,
           status: checkpointStatus,
+          ref: CheckpointRef.make("refs/t3/kept"),
           ordinalWithinScope: targetOrdinal,
           appRunOrdinal: turnStart ? null : targetOrdinal || null,
         },
@@ -724,9 +727,11 @@ it.effect.each([
         Layer.mergeAll(
           layerThreadCommands,
           Layer.mock(CheckpointService.CheckpointServiceV2)({
-            deleteStaleRefs: ({ checkpoints }) =>
+            deleteStaleRefs: ({ checkpoints, keptRef, filesKept }) =>
               Effect.sync(() => {
-                assert.deepEqual(checkpoints, [captured]);
+                assert.equal(keptRef, "refs/t3/kept");
+                assert.equal(filesKept, !restoresFiles);
+                assert.deepEqual(checkpoints, capture ? [captured] : []);
                 calls.push("cleanup");
               }),
             restore: () =>
@@ -871,7 +876,7 @@ it.effect.each([
         ...(restoresFiles ? ["files"] : []),
         "provider",
         "projection",
-        ...(capture ? ["cleanup"] : []),
+        ...(capture || (targetOrdinal > 0 && checkpointStatus === "ready") ? ["cleanup"] : []),
       ]);
     }).pipe(Effect.provide(layerTest));
   },

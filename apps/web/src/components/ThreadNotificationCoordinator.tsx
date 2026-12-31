@@ -6,6 +6,8 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { COMPLETION_ALERT_SETTLE_MS } from "@t3tools/shared/agentAwareness";
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import { useAtomValue } from "@effect/atom-react";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -49,6 +51,7 @@ import {
   hasNotificationSound,
   notificationSoundPlays,
   playNotificationSound,
+  replyStart,
   setNotificationBadge,
   unlockNotificationAudio,
 } from "../threadNotifications";
@@ -183,6 +186,10 @@ export function threadNotificationTitle(
   return "Question";
 }
 
+// After a longer absence than this, results older than this stay quiet: a night of them is noise.
+// Shorter cuts still tell every result, and the room covers computers whose clocks differ.
+const OLD_RESULT_MS = 30 * 60_000;
+
 interface NotificationState {
   readonly raw: OrchestrationV2ThreadShell;
   readonly subagent: EnvironmentThreadShell | null;
@@ -229,11 +236,12 @@ function EnvironmentNotifications({
   const shownAlerts = useRef(
     new Map<
       ThreadId,
-      | { readonly kind: "input"; readonly attention: string }
+      | { readonly kind: "input"; readonly attention: string; readonly targetTag: string }
       | { readonly kind: "completion"; readonly completedAt: number }
     >(),
   );
   const reconnecting = useRef(false);
+  const lastLiveAt = useRef<number | null>(null);
   const [confirmedThrough, setConfirmedThrough] = useState(0);
 
   const retract = useCallback(
@@ -250,6 +258,23 @@ function EnvironmentNotifications({
   );
 
   useEffect(() => {
+    const alerts = shownAlerts.current;
+    return () => {
+      for (const threadId of alerts.keys()) retract(threadId);
+    };
+  }, [retract]);
+
+  useEffect(() => {
+    // Opening the chat from the list can leave the same unanswered request on screen.
+    if (!activeThreadId || !appWindowHasFocus()) return;
+    if (activeEnvironmentId === environmentId) retract(ThreadId.make(activeThreadId));
+    const activeTag = `${activeEnvironmentId}:${activeThreadId}`;
+    for (const [threadId, alert] of shownAlerts.current) {
+      if (alert.kind === "input" && alert.targetTag === activeTag) retract(threadId);
+    }
+  }, [activeEnvironmentId, activeThreadId, environmentId, retract]);
+
+  useEffect(() => {
     // A Mac alert can still be loading its text, even after the computer disconnected.
     if (hideTitles) for (const threadId of shownAlerts.current.keys()) retract(threadId);
   }, [hideTitles, retract]);
@@ -263,6 +288,9 @@ function EnvironmentNotifications({
     reconnecting.current = false;
     const next = new Map<ThreadId, NotificationState>();
     const now = Math.max(confirmedThrough, Date.now());
+    const hadSnapshot = lastLiveAt.current !== null;
+    const longAbsence = lastLiveAt.current !== null && now - lastLiveAt.current > OLD_RESULT_MS;
+    lastLiveAt.current = now;
     let nextConfirmation = Infinity;
     let nextWake = Infinity;
     const activeRef =
@@ -325,28 +353,27 @@ function EnvironmentNotifications({
           : thread;
       const requestId = asker.source.pendingRuntimeRequest?.id;
       const visitedAt = Date.parse(thread.lastVisitedAt ?? "");
-      const failedAt = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
-      const seenFailure =
-        (status === "failed" || status === "limited") &&
-        Number.isFinite(visitedAt) &&
-        Number.isFinite(failedAt) &&
-        visitedAt >= failedAt;
+      const resultAt = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
+      const seenResult =
+        (alertStatus === "failed" || alertStatus === "limited" || alertStatus === "plan") &&
+        visitedAt >= resultAt;
       // Each new question or key request in a run alerts, not only the first.
       const attention =
-        !seenFailure &&
-        (alertStatus === "input" ||
-          alertStatus === "approval" ||
-          alertStatus === "plan" ||
-          alertStatus === "failed" ||
-          alertStatus === "limited")
+        alertStatus === "input" ||
+        alertStatus === "approval" ||
+        alertStatus === "plan" ||
+        alertStatus === "failed" ||
+        alertStatus === "limited"
           ? requestId
             ? `${asker.environmentId}:${asker.id}:${alertStatus}:${requestId}`
             : `${thread.latestRun?.runId ?? ""}:${alertStatus}`
           : null;
       const completedAt = Date.parse(thread.latestRun?.completedAt ?? "");
-      // Commands left running (a dev server) read as ready; subagents and monitors wait.
+      // Commands left running (a dev server) read as ready; subagents and monitors wait, also
+      // the ones that a usage limit paused.
       const completion =
-        (status === "ready" || alertStatus === "plan") &&
+        ((status === "ready" && !hasPausedSubagents(rawThread.pendingBackgroundTasks)) ||
+          alertStatus === "plan") &&
         thread.latestRun?.status === "completed" &&
         Number.isFinite(completedAt)
           ? completedAt
@@ -371,21 +398,22 @@ function EnvironmentNotifications({
       if (
         activeAlert !== undefined &&
         (activeAlert.kind === "input"
-          ? attention !== activeAlert.attention
+          ? seenResult || attention !== activeAlert.attention
           : (Number.isFinite(visitedAt) && visitedAt >= activeAlert.completedAt) ||
             alertStatus !== "ready" ||
             completedAt !== activeAlert.completedAt)
       ) {
         retract(thread.id);
       }
-      // A question or approval that came up while this computer was away, such as asleep, still
-      // waits. Whatever else happened meanwhile is history.
-      const waitsSinceAway = resumed && previous.current.size > 0 && asksNow;
+      // Remember the result even when read elsewhere. Marking unread isn't another failure.
+      if (seenResult) continue;
+      // A new chat can already be asking in its first update. Only the initial list is silent.
+      const newRequest = hadSnapshot && asksNow;
       // The same when its snooze ran out, which is when the user wanted to hear of it. Waking a
       // chat by hand clears the time.
       const wokeWaiting = last?.snoozed === true && thread.snoozedUntil != null && asksNow;
       const kind =
-        attention && (wokeWaiting || ((prior || waitsSinceAway) && attention !== last?.attention))
+        attention && (wokeWaiting || ((prior || newRequest) && attention !== last?.attention))
           ? "input"
           : prior &&
               completion !== null &&
@@ -393,6 +421,15 @@ function EnvironmentNotifications({
             ? "completion"
             : null;
       if (!kind || (isOverview && (kind !== "completion" || readingOverview))) continue;
+      // A reconnect or a timer waking from sleep can bring a night of old results.
+      // Keep their unread marks. An outstanding request or plan still needs the user.
+      if (
+        (resumed || prior?.confirmAt !== undefined) &&
+        longAbsence &&
+        (kind === "completion" || status === "failed" || status === "limited") &&
+        now - resultAt > OLD_RESULT_MS
+      )
+        continue;
       if (kind === "completion" && prior) {
         if (Number.isFinite(visitedAt) && completion !== null && visitedAt >= completion) continue;
         // Keep the last announced completion until this run stays ready. Leaving ready
@@ -435,10 +472,34 @@ function EnvironmentNotifications({
       const title = isOverview
         ? "Answer ready"
         : threadNotificationTitle(kind, alertStatus, requestId);
-      const body = isOverview ? OVERVIEW_THREAD_TITLE : hideTitles ? "Chat" : thread.title;
-      const playSound = () => {
+      const chat = isOverview
+        ? OVERVIEW_THREAD_TITLE
+        : hideTitles
+          ? "Chat"
+          : sanitizeDiagnosticText(thread.title);
+      // While a run is active the same field can describe work in progress.
+      const preview =
+        kind === "completion" && !isOverview && !hideTitles && rawThread.activeRunId === null
+          ? replyStart(rawThread.replyPreview)
+          : "";
+      const body = preview ? `${chat} · ${preview}` : chat;
+      const alert =
+        kind === "input"
+          ? ({ kind, attention: attention!, targetTag } as const)
+          : ({ kind, completedAt: completion! } as const);
+      shownAlerts.current.set(thread.id, alert);
+      const playSound = (stillOpen?: () => boolean) => {
         if (notificationSoundPlays({ notificationMode: mode, notificationSoundEvents }, kind)) {
-          void playNotificationSound(kind, () => notificationSoundPlays(getClientSettings(), kind));
+          void playNotificationSound(
+            kind,
+            () =>
+              stillOpen?.() !== false &&
+              shownAlerts.current.get(thread.id) === alert &&
+              (isFocusedMainWindow || !appWindowHasFocus()) &&
+              !isChatWindowFocused(threadRef) &&
+              !isChatWindowFocused(target) &&
+              notificationSoundPlays(getClientSettings(), kind),
+          );
         }
       };
       const systemAlert = !isFocusedMainWindow && hasDesktopNotifications(mode);
@@ -473,12 +534,6 @@ function EnvironmentNotifications({
           },
         });
         toasts.current.set(thread.id, toastId);
-        shownAlerts.current.set(
-          thread.id,
-          kind === "input"
-            ? { kind: "input", attention: attention! }
-            : { kind: "completion", completedAt: completion! },
-        );
         continue;
       }
       if (isFocusedMainWindow) {
@@ -499,18 +554,13 @@ function EnvironmentNotifications({
               ? requestId
               : undefined,
           title,
-          body,
+          body: chat,
+          preview,
           onNotification,
           playSound,
           openChat,
         })
       ) {
-        shownAlerts.current.set(
-          thread.id,
-          kind === "input"
-            ? { kind: "input", attention: attention! }
-            : { kind: "completion", completedAt: completion! },
-        );
         continue;
       }
       playSound();
@@ -522,12 +572,6 @@ function EnvironmentNotifications({
           silent: true,
         });
         onNotification(environmentId, notification, targetTag).show();
-        shownAlerts.current.set(
-          thread.id,
-          kind === "input"
-            ? { kind: "input", attention: attention! }
-            : { kind: "completion", completedAt: completion! },
-        );
         notification.addEventListener("click", () => {
           notification.close();
           openChat();

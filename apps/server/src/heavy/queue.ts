@@ -17,6 +17,8 @@ const RETRY_MIN_MS = 900;
 const RETRY_SPREAD_MS = 200;
 const WAIT_NOTICE_MS = 60_000;
 const CALLER_ENV = "T3_HEAVY_CALLER_ENV_B64";
+/** Stage 1 answers `ready` on fd 4. One from an earlier version does not, and Node uses that fd. */
+const GO_ENV = "T3_HEAVY_GO";
 // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone CLI process boundary; platform is fixed for the host process.
 const isWindows = process.platform === "win32";
 // oxlint-disable-next-line t3code/no-global-process-runtime -- standalone CLI process boundary; platform is fixed for the host process.
@@ -192,6 +194,7 @@ function restoreLauncherEnvironment(environment: NodeJS.ProcessEnv): NodeJS.Proc
     delete env.ELECTRON_RUN_AS_NODE;
   }
   delete env[CALLER_ENV];
+  delete env[GO_ENV];
   return env;
 }
 
@@ -271,13 +274,14 @@ function runOrdinaryCommand(input: {
       shell: false,
       stdio: "inherit",
     });
+    const ownsForwarder = input.forwarder === undefined;
     const forwarder = input.forwarder ?? createChildSignalForwarder();
     forwarder.setChild(child);
     let finished = false;
     const finish = (outcome: ProcessOutcome) => {
       if (finished) return;
       finished = true;
-      forwarder.cleanup();
+      if (ownsForwarder) forwarder.cleanup();
       resolve(outcome);
     };
     child.once("error", (error) => {
@@ -347,6 +351,26 @@ type SlotAttempt =
   | { readonly type: "tool-status"; readonly exitCode: number }
   | { readonly type: "interrupted"; readonly exitCode: number };
 
+function waitForStage1Go(): Promise<boolean> {
+  if (process.env[GO_ENV] !== "1") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const buf = Buffer.alloc(1);
+    const readOnce = () => {
+      NodeFS.read(4, buf, 0, 1, null, (error, bytesRead) => {
+        if (error && (error as NodeJS.ErrnoException).code === "EINTR") {
+          readOnce();
+          return;
+        }
+        try {
+          NodeFS.closeSync(4);
+        } catch {}
+        resolve(!error && bytesRead === 1 && buf[0] === 0x67);
+      });
+    };
+    readOnce();
+  });
+}
+
 function trySlot(input: {
   readonly stateDir: string;
   readonly slot: number;
@@ -354,8 +378,14 @@ function trySlot(input: {
   readonly cwd: string;
   readonly callerEnvironment: NodeJS.ProcessEnv;
   readonly tool: NonNullable<ReturnType<typeof lockTool>>;
+  readonly interruptedSignal?: () => NodeJS.Signals | undefined;
 }): Promise<SlotAttempt> {
   return new Promise((resolve) => {
+    const priorSignal = input.interruptedSignal?.();
+    if (priorSignal !== undefined) {
+      resolve({ type: "interrupted", exitCode: exitForSignal(priorSignal) });
+      return;
+    }
     const slotFile = NodePath.join(input.stateDir, `slot-${input.slot}`);
     const encodedEnvironment = Buffer.from(JSON.stringify(input.callerEnvironment)).toString(
       "base64",
@@ -365,9 +395,9 @@ function trySlot(input: {
       [...input.tool.argsBeforeFile, slotFile, ...stage2Command(input.command)],
       {
         cwd: input.cwd,
-        env: { ...process.env, [CALLER_ENV]: encodedEnvironment },
+        env: { ...process.env, [CALLER_ENV]: encodedEnvironment, [GO_ENV]: "1" },
         shell: false,
-        stdio: ["inherit", "inherit", "inherit", "pipe"],
+        stdio: ["inherit", "inherit", "inherit", "pipe", "pipe"],
       },
     );
     let ready = false;
@@ -380,9 +410,21 @@ function trySlot(input: {
     let requestedSignal: NodeJS.Signals | undefined;
     let spawnError = false;
     let finished = false;
+    const readyPipe = child.stdio[3];
+    const goPipe = child.stdio[4] as NodeJS.WritableStream | null | undefined;
+    let goSent = false;
+    const sendGo = (decision: "g" | "a") => {
+      if (goSent || goPipe === null || goPipe === undefined) return;
+      goSent = true;
+      try {
+        goPipe.end(decision);
+      } catch {}
+    };
+    goPipe?.on("error", () => {});
     const finish = (outcome: SlotAttempt) => {
       if (finished) return;
       finished = true;
+      sendGo("a");
       for (const signal of ["SIGTERM", "SIGHUP"] as const) {
         process.removeListener(signal, forward[signal]);
       }
@@ -407,8 +449,12 @@ function trySlot(input: {
         signal,
         () => {
           requestedSignal = signal;
+          if (!ready) {
+            sendGo("a");
+            return;
+          }
           try {
-            if (ready && stage2Pid !== undefined) process.kill(stage2Pid, signal);
+            if (stage2Pid !== undefined) process.kill(stage2Pid, signal);
           } catch {
             // The child may have exited between the close event and this signal.
           }
@@ -418,7 +464,6 @@ function trySlot(input: {
     const ignoreSigint = () => {};
     process.on("SIGINT", ignoreSigint);
     for (const signal of ["SIGTERM", "SIGHUP"] as const) process.on(signal, forward[signal]);
-    const readyPipe = child.stdio[3];
     let pipeText = "";
     readyPipe?.on("data", (bytes: Buffer) => {
       pipeText += bytes.toString("utf8");
@@ -429,12 +474,14 @@ function trySlot(input: {
         if (!ready) {
           const match = /^ready (\d+)$/.exec(line);
           if (match !== null) {
-            ready = true;
-            stage2Pid = Number(match[1]);
-            if (requestedSignal !== undefined) {
-              try {
-                process.kill(stage2Pid, requestedSignal);
-              } catch {}
+            const abortSignal = requestedSignal ?? input.interruptedSignal?.();
+            if (abortSignal !== undefined) {
+              requestedSignal = abortSignal;
+              sendGo("a");
+            } else {
+              ready = true;
+              stage2Pid = Number(match[1]);
+              sendGo("g");
             }
           }
         } else {
@@ -457,9 +504,10 @@ function trySlot(input: {
     });
     child.once("close", (code, signal) => {
       if (!ready) {
+        const abortSignal = requestedSignal ?? input.interruptedSignal?.();
         if (spawnError) finish({ type: "tool-error" });
-        else if (requestedSignal !== undefined)
-          finish({ type: "interrupted", exitCode: exitForSignal(requestedSignal) });
+        else if (abortSignal !== undefined)
+          finish({ type: "interrupted", exitCode: exitForSignal(abortSignal) });
         else if (code === input.tool.busyCode) finish({ type: "busy" });
         else
           finish({
@@ -474,7 +522,16 @@ function trySlot(input: {
   });
 }
 
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const delay = (ms: number, onAbort?: (wake: () => void) => () => void) =>
+  new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      unsubscribe?.();
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    const unsubscribe = onAbort?.(done);
+  });
 
 async function runLocalSlots(input: {
   readonly command: ReadonlyArray<string>;
@@ -502,11 +559,13 @@ async function runLocalSlots(input: {
   let waiting = false;
   let nextNotice = 0;
   let retrySignal: NodeJS.Signals | undefined;
+  let wakeDelay: (() => void) | undefined;
   const recordRetrySignal = Object.fromEntries(
     (["SIGTERM", "SIGHUP"] as const).map((signal) => [
       signal,
       () => {
         retrySignal = signal;
+        wakeDelay?.();
       },
     ]),
   ) as Record<"SIGTERM" | "SIGHUP", () => void>;
@@ -515,12 +574,23 @@ async function runLocalSlots(input: {
   }
   try {
     for (;;) {
+      if (retrySignal !== undefined) {
+        return { exitCode: exitForSignal(retrySignal), waitedMs: Date.now() - started };
+      }
       if (!queueDirIsSafe(input.stateDir)) {
         writeLine(input.stderr, "t3 heavy: queue folder is not safe, running without a slot");
         return undefined;
       }
       for (let slot = 1; slot <= input.slots; slot += 1) {
-        const attempt = await trySlot({ ...input, slot, tool });
+        if (retrySignal !== undefined) {
+          return { exitCode: exitForSignal(retrySignal), waitedMs: Date.now() - started };
+        }
+        const attempt = await trySlot({
+          ...input,
+          slot,
+          tool,
+          interruptedSignal: () => retrySignal,
+        });
         if (attempt.type === "acquired") {
           return { exitCode: attempt.exitCode, waitedMs: Date.now() - started };
         }
@@ -535,6 +605,9 @@ async function runLocalSlots(input: {
           return undefined;
         }
       }
+      if (retrySignal !== undefined) {
+        return { exitCode: exitForSignal(retrySignal), waitedMs: Date.now() - started };
+      }
       const now = Date.now();
       if (!waiting) {
         waiting = true;
@@ -544,7 +617,13 @@ async function runLocalSlots(input: {
         nextNotice = now + WAIT_NOTICE_MS;
         writeLine(input.stderr, "t3 heavy: waiting for a free slot");
       }
-      await delay(RETRY_MIN_MS + Math.floor(Math.random() * RETRY_SPREAD_MS));
+      await delay(RETRY_MIN_MS + Math.floor(Math.random() * RETRY_SPREAD_MS), (wake) => {
+        wakeDelay = wake;
+        if (retrySignal !== undefined) wake();
+        return () => {
+          if (wakeDelay === wake) wakeDelay = undefined;
+        };
+      });
       if (retrySignal !== undefined) {
         return { exitCode: exitForSignal(retrySignal), waitedMs: Date.now() - started };
       }
@@ -588,28 +667,38 @@ export function runHeavyCommand(input: {
       if (input.stage2 === true) {
         const forwarder = createChildSignalForwarder();
         try {
-          NodeFS.writeSync(3, `ready ${process.pid}\n`);
-        } catch {
-          forwarder.cleanup();
-          return { exitCode: 70, waitedMs: 0, remote: false } satisfies HeavyRunResult;
-        }
-        const outcome = yield* Effect.promise(() =>
-          runOrdinaryCommand({ command: input.command, cwd, environment: commandEnv, forwarder }),
-        );
-        const exitCode = yield* outcomeToExit(outcome, input.command, input.stderr);
-        try {
-          if (outcome.type === "exit" && outcome.signal !== undefined) {
-            NodeFS.writeSync(3, `signal ${outcome.signal}\n`);
-          } else {
-            NodeFS.writeSync(3, `exit ${exitCode}\n`);
+          try {
+            NodeFS.writeSync(3, `ready ${process.pid}\n`);
+          } catch {
+            return { exitCode: 70, waitedMs: 0, remote: false } satisfies HeavyRunResult;
           }
-        } catch {
-          // Stage 1 falls back to the lock tool's status when no report arrives.
+          const proceed = yield* Effect.promise(waitForStage1Go);
+          if (!proceed) {
+            try {
+              NodeFS.closeSync(3);
+            } catch {}
+            return { exitCode: 143, waitedMs: 0, remote: false } satisfies HeavyRunResult;
+          }
+          const outcome = yield* Effect.promise(() =>
+            runOrdinaryCommand({ command: input.command, cwd, environment: commandEnv, forwarder }),
+          );
+          const exitCode = yield* outcomeToExit(outcome, input.command, input.stderr);
+          try {
+            if (outcome.type === "exit" && outcome.signal !== undefined) {
+              NodeFS.writeSync(3, `signal ${outcome.signal}\n`);
+            } else {
+              NodeFS.writeSync(3, `exit ${exitCode}\n`);
+            }
+          } catch {
+            // Stage 1 falls back to the lock tool's status when no report arrives.
+          }
+          try {
+            NodeFS.closeSync(3);
+          } catch {}
+          return { exitCode, waitedMs: 0, remote: false } satisfies HeavyRunResult;
+        } finally {
+          forwarder.cleanup();
         }
-        try {
-          NodeFS.closeSync(3);
-        } catch {}
-        return { exitCode, waitedMs: 0, remote: false } satisfies HeavyRunResult;
       }
 
       if (process.env.T3_HEAVY_SLOT !== undefined && process.env.T3_HEAVY_SLOT !== "") {

@@ -1,24 +1,65 @@
 # API keys
 
-In the Mac app, open **Settings → Providers → API keys**. On a phone, open
-**Settings → Provider accounts → API keys**. Connect directly to the computer
-that will use the key. A web browser can't manage saved keys.
+Open **Settings → Providers → API keys** in SSHCode on the computer that will
+use the key. On a server without the desktop app, first
+[sign your browser in as its owner](#where-it-works).
 
 Choose **Add API key**, enter the name your tool expects, paste the value into
 the private field and choose **Save key**. This makes the key available to all
 private chats on that computer. Its expiry defaults to **Never**.
 
+SSHCode keeps the value in the computer's own store: Keychain on a Mac, the
+desktop keyring on Linux, Credential Manager on Windows. While that store is
+locked, SSHCode says it could not open the saved keys. They work again once you
+unlock it on that computer.
+
+For a test server using a temporary folder as its base directory, SSHCode keeps
+keys in a file inside that folder instead. Use test values there. For your
+own keys, start the server with its usual folder.
+
+**A Linux server without a desktop keyring** holds keys in memory only. They are
+gone when that computer restarts, or when SSHCode stays off for three days. The key
+stays in the list, and an agent that needs it is told to have it saved again. Open
+its row, choose **Replace key** and paste the value. Your approvals stay. To keep
+keys across restarts, give the account that runs SSHCode an unlocked keyring, such
+as GNOME Keyring, and save them once more.
+
 To rotate a key, open its row and choose **Replace key**. The replacement keeps its expiry, location policy and approved tools. Use the same row to change an expiry, disconnect a tool or delete the key.
 
-An agent can also request a private key card. Choose **This chat only** for a local key, or **All chats** for the shared one. When the card names a provider, such as OpenRouter, SSHCode sends the key only to that provider, and agents can use it right away under the name they asked for. Check that the provider matches the key you paste. The conversation shows a short receipt when you save. You can decline the card and keep working.
+An agent can also request a private key card. Choose **This chat only** or **All chats**. Either way the key works in that chat and its subagents at once. Check the provider before you paste a key. When the card says commands can get the key itself, approve only code you trust. The conversation shows a short receipt when you save. You can decline the card and keep working.
 
 If you already saved a key that fits, the card lists it under **Use a saved key**. One tap answers the card, so you don’t paste it again. **Use** approves the key for that chat, and SSHCode doesn’t copy it. **Copy** appears when an agent asks for a secret to use in its own commands or tools. SSHCode then gives that chat a private copy for up to 24 hours. Replacing or deleting the saved key doesn’t change a copy already given, so replace the key with its provider if you need to stop that copy too. Keys saved for one chat, Gemini Ultra, Modal pairs and keys set up for a proxy are never offered.
 
-If a saved key has no provider yet, the card asks you to confirm one, for example **Use SIDE_KEY with OpenRouter?** SSHCode then sends that key only to that provider.
+A key works without a provider SSHCode knows. SSHCode then has no address to send it to, so each command gets the key itself, only while it runs, and SSHCode filters it from what the command prints. The first time another chat wants a key you saved for all chats, one card asks, for example **Use your Parallel key in this chat?** To associate the key with a provider, ask the agent to name it. A card such as **Use SIDE_KEY with OpenRouter?** tells you whether commands in that chat can also get the key itself.
 
 An agent that asks for the same secret twice in one chat gets your first answer. It shows a second card only when it says the value was wrong, or once the copy was used or deleted.
 
 **Provider credentials** lists sign-ins for linked provider instances. A provider credential does not grant a chat access to a saved API key by name. Use **API keys** to give agents access.
+
+## Where it works
+
+Everything on this page works in the installed app, and in `sshcode serve`
+started from your own account with its usual folder, on macOS and Linux. One
+approval in a chat then covers every command there.
+
+**With `sshcode serve`**, saving keys and answering key cards needs a browser
+signed in as the server's owner. The link it prints opens the app without that
+permission:
+
+1. Open the printed link. In **Settings → Connections** choose **Create link**,
+   tick **Manage access** as well, and create the link.
+2. Open **Devices and links** and copy the new link. If it offers only a code, the
+   link is the server's address followed by `/pair#token=` and the code.
+3. Open the link in the same browser and choose **Use the link instead**.
+
+Reach the server directly: on that computer, through an SSH tunnel, or at its
+Tailscale IP address. T3 Connect, `tailscale serve` and other proxies can't
+manage its keys.
+
+On Windows, and in a server started with another `--base-dir`, you can save
+keys, and an agent gets a command for one request to a provider SSHCode knows.
+Approvals for a chat or repo, connected programs and keys for other providers
+are not available there.
 
 ## Default keys for projects
 
@@ -40,17 +81,20 @@ For direct requests, SSHCode includes the project name in OpenRouter’s title o
 
 ## Keys for one chat
 
-A chat-only key stays on its computer and belongs to that chat. Forks and
-delegated agents don't inherit it.
+A chat-only key stays on its computer. Its subagents can use it too. A fork starts a separate chat and gets no copy.
 
 ## Approve commands in a chat
 
-Ask the agent to prepare the defaults it needs together. In **Allow key access?**, review the providers and where each key will go. **This chat** is selected initially. The approval covers commands in that chat and its subagents, including after
+Ask the agent to prepare the defaults it needs together. On the access card, review the providers and where each key will go. **This chat** is selected initially. The approval covers commands in that chat and its subagents, including after
 restarts and compaction. A fork starts a separate chat.
 
-In a Git checkout you can instead choose **All chats in this repo**. Check the roots shown on the card. This includes registered worktrees. An unrelated clone or folder with a similar name does not qualify. A non-default key needs approval for one command.
+Most commands reach the provider through SSHCode and never hold the key. A program that reads the key from its environment gets the key itself, under the name you saved it as. The card says so before you allow, and so does the card where you paste or pick a key for a chat. One yes in a chat covers both, so the agent does not ask again for the next script or other arguments. An older approval covers only the provider. The first program that needs the key itself asks once more.
+
+In a Git checkout you can instead choose **All chats in this repo**. For a key with a known provider, the repo’s other chats use its address. The additional permission to get the key itself applies only to the chat you approved and its subagents. Check the roots shown on the card. This includes registered worktrees. An unrelated clone or folder with a similar name does not qualify.
 
 Open **Settings → Providers → API keys** and find **Key approvals** to review the scope, providers and date. **Revoke** stops future use and closes active SSHCode command connections. To invalidate a previously delivered copy, revoke the credential with its provider too.
+
+A long-running command that holds its own keys can keep using them across a server restart. It stops if you revoke access, delete the key or link the chat, or if the key expires. A command using SSHCode’s temporary API address stops when the server closes that address.
 
 ## Agent use
 
@@ -60,11 +104,11 @@ The OpenAI and Anthropic clients use their normal base URL variables. Gemini use
 
 **Modal is different.** Its client requires the actual pair in the child process environment. Only approve code you trust. The launcher filters the output, but a program could copy a credential elsewhere. SSHCode records native command launches separately from HTTP requests. It cannot see the individual calls or charges inside a native client.
 
-SSHCode knows the origins for common provider key names. For a custom API or proxy, review the proposed HTTPS base in Settings before use. An approved proxy receives the actual key on requests from the selected computer. Disconnecting that route restores the default provider. The connection uses `api` for both the tool and kind, `API_KEY` for the variable, and `env` for delivery. You can choose Gemini Ultra for Google Gemini project requests.
+SSHCode knows the origins for common provider key names. For a custom API or proxy, an agent passes its HTTPS base and you decide on a card in the chat. An approved proxy receives the actual key on requests from that computer. Disconnecting that route restores the default provider. You can choose Gemini Ultra for Google Gemini project requests.
 
-For a lasting connection, ask the agent to propose a tool and a destination. In **API keys**, open the key marked **Connection requested**, check the machine, tool and destination, and choose **Connect** or **Dismiss**. The suggestion expires after a day or a server restart. Ordinary one-use commands can run in the meantime.
+A service, a job, an MCP server or a custom address gets a key as a lasting connection. The agent asks on a card in its chat, for example **Let run_probe.py use your Parallel key?** **Details** shows the whole command and every public setting. **Allow** gives the key to exactly that, from any chat, until you disconnect it. For a command on the chat's computer the card may add that commands in the chat can also get the key itself. Disconnecting the program leaves that chat approval in place. To end it, revoke **Chat, commands get the key** under **Key approvals**. **Not now** tells the agent to do without. The same request waits on the key in **API keys**, and answering it in either place closes the other. It ends after a day without an answer.
 
-- For commands, jobs and services, the connection fixes the absolute executable and arguments. SSHCode stores a digest of the arguments. Use absolute paths for scripts and data. Connected programs start in your home folder with a fixed search path and a clean environment. The launcher passes the key only to the approved program through its environment, standard input or a helper. **Use private file during run** is an explicit option for programs that need a file. The file is unlinked before launch and accessed through an inherited descriptor.
+- For commands, jobs and services, the connection fixes the absolute executable and arguments. SSHCode stores a digest of the arguments. A linked program, such as a virtual environment’s `python`, runs under its own name, and only while the link leads to the same file. Use absolute paths for scripts and data. Connected programs start in your home folder with a fixed search path and a clean environment. The launcher passes the key only to the approved program through its environment, standard input or a helper. **Use private file during run** is an explicit option for programs that need a file. The file is unlinked before launch and accessed through an inherited descriptor.
 - MCP servers use a private stream to a registered executable or an exact HTTPS endpoint. Use `publicOptions` for public settings such as a region, project ID or API version. Keep other public command flags in the approved arguments. SSHCode compares their digest at launch. Changing the destination or these options requires a new connection. OAuth servers retain their own sign-in.
 - For harnesses with a configurable API base, SSHCode gives the harness a local handle for the approved HTTPS service. The credential stays out of the agent shell. The handle expires with the session. Claude Code and Codex keep their plan sign-ins.
 

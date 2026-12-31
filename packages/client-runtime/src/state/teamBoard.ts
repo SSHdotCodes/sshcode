@@ -495,6 +495,10 @@ export function markTeamBoardSeen(seen: string | null, mark: string | TeamBoardS
     .join(" ");
 }
 
+/** A push is named `<repository>:<its own id>`: what one repository keeps outlasts its pushes. */
+export const teamBoardRepositoryOf = (pushId: string): string =>
+  pushId.slice(0, pushId.lastIndexOf(":")) || pushId;
+
 /** The newest post of the repository a reader has open, or of the board when it has one. */
 export function teamBoardRepoLatestPostId(
   snapshot: TeamBoardSnapshot | null,

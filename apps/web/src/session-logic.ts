@@ -28,6 +28,7 @@ import {
   formatSearchToolLabel,
 } from "@t3tools/shared/toolActivity";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
+import { readAnswerChange } from "@t3tools/shared/answerChange";
 import { cardFromToolItem, type AgentCardToolPresentation } from "@t3tools/shared/cards";
 import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
@@ -555,6 +556,22 @@ function restartNotices(rows: TimelineEntriesInput["visibleTurnItems"]) {
 // Queued messages belong to the composer until the server starts their turns.
 const appearsInTimeline = (message: ChatMessage) => message.inputIntent !== "queued_turn";
 
+/** Read once per message, so its row keeps the same answer while others stream. */
+const answerChanges = new WeakMap<object, UserInputAttachmentAnswerPayload | null>();
+
+/** What makes a message a folded answer row: it answers a card, or changes an earlier answer. */
+function answerFields(
+  item: Extract<OrchestrationV2TurnItem, { type: "user_message" }>,
+  answerByMessageId: ReadonlyMap<string, UserInputAttachmentAnswerPayload>,
+): Pick<ChatMessage, "questionAnswer" | "answerChanged"> {
+  const answer = answerByMessageId.get(item.messageId);
+  if (answer !== undefined) return { questionAnswer: answer };
+  if (item.createdBy !== "user" || item.linkedPeer !== undefined || !item.context) return {};
+  let change = answerChanges.get(item);
+  if (change === undefined) answerChanges.set(item, (change = readAnswerChange(item)));
+  return change === null ? {} : { questionAnswer: change, answerChanged: true };
+}
+
 export function deriveTimelineEntriesFromVisibleTurnItems(
   input: TimelineEntriesInput,
   previous?: readonly TimelineEntry[],
@@ -730,9 +747,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         ...(item.type === "user_message" && item.agentWasWaiting === true
           ? { agentWasWaiting: true as const }
           : {}),
-        ...(item.type === "user_message" && answerByMessageId.has(item.messageId)
-          ? { questionAnswer: answerByMessageId.get(item.messageId) }
-          : {}),
+        ...(item.type === "user_message" ? answerFields(item, answerByMessageId) : {}),
       };
       committedMessageIds.add(message.id);
       entries.push({

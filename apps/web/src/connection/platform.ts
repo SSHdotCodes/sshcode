@@ -22,6 +22,8 @@ import {
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import {
   fetchRemoteEnvironmentDescriptor,
+  layerRecentEnvironmentDescriptors,
+  RecentEnvironmentDescriptors,
   parseScopedThreadKey,
   scopedThreadKey,
   scopeThreadRef,
@@ -50,7 +52,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
 
 import { APP_VERSION } from "../branding";
 import { desktopTokenToConnect } from "../environments/primary/auth";
@@ -78,6 +80,20 @@ import * as ConnectionStorage from "./storage";
 import { clientPresentationMetadata } from "./clientMetadata";
 
 let nextObservedRpcRequestId = 0;
+
+// Chromium serializes identical GETs behind one cache entry. A second descriptor
+// check must be able to pass the first one, stuck on a dead keep-alive connection.
+export const connectionHttpClient = (client: HttpClient.HttpClient) =>
+  HttpClient.transform(client, (send, request) =>
+    request.url.endsWith("/.well-known/t3/environment")
+      ? Effect.updateContext(send, (context: Context.Context<never>) =>
+          Context.add(context, FetchHttpClient.RequestInit, {
+            ...Context.getOrUndefined(context, FetchHttpClient.RequestInit),
+            cache: "no-store",
+          }),
+        )
+      : send,
+  );
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {
@@ -409,6 +425,7 @@ const layerCapabilities = Layer.effectContext(
               new ConnectionTransientError({
                 reason: "network",
                 detail: error.message,
+                source: "cloud-session",
               }),
           ),
         );
@@ -503,7 +520,7 @@ const loadPrimaryConnectionRegistration = Effect.fn(
   const descriptor = yield* fetchRemoteEnvironmentDescriptor({
     httpBaseUrl: resolved.target.httpBaseUrl,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
-  return new PrimaryConnectionRegistration({
+  const registration = new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
@@ -511,6 +528,7 @@ const loadPrimaryConnectionRegistration = Effect.fn(
       wsBaseUrl: resolved.target.wsBaseUrl,
     }),
   });
+  return { registration, descriptor };
 });
 
 // Who the desktop app's own server was at the last launch. A launch shows its saved chats under
@@ -794,6 +812,7 @@ export const layerPlatformConnectionSource = Layer.effect(
         registrations: Stream.empty,
       });
     }
+    const recent = yield* RecentEnvironmentDescriptors;
     const primaryCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
     const secondaryCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
     const rejectedRef = yield* Ref.make(new Map<string, RejectedSecondaryBootstrap>());
@@ -858,7 +877,7 @@ export const layerPlatformConnectionSource = Layer.effect(
           registrations.push(cached.registration);
         } else {
           const built = yield* loadPrimaryConnectionRegistration(primaryTarget).pipe(
-            Effect.tap(({ target }) => refuseStranger(target.environmentId)),
+            Effect.tap(({ descriptor }) => refuseStranger(descriptor.environmentId)),
             Effect.tapError((error) =>
               Effect.logWarning("Could not discover the primary environment.", { error }),
             ),
@@ -866,10 +885,12 @@ export const layerPlatformConnectionSource = Layer.effect(
           );
           if (Option.isSome(built)) {
             remembered = Option.none();
-            yield* rememberPrimaryIdentity(built.value.target);
-            const cacheEntry = { signature, registration: built.value };
-            next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, cacheEntry);
-            registrations.push(built.value);
+            const { registration, descriptor } = built.value;
+            // Share the fresh answer with the connection, never a remembered identity.
+            yield* recent.remember(registration.target.httpBaseUrl, descriptor);
+            yield* rememberPrimaryIdentity(registration.target);
+            next.set(PRIMARY_LOCAL_ENVIRONMENT_ID, { signature, registration });
+            registrations.push(registration);
           } else {
             unanswered = true;
             // Its server starts again on another port, when a program took the old one. Leaving
@@ -1137,7 +1158,7 @@ export const layerPlatformConnectionSource = Layer.effect(
       ),
     });
   }),
-);
+).pipe(Layer.provide(layerRecentEnvironmentDescriptors));
 
 /** Loaded late, since it reaches the connections this file sets up. */
 const forgetTexts = (

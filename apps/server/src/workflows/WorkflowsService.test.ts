@@ -374,6 +374,105 @@ describe("WorkflowsService", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("rejects a stale workflow start but honors a retry of a run already started", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const service = yield* h.open;
+      const shown = workflowFixture();
+      yield* service.mutate({ type: "save", workflow: shown });
+      const request = {
+        workflowId: shown.id,
+        task: "Check",
+        startKey: "first",
+        expectedUpdatedAt: shown.updatedAt,
+      };
+      const launched = yield* service.start(request);
+      const newer = { ...shown, name: "Changed", updatedAt: "2026-11-07T00:00:00.000Z" };
+      yield* service.mutate({ type: "save", workflow: newer });
+      expect(yield* service.start(request)).toEqual(launched);
+      const stale = yield* Effect.result(service.start({ ...request, startKey: "second" }));
+      expect(stale).toMatchObject({
+        _tag: "Failure",
+        // The window asks which copy to keep only when it is told this.
+        failure: { message: expect.stringContaining("changed"), changed: true },
+      });
+      expect((yield* snapshot(service)).runs).toHaveLength(1);
+      expect(h.launches).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["edited", "deleted"] as const)(
+    "refuses a drawing %s while Start checks the chat folder",
+    (change) =>
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const resume = yield* Deferred.make<void>();
+        const h = harness([], Stream.never, undefined, [
+          Layer.mock(Folders.ManagedProjectFolders)({
+            namedProjectsRoot: "",
+            scratchRoot: Deferred.succeed(checking, undefined).pipe(
+              Effect.andThen(Deferred.await(resume)),
+              Effect.as(Option.some("/test/scratch")),
+            ),
+          }),
+        ]);
+        const service = yield* h.open;
+        const workflow = workflowFixture();
+        yield* service.mutate({ type: "save", workflow });
+        const chat = ThreadId.make("report");
+        const base = idleThreadProjection(liveThreadShell(chat));
+        h.projections.set(chat, {
+          ...base,
+          thread: { ...base.thread, worktreePath: "/test/scratch/report" },
+        });
+        const request = {
+          workflowId: workflow.id,
+          expectedUpdatedAt: workflow.updatedAt,
+          task: "Report",
+          chatThreadId: chat,
+          startKey: "first",
+        };
+        const starting = yield* service.start(request).pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(checking);
+        const newer = { ...workflow, name: "Changed", updatedAt: "2026-11-07T00:00:00.000Z" };
+        yield* service.mutate(
+          change === "deleted"
+            ? { type: "delete", id: workflow.id }
+            : { type: "save", workflow: newer },
+        );
+        yield* Deferred.succeed(resume, undefined);
+        expect(yield* Fiber.join(starting)).toMatchObject({
+          _tag: "Failure",
+          failure: { changed: true },
+        });
+        expect((yield* snapshot(service)).runs).toHaveLength(0);
+        expect(h.dispatched).toHaveLength(0);
+        if (change === "edited") {
+          yield* service.start({ ...request, expectedUpdatedAt: newer.updatedAt });
+          expect((yield* snapshot(service)).runs[0]?.snapshot.name).toBe("Changed");
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a lost start reply cannot undo Stop in another window, even after restart", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const request = { workflowId: workflow.id, task: "Report", startKey: "one" };
+      const first = yield* service.start(request);
+      yield* service.mutate({ type: "cancelRun", runId: first.runId });
+      const restored = yield* h.open;
+      expect(yield* restored.start(request)).toEqual(first);
+      expect((yield* snapshot(restored)).runs.map((run) => run.status)).toEqual(["cancelled"]);
+      expect(h.launches).toHaveLength(1);
+      const next = yield* restored.start({ ...request, startKey: "two" });
+      expect(next.runId).not.toBe(first.runId);
+      expect(h.launches).toHaveLength(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("starts a run once when it is asked for again under the same key", () =>
     Effect.gen(function* () {
       const h = harness(
@@ -2299,6 +2398,53 @@ describe("WorkflowsService", () => {
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect(
+    "a stale workflow save cannot overwrite the winning edit or recreate a deleted drawing",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* harness().open;
+        const shown = workflowFixture();
+        yield* service.mutate({ type: "save", workflow: shown });
+        const edit = (name: string) =>
+          service.mutate({
+            type: "save",
+            workflow: { ...shown, name, updatedAt: "2026-11-07T00:00:00.000Z" },
+            expectedUpdatedAt: shown.updatedAt,
+          });
+        const results = yield* Effect.all(
+          [Effect.result(edit("First")), Effect.result(edit("Second"))],
+          { concurrency: 2 },
+        );
+        expect(results.filter((result) => result._tag === "Success")).toHaveLength(1);
+        const winner = (yield* snapshot(service)).workflows[0]!;
+        expect(winner.name).toBe(results[0]._tag === "Success" ? "First" : "Second");
+        yield* service.mutate({ type: "delete", id: shown.id });
+        expect((yield* Effect.result(edit("Late")))._tag).toBe("Failure");
+        expect((yield* snapshot(yield* harness().open)).workflows).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("a stale workflow deletion keeps the newer drawing on disk", () =>
+    Effect.gen(function* () {
+      const service = yield* harness().open;
+      const shown = workflowFixture();
+      const newer = { ...shown, name: "Revised", updatedAt: "2026-11-07T00:00:00.000Z" };
+      yield* service.mutate({ type: "save", workflow: shown });
+      yield* service.mutate({ type: "save", workflow: newer });
+      const remove = (expectedUpdatedAt: string) =>
+        service.mutate({ type: "delete", id: shown.id, expectedUpdatedAt });
+      const stale = yield* Effect.result(remove(shown.updatedAt));
+      expect((yield* snapshot(yield* harness().open)).workflows).toEqual([newer]);
+      expect(stale).toMatchObject({
+        _tag: "Failure",
+        // The window asks which copy to keep only when it is told this.
+        failure: { message: expect.stringContaining("changed"), changed: true },
+      });
+      yield* remove(newer.updatedAt);
+      expect((yield* snapshot(service)).workflows).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("never saves over a new copy it could not read, and adopts it on retry", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -2322,6 +2468,62 @@ describe("WorkflowsService", () => {
         "new",
       ]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["opening", "recovering", "saving"] as const)(
+    "keeps a copy that replaces the file as the server finishes %s it",
+    (during) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const path = `${stateDir}/workflows.json`;
+        const incoming = `${path}.incoming`;
+        const original = workflowFixture();
+        const contents = (name: string) =>
+          JSON.stringify({ version: 1, workflows: [{ ...original, name }], runs: [] });
+        if (during === "recovering") yield* fs.makeDirectory(path);
+        else if (during === "opening") yield* fs.writeFileString(path, contents("First"));
+        yield* fs.writeFileString(incoming, contents("Later"));
+        let replaced = false;
+        const replace = Effect.gen(function* () {
+          if (replaced) return;
+          yield* fs.rename(incoming, path);
+          replaced = true;
+        });
+        const service = yield* harness().open.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (file, options) =>
+              fs
+                .readFileString(file, options)
+                .pipe(
+                  Effect.tap(() => (file === path && during !== "saving" ? replace : Effect.void)),
+                ),
+            rename: (from, to) =>
+              fs
+                .rename(from, to)
+                .pipe(
+                  Effect.tap(() => (to === path && during === "saving" ? replace : Effect.void)),
+                ),
+          }),
+        );
+        if (during === "recovering") {
+          yield* fs.remove(path, { recursive: true });
+          yield* fs.writeFileString(path, contents("First"));
+          yield* service.refresh;
+        } else if (during === "saving") {
+          yield* service.mutate({ type: "save", workflow: { ...original, name: "First" } });
+        }
+        expect(replaced).toBe(true);
+        yield* service.mutate({
+          type: "save",
+          workflow: { ...original, id: WorkflowId.make("local"), name: "Local" },
+        });
+        expect((yield* snapshot(yield* harness().open)).workflows.map((w) => w.name)).toEqual([
+          "Later",
+          "Local",
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("keeps a replacement that arrives while a local save is being written", () =>

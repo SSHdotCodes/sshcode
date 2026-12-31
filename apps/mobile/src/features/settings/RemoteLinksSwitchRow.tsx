@@ -10,8 +10,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { alertSettingsNotSaved } from "./settingsNotSavedAlert";
 
 const LABEL = "Link chats with other computers";
-const DESCRIPTION =
-  "Lets a chat here join a chat on another computer by invite. Off until you turn it on.";
+const DESCRIPTION = "Lets a chat here join a chat on another computer by invite.";
 
 /** Show the switch whenever the server recognizes the setting, including while links are off. */
 export function RemoteLinksSwitchRow({
@@ -39,6 +38,8 @@ export function RemoteLinksSwitchRow({
   const enabled = optimistic ?? stored;
   const disabled = !connected || !canUpdate || optimistic !== null;
 
+  const description = enabled ? DESCRIPTION : `${DESCRIPTION} Off until you turn it on.`;
+
   const toggle = async (next: boolean) => {
     if (disabled) return;
     setOptimistic(next);
@@ -54,7 +55,7 @@ export function RemoteLinksSwitchRow({
     <Pressable
       accessibilityRole="switch"
       accessibilityLabel={LABEL}
-      accessibilityHint={DESCRIPTION}
+      accessibilityHint={description}
       accessibilityState={{ checked: enabled, disabled }}
       disabled={disabled}
       onPress={() => void toggle(!enabled)}
@@ -63,12 +64,12 @@ export function RemoteLinksSwitchRow({
       <ListRowLayout
         icon="link"
         label={LABEL}
-        description={DESCRIPTION}
+        description={description}
         disabled={disabled}
         accessory={
           <ThemedSwitch
             accessibilityLabel={LABEL}
-            accessibilityHint={DESCRIPTION}
+            accessibilityHint={description}
             disabled={disabled}
             style={Platform.OS === "ios" ? { alignSelf: "center" } : undefined}
             value={enabled}

@@ -42,6 +42,7 @@ export function findPromptLinkProject<
 export function findPromptLinkPullRequestThread<
   T extends {
     readonly updatedAt: string;
+    readonly archivedAt?: string | null | undefined;
     readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink> | undefined;
     readonly linkedPullRequest?: ThreadLinkedPullRequest | null | undefined;
   },
@@ -53,6 +54,8 @@ export function findPromptLinkPullRequestThread<
   });
   let latest: T | undefined;
   for (const thread of threads) {
+    // An optimistic archive or deletion marks the thread before it leaves the list.
+    if (thread.archivedAt != null) continue;
     if (latest !== undefined && thread.updatedAt <= latest.updatedAt) continue;
     const linked = visibleThreadPullRequests(threadPullRequestsOf(thread)).some(
       (link) => threadPullRequestKeyOf(link) === key,

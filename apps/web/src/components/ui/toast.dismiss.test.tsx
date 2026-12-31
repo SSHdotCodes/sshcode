@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -148,4 +151,55 @@ it("shows a chat's own notice while it stands beside the active chat in split vi
     useSplitChatStore.getState().close();
     route.current = null;
   }
+});
+
+it("conceals a computer's command error without losing its reason when the setting changes", async () => {
+  const show = (hidden: boolean) =>
+    act(async () => root.render(<ToastProvider hideNames={hidden}>{null}</ToastProvider>));
+  await show(false);
+  await act(async () =>
+    toastCommandFailure(
+      AsyncResult.failure(Cause.fail(new Error("No file /zuqname"))),
+      "Could not open file on Zuqhost",
+      { hiddenTitle: "Could not open file on Computer 0000000" },
+    ),
+  );
+  expect(toastNamed("Could not open file").textContent).toContain("No file /zuqname");
+  await show(true);
+  expect(document.body.textContent).not.toMatch(/zuq/i);
+  expect(
+    toastNamed("Could not open file").querySelector('[aria-label="Copy error"]'),
+  ).not.toBeNull();
+  await show(false);
+  expect(toastNamed("Could not open file").textContent).toContain("No file /zuqname");
+});
+
+it("takes no yes to a question it does not show while names are hidden", async () => {
+  const show = (hidden: boolean) =>
+    act(async () => root.render(<ToastProvider hideNames={hidden}>{null}</ToastProvider>));
+  await show(false);
+  await act(async () => {
+    toastManager.add({
+      title: "Push anyway?",
+      description: "notes.md names Zuqplan",
+      timeout: 0,
+      actionProps: { children: "Push" },
+      data: {
+        whenNamesHidden: {
+          description: "Something was found.",
+          actionProps: { children: "Push", disabled: true },
+        },
+      },
+    });
+  });
+  const push = () =>
+    [...toastNamed("Push anyway?").querySelectorAll("button")].find(
+      (each) => each.textContent === "Push",
+    )!;
+  expect(push().disabled).toBe(false);
+  await show(true);
+  expect(toastNamed("Push anyway?").textContent).not.toMatch(/zuq/i);
+  expect(push().disabled).toBe(true);
+  await show(false);
+  expect(push().disabled).toBe(false);
 });

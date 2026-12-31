@@ -1,4 +1,4 @@
-import { threadMediaIndex } from "@t3tools/client-runtime/thread-media";
+import { openingImageResources, openingImageRows } from "@t3tools/client-runtime/thread-media";
 import {
   AuthFilesystemReadScope,
   type OrchestrationV2ThreadProjection,
@@ -18,40 +18,33 @@ export async function prepareChatImages(
   signal?: AbortSignal,
 ) {
   if (signal?.aborted) return;
-  const visibleTurnItems = projection.visibleTurnItems
-    .slice(-8)
-    .filter(
-      ({ item }) =>
-        item.type === "assistant_message" &&
-        item.text.length <= 32_768 &&
-        (item.text.includes("![") || /<img\b/i.test(item.text)),
-    );
+  const visibleTurnItems = openingImageRows(projection);
   if (!visibleTurnItems.length || !readEnvironmentScope(ref.environmentId, AuthFilesystemReadScope))
     return;
   const { environmentId, threadId } = ref;
   const workspaceRoot =
     projection.thread.worktreePath ??
     readProject({ environmentId, projectId: projection.thread.projectId })?.workspaceRoot;
-  const media = threadMediaIndex(
+  const resources = openingImageResources(
     { visibleTurnItems, messages: projection.messages },
-    { workspaceRoot },
-  );
-  const resources = media.flatMap(({ kind, target, messageId }) =>
-    kind === "image" &&
-    messageId &&
-    target.type === "asset" &&
-    target.resource._tag === "media-file"
-      ? [{ ...target.resource, threadId, scope: messageId }]
-      : [],
+    threadId,
+    workspaceRoot,
   );
   // Use the same scoped query as ChatMarkdownAssetImage. Its result includes the pixel
   // dimensions, so the slot already has the right aspect ratio before the first layout.
   await Promise.all(
-    resources.slice(-4).map((resource) => {
+    resources.map((resource) => {
       const atom = assetEnvironment.createUrl({ environmentId, input: { resource } });
       // Signed link views expire as soon as the last reader leaves. A hidden
       // Activity or an incoming route has no subscribers until the view appears.
       signal?.addEventListener("abort", appAtomRegistry.mount(atom), { once: true });
+      // Start fetching the URL, but a size in the history already settles the layout.
+      if (
+        projection.openingImages?.some(
+          (image) => image.messageId === resource.scope && image.path === resource.path,
+        )
+      )
+        return;
       return waitForAtomValue({
         atom,
         registry: appAtomRegistry,

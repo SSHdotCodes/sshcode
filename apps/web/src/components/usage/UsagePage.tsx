@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
@@ -37,6 +38,7 @@ import {
   type HourlyTotals,
   type InstanceTotals,
   type MergedUsage,
+  type UsageInstance,
 } from "@t3tools/shared/usageMerge";
 
 import { isElectron } from "../../env";
@@ -89,7 +91,7 @@ import {
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { UsageBestModels } from "./UsageBestModels";
-import { UsageLimitsSection } from "./UsageLimits";
+import { UsageLimitsSection } from "./UsageLimitsPooled";
 import { clearUsageLimitsFocus, useUsageLimitsFocus } from "./usageLimitsFocus";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
 import { UsageProviderChart } from "./UsageProviderChart";
@@ -98,7 +100,9 @@ import { UsageShareBar } from "./UsageShareBar";
 import {
   costTypeSegments,
   foldSmallUsageRows,
+  isMostlyUnpriced,
   modelShare,
+  sortInstances,
   sortModelsByTokens,
   speedCostSegments,
   tokenTypeSegments,
@@ -227,6 +231,13 @@ export function UsagePage() {
   } = useUsage(window, selectedEnvironmentIds, hiddenProviders);
   const environments = usePrivateComputers(usageEnvironments);
   const selectedEnvironments = usePrivateComputers(selectedUsageEnvironments);
+  const accountName = useAccountName();
+  const instanceLabel = ({ provider, instanceId, displayName }: UsageInstance) => {
+    const name = displayName ?? instanceId;
+    return name === undefined
+      ? providerLabel(provider)
+      : accountName(instanceId ?? name, name, PROVIDER_PRESENTATION[provider].driverKind);
+  };
   // Until a new window's first answer, the previous one stays on screen, muted.
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
@@ -352,12 +363,19 @@ export function UsagePage() {
         readonly totals?: InstanceTotals;
       }
     | { readonly kind: "enable"; readonly environment: EnvironmentUsageStatus }
-  > = activeProviders.flatMap((provider) => {
-    const instances = merged.instances.filter((instance) => instance.provider === provider);
-    return instances.length === 0
-      ? [{ kind: "usage" as const, provider }]
-      : instances.map((totals) => ({ kind: "usage" as const, provider, totals }));
-  });
+  > = [
+    ...sortInstances(merged.instances, metric === "cost" ? "cost" : "tokens").flatMap((totals) =>
+      activeProviders.includes(totals.provider)
+        ? [{ kind: "usage" as const, provider: totals.provider, totals }]
+        : [],
+    ),
+    // Still being read, with nothing to rank yet.
+    ...activeProviders.flatMap((provider) =>
+      merged.instances.some((instance) => instance.provider === provider)
+        ? []
+        : [{ kind: "usage" as const, provider }],
+    ),
+  ];
   const cursorInsertAt =
     summaryRows.findLastIndex(
       (row) => row.kind === "usage" && (row.provider === "codex" || row.provider === "claude"),
@@ -367,11 +385,14 @@ export function UsagePage() {
     0,
     ...cursorAccessEnvironments.map((environment) => ({ kind: "enable" as const, environment })),
   );
+  const modelsOf = (totals: InstanceTotals) => {
+    const key = usageInstanceKey(totals);
+    return merged.models.filter((model) => usageInstanceKey(model) === key);
+  };
   // Without a price for any of its models, an account's cost is unknown, not zero.
   const isCostUnknown = (totals: InstanceTotals | undefined) => {
     if (totals === undefined) return false;
-    const key = usageInstanceKey(totals);
-    const models = merged.models.filter((model) => usageInstanceKey(model) === key);
+    const models = modelsOf(totals);
     return models.length > 0 && models.every(isModelCostUnknown);
   };
   // Long lists fold the providers under one percent behind one line, so the totals that
@@ -773,6 +794,14 @@ export function UsagePage() {
                           "Unpriced"
                         ) : (
                           <CountedFigure
+                            // Only animate updates to the same total. A token count must
+                            // never be the starting dollar amount when switching to Cost.
+                            key={JSON.stringify([
+                              metric,
+                              shownWindow,
+                              chosenAreGone ? null : chosenEnvironmentIds,
+                              preferences.hiddenProviders,
+                            ])}
                             value={metric === "cost" ? merged.costUsd : merged.totalTokens}
                             format={metric === "cost" ? formatUsd : formatTokens}
                           />
@@ -846,12 +875,16 @@ export function UsagePage() {
                         }
                         const provider = row.provider;
                         const totals = row.totals;
-                        const label =
-                          totals?.displayName ?? totals?.instanceId ?? providerLabel(provider);
+                        const label = totals ? instanceLabel(totals) : providerLabel(provider);
                         const share =
                           metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
                         const costUnknown = isCostUnknown(totals);
                         const cost = costUnknown ? "Unpriced" : formatUsd(totals?.costUsd ?? 0);
+                        // A few priced requests among many would read as the whole cost.
+                        const mostlyUnpriced =
+                          totals !== undefined &&
+                          !costUnknown &&
+                          isMostlyUnpriced(modelsOf(totals));
                         const providerSessions = totals?.sessions ?? 0;
                         const sessionLabel = `${formatCount(providerSessions)} ${
                           providerSessions === 1 ? "session" : "sessions"
@@ -910,8 +943,10 @@ export function UsagePage() {
                                 ? `${formatPercent(share)} of ${metric === "cost" ? "cost" : "tokens"} · `
                                 : null}
                               {metric === "cost"
-                                ? `${formatTokens(totals?.totalTokens ?? 0)} tokens`
-                                : cost}
+                                ? `${formatTokens(totals?.totalTokens ?? 0)} tokens${mostlyUnpriced ? ", mostly unpriced" : ""}`
+                                : mostlyUnpriced
+                                  ? "mostly unpriced"
+                                  : cost}
                             </span>
                           </div>
                         );
@@ -1134,7 +1169,7 @@ export function UsagePage() {
                                     </button>
                                     {model.instanceId !== undefined ? (
                                       <span className="text-xs text-muted-foreground">
-                                        {model.displayName ?? model.instanceId}
+                                        {instanceLabel(model)}
                                       </span>
                                     ) : null}
                                     <div
@@ -1284,6 +1319,7 @@ export function UsagePage() {
       {selectedModel !== undefined && !showingLimits ? (
         <UsageModelDialog
           model={selectedModel}
+          accountLabel={instanceLabel(selectedModel)}
           environments={selectedEnvironments}
           metric={metric === "tokens" ? "tokens" : "cost"}
           chartWindow={{
@@ -1467,7 +1503,7 @@ function ProviderMark({
   );
 }
 
-/** The page's headline figure, easing to each new value instead of snapping. */
+/** The headline eases to updated totals as more computers answer. */
 function CountedFigure({
   value,
   format,

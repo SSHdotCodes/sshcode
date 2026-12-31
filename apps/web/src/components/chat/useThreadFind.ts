@@ -370,7 +370,7 @@ function useServerResults(
   );
   const normalizedQuery = query.trim();
   // A single letter would jump to its first match while the word is still being typed.
-  const debouncedQuery = useDebouncedValue(normalizedQuery, 100, normalizedQuery.length > 1);
+  const debouncedQuery = useDebouncedValue(normalizedQuery, 50, normalizedQuery.length > 1);
   const environmentId = thread?.environmentId;
   const threadId = thread?.threadId;
   const atom = useMemo(

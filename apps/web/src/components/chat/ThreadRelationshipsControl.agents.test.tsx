@@ -1,5 +1,6 @@
 import { act, cloneElement, type ReactElement, type ReactNode } from "react";
 import { create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import {
   EnvironmentId,
   ThreadId,
@@ -13,13 +14,18 @@ import { AsyncResult } from "effect/reactivity";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 const state = vi.hoisted(() => ({
+  hidden: false,
   projection: null as unknown,
   navigate: vi.fn(),
   pathname: "/",
   shells: [] as unknown[],
   asking: [] as unknown[],
   removed: new Set<string>(),
-  computer: null as { label: string } | null,
+  computer: null as {
+    label: string;
+    environmentId?: string;
+    connection?: { phase: string };
+  } | null,
   projects: [] as unknown[],
   configs: new Map<string, unknown>(),
   showTooltips: false,
@@ -29,17 +35,26 @@ const state = vi.hoisted(() => ({
   readFamily: vi.fn(),
   olderFinishedIds: [] as ThreadId[],
   remoteFinishedIds: [] as ThreadId[],
+  deleted: new Set<string>(),
+  remoteDeletedKeys: new Set<string>(),
   finishedRecords: [] as unknown[],
   olderRead: { _tag: "Initial", waiting: true } as unknown,
   mayChangeChat: false,
 }));
 
-vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+vi.mock("~/hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    ...(await import("~/test/namesShown")),
+    usePrivacyLabel: () => privacyLabel.bind(null, state.hidden),
+    usePrivacyMode: () => state.hidden,
+  };
+});
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => state.navigate,
   useRouter: () => ({
     get state() {
-      return { location: { pathname: state.pathname } };
+      return { location: { pathname: state.pathname, state: { __TSR_key: state.pathname } } };
     },
     navigate: state.navigate,
   }),
@@ -51,6 +66,8 @@ vi.mock("../../state/threads", async (importOriginal) => ({
   },
   useOlderFinishedIds: () => state.olderFinishedIds,
   useRemoteFinishedIds: () => state.remoteFinishedIds,
+  useDeletedFinishedIds: () => state.deleted,
+  useLiveDeletedThreadKeys: () => state.remoteDeletedKeys,
   useFinishedSubagents: (ref: unknown) => ({
     subagents: ref === null ? [] : state.finishedRecords,
     read: ref === null ? "pending" : "settled",
@@ -68,6 +85,12 @@ vi.mock("../../state/entities", () => ({
   useThreadShells: () => state.shells,
   useChildThreadInputs: () => state.asking,
   useThreadShell: (ref: { environmentId: string; threadId: string } | null) =>
+    state.shells.find(
+      (shell) =>
+        (shell as { environmentId: string }).environmentId === ref?.environmentId &&
+        (shell as { source: { id: string } }).source.id === ref?.threadId,
+    ) ?? null,
+  readThreadShell: (ref: { environmentId: string; threadId: string } | null) =>
     state.shells.find(
       (shell) =>
         (shell as { environmentId: string }).environmentId === ref?.environmentId &&
@@ -153,6 +176,7 @@ afterEach(async () => {
   state.computer = null;
   state.projects = [];
   state.configs.clear();
+  state.hidden = false;
   state.showTooltips = false;
   state.navigate.mockClear();
   state.pathname = "/";
@@ -163,6 +187,8 @@ afterEach(async () => {
   state.readFamily.mockReset();
   state.olderFinishedIds = [];
   state.remoteFinishedIds = [];
+  state.deleted = new Set();
+  state.remoteDeletedKeys = new Set();
   state.finishedRecords = [];
 });
 
@@ -271,6 +297,64 @@ it("stops the entire native workflow through its parent without changing state b
   expect(stopButton().props.disabled).toBe(false);
   expect(state.command).not.toHaveBeenCalled();
   expect(state.navigate).not.toHaveBeenCalled();
+  state.hidden = true;
+  await act(async () =>
+    renderer.update(
+      <ThreadRelationshipsPanel
+        environmentId={EnvironmentId.make("remote")}
+        threadId={ThreadId.make("parent")}
+      />,
+    ),
+  );
+  const buttons = renderer.root
+    .findAll((node) => node.type === "button")
+    .map((button) => button.props["aria-label"])
+    .join(" ");
+  expect(buttons).not.toMatch(/Checkout review|Inspect|Checker/);
+  expect(buttons).toContain("Stop workflow ");
+});
+
+it("says that a subagent's computer went away instead of its last words and a running clock", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const subagent = (id: string, change: object = {}) => ({
+    id,
+    origin: "app_owned",
+    driver: "codex",
+    providerInstanceId: "codex",
+    childThreadId: `${id}-chat`,
+    title: id,
+    status: "running",
+    progress: `${id} writes a test.`,
+    startedAt: DateTime.makeUnsafe(Date.now() - 65_000),
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe(Date.now()),
+    ...change,
+  });
+  state.projection = {
+    thread: { id: "parent", lineage: { relationshipToParent: null } },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: [subagent("Far", { remote: { environmentId: "tower" } })],
+  };
+  const lines = async (phase: string) => {
+    state.computer = { environmentId: "tower", label: "Tower", connection: { phase } };
+    await act(async () => renderer?.unmount());
+    await act(async () => {
+      renderer = create(
+        <ThreadRelationshipsPanel
+          environmentId={EnvironmentId.make("mac")}
+          threadId={ThreadId.make("parent")}
+        />,
+      );
+    });
+    return JSON.stringify(renderer.toJSON());
+  };
+  expect(await lines("connected")).toContain("Far writes a test.");
+  const away = await lines("offline");
+  expect(away).toContain('"Offline"');
+  expect(away).not.toContain("Far writes a test.");
 });
 
 it.each([
@@ -648,6 +732,7 @@ it.each([
             ...child,
             activityRunStatus: status,
             activityRunStartedAt: DateTime.makeUnsafe("2026-09-16T12:05:00Z"),
+            updatedAt: DateTime.makeUnsafe("2026-09-16T12:05:00Z"),
           },
         },
       ];
@@ -875,7 +960,7 @@ it("shows the matching child agent details and refreshes them when the agent set
       ...agent,
       id: `old-agent-${index}`,
       childThreadId: `old-child-${index}`,
-      status: index === 7 ? "failed" : "completed",
+      status: index === 7 ? "failed" : index === 8 ? "interrupted" : "completed",
       title: `Old job ${index}`,
       result: index === 7 ? "Earlier build failed" : "Done",
       completedAt: DateTime.makeUnsafe(Date.parse("2026-09-16T12:00:00Z") + index * 60_000),
@@ -891,7 +976,7 @@ it("shows the matching child agent details and refreshes them when the agent set
   expect(text()).toContain("Old job 59");
   expect(text()).not.toContain("Old job 7 ");
   expect(rows()).toBe(3);
-  await act(async () => button(/All 60 finished/u).props.onClick());
+  await act(async () => button(/58 finished · 1 failed · 1 stopped/u).props.onClick());
   // Only the rows near the viewport are drawn.
   expect(rows()).toBeGreaterThan(10);
   expect(rows()).toBeLessThan(30);
@@ -912,6 +997,15 @@ it("shows the matching child agent details and refreshes them when the agent set
   await find("JOB 58");
   expect(rows()).toBe(1);
   expect(text()).toContain("Old job 58");
+  state.hidden = true;
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(rows()).toBe(0);
+  const alias = privacyLabel(true, "Chat", "old-child-58", "Old job 58");
+  await find(alias);
+  expect(rows()).toBe(1);
+  expect(text()).toContain(alias);
+  state.hidden = false;
+  await act(async () => renderer.update(cloneElement(panel)));
   await find("failed");
   expect(rows()).toBe(1);
   expect(text()).toContain("Old job 7");
@@ -1377,6 +1471,10 @@ it("shows readable models and only differing workspace details in agent tooltips
   expect(text()).not.toContain("Worktree");
   expect(text()).not.toContain("/main/worktrees");
 
+  state.hidden = true;
+  await rerender();
+  expect(text()).not.toContain("fix/checker");
+  state.hidden = false;
   child.projectId = "other";
   child.worktreePath = null;
   child.branch = null;
@@ -1386,6 +1484,11 @@ it("shows readable models and only differing workspace details in agent tooltips
   expect(text()).toContain("other");
   expect(text()).not.toContain("/other");
   expect(text()).not.toContain("Wrong environment");
+  state.hidden = true;
+  await rerender();
+  expect(text()).not.toContain("Other project");
+  expect(text()).not.toContain("other");
+  state.hidden = false;
   expect(text()).not.toContain("Worktree");
 
   state.shells = [];
@@ -1809,6 +1912,113 @@ it("opens an idle delegated child from the family even though the navigation sna
   });
 });
 
+it("keeps a deleted chat's report but leaves it out of the link to Team", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const parent = ThreadId.make("parent");
+  const environmentId = EnvironmentId.make("test");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: parent };
+  state.projection = {
+    thread: { id: parent, lineage },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: ["kept", "deleted", "archived"].map((name) => ({
+      id: name,
+      threadId: parent,
+      childThreadId: name,
+      title: name,
+      status: "completed",
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: "codex",
+      startedAt: DateTime.makeUnsafe(0),
+      completedAt: DateTime.makeUnsafe(1),
+      updatedAt: DateTime.makeUnsafe(1),
+    })),
+  };
+  state.shells = [{ environmentId, source: { id: parent, lineage } }];
+  const panel = <ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />;
+  await act(async () => {
+    renderer = create(panel);
+  });
+  const labels = () =>
+    renderer.root
+      .findAllByType("button")
+      .map((node) => node.children.filter((child) => typeof child === "string").join(""));
+  expect(labels()).toContain("All 3 on one page");
+  state.deleted = new Set(["deleted", "another lead's chat"]);
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(labels()).toContain("View 2 on one page");
+  expect(JSON.stringify(renderer.toJSON())).toContain("deleted");
+
+  state.deleted = new Set(["deleted", "kept"]);
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(labels()).toContain("Open team page");
+  state.deleted = new Set(["deleted", "kept", "archived"]);
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(labels()).not.toContain("Open team page");
+  expect(labels().join(" ")).not.toContain("on one page");
+});
+
+it("leaves a remote subagent deleted in this session out of the Team link count", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const parent = ThreadId.make("parent");
+  const environmentId = EnvironmentId.make("mac");
+  const remoteEnv = EnvironmentId.make("tower");
+  const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: parent };
+  state.projection = {
+    thread: { id: parent, lineage },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: [
+      {
+        id: "kept",
+        threadId: parent,
+        childThreadId: "kept",
+        title: "kept",
+        status: "completed",
+        startedAt: DateTime.makeUnsafe("2026-12-24T10:00:00.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-12-24T10:01:00.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-12-24T10:01:00.000Z"),
+      },
+      {
+        id: "far",
+        threadId: parent,
+        childThreadId: "far-chat",
+        title: "far",
+        status: "completed",
+        remote: { environmentId: remoteEnv },
+        startedAt: DateTime.makeUnsafe("2026-12-24T10:00:00.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-12-24T10:01:00.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-12-24T10:01:00.000Z"),
+      },
+    ],
+  };
+  const panel = <ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />;
+  await act(async () => {
+    renderer = create(panel);
+  });
+  const labels = () =>
+    renderer.root
+      .findAllByType("button")
+      .map((node) => node.children.filter((child) => typeof child === "string").join(""));
+  expect(labels()).toContain("All 2 on one page");
+
+  state.remoteDeletedKeys = new Set([`${remoteEnv}:far-chat`]);
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(labels()).toContain("Open team page");
+  expect(labels().join(" ")).not.toContain("All 2 on one page");
+  expect(JSON.stringify(renderer.toJSON())).toContain("far");
+
+  state.deleted = new Set(["kept"]);
+  await act(async () => renderer.update(cloneElement(panel)));
+  expect(labels()).not.toContain("Open team page");
+  expect(labels().join(" ")).not.toContain("on one page");
+});
+
 it("counts older finished subagents it has no rows for, and reads them once the list is used", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const environmentId = EnvironmentId.make("remote");
@@ -1954,6 +2164,33 @@ it("counts and lists the subagents that finished on the other computer in turns 
   expect(text).toContain("Finished 779");
   expect(text).not.toContain("Looking in older ones");
   expect(button("All 1,000 on one page")).toBeDefined();
+  const result = renderer.root
+    .findAllByType("button")
+    .find((node) =>
+      node.findAllByType("span").some((span) => span.children.includes("Finished 779")),
+    );
+  await act(() => result!.props.onClick({ detail: 1 }));
+  // The open transcript lacks this turn. The older record still names the right computer.
+  const destination = (index: number) => ({
+    environmentId: record(index).remote.environmentId,
+    threadId: record(index).childThreadId,
+  });
+  expect(state.navigate.mock.lastCall?.[0].params).toEqual(destination(779));
+  expect(state.navigate.mock.lastCall?.[0].state.subagentResults.slice(0, 4)).toEqual([
+    destination(977),
+    destination(877),
+    destination(779),
+    destination(778),
+  ]);
+  // A long walk unmounts the lead chat. Return to the same list, with the older results.
+  await act(async () => renderer.unmount());
+  await act(async () => {
+    renderer = create(<ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />);
+  });
+  expect(renderer.root.findByProps({ "aria-label": "Find a finished subagent" }).props.value).toBe(
+    "Finished 77",
+  );
+  expect(JSON.stringify(renderer.toJSON())).toContain("Finished 779");
 });
 
 it("opens its menu without a connection and without an error message about chats", async () => {
@@ -2064,6 +2301,77 @@ it("offers a new subagent before the chat has loaded, once the chat list knows i
   expect(await offers({ latestRun: { status: "completed" }, movedTo: { label: "Mac" } })).toBe(
     false,
   );
+});
+
+it("keeps the failed subagents of a team at work in sight, ahead of newer results", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const at = (minute: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 23, 8, minute));
+  const job = (name: string, status: string, start: number, end: number | null = null) => ({
+    id: `task-${name}`,
+    origin: "app_owned",
+    driver: "codex",
+    providerInstanceId: "codex",
+    childThreadId: name,
+    title: name,
+    prompt: "",
+    model: null,
+    status,
+    progress: null,
+    result: null,
+    startedAt: at(start),
+    completedAt: end === null ? null : at(end),
+    updatedAt: at(end ?? start),
+  });
+  const shown = async (worker: ReturnType<typeof job>) => {
+    state.projection = {
+      thread: {
+        id: "parent",
+        lineage: { relationshipToParent: null },
+        activeProviderThreadId: null,
+      },
+      runs: [],
+      providerThreads: [],
+      providerSessions: [],
+      contextTransfers: [],
+      subagents: [
+        job("earlier-team", "failed", 1, 2),
+        worker,
+        job("broke", "failed", 10, 12),
+        job("done-1", "completed", 10, 13),
+        job("done-2", "completed", 10, 14),
+        job("done-3", "completed", 10, 15),
+      ],
+    };
+    await act(async () => {
+      renderer = create(
+        <ThreadRelationshipsPanel
+          environmentId={EnvironmentId.make("test")}
+          threadId={ThreadId.make("parent")}
+        />,
+      );
+    });
+    const latest = renderer.root.findByProps({ "aria-label": "Latest finished subagents" });
+    return {
+      rows: latest
+        .findAllByProps({ "data-subagent-row": true })
+        .map(
+          (row) =>
+            row.findAllByType("span").find((span) => typeof span.children[0] === "string")!
+              .children[0],
+        ),
+      failedLabel: JSON.stringify(renderer.toJSON()).includes("1 failed"),
+    };
+  };
+  expect(await shown(job("worker", "running", 10))).toEqual({
+    rows: ["broke", "done-3", "done-2"],
+    failedLabel: true,
+  });
+  await act(async () => renderer.unmount());
+  // Once nobody works any more, the newest results lead again.
+  expect(await shown(job("worker", "completed", 10, 16))).toEqual({
+    rows: ["worker", "done-3", "done-2"],
+    failedLabel: false,
+  });
 });
 
 it("caps the running subagents list shorter when finished subagents share the details panel", async () => {

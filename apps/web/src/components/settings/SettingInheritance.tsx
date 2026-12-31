@@ -4,7 +4,6 @@ import {
   type ProjectFileBackedSettingKey,
   resolveEnvironmentMachineKind,
   type ServerSettings,
-  type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import { CheckIcon, LayersIcon } from "lucide-react";
 import * as Equal from "effect/Equal";
@@ -13,12 +12,18 @@ import { cn } from "../../lib/utils";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
+import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { ProjectOverrideEntry, ScopedSettingsTarget } from "./scopedSettings";
 import { isProjectScopedSettingKey } from "./scopedSettings";
+import {
+  BACKGROUND_ACTIVITY_PROFILE_LABELS,
+  BRANCH_NAMING_MODE_LABELS,
+  RESPONSE_STREAMING_MODE_LABELS,
+} from "./settingValueLabels";
 
 interface InheritanceLayer {
   readonly key: "project" | "environment" | "t3.json" | "built-in";
@@ -27,6 +32,24 @@ interface InheritanceLayer {
   readonly effective: boolean;
   readonly set: boolean;
 }
+
+/** The stored values of rows with a menu, in the menu's words. */
+const MENU_LABELS: Partial<Record<keyof ServerSettings, Readonly<Record<string, string>>>> = {
+  branchNamingMode: BRANCH_NAMING_MODE_LABELS,
+  defaultRuntimeMode: Object.fromEntries(
+    runtimeModeOptions.map((mode) => [mode, runtimeModeConfig[mode].label]),
+  ),
+  pullRequestMergeMethod: PULL_REQUEST_MERGE_METHOD_LABELS,
+  responseStreamingMode: RESPONSE_STREAMING_MODE_LABELS,
+  worktreeSubmodules: WORKTREE_SUBMODULES_LABELS,
+};
+
+/** What an empty text field stands for, as its placeholder says. */
+const EMPTY_LABELS: Partial<Record<keyof ServerSettings, string>> = {
+  addProjectBaseDirectory: "~/",
+  branchNamePrefix: "No prefix",
+  worktreesDirectory: "Default",
+};
 
 const WRITING_STYLE_LABELS: Record<string, string> = {
   repo_conventions: "Repository conventions",
@@ -61,18 +84,14 @@ function formatValue(key: keyof ServerSettings, value: unknown, rowId?: string):
     if (key === "defaultThreadEnvMode" && (value === "local" || value === "worktree")) {
       return resolveEnvModeLabel(value);
     }
-    if (key === "worktreeSubmodules" && value in WORKTREE_SUBMODULES_LABELS) {
-      return WORKTREE_SUBMODULES_LABELS[value as WorktreeSubmodules];
-    }
-    if (key === "pullRequestMergeMethod" && value in PULL_REQUEST_MERGE_METHOD_LABELS) {
-      return PULL_REQUEST_MERGE_METHOD_LABELS[
-        value as keyof typeof PULL_REQUEST_MERGE_METHOD_LABELS
-      ];
-    }
-    return value === "" ? "Empty" : value;
+    return value === "" ? (EMPTY_LABELS[key] ?? "None") : (MENU_LABELS[key]?.[value] ?? value);
   }
   if (Array.isArray(value)) return `${value.length} ${value.length === 1 ? "item" : "items"}`;
   if (typeof value === "object") {
+    if (key === "backgroundActivity" && "profile" in value) {
+      const labels: Readonly<Record<string, string>> = BACKGROUND_ACTIVITY_PROFILE_LABELS;
+      return labels[String(value.profile)] ?? "Advanced";
+    }
     // Writing style and templates share a project override but show different values.
     if (rowId === "follow-change-request-templates" && "followChangeRequestTemplates" in value) {
       return value.followChangeRequestTemplates ? "On" : "Off";
@@ -270,7 +289,7 @@ export function SettingInheritance({
                             : "text-muted-foreground/60",
                       )}
                     >
-                      <span className="max-w-32 truncate">{layer.value}</span>
+                      <span className="max-w-44 truncate">{layer.value}</span>
                       {layer.effective ? (
                         <CheckIcon aria-hidden className="size-3.5 shrink-0 text-primary" />
                       ) : (

@@ -1,7 +1,20 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { Spinner } from "~/components/ui/spinner";
-import { AuthFilesystemReadScope, type ProjectContentMatch } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  PROJECT_FILE_FILTER_MAX_LENGTH,
+  type ProjectContentMatch,
+} from "@t3tools/contracts";
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ListFilterIcon } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 
 import { useActiveProjectTarget, type ActiveProjectTarget } from "~/hooks/useActiveProjectTarget";
 import { useResolvedTheme } from "~/hooks/useTheme";
@@ -12,6 +25,7 @@ import { readEnvironmentScope } from "~/state/session";
 
 import { PierreEntryIcon } from "../chat/PierreEntryIcon";
 import { CommandPaletteContent } from "../CommandPaletteContent";
+import { Input } from "../ui/input";
 import { ScrollArea } from "../ui/scroll-area";
 import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -107,11 +121,15 @@ function OpenContentSearchDialog(props: {
   readonly target: ActiveProjectTarget;
 }) {
   const { target } = props;
+  const privateLabel = usePrivacyLabel();
   const resolvedTheme = useResolvedTheme();
   const [query, setQuery] = useState("");
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
   const [useRegex, setUseRegex] = useState(false);
+  const [filterFiles, setFilterFiles] = useState(false);
+  const [include, setInclude] = useState("");
+  const [exclude, setExclude] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const [visibleCount, setVisibleCount] = useState(VISIBLE_MATCH_WINDOW);
@@ -123,6 +141,7 @@ function OpenContentSearchDialog(props: {
     caseSensitive,
     wholeWord,
     useRegex,
+    fileFilters: filterFiles ? { include, exclude } : undefined,
   });
   const canOpenMatches = search.canReadFiles && !search.isPending && search.error === null;
   const matches = search.matches;
@@ -162,6 +181,30 @@ function OpenContentSearchDialog(props: {
     props.onOpenChange(false);
     useRightPanelStore.getState().openFile(target.threadRef, match.path, match.lineNumber);
   };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // Arrows and Enter pick a word while an input method converts.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "ArrowDown" && matches.length > 0) {
+      event.preventDefault();
+      setSelectedIndex((current) => (current + 1) % matches.length);
+    } else if (event.key === "ArrowUp" && matches.length > 0) {
+      event.preventDefault();
+      setSelectedIndex((current) => (current - 1 + matches.length) % matches.length);
+    } else if (event.key === "Enter") {
+      // While a newer query is debouncing or in flight, the visible
+      // matches belong to the previous query; opening one would jump
+      // to a result the user did not ask for.
+      if (!canOpenMatches) {
+        event.preventDefault();
+        return;
+      }
+      const match = matches[selectedIndex];
+      if (match) {
+        event.preventDefault();
+        openMatch(match);
+      }
+    }
+  };
   const fileCount = useMemo(() => new Set(matches.map((match) => match.path)).size, [matches]);
   const showSearchStatus =
     search.canReadFiles &&
@@ -198,36 +241,21 @@ function OpenContentSearchDialog(props: {
           >
             .*
           </SearchOptionButton>
+          <SearchOptionButton
+            active={filterFiles}
+            disabled={!search.canReadFiles}
+            label="Filter files"
+            onClick={() => setFilterFiles((current) => !current)}
+          >
+            <ListFilterIcon aria-hidden />
+          </SearchOptionButton>
         </div>
       }
       inputProps={{
-        className: "pe-30",
+        className: "pe-41",
         disabled: !search.canReadFiles,
         placeholder: `Search in ${target.projectName}`,
-        onKeyDown: (event) => {
-          // Arrows and Enter pick a word while an input method converts.
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === "ArrowDown" && matches.length > 0) {
-            event.preventDefault();
-            setSelectedIndex((current) => (current + 1) % matches.length);
-          } else if (event.key === "ArrowUp" && matches.length > 0) {
-            event.preventDefault();
-            setSelectedIndex((current) => (current - 1 + matches.length) % matches.length);
-          } else if (event.key === "Enter") {
-            // While a newer query is debouncing or in flight, the visible
-            // matches belong to the previous query; opening one would jump
-            // to a result the user did not ask for.
-            if (!canOpenMatches) {
-              event.preventDefault();
-              return;
-            }
-            const match = matches[selectedIndex];
-            if (match) {
-              event.preventDefault();
-              openMatch(match);
-            }
-          }
-        },
+        onKeyDown,
       }}
       mode="none"
       onValueChange={setQuery}
@@ -235,6 +263,36 @@ function OpenContentSearchDialog(props: {
       testId="project-content-search"
       value={query}
     >
+      {filterFiles && search.canReadFiles ? (
+        <div className="grid shrink-0 grid-cols-1 gap-2 px-3 pt-1 pb-2 sm:grid-cols-2">
+          <label className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            Include
+            <Input
+              size="compact"
+              aria-label="Files to include"
+              placeholder="src/, *.ts"
+              onKeyDown={onKeyDown}
+              spellCheck={false}
+              maxLength={PROJECT_FILE_FILTER_MAX_LENGTH}
+              value={include}
+              onChange={(event) => setInclude(event.currentTarget.value)}
+            />
+          </label>
+          <label className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            Exclude
+            <Input
+              size="compact"
+              aria-label="Files to exclude"
+              placeholder="build/, *.test.ts"
+              onKeyDown={onKeyDown}
+              spellCheck={false}
+              maxLength={PROJECT_FILE_FILTER_MAX_LENGTH}
+              value={exclude}
+              onChange={(event) => setExclude(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      ) : null}
       {showSearchStatus ? (
         <div className="flex h-9 shrink-0 items-center border-b px-3 text-xs text-muted-foreground">
           {search.isPending ? (
@@ -257,15 +315,19 @@ function OpenContentSearchDialog(props: {
             ? "Checking file access…"
             : !search.canReadFiles
               ? search.error
-              : search.hasQuery && !search.isPending && !search.error
-                ? "No results found."
-                : "Type to search across your project."}
+              : !search.hasQuery
+                ? "Type to search across your project."
+                : search.isPending || search.error || search.invalidRegex
+                  ? null
+                  : search.truncated
+                    ? "Search stopped before all files were checked. Try a more specific search."
+                    : "No results found."}
         </div>
       ) : (
         <ScrollArea className="min-h-0 flex-1" scrollFade>
           <div className="py-2">
             {groups.map((group) => {
-              const path = splitPath(group.path);
+              const path = splitPath(privateLabel("File", group.path, group.path));
               return (
                 <section className="pb-2" key={group.path}>
                   <div className="sticky top-0 z-10 flex h-8 items-center gap-2 bg-popover/95 px-3 text-xs backdrop-blur-sm">

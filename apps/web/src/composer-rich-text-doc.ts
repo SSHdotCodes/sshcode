@@ -85,6 +85,9 @@ function keepsTypedText(rule: InputRule): InputRule {
       const { state, range, match } = props;
       // The last typed characters are part of the match, but not in the document yet.
       const at = Math.min(state.selection.from, range.to);
+      // Dictation, text replacements and snippet tools insert many characters in one go. Tiptap's
+      // rules look for those in the document, fail, and the whole insert is lost. It stays as text.
+      if (match[0].length - (at - range.from) > 1) return null;
       const typed = match[0].slice(at - range.from);
       const outerMarks = state.storedMarks ?? state.doc.resolve(at).marks();
       const literal = new Transform(state.doc);

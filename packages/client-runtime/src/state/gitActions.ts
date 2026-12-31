@@ -24,6 +24,18 @@ export interface GitQuickAction {
   kind: "run_action" | "run_pull" | "open_pr" | "show_hint";
   action?: GitStackedAction;
   hint?: string;
+  /** A client that can write into the chat offers this instead of the hint. */
+  handoff?: GitHandoff;
+  /** Both sides have new commits. A client whose server can join them offers a pull that does. */
+  diverged?: true;
+}
+
+/** Git work no button can finish, because somebody has to know what the files are for. */
+export interface GitHandoff {
+  /** Why, in one sentence. */
+  readonly reason: string;
+  /** The task for the agent that works in this folder. */
+  readonly prompt: string;
 }
 
 export interface DefaultBranchActionDialogCopy {
@@ -40,14 +52,87 @@ export type DefaultBranchConfirmableAction =
 
 export type GitActionRequestInput = Pick<
   GitRunStackedActionInput,
-  "action" | "expectedBranch" | "commitMessage" | "featureBranch" | "filePaths"
+  "action" | "expectedBranch" | "commitMessage" | "featureBranch" | "filePaths" | "reviewedPaths"
 >;
+
+/**
+ * A commit of everything the person saw: the server refuses it once other files came along, for
+ * example from an agent. A commit of chosen files names them already.
+ */
+export function withReviewedPaths(
+  request: GitActionRequestInput,
+  gitStatus: Pick<VcsStatusResult, "workingTree"> | null | undefined,
+): GitActionRequestInput {
+  return gitStatus &&
+    request.action.startsWith("commit") &&
+    !request.filePaths?.length &&
+    !request.reviewedPaths
+    ? { ...request, reviewedPaths: gitStatus.workingTree.files.map((file) => file.path) }
+    : request;
+}
 
 /** What the repository's host calls a change request: PR on GitHub, MR on GitLab. */
 export function changeRequestTerminology(
   gitStatus: VcsStatusResult | null,
 ): ChangeRequestTerminology {
   return sourceControlClients.get(gitStatus?.sourceControlProvider?.kind).changeRequest;
+}
+
+/** File and branch names come from the repository, so each stays one quoted word of the task. */
+const quoted = (name: string) => `\`${name.replace(/[`\r\n]+/g, " ")}\``;
+const MAX_NAMED_FILES = 20;
+const KEEP_EVERYTHING =
+  "Do not abort it, and do not throw away a change of either side. If something has to be decided, ask me.";
+
+/**
+ * What the agent is asked where Git stopped halfway: at conflicts, or in a rebase, cherry-pick or
+ * revert that goes on commit by commit. Null when a button can do what is left.
+ */
+export function gitHandoff(
+  gitStatus: VcsStatusResult,
+  canFinishEmptyMerge = true,
+): GitHandoff | null {
+  const work = gitStatus.unfinishedWork;
+  if (work?.kind === "bisect") return null;
+  const conflicts = gitStatus.workingTree.files.filter((file) => file.conflicted);
+  const named = work && `${work.kind}${work.branch ? ` of ${quoted(work.branch)}` : ""}`;
+  if (conflicts.length > 0) {
+    const files = conflicts.length === 1 ? "1 file" : `${conflicts.length} files`;
+    const more = conflicts.length - MAX_NAMED_FILES;
+    return {
+      reason: work
+        ? `The ${work.kind} stopped at conflicts in ${files}.`
+        : `${files} ${conflicts.length === 1 ? "has" : "have"} conflicts.`,
+      prompt: [
+        named
+          ? `The ${named} in this folder stopped at conflicts in:`
+          : "These files in this folder have conflicts:",
+        ...conflicts.slice(0, MAX_NAMED_FILES).map((file) => `- ${quoted(file.path)}`),
+        ...(more > 0 ? [`- and ${more} more`] : []),
+        "",
+        `Settle them so that what both sides meant still works${work ? `, finish the ${work.kind}` : ""}, and run the tests that cover these files. Where only one version can stay, as with a picture or a deleted file, ask me which.`,
+        work
+          ? KEEP_EVERYTHING
+          : "Do not throw away a change of either side, and keep the stash if they came from one.",
+      ].join("\n"),
+    };
+  }
+  if (
+    work === undefined ||
+    (work.kind === "merge" && (gitStatus.hasWorkingTreeChanges || canFinishEmptyMerge))
+  )
+    return null;
+  return {
+    reason: `The ${work.kind} in this folder is not finished.`,
+    prompt: `The ${named} in this folder is not finished. Look at where it stopped, keep what was already settled by hand, and finish it. ${KEEP_EVERYTHING}`,
+  };
+}
+
+/** The task when Git itself could not join a branch with its remote. */
+export function divergedBranchPrompt(gitStatus: VcsStatusResult): string {
+  const branch =
+    gitStatus.refName === null ? "This branch" : `The branch ${quoted(gitStatus.refName)}`;
+  return `${branch} and its remote both have new commits, and Git could not join them by itself. Bring the remote's commits in, settle what conflicts so that both sides' work stays, and run the tests that cover it. Do not force-push. If something has to be decided, ask me.`;
 }
 
 export function buildMenuItems(
@@ -120,6 +205,7 @@ export function resolveQuickAction(
   isBusy: boolean,
   isDefaultBranch = false,
   hasOriginRemote = true,
+  canFinishEmptyMerge = true,
 ): GitQuickAction {
   if (isBusy) {
     return { label: "Commit", disabled: true, kind: "show_hint", hint: "Git action in progress." };
@@ -142,6 +228,24 @@ export function resolveQuickAction(
   const isDiverged = isAhead && isBehind;
   const { shortLabel, singular } = changeRequestTerminology(gitStatus);
 
+  const handoff = gitHandoff(gitStatus, canFinishEmptyMerge);
+  if (handoff) {
+    const { kind } = gitStatus.unfinishedWork ?? {};
+    return {
+      label: gitStatus.workingTree.files.some((file) => file.conflicted)
+        ? "Resolve conflicts"
+        : `Finish ${kind}`,
+      disabled: true,
+      kind: "show_hint",
+      hint: `${handoff.reason} Ask the agent to finish it.`,
+      handoff,
+    };
+  }
+  // Only the commit joins the two branches; its push comes next.
+  if (gitStatus.unfinishedWork?.kind === "merge") {
+    return { label: "Finish merge", disabled: false, kind: "run_action", action: "commit" };
+  }
+
   if (!hasBranch) {
     return {
       label: "Commit",
@@ -153,6 +257,10 @@ export function resolveQuickAction(
 
   if (hasChanges) {
     if (!gitStatus.hasUpstream && !hasOriginRemote) {
+      return { label: "Commit", disabled: false, kind: "run_action", action: "commit" };
+    }
+    // The remote refuses a push until its commits are taken in, which needs this commit first.
+    if (isDiverged) {
       return { label: "Commit", disabled: false, kind: "run_action", action: "commit" };
     }
     if (hasOpenPr || isDefaultBranch) {
@@ -211,6 +319,7 @@ export function resolveQuickAction(
       disabled: true,
       kind: "show_hint",
       hint: divergedBranchHint(gitStatus.aheadCount, gitStatus.behindCount),
+      diverged: true,
     };
   }
 
@@ -285,12 +394,15 @@ export function getGitActionDisabledReason(input: {
     return "Commit is currently unavailable.";
   }
 
+  const unfinished = gitStatus.unfinishedWork?.kind;
+  if (!hasBranch && unfinished !== undefined) return `Finish the ${unfinished} first.`;
+
   if (item.id === "push") {
     if (!hasBranch) {
-      return "Detached HEAD: check out a branch before pushing.";
+      return "No branch is checked out. Make one before pushing.";
     }
     if (isBehind) {
-      return "Branch is behind upstream. Pull/rebase before pushing.";
+      return "The remote has new commits. Take them in before pushing.";
     }
     if (!gitStatus.hasUpstream && !hasOriginRemote) {
       return 'Add an "origin" remote before pushing.';
@@ -305,16 +417,19 @@ export function getGitActionDisabledReason(input: {
     return `View ${shortLabel} is currently unavailable.`;
   }
   if (!hasBranch) {
-    return `Detached HEAD: check out a branch before creating a ${singular}.`;
+    return `No branch is checked out. Make one before creating a ${singular}.`;
   }
   if (!gitStatus.hasUpstream && !hasOriginRemote) {
     return `Add an "origin" remote before creating a ${singular}.`;
+  }
+  if (gitStatus.isDefaultRef && isAhead) {
+    return `Create a branch before opening a ${singular}.`;
   }
   if ((gitStatus.aheadOfDefaultCount ?? gitStatus.aheadCount) <= 0) {
     return `No local commits to include in a ${singular}.`;
   }
   if (isBehind) {
-    return `Branch is behind upstream. Pull/rebase before creating a ${singular}.`;
+    return `The remote has new commits. Take them in before creating a ${singular}.`;
   }
   return `Create ${singular} is currently unavailable.`;
 }

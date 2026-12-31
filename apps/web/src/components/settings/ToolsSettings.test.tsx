@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   policy: { enabled: true, tools: {}, providers: {} } as AgentToolPolicy,
   saved: [] as AgentToolPolicy[],
   query: null as unknown,
+  failNext: false,
 }));
 const tools = [
   ["preview_open", "browser", "Open a tab", "Opens a page in the browser beside the chat."],
@@ -38,14 +39,15 @@ vi.mock("../../state/use-atom-command", () => ({
     async (request: { input: { patch?: { agentToolPolicy: AgentToolPolicy } } }) => {
       const next = request.input.patch?.agentToolPolicy;
       if (command === "refresh" || !next) return { _tag: "Interrupted" };
+      if (h.failNext) {
+        h.failNext = false;
+        throw new Error("No space left");
+      }
       h.saved.push(next);
       return { _tag: "Success", value: { agentToolPolicy: next } };
     },
 }));
-vi.mock("./McpServersSettings", () => ({
-  McpServersSettings: () => null,
-  SkillDefaultsSettings: () => null,
-}));
+vi.mock("./McpServersSettings", () => ({ McpServersSettings: () => null }));
 vi.mock("./SharedSkillsSettings", () => ({ SharedSkillsSettings: () => null }));
 vi.mock("./settingsLayout", async (load) => {
   const layout = await load<typeof import("./settingsLayout")>();
@@ -99,6 +101,7 @@ const group = (name: string) =>
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   h.saved = [];
+  h.failNext = false;
   root = createRoot(document.body.appendChild(document.createElement("div")));
 });
 afterEach(async () => {
@@ -143,4 +146,44 @@ it("says when a provider has its own choice", async () => {
   await show({ providers: { [codex]: { tools: { search_x: false } } } });
   await press(group("X"));
   expect(document.body.textContent).toContain("Read only · 1 provider has its own choice");
+});
+
+it("brings the single choices back after Disable all, until something else is chosen", async () => {
+  const before = { tools: { preview_open: false } };
+  await show(before);
+  const undo = () =>
+    [...document.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Undo"));
+  expect(undo()).toBeUndefined();
+  await press(labelled("Disable all SSHCode tools globally"));
+  expect(h.saved.at(-1)).toMatchObject({ enabled: false, tools: {} });
+  await press(undo());
+  expect(h.saved.at(-1)).toEqual({ enabled: true, providers: {}, ...before });
+  expect(undo()).toBeUndefined();
+
+  await press(labelled("Disable all SSHCode tools globally"));
+  expect(undo()).toBeDefined();
+  await press(labelled("All providers: all X tools"));
+  expect(undo()).toBeUndefined();
+});
+
+it("keeps Undo after a second press changes nothing or a write fails", async () => {
+  const before = { tools: { preview_act: false } };
+  await show(before);
+  const undo = () =>
+    [...document.querySelectorAll("button")].find((b) => b.textContent?.startsWith("Undo"));
+  await press(labelled("Disable all SSHCode tools globally"));
+  await press(labelled("Disable all SSHCode tools globally"));
+  expect(undo()).toBeDefined();
+  expect(h.saved).toHaveLength(1);
+
+  h.failNext = true;
+  await press(labelled("Enable all SSHCode tools globally"));
+  expect(undo()).toBeDefined();
+  h.failNext = true;
+  await press(undo());
+  expect(document.body.textContent).toContain("No space left");
+  expect(undo()).toBeDefined();
+  await press(undo());
+  expect(h.saved.at(-1)).toEqual({ enabled: true, providers: {}, ...before });
+  expect(undo()).toBeUndefined();
 });

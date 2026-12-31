@@ -76,10 +76,11 @@ export function annotatePullRequestDiff(
         ? firstByPath.get(thread.path)
         : lines.get(JSON.stringify([thread.path, thread.side, thread.line]));
     const first = thread.comments[0];
+    const count = thread.commentCount ?? thread.comments.length;
     attach(
       anchor,
       `discussion:${thread.id}`,
-      `${first?.author?.login ?? "Discussion"}${thread.isResolved ? " · Resolved" : ""}\n${first?.body ?? ""}\n${thread.commentCount ?? thread.comments.length} comments · Tap to open`,
+      `${first?.author?.login ?? "Discussion"}${thread.isResolved ? " · Resolved" : ""}\n${first?.body ?? ""}\n${count} ${count === 1 ? "comment" : "comments"} · Tap to open`,
       thread.line === null ? "file" : String(thread.line),
     );
   }

@@ -26,6 +26,7 @@ describe("ChatDither", () => {
   const originalDpr = window.devicePixelRatio;
   let hidden = false;
   let focused = true;
+  const copies: BlobCallback[] = [];
 
   beforeEach(() => {
     hidden = false;
@@ -38,6 +39,10 @@ describe("ChatDither", () => {
     Object.defineProperty(window, "devicePixelRatio", {
       configurable: true,
       value: 2,
+    });
+    copies.length = 0;
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((copy) => {
+      copies.push(copy);
     });
     // Minimal 2D canvas stub for jsdom so ChatDither exercises its paint/place/pulse paths.
     (globalThis as unknown as { CanvasRenderingContext2D: unknown }).CanvasRenderingContext2D =
@@ -69,6 +74,67 @@ describe("ChatDither", () => {
       value: originalDpr,
     });
     document.body.innerHTML = "";
+  });
+
+  it("flattens a settled backdrop only once its image is ready, and drops stale pictures", () => {
+    vi.useFakeTimers();
+    const release = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL: () => "blob:embers", revokeObjectURL: release });
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect");
+    bounds.mockReturnValue(new DOMRect(0, 0, 400, 200));
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const show = (tint: string, activity: ChatDitherActivity = "idle") =>
+      act(() =>
+        root.render(
+          <ChatDither
+            mode="embers"
+            activity={activity}
+            tint={tint}
+            coreDark="white"
+            coreLight="black"
+          />,
+        ),
+      );
+    try {
+      show("red");
+      act(() => vi.advanceTimersByTime(2000));
+      expect(copies).toHaveLength(1);
+      bounds.mockReturnValue(new DOMRect(0, 0, 440, 200));
+      show("green");
+      copies[0]!(new Blob());
+      const canvas = host.querySelector("canvas")!;
+      const image = host.querySelector("img")!;
+      expect(image.hasAttribute("src")).toBe(false);
+      act(() => vi.advanceTimersByTime(2000));
+      copies[1]!(new Blob());
+      expect(canvas.hidden).toBe(false);
+      image.dispatchEvent(new Event("load"));
+      expect(canvas.hidden).toBe(true);
+      expect(image.hidden).toBe(false);
+      bounds.mockReturnValue(new DOMRect(0, 0, 480, 200));
+      show("blue");
+      expect(canvas.hidden).toBe(false);
+      expect(image.hidden).toBe(true);
+      expect(release).toHaveBeenCalledWith("blob:embers");
+      act(() => vi.advanceTimersByTime(2000));
+      copies[2]!(null);
+      expect(canvas.hidden).toBe(false);
+      bounds.mockReturnValue(new DOMRect(0, 0, 520, 200));
+      show("yellow");
+      act(() => vi.advanceTimersByTime(2000));
+      copies[3]!(new Blob());
+      image.dispatchEvent(new Event("load"));
+      expect(canvas.hidden).toBe(true);
+      show("yellow", "working");
+      act(() => vi.advanceTimersByTime(100));
+      expect(canvas.hidden).toBe(false);
+      expect(image.hidden).toBe(true);
+      expect(release).toHaveBeenCalledTimes(2);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 
   it("uses a CSS grid overlay instead of a full-viewport gap canvas and releases the tile canvas on unmount", () => {
@@ -236,6 +302,27 @@ describe("ChatDither", () => {
     return { show, drawn, setFocus, unmount: () => act(() => root.unmount()) };
   }
 
+  it.each(["reduced motion", "unfocused"])(
+    "flattens a chat that finishes before its first wave frame (%s)",
+    (reason) => {
+      focused = reason !== "unfocused";
+      vi.stubGlobal("matchMedia", () =>
+        Object.assign(new EventTarget(), { matches: reason === "reduced motion" }),
+      );
+      const chat = workingChat();
+      try {
+        expect(chat.drawn(2_000)).toBe(0);
+        expect(copies).toHaveLength(0);
+        chat.show("idle");
+        expect(chat.drawn(2_000)).toBe(0);
+        expect(copies).toHaveLength(1);
+      } finally {
+        chat.unmount();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("holds the wave while another app is in front and goes on from the same picture", () => {
     const chat = workingChat();
     expect(chat.drawn(2_000)).toBeGreaterThan(10);
@@ -250,6 +337,24 @@ describe("ChatDither", () => {
     expect(chat.drawn(1_000)).toBeGreaterThan(5);
     expect(waveClock[before]! - stoppedAt).toBeLessThan(0.3);
     chat.unmount();
+  });
+
+  it("stops and restarts an ongoing wave when the motion preference changes", () => {
+    const motion = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal("matchMedia", () => motion);
+    const chat = workingChat();
+    try {
+      expect(chat.drawn(1_000)).toBeGreaterThan(5);
+      motion.matches = true;
+      motion.dispatchEvent(new Event("change"));
+      expect(chat.drawn(5_000)).toBe(0);
+      motion.matches = false;
+      motion.dispatchEvent(new Event("change"));
+      expect(chat.drawn(1_000)).toBeGreaterThan(5);
+    } finally {
+      chat.unmount();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("still flares for an unwatched chat that needs you, then rests", () => {

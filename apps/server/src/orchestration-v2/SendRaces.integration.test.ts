@@ -1,16 +1,22 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   MessageId,
+  NodeId,
   type RunId,
   type RuntimeRequestId,
   ThreadId,
+  type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 
+import { MonitorService } from "../monitors/MonitorService.ts";
 import {
   accountB,
   answerRequests,
@@ -89,15 +95,419 @@ it.effect("after Stop only the unread of two identical answers from one subagent
       subagents.map((t) => [t.result, t.completionDelivery?.state]),
       [
         ["same answer", "acknowledged"],
-        ["same answer", "disposed"],
+        ["same answer", "pending"],
       ],
     );
     yield* server.send(userMessage(chat, ask("next")));
     yield* server.settle(5);
     const text = jobPrompts(server.world.state, "next")[0]!.text;
     assert.lengthOf(text.match(/same answer/g) ?? [], 1, text);
-    assert.include(text, "runs 2-2");
+    assert.match(text, /^Subagent "near" \S+ interrupted /);
   }).pipe(Effect.scoped),
+);
+
+it.effect.each(["busy", "waiting for them"] as const)(
+  "a lead that Stop reached while %s reads once, by name, which subagents it ended",
+  (lead) =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: {
+          one: [
+            { delegate: "manager" },
+            { delegate: "worker" },
+            { say: "Two work for me." },
+            ...(lead === "busy" ? [{ gate: "never" }] : []),
+          ],
+          worker: [{ say: "Reading the code." }, { gate: "never" }],
+          manager: [{ delegate: "deep" }, { say: "I wait for one more." }],
+          deep: [{ say: "Digging." }, { gate: "never" }],
+          next: [{ say: "finished" }],
+          last: [{ say: "finished" }],
+        },
+      });
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      yield* server.send(userMessage(chat, ask("one")));
+      yield* server.settle(10);
+      server.world.stopping = "at once";
+      yield* server.send({
+        type: "thread.stop",
+        commandId: CommandId.make("stop"),
+        threadId: chat,
+      });
+      yield* server.settle(10);
+      // Stop starts nothing by itself.
+      assert.lengthOf(
+        server.world.state.prompts.filter((prompt) => prompt.threadId === chat),
+        1,
+      );
+
+      yield* server.send(userMessage(chat, ask("next")));
+      yield* server.settle(5);
+      yield* server.send(userMessage(chat, ask("last")));
+      yield* server.settle(5);
+      const { subagents } = yield* server.projections.getThreadRecords(chat, ["subagents"]);
+      assert.deepEqual(
+        subagents.map((task) => [task.title, task.status]),
+        [
+          // Its turn was over, but not its work.
+          ["manager", "interrupted"],
+          ["worker", "interrupted"],
+        ],
+      );
+      const [next] = jobPrompts(server.world.state, "next");
+      const lines = next!.text.split("\n").filter((line) => !line.startsWith("App saw:"));
+      assert.deepEqual(
+        lines.map((line) => line.replace(/\(\S+\)/g, "()")),
+        [
+          'Subagent "manager" () interrupted ()',
+          "I wait for one more.",
+          "",
+          'Subagent "worker" () interrupted ()',
+          "Reading the code.",
+          "",
+          ask("next"),
+        ],
+      );
+      assert.equal(jobPrompts(server.world.state, "last")[0]!.text, ask("last"));
+      assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(["at once", "slowly"] as const)(
+  "a message right behind Stop already says which subagents end, though they end %s",
+  (stopping) =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: {
+          one: [{ delegate: "worker" }, { say: "It works for me." }],
+          worker: [{ say: "Reading the code." }, { gate: "never" }],
+          next: [{ say: "finished" }],
+          last: [{ say: "finished" }],
+        },
+      });
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      yield* server.send(userMessage(chat, ask("one")));
+      yield* server.settle(10);
+      server.world.stopping = stopping;
+      yield* server.send({
+        type: "thread.stop",
+        commandId: CommandId.make("stop"),
+        threadId: chat,
+      });
+      yield* server.send(userMessage(chat, ask("next")));
+      yield* server.settle(20);
+      assert.match(
+        jobPrompts(server.world.state, "next")[0]!.text,
+        /^Subagent "worker" \(\S+\) interrupted \(\S+\)\nStopped before it reported\.\n\n\[\[next\]\]$/,
+      );
+
+      const { subagents } = yield* server.projections.getThreadRecords(chat, ["subagents"]);
+      assert.deepEqual(
+        subagents.map(({ status, completionDelivery }) => [status, completionDelivery?.state]),
+        [["interrupted", "acknowledged"]],
+      );
+      yield* server.send(userMessage(chat, ask("last")));
+      yield* server.settle(5);
+      assert.equal(jobPrompts(server.world.state, "last")[0]!.text, ask("last"));
+      assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+    }).pipe(Effect.scoped),
+);
+
+/** A stopped lead whose subagent "far" runs on another computer that has not answered yet. */
+const stoppedFar = Effect.gen(function* () {
+  const server = yield* bootServer({
+    folder: yield* makeFaultFolder,
+    jobs: {
+      one: [{ delegate: "near" }, { say: "It works for me." }],
+      near: [{ say: "Reading the code." }],
+      next: [{ say: "One moment." }, { gate: "next" }, { say: "finished" }],
+      last: [{ say: "finished" }],
+      again: [{ say: "finished" }],
+    },
+  });
+  yield* createProject(server);
+  yield* server.send(createThread(chat));
+  yield* server.send(userMessage(chat, ask("one")));
+  yield* server.settle(10);
+  const cards = Effect.map(
+    server.projections.getThreadRecords(chat, ["subagents"]),
+    ({ subagents }) => subagents,
+  );
+  const near = (yield* cards)[0]!;
+  const far = NodeId.make("node:far");
+  /** The other computer says how it stands there. */
+  const hear = (status: "running" | "cancelled" | "completed") =>
+    Effect.flatMap(DateTime.now, (now) =>
+      server.send({
+        type: "delegated_task.remote.sync",
+        commandId: CommandId.make(`far:${status}`),
+        threadId: chat,
+        task: {
+          ...near,
+          id: far,
+          title: "far",
+          remote: { environmentId: EnvironmentId.make("other") },
+          childThreadId: ThreadId.make("thread:far"),
+          completionWake: "always",
+          completionDelivery: undefined,
+          status,
+          result: status === "running" ? null : "All nine tests pass.",
+          completedAt: status === "running" ? null : now,
+        },
+      }),
+    );
+  yield* hear("running");
+  yield* server.send({
+    type: "thread.stop",
+    commandId: CommandId.make("stop"),
+    threadId: chat,
+  });
+  yield* server.settle(5);
+  const delivery = Effect.map(
+    cards,
+    (tasks) => tasks.find((task) => task.id === far)?.completionDelivery?.state,
+  );
+  const say = (job: string) =>
+    server.send(userMessage(chat, ask(job))).pipe(Effect.andThen(server.settle(5)));
+  const told = (job: string) =>
+    jobPrompts(server.world.state, job)[0]!.text.replace(/\(\S+\)/g, "()");
+  return { server, hear, delivery, say, told };
+});
+const stoppedLine = 'Subagent "far" () interrupted ()\nStopped before it reported.\n\n';
+
+it.effect.each([
+  { ended: "cancelled", when: "during the next turn" },
+  { ended: "cancelled", when: "after it" },
+  { ended: "completed", when: "during the next turn" },
+  { ended: "completed", when: "after it" },
+] as const)(
+  "Stop is told of a subagent whose computer is away, which turns out $ended $when",
+  ({ ended, when }) =>
+    Effect.gen(function* () {
+      const { server, hear, delivery, say, told } = yield* stoppedFar;
+      // The other computer reads this as the Stop, however long it stays away.
+      assert.equal(yield* delivery, "disposed");
+      yield* say("next");
+      if (when === "during the next turn") yield* hear(ended);
+      yield* server.openGate("next");
+      yield* server.settle(5);
+      if (when === "after it") {
+        assert.equal(yield* delivery, "disposed");
+        yield* hear(ended);
+      }
+      yield* server.settle(5);
+      yield* say("last");
+      yield* say("again");
+      assert.equal(told("next"), stoppedLine + ask("next"));
+      // One that had finished its work before the Stop reached it still has a result to tell.
+      assert.equal(
+        told("last"),
+        ended === "completed"
+          ? `Subagent "far" () completed ()\nAll nine tests pass.\n\n${ask("last")}`
+          : ask("last"),
+      );
+      assert.equal(told("again"), ask("again"));
+      assert.equal(yield* delivery, "acknowledged");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a result that arrived while the lead's next session opened still reaches it", () =>
+  Effect.gen(function* () {
+    const { server, hear, say } = yield* stoppedFar;
+    yield* server.send({
+      type: "provider.switch",
+      commandId: CommandId.make("switch"),
+      threadId: chat,
+      modelSelection: accountB,
+    });
+    server.world.opening = "waits";
+    yield* say("next");
+    assert.isEmpty(jobPrompts(server.world.state, "next"));
+    yield* hear("completed");
+    yield* server.openGate("opening");
+    yield* server.openGate("next");
+    yield* server.settle(10);
+    yield* server.orchestrator.recoverDelegatedTasks;
+    yield* say("last");
+    yield* say("again");
+    const next = jobPrompts(server.world.state, "next")[0]!.text;
+    assert.include(next, "Stopped before it reported.");
+    assert.include(jobPrompts(server.world.state, "last")[0]!.text, "All nine tests pass.");
+    assert.lengthOf(promptsWith(server.world.state, "All nine tests pass."), 1);
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each(["carried", "read"] as const)(
+  "a late result reaches a turn that %s news of the Stop",
+  (how) =>
+    Effect.gen(function* () {
+      const { server, hear, say, told } = yield* stoppedFar;
+      yield* say("next");
+      const taskId = NodeId.make("node:far");
+      const { runs } = yield* server.projections.getThreadRecords(chat, ["runs"]);
+      const run = runs.find((r) => r.carriedTaskIds?.includes(taskId))!;
+      // The result beats the turn's automatic acknowledgement to the parent lock.
+      // Reading the actual report with task_status in that turn does count.
+      yield* hear("completed");
+      const ack = yield* server.send({
+        type: "delegated_task.completion-delivery.acknowledge",
+        commandId: CommandId.make(
+          how === "carried" ? `server:carried-result:${run.id}:${taskId}` : "task-status",
+        ),
+        parentThreadId: chat,
+        taskId,
+        observedByRunId: run.id,
+      });
+      assert.isTrue(Exit.isSuccess(ack));
+      yield* server.openGate("next");
+      yield* server.settle(5);
+      yield* say("last");
+      assert.equal(told("last").includes("All nine tests pass."), how === "carried");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a lead hears again of the Stop when the turn that told it is undone", () =>
+  Effect.gen(function* () {
+    const { server, hear, delivery, say, told } = yield* stoppedFar;
+    yield* server.openGate("next");
+    yield* say("next");
+    assert.equal(told("next"), stoppedLine + ask("next"));
+    // The turns before it: "one", and the wake with the report of "near".
+    yield* takeBackTo(server, 2);
+    assert.equal(yield* delivery, "disposed");
+    yield* say("last");
+    assert.equal(told("last"), stoppedLine + ask("last"));
+    yield* hear("cancelled");
+    yield* server.settle(5);
+    yield* say("again");
+    assert.equal(told("again"), ask("again"));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("Undo of the result after the Stop leaves the result for the next turn", () =>
+  Effect.gen(function* () {
+    const { server, hear, delivery, say, told } = yield* stoppedFar;
+    yield* server.openGate("next");
+    yield* say("next");
+    assert.equal(told("next"), stoppedLine + ask("next"));
+    yield* hear("completed");
+    yield* server.settle(5);
+    yield* say("last");
+    const result = 'Subagent "far" () completed ()\nAll nine tests pass.\n\n';
+    assert.equal(told("last"), result + ask("last"));
+    // Keep the turn that announced the Stop. Undo only the turn that read the report.
+    yield* takeBackTo(server, 3);
+    assert.equal(yield* delivery, "pending");
+    yield* say("again");
+    assert.equal(told("again"), result + ask("again"));
+    assert.equal(yield* delivery, "acknowledged");
+  }).pipe(Effect.scoped),
+);
+
+// Seeds 1503 and 1612.
+it.effect("the notice of a question answered before the lead read it leaves no open row", () =>
+  Effect.gen(function* () {
+    const server = yield* bootServer({
+      folder: yield* makeFaultFolder,
+      jobs: {
+        one: [{ delegate: "child" }, { gate: "lead" }, { say: "done" }],
+        child: [{ card: "choice" }, { gate: "child" }, { say: resultOf("child") }],
+      },
+    });
+    server.world.reading = "later";
+    yield* createProject(server);
+    yield* server.send(createThread(chat));
+    yield* server.send(userMessage(chat, ask("one")));
+    yield* server.settle(10);
+    const notice = Effect.map(
+      server.projections.getThreadRecords(chat, ["turnItems"], {
+        turnItemTypes: ["notification"],
+      }),
+      ({ turnItems }) => turnItems.map((item) => item.status),
+    );
+    assert.deepEqual(yield* notice, ["pending"]);
+    assert.equal(yield* answerRequests(server), 1);
+    yield* server.openGate("lead");
+    yield* server.settle(10);
+    assert.deepEqual(yield* notice, ["cancelled"]);
+    // No turn for a question that nobody can answer any more.
+    assert.lengthOf(
+      server.world.state.prompts.filter((prompt) => prompt.threadId === chat),
+      1,
+    );
+    yield* server.openGate("child");
+    yield* server.settle(20);
+    assert.lengthOf(promptsWith(server.world.state, resultOf("child")), 1);
+    assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+  }).pipe(Effect.scoped),
+);
+
+// Stop is team seed 312, with a program that never heeds it.
+it.effect.each(
+  (["later", "refuses at the end"] as const).flatMap((reading) =>
+    (["Send now", "Stop reply", "Stop", "Stop after Stop reply"] as const).map((cutBy) => ({
+      cutBy,
+      reading,
+    })),
+  ),
+)(
+  "a subagent's question that $cutBy cut is told if it still counts, with news read $reading",
+  ({ cutBy, reading }) =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: {
+          one: [{ delegate: "child" }, { gate: "lead" }, { say: "done" }],
+          next: [{ say: "next" }],
+          child: [{ card: "choice" }, { gate: "child" }, { say: resultOf("child") }],
+        },
+      });
+      server.world.reading = reading;
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      yield* server.send(userMessage(chat, ask("one")));
+      yield* server.settle(10);
+      if (cutBy === "Send now") yield* server.send(userMessage(chat, ask("next"), "queue"));
+      const { runs } = yield* server.projections.getThreadRecords(chat, ["runs"]);
+      const stopped = cutBy.startsWith("Stop") && cutBy !== "Stop reply";
+      if (stopped) server.world.stopping = "never";
+      const cut = (
+        extra: Pick<
+          Extract<OrchestrationV2Command, { type: "run.interrupt" }>,
+          "holdQueue" | "keepHelpers" | "sendQueuedRunId"
+        >,
+      ) =>
+        server.send({
+          type: "run.interrupt",
+          commandId: CommandId.make(`cut:${JSON.stringify(extra)}`),
+          threadId: chat,
+          runId: runs[0]!.id,
+          ...extra,
+        });
+      if (cutBy === "Send now") yield* cut({ keepHelpers: true, sendQueuedRunId: runs[1]!.id });
+      if (cutBy.endsWith("Stop reply")) yield* cut({ keepHelpers: true });
+      if (stopped) yield* cut({ holdQueue: true });
+      server.world.reading = "at once";
+      yield* server.settle(60);
+      assert.lengthOf(promptsWith(server.world.state, "Which one for choice?"), stopped ? 0 : 1);
+      const { turnItems } = yield* server.projections.getThreadRecords(chat, ["turnItems"], {
+        turnItemTypes: ["notification"],
+      });
+      assert.deepEqual(
+        turnItems.map((item) => item.status),
+        [stopped && reading === "later" ? "interrupted" : "completed"],
+      );
+      if (stopped) return;
+      assert.equal(yield* answerRequests(server), 1);
+      yield* server.openGate("child");
+      yield* server.settle(20);
+      assert.lengthOf(promptsWith(server.world.state, resultOf("child")), 1);
+      assert.deepEqual(yield* findStuckWork(server, { restarted: false }), []);
+    }).pipe(Effect.scoped),
 );
 
 it.effect("a steer sent while Stop is still landing goes out after it, with the held queue", () =>
@@ -779,6 +1189,84 @@ const takeBackTo = Effect.fnUntraced(function* (server: FaultServer, turns: numb
   });
   if (seconds > 0) yield* server.settle(seconds);
 });
+
+it.effect.each(["monitor:1", "monitor:recovered"])(
+  "undo cannot erase the turn that owns a live shell kept across a restart (%s)",
+  (monitorId) =>
+    Effect.gen(function* () {
+      let running = true;
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: { one: [{ say: "one" }], two: [{ say: "two" }] },
+      }).pipe(
+        Effect.provide(
+          Layer.mock(MonitorService)({
+            hasOpenWork: () => running,
+            ownsCwd: () => false,
+            canDeliver: () => true,
+            list: (threadId) =>
+              Effect.sync(() =>
+                running
+                  ? [
+                      {
+                        monitorId,
+                        threadId,
+                        description: "Training",
+                        startedAt: 0,
+                        timeoutMs: null,
+                        persistent: true,
+                        durable: true,
+                        adoptedFrom: ["item:kept"],
+                      },
+                    ]
+                  : [],
+              ),
+          }),
+        ),
+      );
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      for (const job of ["one", "two"]) {
+        yield* server.send(userMessage(chat, ask(job)));
+        yield* server.settle();
+      }
+      const note = JSON.stringify([
+        { kind: "shell", label: "Training", id: "item:kept", monitorId: "monitor:1" },
+      ]);
+      // Recovery from the scope alone can assign a new monitor id after a failed journal write.
+      yield* server.sql`
+        UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(payload_json, '$.restartCancelledBackgroundWork', json(${note}))
+        WHERE thread_id = ${chat} AND ordinal = 1
+      `;
+      const { checkpoints } = yield* server.projections.getThreadRecords(chat, ["checkpoints"]);
+      const undo = (ordinal: number, name: string) => {
+        const target = checkpoints.find((checkpoint) => checkpoint.ordinalWithinScope === ordinal)!;
+        return server.send({
+          type: "checkpoint.rollback",
+          commandId: CommandId.make(name),
+          threadId: chat,
+          scopeId: target.scopeId,
+          checkpointId: target.id,
+          restoreFiles: false,
+        });
+      };
+      assert.equal(
+        refusal(yield* undo(0, "erase")),
+        "Wait for the background job or stop it before undoing this turn.",
+      );
+      assert.equal(refusal(yield* undo(1, "keep")), undefined);
+      yield* server.settle();
+      running = false;
+      assert.equal(refusal(yield* undo(0, "after")), undefined);
+      yield* server.settle();
+      const { runs } = yield* server.projections.getThreadRecords(chat, ["runs"]);
+      assert.deepEqual(
+        runs.map((run) => run.status),
+        ["rolled_back", "rolled_back"],
+      );
+    }).pipe(Effect.scoped),
+);
 
 it.effect("an undo never takes a later message with it that the person did not see", () =>
   Effect.gen(function* () {

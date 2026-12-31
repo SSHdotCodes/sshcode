@@ -220,6 +220,10 @@ export function resolveBranchTriggerLabel(input: {
   resolvedActiveBranch: string | null;
   resolvedActiveBranchIsRemote: boolean | null;
   startFromOrigin: boolean;
+  hasPrimaryRemote?: boolean | undefined;
+  /** Whether Git said that no branch is checked out, as while it rebases one. */
+  isDetached?: boolean;
+  rebasedBranch?: string | undefined;
 }): string {
   const {
     activeWorktreePath,
@@ -228,12 +232,15 @@ export function resolveBranchTriggerLabel(input: {
     resolvedActiveBranchIsRemote,
     startFromOrigin,
   } = input;
-  if (!resolvedActiveBranch) {
-    return "Select branch";
+  const picksWorktreeBase = effectiveEnvMode === "worktree" && !activeWorktreePath;
+  // The branch a chat remembers is not where the next commit goes.
+  if (input.isDetached && !picksWorktreeBase) {
+    return input.rebasedBranch ? `Rebasing ${input.rebasedBranch}` : "No branch";
   }
-  if (effectiveEnvMode === "worktree" && !activeWorktreePath) {
+  if (!resolvedActiveBranch) return "Select branch";
+  if (picksWorktreeBase) {
     const baseRef =
-      startFromOrigin && resolvedActiveBranchIsRemote === false
+      startFromOrigin && input.hasPrimaryRemote !== false && resolvedActiveBranchIsRemote === false
         ? `origin/${resolvedActiveBranch}`
         : resolvedActiveBranch;
     return `From ${baseRef}`;

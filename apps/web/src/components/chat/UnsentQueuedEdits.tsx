@@ -10,6 +10,7 @@ import { isUnchangedQueuedEdit, type RecoveredQueuedEdit } from "./recoveredQueu
 interface UnsentQueuedEditsProps {
   /** Saved edits of this chat's queued messages, without the one open in the composer. */
   readonly entries: ReadonlyArray<RecoveredQueuedEdit>;
+  readonly cwd?: string | undefined;
   /** Null until the chat loads: nothing says yet whether a message is still queued. */
   readonly projection: {
     readonly runs: ReadonlyArray<{ readonly id: string; readonly status: string }>;
@@ -29,6 +30,7 @@ interface UnsentQueuedEditsProps {
 
 export function UnsentQueuedEdits({
   entries,
+  cwd,
   projection,
   busy,
   onResume,
@@ -53,6 +55,8 @@ export function UnsentQueuedEdits({
       draft?.prompt ?? "",
       [...(entry.context?.records ?? []), ...(draft?.threadContexts ?? [])],
       privacy,
+      false,
+      cwd,
     ).trim();
     return [
       <ComposerBanner.Row key={entry.draftId}>

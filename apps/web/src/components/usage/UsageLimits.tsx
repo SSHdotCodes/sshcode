@@ -8,7 +8,6 @@ import {
   ServerProviderUsageWindow,
   UsageProviderKind,
 } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
 import {
   displayProviderUsageWindows,
   elapsedShare,
@@ -20,13 +19,10 @@ import {
   remainingPercent,
   remainingPercentLabel,
 } from "@t3tools/shared/usageLimits";
-import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
-import { Fragment, type ReactNode, useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
-import { displayLabelsAtom } from "../../state/environmentLabels";
-import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -42,8 +38,7 @@ import {
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { UsageLimitsPooled } from "./UsageLimitsPooled";
-import { isUsageProgramHidden, PROVIDER_PRESENTATION } from "./usageProviders";
+import { PROVIDER_PRESENTATION } from "./usageProviders";
 
 const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof GaugeIcon }> = {
   ahead: { label: "Ahead of pace: spending faster than the window elapses", icon: TrendingUpIcon },
@@ -347,67 +342,4 @@ export function ResetCredits({
       />
     </div>
   );
-}
-
-/**
- * Subscription quota across every connected environment's providers and hubs,
- * pooled per provider. The page advances `now` while visible; readings that
- * arrive live advance it as well (see `limitsClock`).
- */
-export function UsageLimitsSection({
-  selectedEnvironmentIds,
-  hiddenProviders,
-  now,
-  cursorPrompt,
-}: {
-  readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
-  readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
-  readonly now: number;
-  readonly cursorPrompt?: ReactNode;
-}) {
-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const labels = useAtomValue(displayLabelsAtom);
-  // Hidden programs leave both native accounts and hub accounts, so their
-  // bars, notices, and external links all drop out together.
-  const selected = new Map(
-    [...presentations].flatMap(([id, presentation]) => {
-      if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
-      const config = presentation.serverConfig;
-      const label = labels.get(id) ?? presentation.entry.target.label;
-      const named = { ...presentation, entry: { target: { label } } };
-      if (hiddenProviders.size === 0 || config === null) return [[id, named] as const];
-      return [
-        [
-          id,
-          {
-            ...named,
-            serverConfig: {
-              ...config,
-              providers: config.providers.filter(
-                ({ driver, instanceId }) =>
-                  !isUsageProgramHidden(
-                    hiddenProviders,
-                    driver,
-                    harnessMascotAgentId(
-                      driver,
-                      config.settings.providerInstances[instanceId]?.config,
-                    ),
-                  ),
-              ),
-              // A hub left with no visible accounts is dropped, not reported as empty.
-              usageLimitSources: config.usageLimitSources?.flatMap((source) => {
-                const accounts = source.accounts.filter(
-                  (account) => !isUsageProgramHidden(hiddenProviders, account.driver),
-                );
-                return accounts.length === 0 && source.accounts.length > 0
-                  ? []
-                  : [{ ...source, accounts }];
-              }),
-            },
-          },
-        ] as const,
-      ];
-    }),
-  );
-  return <UsageLimitsPooled presentations={selected} now={now} cursorPrompt={cursorPrompt} />;
 }

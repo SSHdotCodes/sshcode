@@ -11,30 +11,50 @@
  */
 export const VIBE_SESSION_MAIN = String.raw`
 import functools
+import vibe
 from vibe.acp import entrypoint
 from vibe.app_server import _runtime_resources as resources
-from vibe.core.config.layers.user import UserConfigLayer, SuppliedUserConfigLayer
+from vibe.core.config.layers.user import UserConfigLayer
 
 params = resources.ModelConfigWriteParams
-if "session_only" not in params.model_fields:
+if "session_only" in params.model_fields:
+    from vibe.core.config.layers.user import SuppliedUserConfigLayer as MemoryLayer
+
+    def session_params(**values):
+        values["session_only"] = True
+        return params(**values)
+
+    resources.ModelConfigWriteParams = session_params
+    UserConfigLayer.shared_store = False
+    UserConfigLayer._store_lock = MemoryLayer._store_lock
+elif getattr(vibe, "__version__", None) == "2.26.1":
+    # This release writes model picks through UserConfigLayer alone. Its
+    # discovery layer has the same in-memory snapshot and save operations.
+    from vibe.core.config.layers.discovered import DiscoveredConfigLayer as MemoryLayer
+else:
     raise SystemExit("This Vibe release cannot keep model changes in the session.")
 
-def session_params(**values):
-    values["session_only"] = True
-    return params(**values)
-
-resources.ModelConfigWriteParams = session_params
 read_file = UserConfigLayer._build_config_snapshot
 
 async def read_user(layer):
     if hasattr(layer, "_data"):
-        return await SuppliedUserConfigLayer._build_config_snapshot(layer)
+        return await MemoryLayer._build_config_snapshot(layer)
     return await read_file(layer)
 
-UserConfigLayer.shared_store = False
 UserConfigLayer._build_config_snapshot = read_user
-UserConfigLayer._save_to_store = SuppliedUserConfigLayer._save_to_store
-UserConfigLayer._store_lock = SuppliedUserConfigLayer._store_lock
+UserConfigLayer._save_to_store = MemoryLayer._save_to_store
+
+# SSHCode sends the continuation itself. On Vibe 3.2.9, opening a saved chat
+# can also start the unfinished turn immediately, before that prompt arrives.
+# Only change the initial open, leaving Vibe's live reconnect path alone.
+try:
+    from vibe.app_server import session
+except ImportError:
+    pass
+else:
+    resume = getattr(session, "SessionResumeParams", None)
+    if "interrupt_left_turn" in getattr(resume, "model_fields", {}):
+        session.SessionResumeParams = functools.partial(resume, interrupt_left_turn=True)
 
 # Vibe's own window can hand a message to a working turn, its ACP side can't. Answer the
 # steering request other agents take. A release without these APIs queues messages as before.

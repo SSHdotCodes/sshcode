@@ -3,7 +3,8 @@ import { ApiKeyExpiryPicker } from "./ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
 import {
-  apiKeyProviderLabel,
+  apiKeySentTo,
+  KEY_CHAT_ONLY_NOTE,
   savedKeyAction,
   savedKeyOffers,
   secretRequestApproval,
@@ -31,7 +32,10 @@ import { environmentSession } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
+import { ConnectDetails } from "./ConnectDetails";
 import { Input } from "../ui/input";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { useSecretRequestCardRef } from "./secretRequestView";
 import { WorkLogRow } from "./WorkLog";
 
 /**
@@ -65,7 +69,19 @@ export function SecretRequestCard(props: {
       />
     );
   }
-  return <PendingSecretRequestForm environmentId={props.environmentId} item={item} />;
+  return <SeenSecretRequestForm environmentId={props.environmentId} item={item} />;
+}
+
+/** Tells the message box whether the card is in sight. */
+function SeenSecretRequestForm(props: {
+  readonly environmentId: EnvironmentId;
+  readonly item: SecretRequestItem;
+}) {
+  return (
+    <div ref={useSecretRequestCardRef(props.item.id)}>
+      <PendingSecretRequestForm {...props} />
+    </div>
+  );
 }
 
 function SavedKeyOffers(props: {
@@ -219,17 +235,24 @@ function PendingSecretRequestForm(props: {
         <h3 className="text-sm font-medium" id={inputId}>
           {info.heading}
         </h3>
-        <div className="divide-y divide-border/60">
-          {info.rows.map((row) => (
-            <div
-              key={row.id}
-              className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5 text-sm"
-            >
-              <span>{row.label}</span>
-              <span className="wrap-anywhere text-xs text-muted-foreground">{row.detail}</span>
-            </div>
-          ))}
-        </div>
+        {info.folded ? (
+          <>
+            <p className="wrap-anywhere text-sm text-muted-foreground">{info.summary}</p>
+            <ConnectDetails rows={info.rows} />
+          </>
+        ) : (
+          <div className="divide-y divide-border/60">
+            {info.rows.map((row) => (
+              <div
+                key={row.id}
+                className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5 text-sm"
+              >
+                <span>{row.label}</span>
+                <span className="wrap-anywhere text-xs text-muted-foreground">{row.detail}</span>
+              </div>
+            ))}
+          </div>
+        )}
         {info.repo ? (
           <fieldset className="space-y-1.5 text-sm" disabled={disabled}>
             <legend className="sr-only">Where these keys may be used</legend>
@@ -261,7 +284,7 @@ function PendingSecretRequestForm(props: {
           </fieldset>
         ) : null}
         <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
-          <p>{info.summary}</p>
+          {info.folded ? null : <p>{info.summary}</p>}
           {info.notice ? <p>{info.notice}</p> : null}
         </div>
         {error || !allowed ? (
@@ -271,14 +294,14 @@ function PendingSecretRequestForm(props: {
           >
             {error ??
               (remote
-                ? "Approve this on the computer running SSHCode. Keys are released only from a direct connection."
+                ? `Approve this on the computer running SSHCode: ${access === "not-owner" ? "this window isn’t signed in as its owner" : "keys need a direct connection, which this window doesn’t have right now"}. The card stays open.`
                 : SECRET_REQUEST_OWNER_HINT)}
           </p>
         ) : null}
         {remote ? null : (
           <div className="flex items-center justify-end gap-2">
             <Button type="button" size="sm" variant="ghost" onClick={decline} disabled={disabled}>
-              Decline
+              {info.decline}
             </Button>
             <Button type="button" size="sm" onClick={approve} disabled={disabled}>
               {submitting ? "Sending…" : info.confirm}
@@ -350,7 +373,7 @@ function PendingSecretRequestForm(props: {
     </Button>
   );
 
-  const provider = item.apiKey && apiKeyProviderLabel(item.apiKey);
+  const sentTo = item.apiKey && apiKeySentTo(item.apiKey);
   if (remote) {
     return (
       <section
@@ -367,7 +390,10 @@ function PendingSecretRequestForm(props: {
           ) : null}
         </div>
         <p role="alert" className="text-xs text-warning-foreground">
-          Save this on the computer running SSHCode. Keys are saved only from a direct connection.
+          Save this on the computer running SSHCode.{" "}
+          {access === "not-owner"
+            ? "This window isn’t signed in as its owner."
+            : "Keys are saved only from a direct connection."}
         </p>
       </section>
     );
@@ -400,7 +426,7 @@ function PendingSecretRequestForm(props: {
         {item.apiKey ? (
           <p className="font-mono text-xs text-muted-foreground">{item.apiKey.name}</p>
         ) : null}
-        {provider ? <p className="text-xs text-muted-foreground">Sent only to {provider}</p> : null}
+        {sentTo ? <p className="text-xs text-muted-foreground">{sentTo}</p> : null}
         {item.reason.trim() ? <p className="text-sm text-muted-foreground">{item.reason}</p> : null}
       </div>
       {offers.length > 0 ? (
@@ -441,28 +467,20 @@ function PendingSecretRequestForm(props: {
       )}
       {item.apiKey ? (
         <div className="flex flex-col gap-3">
-          <div role="group" aria-label="API key scope" className="flex gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={scope === "chat" ? "secondary" : "outline"}
-              aria-pressed={scope === "chat"}
-              disabled={submitting || !allowed}
-              onClick={() => setScope("chat")}
-            >
-              This chat only
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={scope === "all" ? "secondary" : "outline"}
-              aria-pressed={scope === "all"}
-              disabled={submitting || !allowed}
-              onClick={() => setScope("all")}
-            >
-              All chats
-            </Button>
-          </div>
+          <ToggleGroup
+            aria-label="API key scope"
+            value={[scope]}
+            disabled={submitting || !allowed}
+            onValueChange={([next]) => {
+              if (next === "chat" || next === "all") setScope(next);
+            }}
+          >
+            <Toggle value="chat">This chat only</Toggle>
+            <Toggle value="all">All chats</Toggle>
+          </ToggleGroup>
+          {scope === "chat" ? (
+            <p className="text-xs text-muted-foreground">{KEY_CHAT_ONLY_NOTE}</p>
+          ) : null}
           <ApiKeyExpiryPicker
             value={expiresAt}
             onChange={setExpiresAt}

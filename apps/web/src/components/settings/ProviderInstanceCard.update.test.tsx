@@ -161,7 +161,7 @@ it("shows a failed installer's explanation without a version advisory and remove
       root.render(
         <ProviderInstanceCard
           instanceId={instanceId}
-          instance={{ driver }}
+          instance={{ driver, displayName: "Frost Account" }}
           driverOption={undefined}
           liveProvider={provider}
           mode="editor"
@@ -180,6 +180,7 @@ it("shows a failed installer's explanation without a version advisory and remove
     );
   try {
     await show();
+    expect(host.textContent).toContain("Frost Account");
     expect(host.textContent).toContain("No space left on device");
     expect(host.textContent).not.toContain("private-test-value");
     await show(true);
@@ -188,8 +189,11 @@ it("shows a failed installer's explanation without a version advisory and remove
     expect(host.textContent).not.toContain("No space left");
     privacy.mockReturnValue(true);
     await show();
+    expect(host.innerHTML).not.toContain("Frost Account");
+    expect(host.textContent).toMatch(/Account [a-z0-9]{7}/);
     expect(host.textContent).not.toContain("No space left");
   } finally {
+    privacy.mockReturnValue(false);
     await act(() => root.unmount());
     vi.unstubAllGlobals();
   }

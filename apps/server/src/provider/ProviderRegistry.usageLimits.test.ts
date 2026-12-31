@@ -1,6 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ServerSettings as Settings,
+} from "@t3tools/contracts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -9,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -17,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import { collectUsageLimits } from "../mcp/OrchestratorUsageLimits.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
@@ -53,6 +61,7 @@ const withRegistry = <A, E, R>(
   entries: readonly { provider: ServerProvider; refresh: Effect.Effect<ServerProvider> }[],
   test: Effect.Effect<A, E, R | ProviderRegistry.ProviderRegistry>,
   baseDir?: string,
+  settings?: Layer.Layer<ServerSettings.ServerSettingsService>,
 ) => {
   const instances = entries.map(({ provider, refresh }) => ({
     instanceId: provider.instanceId,
@@ -81,6 +90,7 @@ const withRegistry = <A, E, R>(
     Effect.provide(
       ProviderRegistry.layer.pipe(
         Layer.provide(registryLayer),
+        Layer.provide(settings ?? Layer.empty),
         Layer.provide(ModelManifest.layerTest),
         Layer.provide(
           ServerConfig.layerTest(process.cwd(), baseDir ?? { prefix: "t3-usage-refresh-" }),
@@ -90,6 +100,82 @@ const withRegistry = <A, E, R>(
     ),
   );
 };
+
+it.effect(
+  "publishes and clears the last failed reset check without changing quota readings",
+  () => {
+    const providers = [
+      provider("codex"),
+      { ...provider("claudeAgent"), driver: ProviderDriverKind.make("claudeAgent") },
+    ];
+    return withRegistry(
+      providers.map((entry) => ({ provider: entry, refresh: Effect.succeed(entry) })),
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        const before = yield* registry.getProviders;
+        const at = "2026-12-29T01:30:00.000Z";
+        yield* registry.setAnnouncedResetCheckFailure!(at);
+        expect(
+          (yield* registry.getProviders).map((p) => p.usageLimits?.announcedResetCheckFailedAt),
+        ).toEqual([at, undefined]);
+        yield* registry.setAnnouncedResetCheckFailure!(undefined);
+        expect(yield* registry.getProviders).toEqual(before);
+      }),
+    ).pipe(Effect.scoped);
+  },
+);
+
+it.effect("puts an announced early reset on the limits, and republishes when it changes", () =>
+  Effect.gen(function* () {
+    const changes = yield* PubSub.unbounded<Settings>();
+    const codex = ProviderDriverKind.make("codex");
+    const announced = (hour: string) => ({
+      [codex]: { by: `1970-01-01T${hour}:00:00.000Z`, saidAt: "1970-01-01T00:00:00.000Z" },
+    });
+    const at = (providers: ReadonlyArray<ServerProvider>) =>
+      providers.map((entry) => entry.usageLimits?.windows[0]?.announcedResetAt);
+    const codexOnly = provider("codex");
+    yield* withRegistry(
+      [
+        codexOnly,
+        { ...provider("claudeAgent"), driver: ProviderDriverKind.make("claudeAgent") },
+      ].map((entry) => ({
+        provider: entry,
+        refresh: Effect.succeed(entry),
+      })),
+      Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        expect(at(yield* registry.getProviders)).toEqual(["1970-01-01T09:00:00.000Z", undefined]);
+        const next = yield* registry.streamChanges.pipe(
+          Stream.runHead,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        // Lets the subscription and the registry's own watcher start.
+        yield* TestClock.adjust("1 second");
+        yield* PubSub.publish(changes, {
+          ...DEFAULT_SERVER_SETTINGS,
+          announcedResets: announced("11"),
+        });
+        const published = Option.getOrThrow(yield* Fiber.join(next));
+        expect(at(published)).toEqual(["1970-01-01T11:00:00.000Z", undefined]);
+        yield* TestClock.adjust("15 hours");
+        expect(at(yield* registry.getProviders)).toEqual([undefined, undefined]);
+      }),
+      undefined,
+      Layer.mock(ServerSettings.ServerSettingsService)({
+        getProviderPolicy: Effect.succeed({
+          ...DEFAULT_SERVER_SETTINGS,
+          announcedResets: announced("09"),
+        }),
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+        streamChanges: Stream.fromPubSub(changes),
+        subscribeChanges: PubSub.subscribe(changes).pipe(
+          Effect.map((subscription) => Stream.fromSubscription(subscription)),
+        ),
+      }),
+    );
+  }).pipe(Effect.scoped),
+);
 
 it.effect("restores Google Pro to its notice, never to old windows, and never retries it", () =>
   Effect.gen(function* () {

@@ -32,6 +32,8 @@ const isNonBlank = Schema.makeFilter((value: string) => value.trim().length > 0,
   arbitraryConstraint: { minLength: 1 },
 });
 export const TrimmedNonEmptyString = TrimmedString.check(isNonBlank);
+/** A path as it is on disk. A name may start or end with a space, and trimmed it is another file. */
+export const ExactPath = Schema.String.check(isNonBlank);
 
 function isAsciiWhitespace(code: number): boolean {
   return (

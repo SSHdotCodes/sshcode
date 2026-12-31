@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { DelegateTaskAnswer } from "./agentAnswers.ts";
 import * as RemoteLinkService from "../orchestration-v2/RemoteLinkService.ts";
 import { layerFixed as layerRemoteLinksFixed } from "../link/RemoteLinksSwitch.ts";
 import { makeMemoryRemoteLinkTransport } from "../orchestration-v2/testkit/RemoteLinkTransport.testkit.ts";
@@ -8,7 +9,6 @@ import {
   EnvironmentId,
   IsoDateTime,
   MessageId,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -116,7 +116,7 @@ const catalog: ReadonlyArray<ServerProvider> = [
   },
 ];
 
-const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 
 function makeSteerableLiveAdapter(
   capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>,

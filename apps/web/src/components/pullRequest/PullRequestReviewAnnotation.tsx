@@ -17,8 +17,7 @@ import { useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
 import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
-import { useCommittedRef } from "~/hooks/useCommittedRef";
-import { useKeptText } from "~/hooks/useKeptText";
+import { useKeptMessage } from "~/hooks/useKeptMessage";
 import { cn } from "~/lib/utils";
 
 import { Button } from "../ui/button";
@@ -181,8 +180,7 @@ export function ReviewThreadCard({
   // A resolved thread is finished work, so it opens collapsed and stays one line until asked for.
   const [expanded, setExpanded] = useState(!thread.isResolved);
   const replyBox = `pull-request-reply:${environmentId}:${pullRequestReviewKey(reference)}:${thread.id}`;
-  const [reply, setReply] = useKeptText(replyBox);
-  const replyRef = useCommittedRef(reply);
+  const { text: reply, setText: setReply, clearSent } = useKeptMessage(replyBox);
   const [replying, setReplying] = useState(reply !== "");
   // Only a box that opens by itself, over kept words, may have to leave the cursor alone.
   const [focusReply, setFocusReply] = useState(() => !replying || mayFocusKeptBox(replyBox));
@@ -248,11 +246,7 @@ export function ReviewThreadCard({
               }
             : previous,
         );
-        // Scrolling can remount this card. Its old ref can't see the new card's draft.
-        if (replyRef.current === reply) {
-          setReply((current) => (current === reply ? "" : current));
-          setReplying(false);
-        }
+        if (clearSent()) setReplying(false);
       }
     } finally {
       sendingRef.current = false;

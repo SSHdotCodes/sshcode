@@ -159,12 +159,14 @@ it.effect("starts, lists only the caller's sandboxes, pairs a background tab and
       id: files[0]?.id,
       url: "http://127.0.0.1:31001/",
       tabId: "qa-tab",
-      readyMs: 0,
       fixturePrompts: expect.stringContaining("qa:stream"),
     });
     expect(JSON.stringify(started)).not.toContain("private-credential");
-    const { fixturePrompts: _fixturePrompts, ...listed } = started;
-    expect(yield* qa.run(scope, { action: "status" })).toEqual({ sandboxes: [listed] });
+    const { fixturePrompts, ...listed } = started;
+    expect(yield* qa.run(scope, { action: "status" })).toEqual({
+      sandboxes: [listed],
+      fixturePrompts,
+    });
     const other = {
       ...scope,
       thread: {
@@ -193,6 +195,38 @@ it.effect("hands back the running sandbox for the same checkout instead of a col
     expect(other).not.toHaveProperty("reused");
     expect(first).not.toHaveProperty("reused");
     yield* qa.run(scope, { action: "stop" });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("gives a chat the fake model's words once, and in every status", () =>
+  Effect.gen(function* () {
+    const { qa, setReady, launched } = yield* fixture;
+    const up = yield* Deferred.make<void>();
+    setReady(Deferred.await(up));
+    const start = qa.run(scope, { action: "start", repositoryPath: "/checkout" });
+    // An answer that only says "still starting" does not count as having told them.
+    const waited = yield* callFor(start, "50 seconds", launched);
+    expect(waited).not.toHaveProperty("fixturePrompts");
+    expect(yield* qa.run(scope, { action: "status" })).not.toHaveProperty("fixturePrompts");
+    yield* Deferred.succeed(up, undefined);
+    yield* TestClock.adjust("1 second");
+    const words = expect.stringContaining("qa:stream");
+    expect(yield* start).toMatchObject({ tabId: "qa-tab", fixturePrompts: words });
+    expect(yield* start).toMatchObject({
+      reused: true,
+      fixturePrompts: "As before; status lists them.",
+    });
+    expect(yield* qa.run(scope, { action: "status" })).toMatchObject({ fixturePrompts: words });
+    const other = {
+      ...scope,
+      thread: { ...scope.thread, threadId: ThreadId.make("other-thread") },
+    };
+    expect(yield* qa.run(other, { action: "start", repositoryPath: "/checkout" })).toMatchObject({
+      fixturePrompts: words,
+    });
+    // After an hour (when compaction may have dropped earlier answers), start sends the words again.
+    yield* TestClock.adjust("61 minutes");
+    expect(yield* start).toMatchObject({ tabId: "qa-tab", fixturePrompts: words });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   scopes: new Set<string>(),
   primaryScopes: new Set<string>(),
   branch: "main",
+  gitEmptyMerge: true as true | undefined,
   worktrees: [] as string[],
   thread: {
     id: "thread",
@@ -14,6 +15,7 @@ const state = vi.hoisted(() => ({
     branch: "main",
     worktreePath: null as string | null,
   },
+  requests: [] as unknown[],
   commits: 0,
   pushes: 0,
   metadataRequests: [] as { environmentId: string; branch: string }[],
@@ -27,6 +29,16 @@ vi.mock("react", () => ({
   useMemo: (factory: () => unknown) => factory(),
   useEffect: () => {},
   useEffectEvent: (callback: unknown) => callback,
+}));
+vi.mock("./entities", () => ({
+  useEnvironmentServerConfigValue: (id: string, select: (config: unknown) => unknown) =>
+    select({
+      environment: {
+        capabilities: {
+          gitEmptyMerge: id === state.thread.environmentId ? state.gitEmptyMerge : true,
+        },
+      },
+    }),
 }));
 vi.mock("./session", () => ({
   useEnvironmentScope: (environmentId: unknown, scope: string) =>
@@ -111,6 +123,7 @@ vi.mock("./vcs", () => ({
         featureBranch?: boolean;
         expectedBranch?: string | null;
       }) => {
+        state.requests.push(input);
         if (input.expectedBranch !== undefined && state.branch !== input.expectedBranch)
           return AsyncResult.failure(Cause.fail(new Error("The branch changed.")));
         if (input.featureBranch) state.branch = "feature";
@@ -127,6 +140,14 @@ vi.mock("./vcs", () => ({
   },
 }));
 
+vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
+vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({}) }));
+vi.mock("../native/useOpenPullRequest", () => ({ useOpenPullRequest: () => vi.fn() }));
+vi.mock("../native/StackHeader", () => ({ NativeHeaderToolbar: null }));
+vi.mock("../components/nativeHeaderMenu.ios", () => ({ createNativeHeaderMenu: vi.fn() }));
+vi.mock("../features/terminal/terminalMenu", () => ({}));
+
+import { useThreadGitMenuDefinition } from "../features/threads/ThreadGitControls";
 import { useSelectedThreadGitActions } from "./use-selected-thread-git-actions";
 
 describe("thread Git mutation permissions", () => {
@@ -134,9 +155,11 @@ describe("thread Git mutation permissions", () => {
     state.scopes = new Set([AuthSourceControlWriteScope]);
     state.primaryScopes = new Set([AuthSourceControlWriteScope, AuthOrchestrationOperateScope]);
     state.branch = "main";
+    state.gitEmptyMerge = true;
     state.worktrees = [];
     state.thread.branch = "main";
     state.thread.worktreePath = null;
+    state.requests = [];
     state.commits = 0;
     state.pushes = 0;
     state.metadataRequests = [];
@@ -193,6 +216,57 @@ describe("thread Git mutation permissions", () => {
     expect(state.worktrees).toEqual([]);
     expect(state.thread.worktreePath).toBeNull();
   });
+
+  it.each([true, undefined] as const)(
+    "offers an empty merge only on a computer that checks it (capability %s)",
+    async (capability) => {
+      state.gitEmptyMerge = capability;
+      const actions = useSelectedThreadGitActions();
+      let pending: Promise<unknown> | undefined;
+      const menu = useThreadGitMenuDefinition({
+        environmentId: state.thread.environmentId,
+        threadId: state.thread.id,
+        currentBranch: state.branch,
+        gitOperationLabel: null,
+        gitStatus: {
+          isRepo: true,
+          hasPrimaryRemote: true,
+          isDefaultRef: true,
+          refName: state.branch,
+          hasWorkingTreeChanges: false,
+          workingTree: { files: [], insertions: 0, deletions: 0 },
+          unfinishedWork: { kind: "merge", branch: "other" },
+          hasUpstream: true,
+          aheadCount: 0,
+          behindCount: 0,
+          pr: null,
+        },
+        onPull: async () => {},
+        onRunAction: (input) => {
+          const result = actions.onRunSelectedThreadGitAction(input);
+          pending = result;
+          return result;
+        },
+      });
+      const finish = menu?.items.find((item) => item.id === "git-quick-action");
+      if (!finish || !("onPress" in finish)) throw new Error("Missing Git action");
+      if (!capability) {
+        expect(finish.disabled).toBe(true);
+        expect(finish.subtitle).toContain("Ask the agent");
+        finish.onPress();
+        expect(state.requests).toEqual([]);
+        return;
+      }
+      expect(finish.title).toBe("Finish merge");
+      expect(finish.disabled).toBe(false);
+      finish.onPress();
+      await pending;
+      // GitVcsDriver.prepareCommitContext treats absent reviewedPaths as commit everything.
+      expect(state.requests).toMatchObject([
+        { action: "commit", expectedBranch: "main", reviewedPaths: [] },
+      ]);
+    },
+  );
 
   it("keeps ordinary commits and pushes available without task permission", async () => {
     const actions = useSelectedThreadGitActions();

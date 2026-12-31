@@ -339,6 +339,76 @@ describe("t3 heavy lock-file CLI", () => {
     expect((await holder.closed).code).toBe(0);
   }, 30_000);
 
+  it("runs the command for a waiter from the version before, which sends no go", async () => {
+    const env = cliEnv(tempDir("t3-heavy-older-waiter-"), 1);
+    const child = NodeChildProcess.spawn(
+      process.execPath,
+      [BIN, "heavy", "--stage2", "--", ...nodeScript("process.exit(7)")],
+      {
+        env: {
+          ...env,
+          T3_HEAVY_CALLER_ENV_B64: Buffer.from(JSON.stringify(env)).toString("base64"),
+        },
+        stdio: ["ignore", "ignore", "ignore", "pipe"],
+      },
+    );
+    let report = "";
+    child.stdio[3]!.on("data", (bytes: Buffer) => (report += bytes.toString("utf8")));
+    const code = await new Promise((resolve) => child.once("close", resolve));
+    expect([code, report]).toEqual([7, `ready ${child.pid}\nexit 7\n`]);
+  }, 30_000);
+
+  it.runIf(isLinux)(
+    "aborts before starting the command when SIGTERM arrives mid-slot-acquisition",
+    async () => {
+      const root = tempDir("t3-heavy-mid-acquire-signal-");
+      const marker = NodePath.join(root, "command-ran");
+      const slowLock = NodePath.join(root, "slow-flock.sh");
+      NodeFS.writeFileSync(
+        slowLock,
+        `#!/bin/sh\necho lock-started >&2\nsleep 0.2\nexec /usr/bin/flock "$@"\n`,
+        { mode: 0o755 },
+      );
+      const runnerScript = `
+        import * as Effect from "effect/Effect";
+        import { runHeavyCommand } from ${JSON.stringify(NodePath.resolve(import.meta.dirname, "../heavy/queue.ts"))};
+        process.argv[1] = ${JSON.stringify(BIN)};
+        const result = await Effect.runPromise(runHeavyCommand({
+          command: ["/bin/sh", "-c", "echo ran > " + ${JSON.stringify(marker)}],
+          stateDir: ${JSON.stringify(NodePath.join(root, "queue"))},
+          slots: 1,
+          lockTool: { command: ${JSON.stringify(slowLock)}, busyCode: 75, argsBeforeFile: ["-n", "-E", "75"] },
+          environment: { ...process.env },
+        }));
+        process.exitCode = result.exitCode;
+      `;
+      const child = NodeChildProcess.spawn(
+        process.execPath,
+        ["--input-type=module", "-e", runnerScript],
+        {
+          cwd: NodePath.resolve(import.meta.dirname, "../.."),
+          env: cliEnv(root, 1),
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const lockStarted = new Promise<void>((resolve) => {
+        let seen = "";
+        child.stderr.on("data", (bytes: Buffer) => {
+          seen += bytes.toString("utf8");
+          if (seen.includes("lock-started\n")) resolve();
+        });
+      });
+      const closed = new Promise<number | null>((resolve) =>
+        child.once("close", (code) => resolve(code)),
+      );
+      await lockStarted;
+      child.kill("SIGTERM");
+      expect(await closed).toBe(143);
+      expect(NodeFS.existsSync(marker)).toBe(false);
+    },
+    30_000,
+  );
+
   it("does not load the full CLI module graph for heavy", async () => {
     const root = tempDir("t3-heavy-fast-path-");
     const marker = NodePath.join(root, "loaded-bincli");

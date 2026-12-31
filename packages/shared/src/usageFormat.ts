@@ -298,15 +298,25 @@ export function threadUsageRows(
     [];
   const updatingNote = usage.refreshing === true ? ["Updating usage…"] : [];
   const total = sum(usage.allTime.tokens);
+  // What ran on another computer is missing, so a total says "and more", like an unpriced one.
+  const elsewhere = usage.subagentsElsewhere ?? 0;
+  const elsewhereNote =
+    elsewhere > 0
+      ? [
+          `${formatCount(elsewhere)} ${elsewhere === 1 ? "subagent" : "subagents"} ran on another computer and ${elsewhere === 1 ? "is" : "are"} not counted.`,
+        ]
+      : [];
+  const more = elsewhere > 0 ? " +" : "";
   if (total > 0) {
     const tokens = usage.allTime.tokens;
     rows.push({
       label: "Tokens",
-      value: formatTokens(total),
+      value: `${formatTokens(total)}${more}`,
       fill: null,
       details: [
         ...updatingNote,
         `${formatCount(total)} tokens`,
+        ...elsewhereNote,
         `Uncached input ${formatTokens(tokens.uncachedInputTokens + tokens.cacheCreationTokens)} · cached input ${formatTokens(tokens.cachedInputTokens)} · output ${formatTokens(tokens.outputTokens)}`,
         `Today ${formatTokens(sum(usage.today.tokens))}`,
         ...usage.notes,
@@ -317,11 +327,12 @@ export function threadUsageRows(
       value:
         usage.allTime.unpricedTokens === total
           ? "Unpriced"
-          : `${formatUsd(usage.allTime.costUsd)}${usage.allTime.unpricedTokens > 0 ? " +" : ""}`,
+          : `${formatUsd(usage.allTime.costUsd)}${usage.allTime.unpricedTokens > 0 ? " +" : more}`,
       fill: null,
       details: [
         ...updatingNote,
         "At API prices; a subscription covers this",
+        ...elsewhereNote,
         `Today ${formatUsd(usage.today.costUsd)}${usage.today.unpricedTokens > 0 ? " + unpriced usage" : ""}`,
         ...(usage.allTime.unpricedTokens > 0
           ? [
@@ -371,14 +382,18 @@ export function threadUsageRows(
         ...usage.notes,
       ],
     });
-  if (usage.subagents.length > 0) {
+  if (usage.subagents.length > 0 || elsewhere > 0) {
     const subagentTokens = usage.subagents.reduce((sum, model) => sum + model.tokens, 0);
     rows.push({
       label: "Subagents",
-      value: `${formatCount(usage.subagentRuns)} ${usage.subagentRuns === 1 ? "run" : "runs"} · ${formatTokens(subagentTokens)} tokens`,
+      value:
+        usage.subagents.length === 0
+          ? `${formatCount(elsewhere)} elsewhere`
+          : `${formatCount(usage.subagentRuns)} ${usage.subagentRuns === 1 ? "run" : "runs"} · ${formatTokens(subagentTokens)} tokens${more}`,
       fill: null,
       details: [
         ...updatingNote,
+        ...elsewhereNote,
         ...usage.subagents.map(
           (model) =>
             `${model.model} ${formatCount(model.runs)} ${model.runs === 1 ? "run" : "runs"} · ${formatTokens(model.tokens)} tokens`,

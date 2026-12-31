@@ -1,4 +1,5 @@
 import { harnessIdentityTint } from "@t3tools/shared/harnessMascots";
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { EnvironmentId, ScheduledTask, ServerConfig } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { collectLimitAccounts, isUsageWindowLimited } from "@t3tools/shared/usageLimits";
@@ -6,13 +7,14 @@ import type { AccountSelection } from "@t3tools/shared/accountBalance";
 import { accountsByRoom, accountStandings } from "./accountRoutes.ts";
 import type { EnvironmentConnectionPhase } from "./connection/presentation.ts";
 import { namedReset } from "./providerHealth.ts";
-import { chatNeedsYou } from "./state/chatOrder.ts";
+import { chatNeedsYou, isChatOnSettledShelf } from "./state/chatOrder.ts";
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./state/models.ts";
 import {
   compareSessionBoxes,
   presentSessionBoxCached,
   sessionBoxConnectionPresentation,
   sessionBoxFacesFor,
+  sessionBoxGroup,
   sessionBoxFaceThreads,
   type SessionBoxPresentation,
 } from "./state/sessionBoxes.ts";
@@ -484,6 +486,7 @@ export function selectHappeningNow(
     readonly connectionPhase: (
       environmentId: EnvironmentId,
     ) => EnvironmentConnectionPhase | undefined;
+    readonly connectionChecking?: (environmentId: EnvironmentId) => boolean;
     /** Machines whose server tracks snoozing; elsewhere `snoozedUntil` is not trusted. */
     readonly snoozes?: (environmentId: EnvironmentId) => boolean;
     /** When this device last opened each chat, by `environment:chat`, for older servers. */
@@ -492,6 +495,8 @@ export function selectHappeningNow(
     readonly isHidden?: (thread: EnvironmentThreadShell) => boolean;
     /** Text-only lists can skip matching paintings against every chat on every update. */
     readonly assignFaces?: boolean;
+    /** The client's clock format, when it has a setting beyond the device locale. */
+    readonly formatClockTime?: ((at: number) => string) | undefined;
   },
 ) {
   const entries: HappeningNowEntry[] = [];
@@ -517,8 +522,13 @@ export function selectHappeningNow(
         : undefined,
       options.now,
     );
-    // A failed turn that is tried again by itself is still at work.
-    const works = threadRuntimeIsActive(thread.runtime) || thread.runtime?.retryAt !== undefined;
+    // A failed turn that is tried again by itself is still at work, and so is a lead whose
+    // subagents run on after its turn ("idle") or are paused by a limit (unless settled).
+    const works =
+      threadRuntimeIsActive(thread.runtime) ||
+      thread.runtime?.status === "idle" ||
+      (!isChatOnSettledShelf(thread) && hasPausedSubagents(thread.source.pendingBackgroundTasks)) ||
+      thread.runtime?.retryAt !== undefined;
     if (!needsYou && !works) continue;
     if (options.isHidden?.(thread) === true) continue;
     if (options.assignFaces !== false) faces ??= sessionBoxFacesFor(sessionBoxFaceThreads(threads));
@@ -528,10 +538,12 @@ export function selectHappeningNow(
         // A failure says "Failed" until the chat is opened.
         unseen: needsYou,
         face: faces?.get(thread.id),
+        formatClockTime: options.formatClockTime,
       }),
       options.connectionPhase(thread.environmentId),
+      options.connectionChecking?.(thread.environmentId) === true,
     );
-    if (!needsYou && box.tone !== "working") continue;
+    if (sessionBoxGroup(box, needsYou) === "recent") continue;
     entries.push({ thread, box, updatedAt: thread.updatedAt, needsYou });
   }
   entries.sort(compareSessionBoxes);

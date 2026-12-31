@@ -143,7 +143,8 @@ chat settles** for one of the project's actions, or set `"runOnSettle": true` on
 `t3.json` script, for example `cargo clean`. It runs each time a chat in its own
 worktree settles, manually or automatically, even if a terminal there still runs a
 command such as a dev server. Chats in the project's main checkout skip it, and
-a worktree that several chats share waits for the last of them. Its terminal
+a worktree that several chats share waits for the last of them. A worktree holding an
+unmerged pull request from another repository also skips it automatically. Its terminal
 closes when the command succeeds and stays open when it fails.
 
 On web and desktop, press a chat's **Settle** button and drag up or down to
@@ -191,15 +192,18 @@ across connected computers. Sidebar search on web, desktop, and mobile starts
 message search after two characters. It combines keywords and meaning, includes
 archived chats, and opens results at the matching message.
 
-Use remembered title words, a model or harness name, or part of a file name. You
-can enter words in any order or ask a short question. When nothing has a word as
+Use remembered title words, a model or harness name, or part of a file name.
+You can combine a model name with a topic, such as `opus invoices`.
+To find a linked pull request, enter `#83`, `PR 83`, or paste its URL.
+You can enter words in any order or ask a short question. When nothing has a word as
 you typed it, search looks for the closest one. Select **More results** when a
 search has more history to check. Open **Find in chat** from the iPhone chat
 header to search the conversation you are reading, including older messages.
 
-If you remember the day, try `the chat from yesterday about shipping`. You can
-also use `today`, `Dec 25`, or `2026-12-25`. This favors chats last active that
-day on each computer and keeps other matches available.
+If you remember the day, try `Dec 25 shipping`, `shipping on 2026-12-25`,
+`shipping from today` or `the chat from yesterday about shipping`. This favors
+chats last active that day on each computer and keeps other matches available.
+For the previous Monday through Sunday, try `shipping last week` or `last week shipping`.
 
 Search stays on the connected machine. If its local embedding model is unavailable,
 keyword search still works. Check progress or rebuild the index in **Settings →
@@ -225,6 +229,12 @@ to use it again. Only the filter stays in this window, without the words after i
 
 The palette remembers recently used actions on this device. Start a search with
 `>` to show only actions, including layout choices and settings sections.
+
+Choose **Search project contents** and turn on **Filter files** to narrow a
+search. Separate patterns with commas. For example, include `src/**/*.ts` and
+exclude `*.test.ts` to search TypeScript source files under `src`. A filename
+matches anywhere, a path starts at the project root, and a trailing slash
+includes a folder’s contents. Turn the filter off to search the whole project.
 
 Use **Settings → Keybindings** to find or customize shortcuts for searching files
 and copying a chat reference. A copied reference uses the chat's pull request
@@ -274,7 +284,20 @@ snooze limit stops by default. Both switches start off. Providers without a rese
 retry and the normal snooze choices.
 
 On web and desktop, use **Agents** to follow work delegated to subagents.
-Stop on a chat also stops the subagents it delegated to.
+In the chat’s info panel, choose **All … on one page** to search the team,
+including older reports. Combine words from a name, activity, model, computer
+or status. For example, `finished retry` finds finished work mentioning a retry.
+Press Enter to open a single match or Escape to clear the search.
+Use the arrow at the end of a row to read or copy a saved report. You can
+open several reports together and keep your search in place.
+
+Open a finished subagent’s chat from the list or a group of reports. If there
+are several results, the arrows in the header follow the list you opened,
+including your filter. Settling or archiving a chat takes you to the next
+result. **Back** returns to the list.
+
+Stop on a chat also stops the subagents it delegated to. With your next message
+the agent is told which ones, so it can take them up again.
 
 You can message a subagent chat like any other. The exception is a subagent
 that runs inside the agent's own program, such as one started by Claude Code
@@ -300,6 +323,11 @@ you send is skipped.
 
 If some may not have got it, the dialog stays open with those and the reason. **Try
 again** sends only to them, and never twice to the same chat.
+
+To write to certain chats only, select them in the sidebar with Cmd-click or
+Ctrl-click, open the menu of one of them and choose **Message**. This reaches idle
+chats too: they start a new turn. **Stashed prompts** below the message puts in a
+prompt you saved earlier and keeps it in the stash.
 
 ## Snooze until later
 
@@ -330,6 +358,10 @@ Open **Notes** from the desktop sidebar or command palette, or use `mod+shift+i`
 On iPhone, tap the checklist button in the chats header; on iPad, Notes is also
 in the sidebar. Ideas sync between clients connected to the same computer.
 If you connect to several computers, choose the same one on both devices.
+
+On web and desktop, select part of an agent's reply and choose **Save to Notes**.
+It saves the text on the chat's computer. Choose **Open Notes** in the confirmation
+to go straight to that computer's list.
 
 Press Enter in **Add an idea…** to capture ideas in quick succession. Check off
 finished ideas to move them into **Done**, where you can uncheck them or clear

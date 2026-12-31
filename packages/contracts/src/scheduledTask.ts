@@ -111,7 +111,7 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
   }),
   timeOfDay: TimeOfDay,
   runMissed: Schema.optional(Schema.Boolean).annotate({
-    description: "Run once after a missed time. Default off.",
+    description: "fixed_time: catch up once (default false).",
   }),
   weekdays: Weekdays,
 }).annotate({
@@ -243,10 +243,7 @@ export const ScheduledTaskMcpUpsertSchedule = Schema.Union([
   ScheduledTaskFixedTimeSchedule,
   ScheduledTaskOnceSchedule,
   ScheduledTaskMcpUpsertWebhookSchedule,
-]).annotate({
-  description:
-    "Writable trigger. Pass an object with type 'interval', 'fixed_time', 'once' or 'webhook'.",
-});
+]);
 export type ScheduledTaskMcpUpsertSchedule = typeof ScheduledTaskMcpUpsertSchedule.Type;
 
 export const ScheduledTaskRunStatus = Schema.Literals(["never", "running", "succeeded", "failed"]);
@@ -304,8 +301,14 @@ export const ScheduledTask = Schema.Struct({
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
+  /** The bot accepted this routine for the note it gets on resume. */
+  lastRunHeldByBot: Schema.optionalKey(Schema.Literal(true)),
   /** A fixed time that passed while the computer was off or asleep, until something runs again. */
   missedRunAt: Schema.optional(IsoDateTime),
+  /** The chat the latest run started, for tasks that start one each time; it says how the run went. */
+  lastRunThreadId: Schema.optional(ThreadId),
+  /** Which run got the message, so later replies in the same chat don't count against it. */
+  lastRunId: Schema.optionalKey(RunId),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   pauseQuestion: Schema.optional(SchedulePauseQuestion),
@@ -483,11 +486,15 @@ export const ScheduledTaskRunRecord = Schema.Struct({
     "skipped",
   ]),
   dispatchedAt: Schema.NullOr(IsoDateTime),
+  /** Delivered in the bot's batch of updates, with no separate agent turn. */
+  heldByBot: Schema.optionalKey(Schema.Literal(true)),
   error: Schema.NullOr(Schema.String),
   threadId: Schema.NullOr(ThreadId),
   messageId: MessageId,
   runId: Schema.NullOr(RunId),
   runStatus: Schema.NullOr(OrchestrationV2Run.fields.status),
+  /** A question can stay open after its agent has finished. */
+  needs: Schema.optionalKey(Schema.Literals(["approval", "input"])),
   /** A cancelled queue entry that still has a message to open in the chat. */
   retainQueuedMessage: Schema.optionalKey(Schema.Literal(true)),
   finishedAt: Schema.NullOr(IsoDateTime),

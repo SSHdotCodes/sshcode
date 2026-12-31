@@ -26,6 +26,7 @@ import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
 import { openZipArchive } from "../zipArchive.ts";
+import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 
 // The one browser T3 installs on a host. HTML render previews and server
 // browser tabs both run this pinned Chrome for Testing headless shell, so a host
@@ -145,7 +146,9 @@ export class PreviewBrowserInstallError extends Schema.TaggedError<PreviewBrowse
   { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
-    return `SSHCode could not install its headless browser: ${this.detail} Try again.`;
+    return this.detail === MISSING_SYSTEM_CHROME
+      ? this.detail
+      : `SSHCode could not install its browser: ${this.detail} Try again.`;
   }
 }
 const isInstallError = Schema.is(PreviewBrowserInstallError);
@@ -158,7 +161,7 @@ export class PreviewBrowserInstallingError extends Schema.TaggedError<PreviewBro
     const progress = this.unpacking
       ? "unpacking"
       : `${megabytes(this.downloadedBytes)} of ${megabytes(this.totalBytes)} MB downloaded`;
-    return `SSHCode is installing its headless browser (${progress}). Try again in a minute.`;
+    return `SSHCode is installing its browser (${progress}). Try again in a minute.`;
   }
 }
 
@@ -167,7 +170,7 @@ export class PreviewBrowserUnsupportedError extends Schema.TaggedError<PreviewBr
   { platform: Schema.String, arch: Schema.String },
 ) {
   override get message(): string {
-    return `SSHCode's headless browser is not available on ${this.platform}-${this.arch}: Chrome for Testing has no headless shell for it.`;
+    return `SSHCode's browser is not available on ${this.platform}-${this.arch}: Chrome for Testing has no headless shell for it.`;
   }
 }
 
@@ -203,7 +206,13 @@ const DOWNLOAD_TIMEOUT = "15 minutes";
 const STAGING_STALE_AFTER_MS = 60 * 60_000;
 
 const wrapFailure = (detail: string) => (cause: unknown) =>
-  isInstallError(cause) ? cause : new PreviewBrowserInstallError({ detail, cause });
+  isInstallError(cause)
+    ? cause
+    : new PreviewBrowserInstallError({
+        // A full disk stops a download or an unpack too, and nothing about the network helps then.
+        detail: PreviewBrowserHost.isDiskFull(cause) ? PreviewBrowserHost.DISK_FULL : detail,
+        cause,
+      });
 
 type InstallState =
   | { readonly _tag: "idle" }
@@ -287,7 +296,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
         Number(contentLength) !== release.bytes
       ) {
         return yield* new PreviewBrowserInstallError({
-          detail: "The browser download is not complete. Try again.",
+          detail: "The download is not complete.",
         });
       }
       const hash = NodeCrypto.createHash("sha256");
@@ -298,8 +307,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
             if (progress.downloadedBytes > release.bytes) {
               return Effect.fail(
                 new PreviewBrowserInstallError({
-                  detail:
-                    "The browser download is not the expected file, so nothing was installed.",
+                  detail: "The download is not the expected file, so nothing was installed.",
                 }),
               );
             }
@@ -311,15 +319,14 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       );
       if (progress.downloadedBytes !== release.bytes || hash.digest("hex") !== release.sha256) {
         return yield* new PreviewBrowserInstallError({
-          detail:
-            "The browser download is damaged or not the expected file, so nothing was installed. Try again.",
+          detail: "The download is damaged or not the expected file, so nothing was installed.",
         });
       }
     },
     Effect.timeout(DOWNLOAD_TIMEOUT),
     Effect.mapError(
       wrapFailure(
-        "The download from storage.googleapis.com failed. Check this machine's network access.",
+        "The download from storage.googleapis.com failed. Check the network of the computer this chat runs on.",
       ),
     ),
   );
@@ -331,8 +338,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
         (detail, cause) => new PreviewBrowserInstallError({ detail, cause }),
       );
       const unsafe = new PreviewBrowserInstallError({
-        detail:
-          "The browser download holds files that do not belong there, so nothing was installed.",
+        detail: "The download holds files that do not belong there, so nothing was installed.",
       });
       const root = `chrome-headless-shell-${release.platform}/`;
       yield* fs.makeDirectory(destination);
@@ -366,7 +372,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
           const readable = yield* archive.streamEntry(entry);
           yield* EffectNodeStream.fromReadable<Uint8Array, PreviewBrowserInstallError>({
             evaluate: () => readable,
-            onError: wrapFailure("Could not unpack the browser."),
+            onError: wrapFailure("Could not unpack the download."),
           }).pipe(Stream.run(fs.sink(target, { flag: "wx" })));
         }).pipe(Effect.scoped);
         // The binary and its shared libraries carry exec bits in the archive.
@@ -382,9 +388,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       }
     },
     Effect.scoped,
-    Effect.mapError(
-      wrapFailure("Could not unpack the browser. Check free disk space in T3's home directory."),
-    ),
+    Effect.mapError(wrapFailure("Could not unpack the download.")),
   );
 
   const install = Effect.fn("PreviewBrowser.install")(
@@ -432,7 +436,7 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
       );
       return path.join(installRoot, release.version, executableName);
     },
-    Effect.mapError(wrapFailure("Could not save the browser in T3's home directory.")),
+    Effect.mapError(wrapFailure("Could not save the browser in SSHCode's data folder.")),
   );
 
   // Joins the current install or starts one. A failure is reported once, then cleared.

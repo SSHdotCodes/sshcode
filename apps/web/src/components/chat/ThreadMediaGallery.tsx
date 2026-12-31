@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -19,6 +20,7 @@ import { buildThreadMediaPreview } from "./ExpandedImagePreview";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
 
 function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOpen: () => void }) {
+  const name = usePrivacyLabel()("File", props.item.name, props.item.name);
   const ref = useRef<HTMLButtonElement>(null);
   const [visible, setVisible] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -83,9 +85,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
         onMouseDown={desktop.onMouseDown}
         onKeyDown={desktop.onKeyDown}
         aria-label={
-          desktop.enabled
-            ? `Open ${props.item.name}; drag out or press Space for Quick Look`
-            : `Open ${props.item.name}`
+          desktop.enabled ? `Open ${name}; drag out or press Space for Quick Look` : `Open ${name}`
         }
         className="relative aspect-square overflow-hidden rounded-lg bg-muted focus-visible:outline-2 focus-visible:outline-ring"
       >
@@ -132,7 +132,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
         ) : null}
         {!src || props.item.unavailable || failed ? (
           <span className="absolute inset-0 grid place-items-center p-2 text-xs text-muted-foreground">
-            {failed || loadError || props.item.unavailable ? "Media unavailable" : props.item.name}
+            {failed || loadError || props.item.unavailable ? "Media unavailable" : name}
           </span>
         ) : null}
       </button>

@@ -59,6 +59,7 @@ export function fitsSecretRequest(
     request.fields ||
     apiKey?.access ||
     apiKey?.savedId !== undefined ||
+    apiKey?.connect !== undefined ||
     key.scope !== "all" ||
     key.threadId !== null ||
     key.name === "GEMINI_API_KEY_AUTO" ||
@@ -92,11 +93,14 @@ export const SecretRequestAnswerInput = Schema.Struct({
   threadId: ThreadId,
   turnItemId: TurnItemId,
   answer: Schema.Union([
+    // `itself` on an answer: the card the owner pressed said that commands of this chat get the
+    // key itself too. An app from before never sends it, and its yes covers the address only.
     Schema.Struct({
       type: Schema.Literal("save"),
       secret: TrimmedNonEmptyString,
       scope: Schema.optional(ApiKeyScope),
       expiresAt: Schema.optional(ApiKeyExpiry),
+      itself: Schema.optional(Schema.Literal(true)),
     }),
     Schema.Struct({
       type: Schema.Literal("save"),
@@ -105,9 +109,19 @@ export const SecretRequestAnswerInput = Schema.Struct({
     Schema.Struct({
       type: Schema.Literal("approve-project"),
       scope: Schema.Literals(["chat", "repo"]),
+      itself: Schema.optional(Schema.Literal(true)),
     }),
     // A key the owner saved before, picked on the card instead of pasting it again.
-    Schema.Struct({ type: Schema.Literal("use-saved"), keyId: TrimmedNonEmptyString }),
+    Schema.Struct({
+      type: Schema.Literal("use-saved"),
+      keyId: TrimmedNonEmptyString,
+      itself: Schema.optional(Schema.Literal(true)),
+    }),
+    // Allows exactly the program or address the server's own card names.
+    Schema.Struct({
+      type: Schema.Literal("connect"),
+      itself: Schema.optional(Schema.Literal(true)),
+    }),
     Schema.Struct({ type: Schema.Literal("decline") }),
   ]),
 });
@@ -120,10 +134,12 @@ const SECRET_REQUEST_FAILURE_MESSAGES = {
   already_answered: "This secret request was already answered.",
   thread_unavailable: "This chat is archived or removed. Reopen it before answering.",
   settings_write_required:
-    "Open this chat in SSHCode on the computer itself, or on a phone you added. It cannot be answered from a shared chat.",
-  store_failed: "Could not store the secret.",
+    "Answer this over a direct connection to the chat’s computer: in SSHCode there, or on a phone you added. A shared chat cannot answer it. The card stays open.",
+  store_failed:
+    "Could not store the secret. If the keychain or keyring of the chat’s computer is locked, unlock it and answer again.",
   saved_key_unavailable:
     "That saved key was changed, removed or expired. Pick another one, or paste the key.",
+  proposal_ended: "This request ended: a day passed, or the key changed. The agent can ask again.",
   record_failed: "Saved the secret, but could not update the request.",
   invalid_ref: "That secretRef is not valid.",
   read_failed: "Could not read the secret.",
@@ -147,10 +163,12 @@ export class SecretRequestError extends Schema.TaggedError<SecretRequestError>()
   "SecretRequestError",
   {
     reason: SecretRequestFailureReason,
+    /** Safe, plain-language guidance (for example when the OS key store is full or locked). */
+    detail: Schema.optional(Schema.String),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {
-    return SECRET_REQUEST_FAILURE_MESSAGES[this.reason];
+    return this.detail ?? SECRET_REQUEST_FAILURE_MESSAGES[this.reason];
   }
 }

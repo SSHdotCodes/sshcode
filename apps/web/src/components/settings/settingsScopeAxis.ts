@@ -70,6 +70,23 @@ export function settingsProjectLabels<
 }
 
 /**
+ * The switched-on computers a change made now does not reach, because they are away. One that is
+ * still opening its first connection is not away yet, and one that is switched off was left out
+ * on purpose.
+ */
+export function awayScopeEnvironments<
+  T extends {
+    readonly entry: { readonly enabled: boolean };
+    readonly connection: Pick<EnvironmentPresentation["connection"], "phase">;
+  },
+>(environments: readonly T[]): readonly T[] {
+  return environments.filter(
+    ({ entry, connection }) =>
+      entry.enabled && connection.phase !== "connected" && connection.phase !== "connecting",
+  );
+}
+
+/**
  * The machines an "All environments" change reaches, for the scope sentence:
  * "Mac", "Mac and Workstation", "Mac, Workstation and Pi", "Mac, Workstation and 2 more".
  */

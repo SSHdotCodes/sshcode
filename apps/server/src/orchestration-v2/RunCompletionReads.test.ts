@@ -126,6 +126,9 @@ it.effect.each(["sqlite", "memory"] as const)(
       assert.isFalse(yield* store.canStartQueuedRun(threadId));
       yield* putRun(run);
       const blocker = { ...run, id: RunId.make("blocker"), ordinal: 2 };
+      // A wake can be ready while a different run waits for Resume.
+      yield* putRun({ ...blocker, queueHeld: true, queueHoldReason: { kind: "manual" } });
+      assert.isTrue(yield* store.canStartQueuedRun(threadId));
       for (const status of ["preparing", "starting", "running", "waiting"] as const) {
         yield* putRun({ ...blocker, status });
         assert.isFalse(yield* store.canStartQueuedRun(threadId));

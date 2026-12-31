@@ -4,6 +4,7 @@ import type { ModelBenchmarkTable } from "@t3tools/shared/modelBenchmarks";
 import {
   describePick,
   pickBarShare,
+  pickEligibility,
   pickRouteIcon,
   pickRule,
   pickRank,
@@ -136,10 +137,12 @@ function PickCard({
           </span>
           <span className="text-xs text-muted-foreground">{description.headline.unit}</span>
         </div>
-        {/* One reason on the card; the rest open on hover, so the cards stay scannable. */}
+        {/* One reason on the card; the rest open on hover, so the cards stay scannable. A second
+            and last reason takes the line that "+1 more" would. */}
         <div className="flex flex-col items-start gap-0.5 text-xs text-muted-foreground">
           {description.lines[0] ? <span>{description.lines[0]}</span> : null}
-          {description.lines.length > 1 ? (
+          {description.lines.length === 2 ? <span>{description.lines[1]}</span> : null}
+          {description.lines.length > 2 ? (
             <Popover>
               <PopoverTrigger
                 openOnHover
@@ -193,7 +196,13 @@ function PickCard({
   );
 }
 
-function HowPicked({ table }: { readonly table: ModelBenchmarkTable }) {
+function HowPicked({
+  table,
+  withAuto,
+}: {
+  readonly table: ModelBenchmarkTable;
+  readonly withAuto: boolean;
+}) {
   const metrics = Object.values(table.metrics);
   return (
     <Popover>
@@ -206,6 +215,7 @@ function HowPicked({ table }: { readonly table: ModelBenchmarkTable }) {
       </PopoverTrigger>
       <PopoverPopup side="bottom" align="start" className="w-96 max-w-[calc(100vw-2rem)]">
         <div className="flex flex-col gap-3 text-xs">
+          <p className="text-muted-foreground">{pickEligibility(withAuto)}</p>
           {MODEL_PICK_KINDS.map((kind) => (
             <div key={kind} className="flex flex-col gap-0.5">
               <span className="font-medium text-foreground">{pickTitle(kind)}</span>
@@ -213,9 +223,8 @@ function HowPicked({ table }: { readonly table: ModelBenchmarkTable }) {
             </div>
           ))}
           <p className="border-t border-border/60 pt-2 text-muted-foreground">
-            Quality starts from public benchmarks; your rated subagent tasks move a model up or down
-            from there. Usage is your last {PICKS_WINDOW_DAYS} days. Plan prices are list prices
-            unless you enter what you pay under Your plans.
+            Usage covers the last {PICKS_WINDOW_DAYS} days. Plan prices are list prices unless you
+            enter what you pay under Your plans.
             {metrics.length > 0
               ? ` Benchmarks: ${metrics
                   .map((metric) => [metric.label, metric.version].filter((part) => part).join(" "))
@@ -244,6 +253,7 @@ export function UsageBestModels({
     selectedEnvironmentIds,
     hiddenProviders,
     now,
+    "cards",
   );
   const planPrices = usePrimarySettings((settings) => settings.usagePlanPrices);
 
@@ -275,15 +285,14 @@ export function UsageBestModels({
       <div className="flex flex-col gap-0.5">
         <h2 className="flex items-center gap-1.5 text-sm font-medium text-foreground">
           Best models for you
-          <HowPicked table={table} />
+          <HowPicked table={table} withAuto={picks.byWork !== undefined} />
         </h2>
         {cards.length > 0 ? (
           <p className="text-xs text-muted-foreground">{picksBasis(picks, table)}</p>
         ) : null}
         {cards.length < MODEL_PICK_KINDS.length ? (
           <p className="text-xs text-muted-foreground">
-            Not enough evidence yet for every pick. This fills in as you use more models and your
-            leads grade their subagents.
+            Not enough evidence yet to recommend a model in every category.
           </p>
         ) : null}
       </div>

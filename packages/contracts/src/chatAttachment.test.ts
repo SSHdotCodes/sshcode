@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import {
   ChatAttachment,
   ChatImageAttachment,
+  attachmentsLeftOutMessage,
   getProviderAttachmentLimitError,
   IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES,
   isProviderSendTurnSupportedImageMimeType,
@@ -168,3 +169,19 @@ it.effect("rejects originals above the storage cap", () =>
     assert.strictEqual(Exit.isFailure(result), true);
   }),
 );
+
+it("names every reason once and counts what was over the limit", () => {
+  assert.strictEqual(attachmentsLeftOutMessage([], 0), null);
+  assert.strictEqual(
+    attachmentsLeftOutMessage([], 30),
+    "You can attach up to 100 files per message, so 30 files were left out.",
+  );
+  assert.strictEqual(
+    attachmentsLeftOutMessage(["'a' is empty.", "'a' is empty.", "'b' is too large."], 1),
+    "'a' is empty. 'b' is too large. You can attach up to 100 files per message, so 1 file was left out.",
+  );
+  assert.strictEqual(
+    attachmentsLeftOutMessage(["1.", "2.", "3.", "4.", "5."], 0),
+    "1. 2. 3. 2 more could not be attached.",
+  );
+});

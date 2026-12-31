@@ -165,6 +165,22 @@ export function expandAssistantCitationsForProvider(prompt: string): string {
   return `${text}\n\n<assistant_citations>\n${description}\n${data}\n</assistant_citations>`;
 }
 
+// Expansion escapes "<" in the JSON, so a malformed block cannot consume another one.
+const EXPANDED_CITATIONS =
+  /\n\n<assistant_citations>\n[^\n<]*\n(\[[^<]*)\n<\/assistant_citations>/g;
+const readExpandedCitations = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(Schema.Struct({ citation: AssistantCitation }))),
+);
+
+/** For detecting explicit mentions, keep the user's comments and leave out quoted material. */
+export function userTextOfExpandedCitations(prompt: string): string {
+  return prompt.replace(EXPANDED_CITATIONS, (block: string, json: string) => {
+    const entries = readExpandedCitations(json);
+    if (Option.isNone(entries)) return block;
+    return entries.value.map(({ citation }) => `\n\n${citation.comment ?? ""}`).join("");
+  });
+}
+
 function escapeMarkdownText(text: string): string {
   return text
     .replace(/&/g, "&amp;")

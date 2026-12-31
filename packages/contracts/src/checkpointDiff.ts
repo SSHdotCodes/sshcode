@@ -30,6 +30,8 @@ export const OrchestrationGetTurnDiffInput = TurnCountRange.mapFields(
   Struct.assign({
     threadId: ThreadId,
     ignoreWhitespace: Schema.optionalKey(Schema.Boolean),
+    /** Request full context for just this notebook, to compare its cells. */
+    notebookPath: Schema.optionalKey(Schema.String),
   }),
   { unsafePreserveChecks: true },
 );

@@ -9,10 +9,20 @@ import {
   type HarnessMascotState,
 } from "@t3tools/shared/harnessMascots";
 import { HarnessMascotTurnDuration } from "./HarnessMascot";
-import { appHasAttention, subscribeAppAttention } from "../appAttention";
+import {
+  appHasAttention,
+  MOTION_STEP_MS,
+  motionStep,
+  subscribeAppAttention,
+} from "../appAttention";
 import { useResolvedTheme } from "../hooks/useTheme";
 
 type MascotFrame = ReturnType<typeof resolveHarnessMascotPosterFrame>;
+
+// Even between steps a running compositor animation wakes the GPU at the display rate.
+// When every idle pose lasts hundreds of milliseconds, seek the paused sheet instead.
+const slowIdle = (frame: MascotFrame) =>
+  frame.state === "idle" && frame.durations.every((ms) => ms >= 400);
 
 const clockTime = ({ elapsed, since }: { elapsed: number; since: number | null }) =>
   elapsed + (since === null ? 0 : performance.now() - since);
@@ -24,6 +34,18 @@ const RUN_PACE = 1.6;
 const sheetPlace = (columns: number, index: number, spriteSize: number) =>
   `translate3d(${-(index % columns) * spriteSize}px, ${-Math.floor(index / columns) * spriteSize}px, 0)`;
 
+// A card's poses can change on the same 30 Hz ticks as its badge and paint. An 820 ms
+// loop, for example, lands back on a tick after five turns. Never round the period:
+// that would drift further away from the player's clock on every turn.
+function cardCycles(durations: readonly number[], period: number, repeats: number | null) {
+  if (durations.some((ms) => ms < MOTION_STEP_MS)) return 0;
+  for (let count = 1; count <= 5; count++) {
+    const ms = count * period;
+    if (count === repeats || Math.abs(motionStep(ms) - ms) < 0.001) return count;
+  }
+  return 0;
+}
+
 /**
  * Plays an animation's frames, each held until the next, from `playedMs` on. The compositor moves
  * the sheet by itself: placed by a timer, every frame of a mascot made the main thread draw the
@@ -34,13 +56,21 @@ function playSheet(
   frame: Pick<MascotFrame, "columns" | "durations" | "repeats">,
   spriteSize: number,
   playedMs: number,
+  workingCard = false,
 ) {
   const { columns, durations } = frame;
-  const total = durations.reduce((sum, ms) => sum + ms, 0);
+  const period = durations.reduce((sum, ms) => sum + ms, 0);
+  const cycles = workingCard ? cardCycles(durations, period, frame.repeats) : 0;
+  const turns = cycles || 1;
+  const total = period * turns;
+  const now = document.timeline?.currentTime;
+  const start = typeof now === "number" ? now - playedMs : 0;
+  const aligned = motionStep(start);
   let before = 0;
-  const keyframes: Keyframe[] = durations.map((ms, index) => {
-    const offset = before / total;
-    before += ms;
+  const keyframes: Keyframe[] = Array.from({ length: durations.length * turns }, (_, i) => {
+    const index = i % durations.length;
+    const offset = (cycles ? motionStep(start + before) - aligned : before) / total;
+    before += durations[index]!;
     return {
       offset,
       easing: "steps(1, end)",
@@ -50,11 +80,12 @@ function playSheet(
   keyframes.push({ offset: 1, transform: sheetPlace(columns, durations.length - 1, spriteSize) });
   const animation = sheet.animate(keyframes, {
     duration: total,
-    iterations: frame.repeats ?? Infinity,
+    iterations: (frame.repeats ?? Infinity) / turns,
     // The last frame stays until the next animation is there.
     fill: "forwards",
   });
-  animation.currentTime = playedMs;
+  if (cycles && typeof now === "number") animation.startTime = aligned;
+  else animation.currentTime = playedMs;
   return animation;
 }
 
@@ -139,12 +170,14 @@ export function MascotSprite({
   state,
   size,
   still,
+  workingCard,
   pixelArt,
 }: {
   readonly id: HarnessMascotId;
   readonly state: HarnessMascotState;
   readonly size: number;
   readonly still: boolean;
+  readonly workingCard: boolean;
   readonly pixelArt: boolean;
 }) {
   const completedTurnMs = useContext(HarnessMascotTurnDuration);
@@ -178,6 +211,7 @@ export function MascotSprite({
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let visible = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heldFile: string | undefined;
     const pause = () => {
       clearTimeout(timer);
       clock.current = { elapsed: clockTime(clock.current), since: null };
@@ -186,8 +220,15 @@ export function MascotSprite({
     const play = () => {
       const now = clockTime(clock.current);
       const frame = player.frame(state, now, completedTurnMs);
-      setShown({ frame, playsSince: now });
-      if (frame.playingMs < Infinity) timer = setTimeout(play, frame.playingMs);
+      const slow = !workingCard && slowIdle(frame);
+      if (slow && heldFile === frame.file && playing.current) {
+        playing.current.currentTime = frame.playedMs;
+      } else {
+        setShown({ frame, playsSince: now });
+      }
+      heldFile = slow ? frame.file : undefined;
+      const next = slow ? frame.nextMs : frame.playingMs;
+      if (next < Infinity) timer = setTimeout(play, next);
     };
     const sync = () => {
       pause();
@@ -211,7 +252,7 @@ export function MascotSprite({
       unsubscribeAttention();
       motion.removeEventListener("change", sync);
     };
-  }, [id, state, still, player, completedTurnMs]);
+  }, [id, state, still, workingCard, player, completedTurnMs]);
   const displayed = still ? resolveHarnessMascotPosterFrame(id, state) : shown.frame;
   const density = window.devicePixelRatio || 1;
   const spriteSize = sharpSpriteSize(size, pixelArt ? displayed.pixelSize : null);
@@ -224,8 +265,9 @@ export function MascotSprite({
       frame,
       spriteSize,
       frame.playedMs + clockTime(clock.current) - playsSince,
+      workingCard,
     );
-    if (clock.current.since === null) animation.pause();
+    if (clock.current.since === null || (!workingCard && slowIdle(frame))) animation.pause();
     playing.current = animation;
     return () => {
       // The visibility effect cleans up later. Pausing a cancelled animation would
@@ -233,7 +275,7 @@ export function MascotSprite({
       playing.current = null;
       animation.cancel();
     };
-  }, [shown, spriteSize, still]);
+  }, [shown, spriteSize, still, workingCard]);
   return (
     <span
       ref={host}
@@ -268,7 +310,10 @@ export function MascotSprite({
             position: "absolute",
             left: 0,
             top: 0,
-            transform: sheetPlace(displayed.columns, displayed.index, spriteSize),
+            // A 3D transform gives even a poster its own compositor layer.
+            transform: still
+              ? `translate(${-displayed.column * spriteSize}px, ${-displayed.row * spriteSize}px)`
+              : sheetPlace(displayed.columns, displayed.index, spriteSize),
             ...sheetPicture(displayed, spriteSize, pixelArt, dark),
             willChange: still ? "auto" : "transform",
           }}

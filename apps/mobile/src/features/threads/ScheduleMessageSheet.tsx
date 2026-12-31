@@ -4,10 +4,7 @@ import {
 } from "../../lib/scheduledMessagePicker";
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
 import { CommandId } from "@t3tools/contracts";
-import {
-  scheduledMessageInstant,
-  scheduledMessageLocalDateTime,
-} from "@t3tools/client-runtime/scheduled-message";
+import { scheduledMessageInstant } from "@t3tools/client-runtime/scheduled-message";
 import { useRef, useState } from "react";
 import { Modal, Platform, Pressable, ScrollView, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
@@ -30,7 +27,7 @@ export function ScheduleMessageSheet(props: {
   const [commandId] = useState(() => CommandId.make(uuidv4()));
   const submit = async () => {
     if (pending.current || props.disabledReason) return;
-    const runAt = scheduledMessageInstant(scheduledMessageLocalDateTime(when.getTime()));
+    const runAt = scheduledMessageInstant(when.getTime());
     if (runAt === null) {
       setError("Choose a date and time in the future.");
       return;
@@ -132,7 +129,7 @@ export function ScheduleMessageSheet(props: {
               />
             ) : null}
             <Text className="text-sm text-foreground-muted">
-              {Intl.DateTimeFormat().resolvedOptions().timeZone}. You can close the app. If the
+              {new Intl.DateTimeFormat().resolvedOptions().timeZone}. You can close the app. If the
               environment is offline, delivery waits until it returns.
             </Text>
             <View className="rounded-2xl bg-card p-4">

@@ -99,14 +99,19 @@ export function parseAddProjectRemoteSource(
   return (value ? sourceControlClients.find(value)?.kind : undefined) ?? "url";
 }
 
+// A managed GitHub account can have an enterprise suffix after an underscore.
 const GITHUB_REPOSITORY_SHORTHAND =
-  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]+(?:\.git)?$/;
+  /^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9-])?\/[A-Za-z0-9._-]+$/;
 
 /** Treat the common owner/repository shorthand as a public GitHub HTTPS URL. */
 export function normalizePastedCloneUrl(input: string): string {
   const trimmed = input.trim();
-  if (!GITHUB_REPOSITORY_SHORTHAND.test(trimmed)) return trimmed;
-  const repository = trimmed.endsWith(".git") ? trimmed : `${trimmed}.git`;
+  // Leave options, destination folders and local paths alone.
+  const command = /^(git|gh\s+repo)\s+clone\s+([^\s"'&;|]+)$/.exec(trimmed);
+  const source = command?.[2] ?? trimmed;
+  if (command && /^(?:https?:\/\/|ssh:\/\/|git@).+/.test(source)) return source;
+  if (command?.[1] === "git" || !GITHUB_REPOSITORY_SHORTHAND.test(source)) return trimmed;
+  const repository = source.endsWith(".git") ? source : `${source}.git`;
   return `https://github.com/${repository}`;
 }
 
@@ -176,30 +181,23 @@ export function getAddProjectInitialQuery(baseDirectory: string | null | undefin
  * pasted clone URL. Providers report `owner/repo`, Azure DevOps reports
  * `org/project/repo`, and a URL can arrive in any form: `https://host/owner/
  * repo.git`, `ssh://git@host:22/owner/repo`, `git@host:owner/repo.git`, with
- * or without a query, a fragment or a trailing slash. The repository is always
- * the last segment, minus the `.git` suffix.
+ * or without a query, a fragment or a trailing slash. A trailing .git directory
+ * names its parent checkout. Otherwise drop the .git suffix from the last segment.
  */
 export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | undefined): string {
   const withoutQuery = (repositoryOrRemoteUrl ?? "").split(/[?#]/)[0]?.trim() ?? "";
+  // Remove the authority (including its port), scp prefix or drive first. None
+  // can supply a checkout name if the path contains only a .git directory.
   const schemeIndex = withoutQuery.indexOf("://");
-  // A remote URL carries a host before the repository path. The host is never
-  // the repository, so a link that stops at the host, or at a port, names
-  // nothing and the destination falls back to the browsed folder.
-  const hasHost = schemeIndex >= 0 || /^[^/\\:]+@[^/\\:]+:/.test(withoutQuery);
-  const pathPart = schemeIndex >= 0 ? withoutQuery.slice(schemeIndex + "://".length) : withoutQuery;
-  const segments = pathPart.split(/[/\\:]+/).filter((segment) => segment.trim().length > 0);
-  if (hasHost && segments.length < 2) {
-    return "";
-  }
-
-  const lastSegment = segments.at(-1)?.trim() ?? "";
-  // A port can only sit directly behind the authority, so it is a port only
-  // when nothing follows it. Deeper segments are path, even when numeric: the
-  // repository in `https://host/acme/123` really is named `123`.
-  if (hasHost && segments.length === 2 && /^\d+$/.test(lastSegment)) {
-    return "";
-  }
-  return lastSegment.endsWith(".git") ? lastSegment.slice(0, -".git".length) : lastSegment;
+  const path =
+    schemeIndex >= 0
+      ? withoutQuery.slice(schemeIndex + 3).replace(/^[^/\\]*/, "")
+      : withoutQuery.replace(/^[^/\\:]+:/, "");
+  const segments = path.split(/[/\\:]+/).filter((segment) => segment.trim().length > 0);
+  if (segments.at(-1) === ".git") segments.pop();
+  const last = segments.at(-1)?.trim() ?? "";
+  const name = last.endsWith(".git") ? last.slice(0, -4) : last;
+  return name === "." || name === ".." || name === "~" ? "" : name;
 }
 
 /**

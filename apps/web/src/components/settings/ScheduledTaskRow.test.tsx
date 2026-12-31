@@ -21,6 +21,7 @@ vi.mock("../../state/use-atom-command", () => ({
         ? toggle
         : vi.fn(),
 }));
+vi.mock("../../hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("../../hooks/useSettings", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../hooks/useSettings")>()),
   usePrimarySettings: () => "locale",
@@ -35,6 +36,11 @@ vi.mock("../../state/environments", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/environments")>()),
   usePrimaryEnvironment: () => null,
   useEnvironment: () => null,
+}));
+// This task has neither a chat it writes to nor one its last run started.
+vi.mock("../../state/entities", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/entities")>()),
+  useThreadShell: () => null,
 }));
 
 import { ScheduledTaskRow } from "./ScheduledTasksSettings";
@@ -63,8 +69,9 @@ it("asks before deleting a scheduled task and keeps it on Cancel", async () => {
   await act(async () =>
     root.render(
       <ScheduledTaskRow
-        environmentId={EnvironmentId.make("local")}
+        environmentId={EnvironmentId.make("desk")}
         task={task}
+        onHistory={() => {}}
         onEdit={() => {}}
       />,
     ),
@@ -108,8 +115,9 @@ it("offers Pause while the question is open, and lets an earlier Keep running st
     act(async () =>
       root.render(
         <ScheduledTaskRow
-          environmentId={EnvironmentId.make("local")}
+          environmentId={EnvironmentId.make("desk")}
           task={{ ...task, ...fields }}
+          onHistory={() => {}}
           onEdit={() => {}}
         />,
       ),
@@ -122,7 +130,7 @@ it("offers Pause while the question is open, and lets an earlier Keep running st
   toggle.mockResolvedValueOnce({ _tag: "Success", value: { task: kept } });
   await act(async () => pause()!.click());
   expect(toggle).toHaveBeenCalledWith({
-    environmentId: "local",
+    environmentId: "desk",
     input: { id: "task", enabled: false, pauseQuestionId: id },
   });
   expect(host.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("true");
@@ -140,4 +148,60 @@ it("offers Pause while the question is open, and lets an earlier Keep running st
   await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+});
+
+it("says a message that names its own task once", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const shown = async (title: string, prompt: string) => {
+    await act(async () =>
+      root.render(
+        <ScheduledTaskRow
+          environmentId={EnvironmentId.make("desk")}
+          task={{ ...task, title, prompt }}
+          onHistory={() => {}}
+          onEdit={() => {}}
+        />,
+      ),
+    );
+    return host.textContent.split("Look at the orders").length - 1;
+  };
+
+  expect(await shown("Look at the orders", "Look at the orders\n")).toBe(1);
+  expect(await shown("Look at the orders", "Look at the orders\nand the refunds")).toBe(2);
+
+  await act(async () => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+it("shows that a paused bot held a routine for later", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () =>
+      root.render(
+        <ScheduledTaskRow
+          environmentId={EnvironmentId.make("desk")}
+          task={{
+            ...task,
+            lastRunStatus: "succeeded",
+            lastRunAt: "2027-01-01T13:00:00.000Z",
+            lastRunHeldByBot: true,
+          }}
+          onHistory={() => {}}
+          onEdit={() => {}}
+        />,
+      ),
+    );
+    expect(host.textContent).toContain("Held while the bot was paused");
+    expect(host.textContent).not.toContain("Last sent");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
 });

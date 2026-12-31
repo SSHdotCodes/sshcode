@@ -18,7 +18,11 @@ const state = vi.hoisted(() => {
 vi.mock("../state/session", () => ({ useEnvironmentScope: () => state.allowed }));
 vi.mock("./ThreadTerminalDrawer", async () => {
   await state.ready;
-  return { default: () => <textarea aria-label="Terminal input" autoFocus /> };
+  return {
+    default: ({ autoFocus = true }) => (
+      <textarea aria-label="Terminal input" autoFocus={autoFocus} />
+    ),
+  };
 });
 
 import LazyThreadTerminalDrawer from "./LazyThreadTerminalDrawer";
@@ -34,18 +38,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it("claims writable terminal focus and drops typing while its chunk is delayed", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  container = document.createElement("div");
-  composer = document.createElement("textarea");
-  composer.value = "Unsent draft";
-  document.body.append(container, composer);
-  root = createRoot(container);
-  const composerKeys: string[] = [];
-  composer.addEventListener("keydown", (event) => composerKeys.push(event.key));
-  composer.focus();
+function drawerProps(): ComponentProps<typeof LazyThreadTerminalDrawer> {
   const noop = () => {};
-  const props: ComponentProps<typeof LazyThreadTerminalDrawer> = {
+  return {
     threadRef: { environmentId: EnvironmentId.make("qa"), threadId: ThreadId.make("thread") },
     threadId: ThreadId.make("thread"),
     cwd: "/workspace",
@@ -65,6 +60,19 @@ it("claims writable terminal focus and drops typing while its chunk is delayed",
     onAddTerminalContext: noop,
     keybindings: [],
   };
+}
+
+it("claims writable terminal focus and drops typing while its chunk is delayed", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  container = document.createElement("div");
+  composer = document.createElement("textarea");
+  composer.value = "Unsent draft";
+  document.body.append(container, composer);
+  root = createRoot(container);
+  const composerKeys: string[] = [];
+  composer.addEventListener("keydown", (event) => composerKeys.push(event.key));
+  composer.focus();
+  const props = drawerProps();
   const render = async (changes: Partial<typeof props> = {}) => {
     await act(() => root!.render(<LazyThreadTerminalDrawer {...props} {...changes} />));
   };
@@ -91,12 +99,12 @@ it("claims writable terminal focus and drops typing while its chunk is delayed",
     expect(shortcut.defaultPrevented).toBe(false);
   }
 
-  composer.focus();
+  await act(() => composer!.focus());
   await render();
   expect(document.activeElement).toBe(composer);
   await render({ focusRequestId: 2 });
   expect(getTerminalFocusOwner()).toBe("drawer");
-  composer.focus();
+  await act(() => composer!.focus());
   await render({ mode: "panel", focusRequestId: 3 });
   expect(getTerminalFocusOwner()).toBe("right-panel");
 
@@ -108,3 +116,39 @@ it("claims writable terminal focus and drops typing while its chunk is delayed",
   expect(document.activeElement).toBe(container.querySelector('[aria-label="Terminal input"]'));
   expect(composer.value).toBe("Unsent draft");
 });
+
+it.each(["directly", "via the window background"])(
+  "keeps the keyboard with the composer after leaving the loading terminal %s",
+  async (path) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    state.allowed = true;
+    state.release();
+    container = document.createElement("div");
+    composer = document.createElement("textarea");
+    document.body.append(container, composer);
+    root = createRoot(container);
+    const render = async (pending: boolean, request: number) => {
+      const props = drawerProps();
+      await act(async () => {
+        root!.render(
+          <LazyThreadTerminalDrawer
+            {...props}
+            sessionsPending={pending}
+            terminalIds={pending ? [] : props.terminalIds}
+            focusRequestId={request}
+          />,
+        );
+      });
+    };
+    await render(true, 1);
+    expect(getTerminalFocusOwner()).toBe("drawer");
+    if (path === "via the window background")
+      await act(() => (document.activeElement as HTMLElement).blur());
+    await act(() => composer!.focus());
+    await render(false, 1);
+    expect(container.querySelector('[aria-label="Terminal input"]')).not.toBeNull();
+    expect(document.activeElement).toBe(composer);
+    await render(true, 2);
+    expect(getTerminalFocusOwner()).toBe("drawer");
+  },
+);

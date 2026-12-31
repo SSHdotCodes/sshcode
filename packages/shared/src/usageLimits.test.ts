@@ -7,9 +7,9 @@ import {
   UsageLimitSourceId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { newSessionAccountKeys } from "./accountBalance.ts";
-import { poolForecast } from "./usageLimitForecast.ts";
+import { expiringAllowances, poolForecast, recentUsageRunOut } from "./usageLimitForecast.ts";
 
 import {
   type LimitAccount,
@@ -44,6 +44,9 @@ import {
   usedPercentLabel,
   isUsageWindowLimited,
   usesChatGptSharing,
+  announcedResetMillis,
+  untilAnnouncedReset,
+  withAnnouncedReset,
 } from "./usageLimits.ts";
 
 const now = Date.parse("2026-09-03T12:00:00.000Z");
@@ -2995,5 +2998,81 @@ describe("limits last heard from a computer that is away", () => {
       { now: at },
     );
     expect(budgetMismatch?.limits.windows[0]?.lastWeekUsedPercent).toBeUndefined();
+  });
+});
+
+it("gives the age of a reading on the clock of the zone the device is in now", () => {
+  const at = Date.parse("2026-12-23T04:30:00.000Z");
+  const label = () => formatAsOf(at, at + 3_600_000).replace(/\u202f/g, " ");
+  try {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(label()).toBe("as of 8:30 PM");
+    vi.stubEnv("TZ", "Pacific/Kiritimati");
+    expect(label()).toBe("as of 6:30 PM");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+describe("an early reset the provider announced", () => {
+  const week = {
+    id: "weekly",
+    kind: "weekly",
+    label: "Weekly",
+    usedPercent: 52,
+    windowDurationMins: 7 * 24 * 60,
+    // Counted since the day before.
+    resetsAt: "2026-09-09T12:00:00.000Z",
+  } as const;
+  const said = { by: "2026-09-03T18:00:00.000Z", saidAt: "2026-09-03T08:00:00.000Z" };
+  const on = (windows: ServerProviderUsageLimits["windows"], announced = said, at = now) =>
+    withAnnouncedReset({ checkedAt: said.saidAt, windows }, announced, at).windows;
+  const HOUR = 60 * 60_000;
+
+  it("goes on the weekly limits it is still to reach", () => {
+    expect(on([week])).toEqual([{ ...week, announcedResetAt: said.by }]);
+    // The session restarts by itself long before anyone plans around it.
+    expect(on([window])).toEqual([window]);
+    // It came: the counter started again after the word.
+    const landed = { ...week, restartedAt: "2026-09-03T11:00:00.000Z" };
+    expect(on([landed])).toEqual([landed]);
+    // An earlier restart is another one's.
+    const before = { ...week, restartedAt: "2026-09-02T23:00:00.000Z" };
+    expect(on([before])).toEqual([{ ...before, announcedResetAt: said.by }]);
+    // Taken back, long past, or later than the limit's own reset.
+    expect(on([week], { by: said.saidAt, saidAt: said.saidAt })).toEqual([week]);
+    expect(
+      on([{ ...week, announcedResetAt: said.by }], said, Date.parse(said.by) + 4 * HOUR),
+    ).toEqual([week]);
+    const sooner = { ...week, resetsAt: "2026-09-03T15:00:00.000Z" };
+    expect(on([sooner])).toEqual([sooner]);
+  });
+
+  it("is due any minute once it is late", () => {
+    const [marked] = on([week]);
+    expect(announcedResetMillis(marked!, now)).toBe(Date.parse(said.by));
+    const late = Date.parse(said.by) + HOUR;
+    expect(announcedResetMillis(marked!, late)).toBe(late + 15 * 60_000);
+    expect(announcedResetMillis(week, now)).toBeNull();
+  });
+
+  it("is where the forecast ends", () => {
+    const [marked] = on([{ ...week, recentPercentPerHour: 4 }]);
+    // Twelve hours to empty, six to the reset.
+    expect(recentUsageRunOut({ ...week, recentPercentPerHour: 4 }, now)).toBe(now + 12 * HOUR);
+    expect(recentUsageRunOut(marked!, now)).toBeNull();
+    expect(untilAnnouncedReset(marked!, now)).toEqual({
+      ...week,
+      recentPercentPerHour: 4,
+      resetsAt: said.by,
+      windowDurationMins: 30 * 60,
+    });
+    const limits = (at: number) => ({ checkedAt: said.saidAt, windows: on([week], said, at) });
+    const codex = ProviderDriverKind.make("codex");
+    expect(expiringAllowances(codex, limits(now + 3 * HOUR), now + 3 * HOUR)).toMatchObject([
+      { at: Date.parse(said.by), what: { kind: "limit", leftPercent: 48 } },
+    ]);
+    const late = Date.parse(said.by) + HOUR;
+    expect(expiringAllowances(codex, limits(late), late)).toEqual([]);
   });
 });

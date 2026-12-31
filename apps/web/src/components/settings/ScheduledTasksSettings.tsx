@@ -1,4 +1,5 @@
-import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { usePrivacyLabel, usePrivateComputers, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { accountPinAfterPick } from "@t3tools/client-runtime/account-routes";
@@ -7,12 +8,14 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
+  isFinishedOnceTask,
   openPauseQuestion,
   scheduledMessageUnavailableReason,
   scheduledTaskRunAction,
   splitScheduledTasks,
 } from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import * as Equal from "effect/Equal";
 import {
   ChevronDownIcon,
@@ -38,6 +41,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   emptyPlaceholdersLabel,
+  HELD_BOT_ROUTINE,
   scheduledTaskRunResult,
   webhookDeliveryTone,
   WEBHOOK_DELIVERY_OUTCOME_LABELS,
@@ -57,6 +61,7 @@ import {
   SCHEDULED_TASK_WEEKDAY_LABELS as WEEKDAY_LABELS,
   SCHEDULED_TASK_WORKSPACE_LABELS,
   scheduledTaskFormProblem,
+  scheduledTaskNameFromPrompt,
   scheduledTaskScheduleProblem,
   scheduledTaskHasWebhookSecret,
 } from "@t3tools/client-runtime/scheduled-task-form";
@@ -94,26 +99,34 @@ import {
   type EnvironmentPresentation,
 } from "../../state/environments";
 import { toastCommandFailure } from "../../state/commandFailureToast";
-import { useProjects, useThreadShell } from "../../state/entities";
+import { useProject, useProjects, useThreadShell } from "../../state/entities";
+import { environmentThreadShells, useThreadDeletedInShell } from "../../state/threads";
 import { useEnvironmentQuery } from "../../state/query";
+import { vcsEnvironment } from "../../state/vcs";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { runScheduleOnce, sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, SCHEDULE_PAUSED_CHAT_DELETED } from "@t3tools/contracts";
 import { readEnvironmentScope } from "~/state/session";
 import { settingsProjectLabels } from "./settingsScopeAxis";
-import { useSettingsScope } from "./SettingsScopeContext";
+import { SettingsScopeProvider, useSettingsScope } from "./SettingsScopeContext";
+import { clearRepeatedMessage, getRepeatedMessage, type RepeatedMessage } from "./repeatedMessage";
 import {
   createNewTaskDraft,
   duplicateTaskDraft,
+  repeatedMessageDraft,
   comparableTaskDraft,
   onceLabel,
   pastLabel,
+  connectedFirst,
+  lastRunAttention,
   runHistoryLabel,
+  runHistoryGroups,
   scheduledRunJump,
   nextRunLabel,
+  scheduledTaskOrder,
   scheduleLabel,
   matchesScheduledTaskScope,
   mergeTaskDraft,
@@ -200,6 +213,7 @@ function statusVariant(status: ScheduledTask["lastRunStatus"]) {
 }
 
 export function ScheduledTasksSettings(target: {
+  readonly repeatedMessageId?: string | undefined;
   readonly environmentId?: EnvironmentId;
   readonly taskId?: ScheduledTaskId | undefined;
 }) {
@@ -210,12 +224,30 @@ export function ScheduledTasksSettings(target: {
     environmentId: EnvironmentId;
     task: ScheduledTask | null;
     duplicate?: DraftState;
-  } | null>(null);
+    duplicateDeletedChat?: boolean;
+    repeated?: DraftState;
+  } | null>(() => {
+    const message = getRepeatedMessage(target.repeatedMessageId);
+    if (target.taskId || message?.environmentId !== target.environmentId) return null;
+    return (
+      message && {
+        environmentId: message.environmentId,
+        task: null,
+        repeated: repeatedMessageDraft(message),
+      }
+    );
+  });
+  useEffect(clearRepeatedMessage, []);
   const openForEdit = useCallback(
     (environmentId: EnvironmentId, task: ScheduledTask, action?: "duplicate") => {
       setEditor(
         action === "duplicate"
-          ? { environmentId, task: null, duplicate: duplicateTaskDraft(task) }
+          ? {
+              environmentId,
+              task: null,
+              duplicate: duplicateTaskDraft(task),
+              duplicateDeletedChat: failedForDeletedChat(task),
+            }
           : { environmentId, task },
       );
     },
@@ -269,7 +301,7 @@ export function ScheduledTasksSettings(target: {
           </SettingsSection>
         ) : (
           <div className="space-y-8">
-            {environments.map((entry) => (
+            {connectedFirst(environments).map((entry) => (
               <ScheduledTaskEnvironmentSection
                 key={`${entry.environmentId}:${target.taskId ?? ""}`}
                 environment={entry}
@@ -292,11 +324,44 @@ export function ScheduledTasksSettings(target: {
           initialEnvironmentId={editor.environmentId}
           task={editor.task}
           duplicate={editor.duplicate}
+          duplicateDeletedChat={editor.duplicateDeletedChat}
+          repeated={editor.repeated}
           onClose={() => setEditor(null)}
         />
       ) : null}
     </SettingsPageContainer>
   );
+}
+
+// Even a message folded under Finished can ask a question after delivery. Watch
+// just the status of each scheduled run, including when several use one chat.
+function useRunAttention(
+  environmentId: EnvironmentId,
+  tasks: readonly ScheduledTask[] | undefined,
+) {
+  const attention = useMemo(() => {
+    const runs = (tasks ?? []).flatMap((task) => {
+      const threadId = task.lastRunThreadId ?? (task.lastRunId && task.threadId);
+      if (task.lastRunStatus !== "succeeded" || !threadId) return [];
+      const shell = environmentThreadShells.threadShellAtom(
+        scopeThreadRef(environmentId, threadId),
+      );
+      const label = Atom.map(shell, (chat) => {
+        const runId = chat?.runtime?.activeRunId ?? chat?.latestRun?.runId;
+        return task.lastRunId && task.lastRunId !== runId ? null : lastRunAttention(chat);
+      });
+      return [{ id: task.id, label }];
+    });
+    return Atom.make((get) => {
+      const labels = new Map<ScheduledTaskId, string>();
+      for (const { id, label } of runs) {
+        const value = get(label);
+        if (value) labels.set(id, value);
+      }
+      return labels;
+    });
+  }, [environmentId, tasks]);
+  return useAtomValue(attention);
 }
 
 function ScheduledTaskEnvironmentSection({
@@ -330,8 +395,22 @@ function ScheduledTaskEnvironmentSection({
     matchesScheduledTaskScope(scope, environment.environmentId, task.projectId),
   );
   const nowMs = useNowMinuteMs();
-  const { scheduled, finished } = splitScheduledTasks(tasks ?? [], nowMs);
+  // Sorted once when the page opens: a switched, edited or just started task keeps its place under
+  // the pointer, and one added since stands on top.
+  const [order, setOrder] = useState<ReadonlyArray<ScheduledTaskId> | null>(null);
+  const attention = useRunAttention(environment.environmentId, tasksQuery.data?.tasks);
+  const needsLook = (task: ScheduledTask) => attention.has(task.id);
+  if (order === null && tasksQuery.data)
+    setOrder(scheduledTaskOrder(tasksQuery.data.tasks, needsLook));
+  // A one-time message can be sent while its agent still needs an answer.
+  const { scheduled, finished } = splitScheduledTasks(tasks ?? [], nowMs, needsLook);
+  const listed = order
+    ? [...scheduled].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id))
+    : scheduled;
   const [showFinished, setShowFinished] = useState(false);
+  // A one-time task can move into or out of Finished while its history is open.
+  const [historyId, setHistoryId] = useState<ScheduledTaskId | null>(null);
+  const historyTask = historyId ? tasks?.find((task) => task.id === historyId) : null;
   const linkedTask = tasks?.find((task) => task.id === taskId);
   const openedLink = useRef(false);
   useEffect(() => {
@@ -389,11 +468,14 @@ function ScheduledTaskEnvironmentSection({
             />
           ) : (
             <div className="divide-y divide-border/60 border-t border-border/60">
-              {scheduled.map((task) => (
+              {listed.map((task) => (
                 <ScheduledTaskRow
                   key={task.id}
                   environmentId={environment.environmentId}
                   task={task}
+                  attention={attention.get(task.id)}
+                  finished={isFinishedOnceTask(task, nowMs)}
+                  onHistory={setHistoryId}
                   onEdit={(action) => onEdit(environment.environmentId, task, action)}
                 />
               ))}
@@ -419,33 +501,58 @@ function ScheduledTaskEnvironmentSection({
                       environmentId={environment.environmentId}
                       task={task}
                       finished
+                      onHistory={setHistoryId}
                       onEdit={(action) => onEdit(environment.environmentId, task, action)}
                     />
                   ))
                 : null}
             </div>
           )}
+          {historyTask ? (
+            <ScheduledTaskHistoryDialog
+              environmentId={environment.environmentId}
+              task={historyTask}
+              attention={attention.get(historyTask.id)}
+              onClose={() => setHistoryId(null)}
+            />
+          ) : null}
         </>
       )}
     </SettingsSection>
   );
 }
 
+// A chat absent from this window may still be loading. Only the server can confirm deletion.
+// Retrying a task that's already paused reports the failure without the pause prefix.
+function failedForDeletedChat(task: ScheduledTask | null) {
+  return (
+    task?.lastRunStatus === "failed" &&
+    (task.lastRunError === SCHEDULE_PAUSED_CHAT_DELETED ||
+      task.lastRunError === "Its chat was deleted.")
+  );
+}
+
 export function ScheduledTaskRow({
   environmentId,
   task,
+  attention,
   finished = false,
+  onHistory,
   onEdit,
 }: {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
+  readonly attention?: string | undefined;
   /** A one-time task that is over: there is nothing left to switch on or off. */
   readonly finished?: boolean;
+  readonly onHistory: (id: ScheduledTaskId) => void;
   readonly onEdit: (action?: "duplicate") => void;
 }) {
   const nowMs = useNowMinuteMs();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
+  const title = privateLabel("Task", task.id, task.title);
   const targetChat = useThreadShell(
     task.threadId ? scopeThreadRef(environmentId, task.threadId) : null,
   );
@@ -453,12 +560,39 @@ export function ScheduledTaskRow({
     targetChat && targetChat.title
       ? privateLabel("Chat", targetChat.id ?? task.threadId ?? "", targetChat.title)
       : null;
+  // The chat its latest run started, while it still opens.
+  const startedChat = useThreadShell(
+    task.lastRunThreadId ? scopeThreadRef(environmentId, task.lastRunThreadId) : null,
+  );
+  const runChat = startedChat ?? (attention ? targetChat : null);
+  const failedRunAttention = attention === "Last run failed";
+  const openRunChat = runChat ? (
+    <Link to="/$environmentId/$threadId" params={{ environmentId, threadId: runChat.id }} />
+  ) : undefined;
+  const project = useProject(task.threadId ? null : { environmentId, projectId: task.projectId });
+  const targetChatDeletedInShell = useThreadDeletedInShell(
+    task.threadId && !targetChat ? scopeThreadRef(environmentId, task.threadId) : null,
+  );
+  const deletedChat =
+    task.threadId !== null &&
+    (targetChat?.deletedAt != null ||
+      (!targetChat && (failedForDeletedChat(task) || targetChatDeletedInShell)));
+  let place = "";
+  if (deletedChat) place = " · Chat deleted";
+  else if (targetChatName)
+    place = ` · In ${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}`;
+  else if (task.threadId) {
+    place =
+      task.schedule.type === "once" && task.schedule.prepareWorkspace
+        ? " · In draft chat"
+        : " · Chat unavailable";
+  } else if (project?.title)
+    place = ` · New chat in ${privateLabel("Project", project.id, project.title)}`;
   const canOperate = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(environmentId),
   );
   const [busy, setBusy] = useState(false);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
   const runAction = scheduledTaskRunAction(task);
   const toggle = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
@@ -477,7 +611,7 @@ export function ScheduledTaskRow({
   const act = async (action: "toggle" | "pause" | "run" | "delete") => {
     if (busy || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
     if (action === "delete") {
-      const question = deleteScheduledTaskQuestion(task);
+      const question = deleteScheduledTaskQuestion({ title, schedule: task.schedule });
       const message = `${question.title}\n${question.message}`;
       const confirmed =
         (await requestConfirmDialog(message, { variant: "destructive" })) ??
@@ -521,13 +655,13 @@ export function ScheduledTaskRow({
   return (
     <article className="space-y-0.5 px-3 py-2 text-xs wrap-anywhere text-muted-foreground sm:px-4">
       <div className="flex items-center justify-between gap-3">
-        <h3 className="min-w-0 text-sm font-medium text-foreground">{task.title}</h3>
+        <h3 className="min-w-0 text-sm font-medium text-foreground">{title}</h3>
         <div className="flex shrink-0 items-center gap-2">
           {finished ? null : (
             <Switch
               checked={pickedEnabled ?? task.enabled}
               disabled={busy || !canOperate}
-              aria-label={`Enable ${task.title}`}
+              aria-label={`Enable ${title}`}
               onCheckedChange={() => void act("toggle")}
             />
           )}
@@ -538,7 +672,7 @@ export function ScheduledTaskRow({
                   size="icon-sm"
                   variant="ghost"
                   disabled={busy}
-                  aria-label={`Actions for ${task.title}`}
+                  aria-label={`Actions for ${title}`}
                 />
               }
             >
@@ -564,7 +698,7 @@ export function ScheduledTaskRow({
                   {runAction.label}
                 </MenuItem>
               )}
-              <MenuItem onClick={() => setHistoryOpen(true)}>
+              <MenuItem onClick={() => onHistory(task.id)}>
                 <InboxIcon />
                 Run history
               </MenuItem>
@@ -575,13 +709,6 @@ export function ScheduledTaskRow({
               </MenuItem>
             </MenuPopup>
           </Menu>
-          {historyOpen ? (
-            <ScheduledTaskHistoryDialog
-              environmentId={environmentId}
-              task={task}
-              onClose={() => setHistoryOpen(false)}
-            />
-          ) : null}
           {deliveriesOpen ? (
             <WebhookDeliveriesDialog
               environmentId={environmentId}
@@ -594,45 +721,80 @@ export function ScheduledTaskRow({
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         {finished && task.schedule.type === "once" ? (
           <span>
-            {task.lastRunStatus === "succeeded" ? "Sent" : "Paused before it ran ·"}{" "}
-            {onceLabel(
-              task.lastRunStatus === "succeeded" && task.lastRunAt
-                ? task.lastRunAt
-                : task.schedule.runAt,
-              timestampFormat,
-              nowMs,
-            )}
-            {task.threadId
-              ? ` · In ${targetChatName ? `${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}` : "existing chat"}`
-              : ""}
+            {task.lastRunHeldByBot
+              ? `${HELD_BOT_ROUTINE} · ${onceLabel(task.lastRunAt ?? task.schedule.runAt, timestampFormat, nowMs)}`
+              : task.lastRunStatus === "succeeded"
+                ? failedRunAttention
+                  ? onceLabel(task.lastRunAt ?? task.schedule.runAt, timestampFormat, nowMs)
+                  : `Sent ${onceLabel(task.lastRunAt ?? task.schedule.runAt, timestampFormat, nowMs)}`
+                : `Paused before it ran · ${onceLabel(task.schedule.runAt, timestampFormat, nowMs)}`}
+            {place}
           </span>
         ) : (
           <span>
             <span className={cn(task.enabled && "font-medium text-foreground")}>{next}</span>
             {" · "}
             {scheduleLabel(task.schedule, timestampFormat, task.nextRunAt)}
-            {task.threadId
-              ? ` · In ${targetChatName ? `${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}` : "existing chat"}`
-              : ""}
-            {task.lastRunStatus === "succeeded" && task.lastRunAt
-              ? ` · Last sent ${pastLabel(task.lastRunAt, nowMs)}`
-              : ""}
+            {place}
+            {task.lastRunStatus === "failed" ? (
+              <>
+                {" · "}
+                <span className="text-destructive">
+                  {task.lastRunAt
+                    ? `Last run failed ${pastLabel(task.lastRunAt, nowMs)}`
+                    : "Last run failed"}
+                </span>
+              </>
+            ) : task.lastRunHeldByBot ? (
+              ` · ${HELD_BOT_ROUTINE}`
+            ) : task.lastRunStatus === "succeeded" && task.lastRunAt && !failedRunAttention ? (
+              <>
+                {" · "}
+                {openRunChat && !attention ? (
+                  <InlineButton tone="muted" render={openRunChat}>
+                    Last sent {pastLabel(task.lastRunAt, nowMs)}
+                  </InlineButton>
+                ) : (
+                  `Last sent ${pastLabel(task.lastRunAt, nowMs)}`
+                )}
+              </>
+            ) : null}
           </span>
         )}
-        {task.lastRunStatus === "running" || task.lastRunStatus === "failed" ? (
+        {task.lastRunStatus === "running" ? (
           <Badge size="sm" variant={statusVariant(task.lastRunStatus)}>
-            {task.lastRunStatus === "running" ? "Starting" : "Couldn't start"}
+            Starting
           </Badge>
         ) : null}
-        {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+        {/* Why it could not start. A run that went well since then makes an old reason untrue. */}
+        {task.lastRunError && task.lastRunStatus !== "succeeded" && !deletedChat ? (
+          <span className="text-destructive">
+            {hidden ? "The last run failed." : task.lastRunError}
+          </span>
+        ) : null}
         {missed ? <span className="text-warning-foreground">{missed}</span> : null}
+        {attention ? (
+          <span
+            className={cn(
+              "flex items-center gap-x-2",
+              failedRunAttention ? "text-destructive" : "text-warning-foreground",
+            )}
+          >
+            {attention}
+            {failedRunAttention && task.lastRunAt ? ` ${pastLabel(task.lastRunAt, nowMs)}` : null}
+            <InlineButton render={openRunChat}>Open chat</InlineButton>
+          </span>
+        ) : null}
       </div>
-      <p className="line-clamp-2 leading-normal">{task.prompt}</p>
+      {/* A short message without a name of its own is already the title. */}
+      {task.prompt.trim() === task.title ? null : (
+        <p className="line-clamp-2 leading-normal">{task.prompt}</p>
+      )}
       {question === undefined ? null : (
         <div className="flex flex-wrap items-center gap-x-2 text-warning-foreground">
           {SCHEDULE_PAUSE_QUESTION}
           <InlineButton
-            aria-label={`Pause ${task.title}`}
+            aria-label={`Pause ${title}`}
             disabled={busy || !canOperate}
             onClick={() => void act("pause")}
           >
@@ -647,18 +809,33 @@ export function ScheduledTaskRow({
 function ScheduledTaskHistoryDialog({
   environmentId,
   task,
+  attention,
   onClose,
 }: {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
+  readonly attention: string | undefined;
   readonly onClose: () => void;
 }) {
+  const hidden = usePrivacyMode();
+  const title = usePrivacyLabel()("Task", task.id, task.title);
   const nowMs = useNowMinuteMs();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const [before, setBefore] = useState<CommandId | undefined>();
   const history = useEnvironmentQuery(
-    serverEnvironment.scheduledTaskRuns({ environmentId, input: { id: task.id, before } }),
+    serverEnvironment.scheduledTaskRuns({
+      environmentId,
+      input: { id: task.id, before, limit: 50 },
+    }),
   );
+  // An answer changes only the chat. Refresh the latest page before the next poll.
+  const refresh = history.refresh;
+  const previousAttention = useRef(attention);
+  useEffect(() => {
+    if (previousAttention.current === attention) return;
+    previousAttention.current = attention;
+    if (!before) refresh();
+  }, [attention, before, refresh]);
   return (
     <Dialog
       open
@@ -668,13 +845,17 @@ function ScheduledTaskHistoryDialog({
     >
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Run history · {task.title}</DialogTitle>
+          <DialogTitle>Run history · {title}</DialogTitle>
           <DialogDescription>
             When each message went out and how the agent finished.
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          {history.error ? <p className="text-sm text-destructive">{history.error}</p> : null}
+          {history.error ? (
+            <p className="text-sm text-destructive">
+              {hidden ? "Could not load run history." : history.error}
+            </p>
+          ) : null}
           {!history.data && !history.error ? (
             <ListState loading size="compact" title="Loading history…" />
           ) : null}
@@ -685,46 +866,66 @@ function ScheduledTaskHistoryDialog({
               description="The first run will appear here."
             />
           ) : null}
-          {history.data && history.data.runs.length > 0 ? (
-            <div className="divide-y divide-border/50">
-              {history.data.runs.map((run) => (
-                <div
-                  key={run.id}
-                  className="flex min-h-12 flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
-                >
-                  <div>
-                    <p className="font-medium text-foreground">
-                      {runHistoryLabel(run, timestampFormat, nowMs)}
-                    </p>
-                    <p className="text-xs text-muted-foreground">{scheduledTaskRunResult(run)}</p>
-                    {run.error ? <p className="text-xs text-destructive">{run.error}</p> : null}
+          {runHistoryGroups(history.data?.runs ?? []).map((group) => (
+            <section key={group.title} className="not-first:mt-4">
+              {group.title ? (
+                <h3 className="text-xs font-medium text-muted-foreground">{group.title}</h3>
+              ) : null}
+              <div className="divide-y divide-border/50">
+                {group.runs.map((run) => (
+                  <div
+                    key={run.id}
+                    className="flex min-h-12 flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
+                  >
+                    <div>
+                      <p className="font-medium text-foreground">
+                        {runHistoryLabel(run, timestampFormat, nowMs)}
+                      </p>
+                      <p
+                        className={cn(
+                          "text-xs",
+                          run.needs
+                            ? "text-warning-foreground"
+                            : run.runStatus === "failed"
+                              ? "text-destructive"
+                              : "text-muted-foreground",
+                        )}
+                      >
+                        {scheduledTaskRunResult(run)}
+                      </p>
+                      {run.error ? (
+                        <p className="text-xs text-destructive">
+                          {hidden ? "The run failed." : run.error}
+                        </p>
+                      ) : null}
+                    </div>
+                    {run.threadId ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        render={
+                          <Link
+                            to="/$environmentId/$threadId"
+                            params={{ environmentId, threadId: run.threadId }}
+                            onClick={(event) => {
+                              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+                                return;
+                              appAtomRegistry.set(
+                                pendingThreadSearchJumpAtom,
+                                scheduledRunJump(environmentId, run),
+                              );
+                            }}
+                          />
+                        }
+                      >
+                        Open chat
+                      </Button>
+                    ) : null}
                   </div>
-                  {run.threadId ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      render={
-                        <Link
-                          to="/$environmentId/$threadId"
-                          params={{ environmentId, threadId: run.threadId }}
-                          onClick={(event) => {
-                            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
-                              return;
-                            appAtomRegistry.set(
-                              pendingThreadSearchJumpAtom,
-                              scheduledRunJump(environmentId, run),
-                            );
-                          }}
-                        />
-                      }
-                    >
-                      Open chat
-                    </Button>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          ) : null}
+                ))}
+              </div>
+            </section>
+          ))}
           <div className="mt-4 flex gap-2">
             {before ? (
               <Button variant="outline" size="sm" onClick={() => setBefore(undefined)}>
@@ -756,6 +957,8 @@ function WebhookDeliveriesDialog({
   readonly task: ScheduledTask;
   readonly onClose: () => void;
 }) {
+  const hidden = usePrivacyMode();
+  const title = usePrivacyLabel()("Task", task.id, task.title);
   const nowMs = useNowMinuteMs();
   const deliveriesQuery = useEnvironmentQuery(
     serverEnvironment.scheduledTaskWebhookDeliveries({ environmentId, input: { id: task.id } }),
@@ -784,11 +987,15 @@ function WebhookDeliveriesDialog({
     >
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Deliveries · {task.title}</DialogTitle>
+          <DialogTitle>Deliveries · {title}</DialogTitle>
           <DialogDescription>Recent requests to this task's webhook URL.</DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          {error ? (
+            <p className="text-sm text-destructive">
+              {hidden ? "Could not load deliveries." : error}
+            </p>
+          ) : null}
           {selectedId !== null && selected === null && selectedQuery.error === null ? (
             <ListState loading size="compact" title="Loading delivery…" />
           ) : selected ? (
@@ -804,7 +1011,11 @@ function WebhookDeliveriesDialog({
                   <span className="text-muted-foreground">Signature verified</span>
                 ) : null}
               </div>
-              {selected.error ? <p className="text-sm text-destructive">{selected.error}</p> : null}
+              {selected.error ? (
+                <p className="text-sm text-destructive">
+                  {hidden ? "The delivery failed." : selected.error}
+                </p>
+              ) : null}
               <DeliveryBlock title="Prompt sent to the agent">
                 {selected.renderedPrompt ?? "No run was started for this request."}
               </DeliveryBlock>
@@ -911,6 +1122,7 @@ function WebhookEndpointField({
     label: "scheduled task rotate webhook token",
   });
   const [rotating, setRotating] = useState(false);
+  const hidden = usePrivacyMode();
   const endpoint = task?.webhook;
   if (!task || !endpoint) {
     return <p className="text-sm text-muted-foreground">{missingWebhookUrlText(task)}</p>;
@@ -937,7 +1149,8 @@ function WebhookEndpointField({
         <Input
           readOnly
           aria-label="Webhook URL"
-          value={url}
+          onCopy={copyHiddenField(hidden, url)}
+          value={hidden ? "Hidden webhook URL" : url}
           onFocus={(event) => event.currentTarget.select()}
         />
         <Button
@@ -961,7 +1174,7 @@ function WebhookEndpointField({
           Rotate
         </Button>
       </div>
-      {note !== null ? <p className="text-xs text-muted-foreground">{note}</p> : null}
+      {!hidden && note !== null ? <p className="text-xs text-muted-foreground">{note}</p> : null}
       {endpoint.url !== null ? <WebhookDeliveryMode environmentId={environmentId} /> : null}
     </div>
   );
@@ -1028,14 +1241,40 @@ function SchedulePreview({ draft, computer }: { draft: DraftState; computer: str
   return label + " · Local time on " + computer;
 }
 
+/** The same editor in a chat window, which has no Settings page of its own. */
+export function RepeatedMessageDialog({
+  message,
+  onClose,
+}: {
+  message: RepeatedMessage;
+  onClose: () => void;
+}) {
+  return (
+    <SettingsScopeProvider search={{ machine: message.environmentId }} onChange={() => {}}>
+      <ScheduledTaskEditorDialog
+        initialEnvironmentId={message.environmentId}
+        task={null}
+        duplicate={undefined}
+        repeated={repeatedMessageDraft(message)}
+        onClose={onClose}
+      />
+    </SettingsScopeProvider>
+  );
+}
+
 function ScheduledTaskEditorDialog({
   initialEnvironmentId,
   task,
   duplicate,
+  duplicateDeletedChat,
+  repeated,
   onClose,
 }: {
   readonly initialEnvironmentId: EnvironmentId;
   readonly duplicate: DraftState | undefined;
+  readonly duplicateDeletedChat?: boolean | undefined;
+  /** A message of a chat that is to go out every day. */
+  readonly repeated: DraftState | undefined;
   readonly task: ScheduledTask | null;
   readonly onClose: () => void;
 }) {
@@ -1070,9 +1309,10 @@ function ScheduledTaskEditorDialog({
   const upsertTask = useAtomCommand(serverEnvironment.upsertScheduledTask, {
     label: "scheduled task upsert",
   });
-  const blankTask = task === null && !duplicate;
+  const filledIn = duplicate ?? repeated;
+  const blankTask = task === null && !filledIn;
   const [draft, setDraft] = useState<DraftState>(() =>
-    task ? taskToDraft(task) : (duplicate ?? createNewTaskDraft(projects[0]?.id ?? "")),
+    task ? taskToDraft(task) : (filledIn ?? createNewTaskDraft(projects[0]?.id ?? "")),
   );
   // Only words the user wrote should follow them to a timed task or a reopened draft.
   const [suggestWebhookPrompt, setSuggestWebhookPrompt] = useState(false);
@@ -1080,6 +1320,15 @@ function ScheduledTaskEditorDialog({
     suggestWebhookPrompt && draft.scheduleMode === "webhook" && !draft.prompt.trim()
       ? DEFAULT_WEBHOOK_PROMPT
       : draft.prompt;
+  const hidden = usePrivacyMode();
+  const nameFromPrompt = scheduledTaskNameFromPrompt(prompt);
+  const maskTitle = hidden && (task !== null || duplicate !== undefined);
+  const [checkoutEntry, setCheckoutEntry] = useState<string | null>(null);
+  const maskCheckout =
+    hidden && !!draft.existingWorktreePath && checkoutEntry !== draft.existingWorktreePath;
+  const title = draft.title.trim() || nameFromPrompt;
+  const titleRef = useRef<HTMLInputElement>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
   const [enabledChoice, setEnabledChoice] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const submissionPending = useRef(false);
@@ -1145,6 +1394,20 @@ function ScheduledTaskEditorDialog({
   const targetChat = useThreadShell(
     draft.threadId ? scopeThreadRef(environmentId, draft.threadId as ThreadId) : null,
   );
+  const targetChatDeletedInShell = useThreadDeletedInShell(
+    draft.threadId && !targetChat
+      ? scopeThreadRef(environmentId, draft.threadId as ThreadId)
+      : null,
+  );
+  const targetChatDeleted =
+    draft.threadId !== "" &&
+    (targetChat?.deletedAt != null ||
+      (!targetChat &&
+        ((liveTask?.threadId === draft.threadId && failedForDeletedChat(liveTask)) ||
+          (duplicate !== undefined &&
+            duplicate.threadId === draft.threadId &&
+            duplicateDeletedChat === true) ||
+          targetChatDeletedInShell)));
   // A chat that already exists keeps its own workspace and model; only a new chat or unprepared
   // draft uses the workspace and model fields saved on the task.
   const sendsToExistingChat = draft.threadId !== "" && !draft.prepareWorkspace;
@@ -1154,6 +1417,54 @@ function ScheduledTaskEditorDialog({
       : null;
   const selectedProjectId = targetChat?.projectId || draft.projectId || projects[0]?.id || "";
   const selectedProject = projects.find((project) => project.id === selectedProjectId);
+  const baseRefs = useEnvironmentQuery(
+    connected && !sendsToExistingChat && selectedProject?.workspaceRoot
+      ? vcsEnvironment.listRefs({
+          environmentId,
+          input: { cwd: selectedProject.workspaceRoot, query: draft.baseRef, limit: 10 },
+        })
+      : null,
+  );
+  // ThreadLaunchService tries master, then the checked out branch in a local
+  // repo without main. Git lists exact matches and the current checkout first.
+  const localCwd =
+    draft.baseRef === "main" &&
+    draft.workspaceMode === "worktree" &&
+    !baseRefs.error &&
+    baseRefs.data?.isRepo &&
+    !baseRefs.data.hasPrimaryRemote &&
+    !baseRefs.data.refs.some((ref) => ref.name === "main")
+      ? selectedProject?.workspaceRoot
+      : null;
+  const master = useEnvironmentQuery(
+    localCwd
+      ? vcsEnvironment.listRefs({
+          environmentId,
+          input: { cwd: localCwd, query: "master", limit: 1 },
+        })
+      : null,
+  );
+  const checkout = useEnvironmentQuery(
+    localCwd
+      ? vcsEnvironment.listRefs({ environmentId, input: { cwd: localCwd, limit: 1 } })
+      : null,
+  );
+  const baseRef =
+    localCwd && master.data && !master.error && !checkout.error
+      ? master.data.refs[0]?.name === "master"
+        ? "master"
+        : (checkout.data?.refs.find((ref) => ref.current)?.name ?? draft.baseRef)
+      : draft.baseRef;
+  // The server runs worktree tasks in place outside Git. Keep the user's choice
+  // in the draft in case they switch back to a repository.
+  const outsideGit = baseRefs.data?.isRepo === false && !baseRefs.error;
+  const workspaceMode =
+    outsideGit && draft.workspaceMode === "worktree" ? "root" : draft.workspaceMode;
+  const folderLabel = outsideGit
+    ? selectedProject?.isScratch
+      ? "Use a scratch folder"
+      : "Use this folder"
+    : SCHEDULED_TASK_WORKSPACE_LABELS.root;
   // The task runs in selectedProject, so its model picker should reflect that
   // project's effective enablement, not just the machine's.
   const instanceEntries = useMemo(
@@ -1225,17 +1536,35 @@ function ScheduledTaskEditorDialog({
     ? draft.runtimeMode
     : (permissionModes[0] ?? draft.runtimeMode);
   const PermissionIcon = runtimeModeConfig[effectiveRuntimeMode].icon;
+  const failureNotice = useRef<string | null>(null);
+  const clearFailure = () => {
+    if (failureNotice.current !== null) toastManager.close(failureNotice.current);
+    failureNotice.current = null;
+  };
+  // What it asked for may be there now, and it can stand over the form's own controls.
+  useEffect(
+    () => () => {
+      if (failureNotice.current !== null) toastManager.close(failureNotice.current);
+      failureNotice.current = null;
+    },
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Any change to the form ends the notice.
+    [draft],
+  );
   const reportFailure = (title: string, error: unknown) => {
-    toastManager.add(
+    failureNotice.current = toastManager.add(
       stackedThreadToast({
         type: "error",
         title,
         description: error instanceof Error ? error.message : String(error),
+        ...(error instanceof Error
+          ? { data: { whenNamesHidden: { description: "Could not save this task." } } }
+          : {}),
       }),
     );
   };
 
   const submit = async () => {
+    clearFailure();
     if (draft.scheduleMode === "once") {
       const unavailable = scheduledMessageUnavailableReason(environment?.serverConfig);
       if (unavailable) {
@@ -1269,31 +1598,40 @@ function ScheduledTaskEditorDialog({
       return;
     }
     const problem = scheduledTaskFormProblem({
-      name: draft.title,
+      name: title,
       prompt,
       project: projects.some((project) => project.id === selectedProjectId),
       model: modelSelection !== null,
       type: draft.scheduleMode === "fixed" ? "fixed_time" : draft.scheduleMode,
       schedule,
       hasSecret: scheduledTaskHasWebhookSecret(liveTask),
-      workspace: sendsToExistingChat ? "root" : draft.workspaceMode,
+      workspace: sendsToExistingChat ? "root" : workspaceMode,
       checkoutPath: sendsToExistingChat ? "" : draft.existingWorktreePath,
     });
     if (problem !== null) {
       reportFailure(problem.title, problem.message);
+      if (!prompt.trim()) promptRef.current?.focus();
       return;
     }
     if (schedule === null || modelSelection === null) return;
+    // Outside Git the picker shows where the task runs today. Keep the saved branch
+    // and origin choice for the next time this folder is a repository.
+    const savedWorkspace = liveTask?.workspaceStrategy;
     const workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy =
-      draft.workspaceMode === "root"
-        ? { type: "root" }
-        : draft.workspaceMode === "existing_worktree"
-          ? { type: "existing_worktree", worktreePath: draft.existingWorktreePath.trim() }
-          : {
-              type: "worktree",
-              baseRef: draft.baseRef.trim() || "main",
-              startFromOrigin: draft.startFromOrigin,
-            };
+      savedWorkspace?.type === "worktree" &&
+      draft.workspaceMode === "worktree" &&
+      draft.baseRef === savedWorkspace.baseRef &&
+      draft.startFromOrigin === (savedWorkspace.startFromOrigin ?? false)
+        ? savedWorkspace
+        : workspaceMode === "root"
+          ? { type: "root" }
+          : workspaceMode === "existing_worktree"
+            ? { type: "existing_worktree", worktreePath: draft.existingWorktreePath.trim() }
+            : {
+                type: "worktree",
+                baseRef: baseRef.trim() || "main",
+                startFromOrigin: draft.startFromOrigin,
+              };
     const input: ScheduledTaskUpsertInput = {
       ...(draft.editingId
         ? {
@@ -1302,7 +1640,7 @@ function ScheduledTaskEditorDialog({
             expectedEditMark: baseEditMark ?? liveTask?.editMark,
           }
         : {}),
-      title: draft.title.trim(),
+      title,
       prompt: prompt.trim(),
       enabled,
       schedule: omitUnsupportedScheduleClears(schedule, environment?.serverConfig),
@@ -1353,10 +1691,14 @@ function ScheduledTaskEditorDialog({
           if (!discard) return;
         }
         if (blankTask) keepUnfinishedTask(draft);
+        clearFailure();
         onClose();
       }}
     >
-      <DialogPopup className="max-w-xl">
+      <DialogPopup
+        className="max-w-xl"
+        initialFocus={task === null && !maskTitle ? titleRef : true}
+      >
         <DialogHeader>
           <DialogTitle>
             {draft.editingId ? "Edit task" : duplicate ? "Duplicate task" : "New task"}
@@ -1381,7 +1723,7 @@ function ScheduledTaskEditorDialog({
             {!connected ? <p className="text-sm text-destructive">{SCHEDULED_TASK_AWAY}</p> : null}
             {tasksQuery.error ? (
               <p className="text-sm text-destructive" role="status">
-                {tasksQuery.error}
+                {hidden ? "Could not load scheduled tasks." : tasksQuery.error}
               </p>
             ) : null}
             {editingTaskMissing ? (
@@ -1392,10 +1734,15 @@ function ScheduledTaskEditorDialog({
             <div className="space-y-3">
               <Field label="Name" htmlFor="scheduled-task-title">
                 <Input
-                  autoFocus={task === null}
+                  ref={titleRef}
                   id="scheduled-task-title"
-                  placeholder="e.g. Check for Sentry issues"
-                  value={draft.title}
+                  placeholder={(!hidden && nameFromPrompt) || "e.g. Check for Sentry issues"}
+                  disabled={maskTitle}
+                  value={
+                    maskTitle
+                      ? privateLabel("Task", draft.editingId ?? draft.title, draft.title)
+                      : draft.title
+                  }
                   onChange={(event) =>
                     setDraft((current) => ({ ...current, title: event.target.value }))
                   }
@@ -1404,6 +1751,7 @@ function ScheduledTaskEditorDialog({
 
               <Field label="Prompt" htmlFor="scheduled-task-prompt">
                 <Textarea
+                  ref={promptRef}
                   id="scheduled-task-prompt"
                   className="max-h-64 overflow-y-auto"
                   placeholder="What should the agent do each time this runs?"
@@ -1492,9 +1840,11 @@ function ScheduledTaskEditorDialog({
                 ) : null}
                 {sendsToExistingChat ? (
                   <p className="text-xs text-muted-foreground">
-                    {targetChatName
-                      ? `Sends to ${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}. Keeps that chat's workspace and model.`
-                      : "Sends to an existing chat. Keeps that chat's workspace and model."}
+                    {targetChatDeleted
+                      ? "This chat was deleted."
+                      : targetChatName
+                        ? `Sends to ${targetChatName}${targetChat?.archivedAt != null ? " (archived)" : ""}. Keeps that chat's workspace and model.`
+                        : "Chat unavailable."}
                   </p>
                 ) : null}
               </Field>
@@ -1502,21 +1852,25 @@ function ScheduledTaskEditorDialog({
               {sendsToExistingChat ? null : (
                 <Field label="Workspace" htmlFor="scheduled-task-workspace">
                   <Select
-                    value={draft.workspaceMode}
+                    value={workspaceMode}
                     onValueChange={(value) =>
                       setDraft((current) => ({ ...current, workspaceMode: value as WorkspaceMode }))
                     }
                   >
                     <SelectTrigger size="sm" id="scheduled-task-workspace">
                       <SelectValue>
-                        {SCHEDULED_TASK_WORKSPACE_LABELS[draft.workspaceMode]}
+                        {workspaceMode === "root"
+                          ? folderLabel
+                          : SCHEDULED_TASK_WORKSPACE_LABELS[workspaceMode]}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectPopup>
-                      <SelectItem value="worktree">
-                        {SCHEDULED_TASK_WORKSPACE_LABELS.worktree}
-                      </SelectItem>
-                      <SelectItem value="root">{SCHEDULED_TASK_WORKSPACE_LABELS.root}</SelectItem>
+                      {!outsideGit ? (
+                        <SelectItem value="worktree">
+                          {SCHEDULED_TASK_WORKSPACE_LABELS.worktree}
+                        </SelectItem>
+                      ) : null}
+                      <SelectItem value="root">{folderLabel}</SelectItem>
                       <SelectItem value="existing_worktree">
                         {SCHEDULED_TASK_WORKSPACE_LABELS.existing_worktree}
                       </SelectItem>
@@ -1524,14 +1878,15 @@ function ScheduledTaskEditorDialog({
                   </Select>
                 </Field>
               )}
-              {!sendsToExistingChat && draft.workspaceMode === "worktree" ? (
+              {!sendsToExistingChat && workspaceMode === "worktree" ? (
                 <Field label="Base branch" htmlFor="scheduled-task-base-ref">
                   <WorktreeBaseBranchPicker
                     key={`${environmentId}:${selectedProjectId}`}
                     id="scheduled-task-base-ref"
                     environmentId={environmentId}
                     cwd={selectedProject?.workspaceRoot ?? null}
-                    value={draft.baseRef}
+                    baseRefs={baseRefs.data}
+                    value={baseRef}
                     onValueChange={(baseRef) => setDraft((current) => ({ ...current, baseRef }))}
                     startFromOrigin={draft.startFromOrigin}
                     onStartFromOriginChange={(startFromOrigin) =>
@@ -1541,18 +1896,28 @@ function ScheduledTaskEditorDialog({
                   />
                 </Field>
               ) : null}
-              {!sendsToExistingChat && draft.workspaceMode === "existing_worktree" ? (
+              {!sendsToExistingChat && workspaceMode === "existing_worktree" ? (
                 <Field label="Checkout path" htmlFor="scheduled-task-checkout">
                   <Input
                     id="scheduled-task-checkout"
-                    value={draft.existingWorktreePath}
-                    placeholder="/path/to/checkout"
-                    onChange={(event) =>
-                      setDraft((current) => ({
-                        ...current,
-                        existingWorktreePath: event.target.value,
-                      }))
+                    readOnly={maskCheckout}
+                    onCopy={copyHiddenField(maskCheckout, draft.existingWorktreePath)}
+                    value={
+                      maskCheckout
+                        ? privateLabel(
+                            "Folder",
+                            draft.existingWorktreePath,
+                            draft.existingWorktreePath,
+                          )
+                        : draft.existingWorktreePath
                     }
+                    placeholder="/path/to/checkout"
+                    onBlur={() => setCheckoutEntry(null)}
+                    onChange={(event) => {
+                      const existingWorktreePath = event.target.value;
+                      if (hidden) setCheckoutEntry(existingWorktreePath);
+                      setDraft((current) => ({ ...current, existingWorktreePath }));
+                    }}
                   />
                 </Field>
               ) : null}
@@ -1965,6 +2330,7 @@ function ScheduledTaskEditorDialog({
             disabled={saving}
             onClick={() => {
               if (blankTask) keepUnfinishedTask(null);
+              clearFailure();
               onClose();
             }}
           >

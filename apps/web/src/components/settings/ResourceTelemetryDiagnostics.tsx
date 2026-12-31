@@ -44,6 +44,7 @@ import { formatBytes } from "../../lib/formatBytes";
 import { ensureLocalApi } from "../../localApi";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatRelativeTime } from "../../timestampFormat";
 import { Button } from "../ui/button";
@@ -109,6 +110,15 @@ function formatProcessName(process: Pick<ResourceTelemetryProcess, "command" | "
   const firstToken = process.command.trim().split(/\s+/)[0] ?? process.command;
   const normalized = firstToken.replace(/^['"]|['"]$/g, "");
   return normalized.split(/[\\/]/).findLast((segment) => segment.length > 0) ?? normalized;
+}
+
+/** A command line can hold folders, addresses and names, so only its program shows while they hide. */
+function ProcessCommand({
+  process,
+}: {
+  process: Pick<ResourceTelemetryProcess, "command" | "name">;
+}) {
+  return usePrivacyMode() ? formatProcessName(process) : process.command || process.name;
 }
 
 function categoryLabel(category: ResourceTelemetryProcessCategory): string {
@@ -510,7 +520,7 @@ function ProcessTreeName({
           render={<span className="min-w-0 truncate font-medium text-foreground">{name}</span>}
         />
         <TooltipPopup side="top" variant="code">
-          {process.command || process.name}
+          <ProcessCommand process={process} />
         </TooltipPopup>
       </Tooltip>
     </div>
@@ -548,6 +558,14 @@ function ProcessActions({
   );
 }
 
+function EmptyResourceRows({ label }: { label: string }) {
+  return (
+    <p className="border-t border-border/60 px-4 py-4 text-xs text-muted-foreground sm:px-5">
+      {label}
+    </p>
+  );
+}
+
 function ProcessTable({
   processes,
   emptyLabel,
@@ -579,6 +597,7 @@ function ProcessTable({
     });
   }, []);
 
+  if (visible.length === 0) return <EmptyResourceRows label={emptyLabel} />;
   return (
     <div className="border-t border-border/60">
       <ScrollArea
@@ -617,13 +636,6 @@ function ProcessTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {visible.length === 0 ? (
-              <tr>
-                <td colSpan={11} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                  {emptyLabel}
-                </td>
-              </tr>
-            ) : null}
             {visible.map((process) => (
               <tr key={processIdentityKey(process)} className="hover:bg-muted/20">
                 <td className="px-4 py-2 sm:pl-5">
@@ -687,6 +699,7 @@ function HistoryProcessTable({
   processes: ReadonlyArray<ResourceTelemetryProcessSummary>;
   emptyLabel: string;
 }) {
+  if (processes.length === 0) return <EmptyResourceRows label={emptyLabel} />;
   return (
     <div className="border-t border-border/60">
       <ScrollArea
@@ -721,13 +734,6 @@ function HistoryProcessTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {processes.length === 0 ? (
-              <tr>
-                <td colSpan={9} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                  {emptyLabel}
-                </td>
-              </tr>
-            ) : null}
             {processes.map((process) => (
               <tr key={processSummaryIdentityKey(process)} className="hover:bg-muted/20">
                 <td className="px-4 py-2 sm:pl-5">
@@ -735,12 +741,12 @@ function HistoryProcessTable({
                     <TooltipTrigger
                       render={
                         <span className="block truncate font-medium text-foreground">
-                          {process.name || process.command}
+                          {formatProcessName(process)}
                         </span>
                       }
                     />
                     <TooltipPopup side="top" variant="code">
-                      {process.command || process.name}
+                      <ProcessCommand process={process} />
                     </TooltipPopup>
                   </Tooltip>
                 </td>
@@ -784,6 +790,7 @@ function AttributionTable({
   entries: ReadonlyArray<ResourceAttributionEntry>;
   emptyLabel: string;
 }) {
+  if (entries.length === 0) return <EmptyResourceRows label={emptyLabel} />;
   return (
     <div className="overflow-x-auto border-t border-border/60">
       <table className="w-full min-w-[720px] table-fixed text-left text-xs">
@@ -806,13 +813,6 @@ function AttributionTable({
           </tr>
         </thead>
         <tbody className="divide-y divide-border/50">
-          {entries.length === 0 ? (
-            <tr>
-              <td colSpan={6} className="px-4 py-5 text-xs text-muted-foreground sm:px-5">
-                {emptyLabel}
-              </td>
-            </tr>
-          ) : null}
           {entries.map((entry) => (
             <tr key={`${entry.component}:${entry.operation}`} className="hover:bg-muted/20">
               <td className="truncate px-4 py-2 font-medium text-foreground sm:pl-5">

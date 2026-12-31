@@ -103,7 +103,6 @@ import {
   type TranscriptFile,
 } from "./usageTranscriptReader.ts";
 import {
-  decodeScanCache,
   dedupeWithinFile,
   isLaterRead,
   LEGACY_SCAN_CACHE_FILE_NAMES,
@@ -111,9 +110,12 @@ import {
   mergeCachedFile,
   missingUsageRecords,
   pruneScanCache,
+  readScanCache,
   SCAN_CACHE_FILE_NAME,
+  settleEntry,
   type CachedFile,
   type ScanCache,
+  type ScanCacheDocument,
 } from "./usageScanCache.ts";
 import { aliasRecord, type ThreadUsageSource } from "./threadUsageAggregation.ts";
 
@@ -138,15 +140,23 @@ const RATES_TTL_MS = 24 * 60 * 60 * 1000;
 const RATES_REFRESH_FLOOR_MS = 60 * 1000;
 const USAGE_SUMMARY_FRESH_MS = 15_000;
 const USAGE_SUMMARY_CACHE_SIZE = 8;
+// The wall clock can move backwards. Never keep serving a future reading as fresh
+// while waiting for the clock to catch up.
+const isFresh = (now: number, at: number, ttl: number) => now >= at && now - at < ttl;
+const StoredReading = Schema.Struct({
+  digest: Schema.String,
+  summary: UsageSummary,
+  untilTime: Schema.optional(Schema.String),
+});
+// Two usage ranges can be open together. Keep both
+// previews in the same atomic write, with the newest still readable by older servers.
 const StoredUsageSummary = Schema.fromJsonString(
-  Schema.Struct({
-    digest: Schema.String,
-    summary: UsageSummary,
-    untilTime: Schema.optional(Schema.String),
-  }),
+  Schema.Struct({ ...StoredReading.fields, other: Schema.optional(StoredReading) }),
 );
 const decodeStoredUsageSummary = Schema.decodeUnknownEffect(StoredUsageSummary);
 const encodeStoredUsageSummary = Schema.encodeEffect(StoredUsageSummary);
+const completeReading = ({ sources }: UsageSummary) =>
+  sources.length > 0 && !sources.some((source) => source.refreshing === true);
 
 /**
  * Files are filtered by mtime before opening. The slack covers a session whose
@@ -237,7 +247,6 @@ const encodeRatesCache = Schema.encodeEffect(
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>);
 /** How often the scan cache is written while transcripts keep changing. */
 const SCAN_CACHE_SAVE_EVERY_MS = 60_000;
-const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 /** Keep identical responses within one file, and count moved copies only once. */
 function occurrenceKey(record: UsageRecord, occurrences: Map<string, number>) {
@@ -387,6 +396,8 @@ export const make = Effect.gen(function* () {
   let cacheDirty = false;
   let scanCacheSavedAt = -Infinity;
   let lastKnownScanCacheStamp: string | null = null;
+  /** Where the entries lie in the file `lastKnownScanCacheStamp` names, once this server wrote it. */
+  let savedRanges: ScanCacheDocument["ranges"] | undefined;
   const serviceScope = yield* Effect.scope;
   const scanCacheLoadLock = yield* Semaphore.make(1);
   let scanCacheLoaded = false;
@@ -466,7 +477,7 @@ export const make = Effect.gen(function* () {
   const legacyScanCachePaths = LEGACY_SCAN_CACHE_FILE_NAMES.map((name) =>
     path.join(config.stateDir, name),
   );
-  const writeCacheFile = (filePath: string, contents: string) =>
+  const writeCacheFile = (filePath: string, contents: string | Uint8Array) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
@@ -491,7 +502,7 @@ export const make = Effect.gen(function* () {
   let invalidateThreadRecordsCache: Effect.Effect<void> = Effect.void;
   let nextSummaryScanId = 0;
   let latestCompleteScanId = 0;
-  let pendingUsageSummary: (Reading & { readonly key: string }) | undefined;
+  let summariesDirty = false;
   // One fetch at a time. A burst of refreshes from several clients waits on
   // the first fetch and then sees a table young enough to skip its own.
   const ratesLock = yield* Semaphore.make(1);
@@ -530,7 +541,7 @@ export const make = Effect.gen(function* () {
 
   /** Without internet each try can take ten seconds, and every read of the page waits in line for it. */
   const ratesJustUnreachable = (now: number) =>
-    ratesUnreachableAtMs !== null && now - ratesUnreachableAtMs < RATES_REFRESH_FLOOR_MS;
+    ratesUnreachableAtMs !== null && isFresh(now, ratesUnreachableAtMs, RATES_REFRESH_FLOOR_MS);
 
   /**
    * Loads the LiteLLM rate table, preferring a fresh copy and falling back to
@@ -542,7 +553,7 @@ export const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
     if (ratesFetchedAtMs === null) yield* readSavedRates(true);
-    if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
+    if (ratesFetchedAtMs !== null && isFresh(now, ratesFetchedAtMs, maxAgeMs)) return;
 
     if (!force && ratesJustUnreachable(now)) return;
 
@@ -590,14 +601,18 @@ export const make = Effect.gen(function* () {
     );
     if (unlisted.length === 0) return;
     const startedAtMs = yield* Clock.currentTimeMillis;
-    if (unlistedRefreshAtMs !== null && startedAtMs - unlistedRefreshAtMs < RATES_REFRESH_FLOOR_MS)
+    if (
+      unlistedRefreshAtMs !== null &&
+      isFresh(startedAtMs, unlistedRefreshAtMs, RATES_REFRESH_FLOOR_MS)
+    )
       return;
     if (ratesJustUnreachable(startedAtMs)) return;
     unlistedRefreshAtMs = startedAtMs;
     yield* ensureRates(true);
     const now = yield* Clock.currentTimeMillis;
     // A failed fetch leaves the models unchecked, so a later scan tries again.
-    if (ratesFetchedAtMs === null || now - ratesFetchedAtMs >= RATES_REFRESH_FLOOR_MS) return;
+    if (ratesFetchedAtMs === null || !isFresh(now, ratesFetchedAtMs, RATES_REFRESH_FLOOR_MS))
+      return;
     for (const model of unlisted) checkedUnlistedModels.add(model);
   });
 
@@ -736,8 +751,16 @@ export const make = Effect.gen(function* () {
       }),
       { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
     );
+    const directories = homes.flat(2);
+    if (filterInstanceIds !== undefined) {
+      // A database-only chat has no files in the shared transcript cache. Load
+      // it only once a requested instance names a directory, before resolving
+      // aliases and retained history for all accounts sharing that directory.
+      if (!directories.some(({ instanceId }) => filterInstanceIds.has(instanceId))) return [];
+      yield* ensureScanCacheLoaded;
+    }
     const resolved = yield* Effect.forEach(
-      homes.flat(2),
+      directories,
       Effect.fnUntraced(function* ({ dir: directory, provider, ...rest }) {
         const sourceKey = provider + "\0" + directory;
         const previous = sourceCache.get(sourceKey);
@@ -820,13 +843,16 @@ export const make = Effect.gen(function* () {
       if (scanCacheLoaded) return;
       const readDocument = (filePath: string) =>
         fileSystem.readFileString(filePath).pipe(
-          Effect.flatMap((raw) => decodeScanCacheFile(raw)),
+          Effect.flatMap((raw) => readScanCache(raw, transcriptFormats)),
           Effect.catchCause(() => Effect.succeed(null)),
         );
+      // A concurrent writer can replace the file while we decode. Remember
+      // only the stamp from before the read so the next write merges its changes.
+      const stamp = yield* Effect.promise(() => readFileFingerprint(scanCachePath));
       let document = yield* readDocument(scanCachePath);
-      if (document !== null) {
-        lastKnownScanCacheStamp = yield* Effect.promise(() => readFileFingerprint(scanCachePath));
-      } else {
+      lastKnownScanCacheStamp = document === null ? null : stamp;
+      savedRanges = undefined;
+      if (document === null) {
         for (const legacyPath of legacyScanCachePaths) {
           document = yield* readDocument(legacyPath);
           if (document !== null) break;
@@ -835,10 +861,10 @@ export const make = Effect.gen(function* () {
         cacheDirty = document !== null;
       }
       if (document !== null) {
-        for (const [path, entry] of decodeScanCache(document, transcriptFormats)) {
+        for (const [path, entry] of document.cache) {
           fileCache.set(path, entry);
         }
-        const sources = decodeCachedSources(document);
+        const sources = decodeCachedSources(document.header);
         if (Option.isSome(sources)) {
           for (const [key, source] of Object.entries(sources.value.sources))
             sourceCache.set(key, source);
@@ -863,11 +889,12 @@ export const make = Effect.gen(function* () {
       ),
     );
     if (raw === null) return;
-    const document = yield* decodeScanCacheFile(raw).pipe(Effect.orElseSucceed(() => null));
+    const document = yield* readScanCache(raw, transcriptFormats, { mergingInto: fileCache }).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (document === null) return;
     const heldIdentities = cachedPathsByIdentity(fileCache);
-    for (const [filePath, entry] of decodeScanCache(document, transcriptFormats, {
-      mergingInto: fileCache,
-    })) {
+    for (const [filePath, entry] of document.cache) {
       const current = fileCache.get(filePath);
       if (current === undefined) {
         // A transcript that moved continues under its new path here. The saved
@@ -880,7 +907,7 @@ export const make = Effect.gen(function* () {
         fileCache.set(filePath, mergeCachedFile(current, entry));
       }
     }
-    const sources = decodeCachedSources(document);
+    const sources = decodeCachedSources(document.header);
     if (Option.isSome(sources)) {
       for (const [key, source] of Object.entries(sources.value.sources))
         if (!sourceCache.has(key)) sourceCache.set(key, source);
@@ -898,23 +925,28 @@ export const make = Effect.gen(function* () {
   // agents keep writing transcripts it is saved once a minute. `flush` saves it now.
   const persistCaches = Effect.fnUntraced(
     function* (flush: boolean) {
-      const latest = pendingUsageSummary;
-      if (latest !== undefined) {
-        pendingUsageSummary = undefined;
-        yield* hashSummaryKey(latest.key).pipe(
-          Effect.flatMap((digest) =>
-            encodeStoredUsageSummary({
-              digest,
-              summary: latest.summary,
-              untilTime: latest.untilTime,
-            }),
+      if (summariesDirty) {
+        summariesDirty = false;
+        // Two scans can finish in reverse order. Keep the newest requests first.
+        const readings = [...completedSummaries]
+          .filter(([, reading]) => completeReading(reading.summary))
+          .sort(([, a], [, b]) => b.scanId - a.scanId)
+          .slice(0, 2);
+        yield* Effect.forEach(readings, ([key, { summary, untilTime }]) =>
+          hashSummaryKey(key).pipe(Effect.map((digest) => ({ digest, summary, untilTime }))),
+        ).pipe(
+          Effect.flatMap(([latest, other]) =>
+            latest === undefined
+              ? Effect.void
+              : encodeStoredUsageSummary({ ...latest, other }).pipe(
+                  Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
+                ),
           ),
-          Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
           Effect.ignore,
         );
       }
       const now = yield* Clock.currentTimeMillis;
-      if (cacheDirty && (flush || now - scanCacheSavedAt >= SCAN_CACHE_SAVE_EVERY_MS)) {
+      if (cacheDirty && (flush || !isFresh(now, scanCacheSavedAt, SCAN_CACHE_SAVE_EVERY_MS))) {
         cacheDirty = false;
         scanCacheSavedAt = now;
         let compromised = false;
@@ -936,14 +968,25 @@ export const make = Effect.gen(function* () {
               if (diskStamp !== null && diskStamp !== lastKnownScanCacheStamp) {
                 yield* mergePersistedCache;
               }
-              const contents = writeScanCache(fileCache, {
-                sources: Object.fromEntries(sourceCache),
-              });
+              const ranges = diskStamp === lastKnownScanCacheStamp ? savedRanges : undefined;
+              const previous =
+                ranges === undefined
+                  ? undefined
+                  : yield* fileSystem.readFile(scanCachePath).pipe(
+                      Effect.map((bytes) => ({ bytes, ranges })),
+                      Effect.orElseSucceed(() => undefined),
+                    );
+              const document = yield* writeScanCache(
+                fileCache,
+                { sources: Object.fromEntries(sourceCache) },
+                previous,
+              );
               if (compromised) {
                 cacheDirty = true;
                 return;
               }
-              yield* writeCacheFile(scanCachePath, contents);
+              yield* writeCacheFile(scanCachePath, document.bytes);
+              savedRanges = document.ranges;
               lastKnownScanCacheStamp = yield* Effect.promise(() =>
                 readFileFingerprint(scanCachePath),
               );
@@ -979,6 +1022,17 @@ export const make = Effect.gen(function* () {
   // next start does not lose the last scan.
   yield* Effect.addFinalizer(() => awaitPersisted);
 
+  // The dashboard asks for two date ranges together. They walk different sets
+  // of files, but can share a parse until its directory publishes in walk order.
+  // A replacement, append or different resume point needs its own read.
+  interface PendingParse {
+    readonly file: TranscriptFile;
+    readonly provider: UsageProviderKind;
+    readonly base: CachedFile | undefined;
+    readonly result: ReturnType<typeof readTranscriptRecords>;
+  }
+  const pendingParses = new Map<string, PendingParse>();
+
   /**
    * Parses one transcript, reusing the cached result when it is unchanged.
    *
@@ -1002,6 +1056,7 @@ export const make = Effect.gen(function* () {
     file: TranscriptFile,
     provider: UsageProviderKind,
     format: TranscriptUsageFormat<unknown>,
+    started: PendingParse[],
     movedFrom?: { readonly path: string; readonly entry: CachedFile },
   ): Effect.Effect<{
     readonly records: readonly UsageRecord[];
@@ -1037,10 +1092,11 @@ export const make = Effect.gen(function* () {
           (cached.fileId === undefined ||
             (cached.fileId === fileId && (own === undefined || cached.ctimeMs === ctimeMs)))
         ) {
+          const settled = settleEntry(cached, format, yield* Clock.currentTimeMillis);
           return {
             records: savedRecords(cached),
-            ...(own === undefined || cached.fileId === undefined
-              ? { update: { entry: { ...cached, fileId, ctimeMs }, replaces: own, ...moved } }
+            ...(own === undefined || cached.fileId === undefined || settled !== cached
+              ? { update: { entry: { ...settled, fileId, ctimeMs }, replaces: own, ...moved } }
               : {}),
           };
         }
@@ -1071,9 +1127,25 @@ export const make = Effect.gen(function* () {
           ? cached.position
           : undefined;
 
-      const parsed = yield* Effect.promise(() =>
-        readTranscriptRecords(filePath, format, resumeFrom, { captureSessionDetails }),
-      );
+      const parsed = yield* Effect.promise(() => {
+        const pending = pendingParses.get(filePath);
+        if (
+          pending?.provider === provider &&
+          pending.base === cached &&
+          pending.file.fileId === fileId &&
+          pending.file.size === size &&
+          pending.file.mtimeMs === mtimeMs &&
+          pending.file.ctimeMs === ctimeMs
+        )
+          return pending.result;
+        const result = readTranscriptRecords(filePath, format, resumeFrom, {
+          captureSessionDetails,
+        });
+        const entry = { file, provider, base: cached, result };
+        pendingParses.set(filePath, entry);
+        started.push(entry);
+        return result;
+      });
       // A read failure is not an empty transcript: caching it under this
       // (size, mtime) would silently drop the file's usage until it changes.
       // A moved file's saved usage still counts from its old path meanwhile.
@@ -1120,18 +1192,22 @@ export const make = Effect.gen(function* () {
         records:
           tailRecords.length === 0 ? records : dedupeWithinFile([...records, ...tailRecords]),
         update: {
-          entry: {
-            size,
-            mtimeMs,
-            fileId,
-            ctimeMs,
-            provider,
-            records,
-            tailRecords,
-            details,
-            tailDetails: parsed.tailDetails,
-            position: parsed.position,
-          },
+          entry: settleEntry(
+            {
+              size,
+              mtimeMs,
+              fileId,
+              ctimeMs,
+              provider,
+              records,
+              tailRecords,
+              details,
+              tailDetails: parsed.tailDetails,
+              position: parsed.position,
+            },
+            format,
+            yield* Clock.currentTimeMillis,
+          ),
           replaces: own,
           ...moved,
         },
@@ -1163,6 +1239,7 @@ export const make = Effect.gen(function* () {
     windowStartMs: number,
     retentionCutoffMs: number,
     readSemaphore: Semaphore.Semaphore,
+    started: PendingParse[],
   ) {
     const { provider, format, dir, volumeId, fileName, instanceId, displayName } = source;
     const identity = {
@@ -1170,9 +1247,19 @@ export const make = Effect.gen(function* () {
       ...(instanceId ? { instanceId } : {}),
       ...(displayName ? { displayName } : {}),
     };
-    const exists = yield* fileSystem
-      .exists(dir)
-      .pipe(Effect.catchCause(() => Effect.succeed(false)));
+    const exists = yield* fileSystem.exists(dir).pipe(Effect.orElseSucceed(() => null));
+    if (exists === null) {
+      // Saved replies still count, but we could not check for new ones.
+      return {
+        ...identity,
+        provider,
+        dir,
+        volumeId,
+        files: [],
+        status: "partial",
+        message: "Could not check this chat history. These numbers may be too low.",
+      } satisfies ScannedDir;
+    }
     if (!exists) return { ...identity, provider, dir, volumeId, files: null } satisfies ScannedDir;
     // Compressed transcripts are finished ones. Past the retention their
     // entries are pruned, so a window reaching further back (chat usage reads
@@ -1214,7 +1301,7 @@ export const make = Effect.gen(function* () {
       (file) =>
         findMovedFrom(file.path).pipe(
           Effect.flatMap((movedFrom) =>
-            readSemaphore.withPermit(readFileRecords(file, provider, format, movedFrom)),
+            readSemaphore.withPermit(readFileRecords(file, provider, format, started, movedFrom)),
           ),
           Effect.map((result) => ({ path: file.path, ...result })),
         ),
@@ -1286,14 +1373,20 @@ export const make = Effect.gen(function* () {
         }
         const created = Deferred.makeUnsafe<ScannedDir>();
         inFlightDirScans.set(dirKey, created);
+        const started: PendingParse[] = [];
         yield* scanTranscriptDirUncached(
           source,
           windowStartMs,
           retentionCutoffMs,
           readSemaphore,
+          started,
         ).pipe(
           Effect.onExit((exit) =>
             Effect.suspend(() => {
+              for (const entry of started) {
+                if (pendingParses.get(entry.file.path) === entry)
+                  pendingParses.delete(entry.file.path);
+              }
               if (inFlightDirScans.get(dirKey) === created) inFlightDirScans.delete(dirKey);
               return Deferred.done(created, exit);
             }),
@@ -1406,7 +1499,7 @@ export const make = Effect.gen(function* () {
     if (
       cached !== undefined &&
       cached.generation === summaryGeneration &&
-      now - cached.at < USAGE_SUMMARY_FRESH_MS
+      isFresh(now, cached.at, USAGE_SUMMARY_FRESH_MS)
     ) {
       return cached.bindings;
     }
@@ -1744,19 +1837,20 @@ export const make = Effect.gen(function* () {
     if (pruned > 0) cacheDirty = true;
 
     const settingsKey = usageSettingsKey(settings);
+    const completedAt = yield* Clock.currentTimeMillis;
     if (
       !summary.sources.some((source) => source.refreshing === true) &&
       (lastCompletedFullScan === undefined ||
         lastCompletedFullScan.settingsKey !== settingsKey ||
         windowStartMs <= lastCompletedFullScan.windowStartMs ||
-        startedAtMs - lastCompletedFullScan.completedAt >= USAGE_SUMMARY_FRESH_MS)
+        !isFresh(completedAt, lastCompletedFullScan.completedAt, USAGE_SUMMARY_FRESH_MS))
     ) {
       lastCompletedFullScan = {
         settingsKey,
         windowStartMs,
         scannedDirs,
         accountBindings,
-        completedAt: yield* Clock.currentTimeMillis,
+        completedAt,
       };
     }
 
@@ -1814,14 +1908,12 @@ export const make = Effect.gen(function* () {
                 const oldest = completedSummaries.keys().next().value;
                 if (oldest !== undefined) completedSummaries.delete(oldest);
               }
-              if (
-                scanId > latestCompleteScanId &&
-                exit.value.sources.length > 0 &&
-                !exit.value.sources.some((source) => source.refreshing === true)
-              ) {
-                latestCompleteScanId = scanId;
-                pendingUsageSummary = { key: summaryKey, ...reading };
-                yield* invalidateThreadRecordsCache;
+              if (completeReading(exit.value)) {
+                summariesDirty = true;
+                if (scanId > latestCompleteScanId) {
+                  latestCompleteScanId = scanId;
+                  yield* invalidateThreadRecordsCache;
+                }
               }
             }
             // Register the cache write before the waiters resume.
@@ -1846,15 +1938,20 @@ export const make = Effect.gen(function* () {
       let cached = completedSummaries.get(key);
       if (cached === undefined && input.awaitRefresh !== true && summaryGeneration === 0) {
         const stored = yield* readStoredUsageSummary;
-        if (
-          Option.isSome(stored) &&
-          stored.value.summary.contractVersion === USAGE_CONTRACT_VERSION
-        ) {
-          const digest = yield* hashSummaryKey(key).pipe(Effect.option);
-          if (summaryGeneration === 0 && Option.getOrUndefined(digest) === stored.value.digest) {
+        if (Option.isSome(stored)) {
+          const digest = yield* hashSummaryKey(key).pipe(
+            Effect.option,
+            Effect.map(Option.getOrUndefined),
+          );
+          const saved = [stored.value, stored.value.other].find(
+            (reading) =>
+              reading?.digest === digest &&
+              reading?.summary.contractVersion === USAGE_CONTRACT_VERSION,
+          );
+          if (summaryGeneration === 0 && saved !== undefined) {
             cached = completedSummaries.get(key) ?? {
-              summary: stored.value.summary,
-              untilTime: stored.value.untilTime,
+              summary: saved.summary,
+              untilTime: saved.untilTime,
               completedAt: Number.NEGATIVE_INFINITY,
               scanId: 0,
             };
@@ -1874,9 +1971,9 @@ export const make = Effect.gen(function* () {
             : undefined;
       }
       if (cached !== undefined) {
-        const age = (yield* Clock.currentTimeMillis) - cached.completedAt;
+        const now = yield* Clock.currentTimeMillis;
         if (
-          age < USAGE_SUMMARY_FRESH_MS &&
+          isFresh(now, cached.completedAt, USAGE_SUMMARY_FRESH_MS) &&
           (input.awaitRefresh !== true ||
             !cached.summary.sources.some((source) => source.refreshing === true))
         ) {
@@ -2071,7 +2168,8 @@ export const make = Effect.gen(function* () {
   ) =>
     withCorpusUse(
       Effect.gen(function* () {
-        yield* ensureScanCacheLoaded;
+        // Unscoped scans also discover the saved keep-warm directory.
+        if (filterInstanceIds === undefined) yield* ensureScanCacheLoaded;
         const now = yield* Clock.currentTimeMillis;
         const [, scanned] = yield* Effect.all(
           [
@@ -2166,13 +2264,13 @@ export const make = Effect.gen(function* () {
     const latest = latestThreadRecords;
     if (latest === undefined) return yield* refreshThreadRecords;
     const age = (yield* Clock.currentTimeMillis) - latest.at;
-    if (age < THREAD_RECORDS_FRESH_MS) {
+    if (age >= 0 && age < THREAD_RECORDS_FRESH_MS) {
       corpusGeneration += 1;
       if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
       return latest.value;
     }
     // Too old to show: drop the stale corpus before allocating its replacement.
-    if (age >= THREAD_RECORDS_MAX_STALE_MS) {
+    if (age < 0 || age >= THREAD_RECORDS_MAX_STALE_MS) {
       latestThreadRecords = undefined;
       yield* Cache.invalidateAll(threadRecords);
       return yield* refreshThreadRecords;
@@ -2284,13 +2382,13 @@ export const make = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const cacheVersion = threadUsageVersion;
       const latestFull = latestThreadRecords;
-      if (latestFull !== undefined && now - latestFull.at < THREAD_RECORDS_FRESH_MS) {
+      if (latestFull !== undefined && isFresh(now, latestFull.at, THREAD_RECORDS_FRESH_MS)) {
         corpusGeneration += 1;
         if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
         return { ...latestFull.value, cacheVersion };
       }
       const cachedScope = scopedThreadRecords.get(scopeKey);
-      if (cachedScope !== undefined && now - cachedScope.at < THREAD_RECORDS_FRESH_MS) {
+      if (cachedScope !== undefined && isFresh(now, cachedScope.at, THREAD_RECORDS_FRESH_MS)) {
         corpusGeneration += 1;
         if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
         return { ...cachedScope.value, cacheVersion };
@@ -2298,9 +2396,9 @@ export const make = Effect.gen(function* () {
 
       if (options.preferCached === true && options.awaitRefresh !== true) {
         const stale =
-          cachedScope !== undefined && now - cachedScope.at < THREAD_RECORDS_MAX_STALE_MS
+          cachedScope !== undefined && isFresh(now, cachedScope.at, THREAD_RECORDS_MAX_STALE_MS)
             ? cachedScope.value
-            : latestFull !== undefined && now - latestFull.at < THREAD_RECORDS_MAX_STALE_MS
+            : latestFull !== undefined && isFresh(now, latestFull.at, THREAD_RECORDS_MAX_STALE_MS)
               ? latestFull.value
               : undefined;
         if (stale !== undefined) {
@@ -2323,7 +2421,6 @@ export const make = Effect.gen(function* () {
             return { ...built, refreshing: true as const };
           }
         }
-        yield* ensureScanCacheLoaded;
         yield* ensureRatesFromDiskOnly;
         const dirs = yield* resolveTranscriptDirs(
           settings,
@@ -2364,21 +2461,13 @@ export const make = Effect.gen(function* () {
   ).pipe(Effect.asVoid);
   // Attribute each turn to the account used for that attempt. Reading plan
   // activity must never trigger a transcript scan, login or pricing refresh.
-  const readContributors = Effect.fn("UsageService.readContributors")(function* (
-    input: UsageContributorsInput,
-  ) {
-    const now = yield* Clock.currentTimeMillis;
-    const day = 86_400_000;
-    const from = input.since === null ? now - 7 * day : Date.parse(input.since);
-    if (!Number.isFinite(from) || from > now || from < now - 32 * day) {
-      return yield* new UsageReadError({
-        reason: "invalidWindow",
-        detail: "Choose a current plan period.",
-      });
-    }
+  const CONTRIBUTOR_DAY_MS = 86_400_000;
+  /** Every account's turns since `from`, however many accounts and models ask. */
+  const readContributorTurns = (from: number, now: number) => {
     const since = DateTime.formatIso(DateTime.makeUnsafe(from));
     const readAt = DateTime.formatIso(DateTime.makeUnsafe(now));
-    const found = yield* sql<ContributorTurn>`
+    const touched = DateTime.formatIso(DateTime.makeUnsafe(from - CONTRIBUTOR_DAY_MS));
+    return sql<ContributorTurn & { readonly instanceId: string | null }>`
       SELECT t.thread_id AS threadId, substr(c.title, 1, 120) AS title,
         json_extract(c.payload_json, '$.lineage.relationshipToParent') IS 'subagent' AS subagent,
         p.driver, t.started_at AS start, t.completed_at AS end,
@@ -2404,7 +2493,8 @@ export const make = Effect.gen(function* () {
           WHEN 'subagent' THEN json_extract(root.payload_json, '$.lineage.parentThreadId')
         END AS awayParentId,
         substr(root.title, 1, 120) AS rootTitle,
-        c.deleted_at IS NOT NULL AS deleted
+        c.deleted_at IS NOT NULL AS deleted,
+        coalesce(a.provider_instance_id, p.provider_instance_id) AS instanceId
       FROM orchestration_v2_projection_provider_turns t
       JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = t.provider_thread_id
       JOIN orchestration_v2_projection_threads c ON c.thread_id = t.thread_id
@@ -2416,17 +2506,11 @@ export const make = Effect.gen(function* () {
           WHEN 'fork' THEN c.thread_id
           ELSE json_extract(c.payload_json, '$.lineage.rootThreadId')
         END
-      WHERE (t.completed_at BETWEEN ${since} AND ${readAt}
-        OR (t.completed_at IS NULL AND t.status = 'running' AND t.started_at <= ${readAt}))
-        AND coalesce(a.provider_instance_id, p.provider_instance_id) IN ${sql.in(input.instanceIds)}
-        ${
-          input.modelIds === undefined
-            ? sql``
-            : // A Claude chat on another model can still send subagents on these.
-              sql`AND (json_extract(r.payload_json, '$.modelSelection.model') IN ${sql.in(input.modelIds)}
-                OR (p.driver = 'claudeAgent' AND (t.completed_at IS NULL
-                  OR json_extract(t.payload_json, '$.turnTokenUsage.hasSubagents'))))`
-        }
+      -- A provider thread is written after each of its turns, so an older one holds none of these.
+      -- The day covers a clock that was set back in between.
+      WHERE (p.updated_at >= ${touched} OR p.status = 'active')
+        AND (t.completed_at BETWEEN ${since} AND ${readAt}
+          OR (t.completed_at IS NULL AND t.status = 'running' AND t.started_at <= ${readAt}))
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(
@@ -2437,6 +2521,69 @@ export const make = Effect.gen(function* () {
             cause,
           }),
       ),
+    );
+  };
+  // Usage asks once per account and plan period, all at the same moment, and again when the page
+  // is reopened. Each read walks weeks of turns, so one of them answers every question.
+  const CONTRIBUTOR_TURNS_SHARED_MS = 5_000;
+  let sharedTurns:
+    | {
+        readonly from: number;
+        readonly at: number;
+        readonly fiber: Fiber.Fiber<
+          ReadonlyArray<ContributorTurn & { readonly instanceId: string | null }>,
+          UsageReadError
+        >;
+      }
+    | undefined;
+  const contributorTurns = Effect.fnUntraced(function* (from: number, now: number) {
+    const current = sharedTurns;
+    if (current && current.from <= from && from <= current.at && current.at <= now) return current;
+    const start = Math.min(from, now - 7 * CONTRIBUTOR_DAY_MS);
+    // Not the asking request's own work: the others still wait for it when that one is cancelled.
+    const fiber = yield* readContributorTurns(start, now).pipe(Effect.forkIn(serviceScope));
+    const shared = (sharedTurns = { from: start, at: now, fiber });
+    yield* Fiber.await(fiber).pipe(
+      Effect.flatMap((exit) =>
+        exit._tag === "Success" ? Effect.sleep(CONTRIBUTOR_TURNS_SHARED_MS) : Effect.void,
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (sharedTurns === shared) sharedTurns = undefined;
+        }),
+      ),
+      Effect.forkIn(serviceScope),
+    );
+    return shared;
+  });
+
+  const readContributors = Effect.fn("UsageService.readContributors")(function* (
+    input: UsageContributorsInput,
+  ) {
+    const asked = yield* Clock.currentTimeMillis;
+    const from = input.since === null ? asked - 7 * CONTRIBUTOR_DAY_MS : Date.parse(input.since);
+    if (!Number.isFinite(from) || from > asked || from < asked - 32 * CONTRIBUTOR_DAY_MS) {
+      return yield* new UsageReadError({
+        reason: "invalidWindow",
+        detail: "Choose a current plan period.",
+      });
+    }
+    const shared = yield* contributorTurns(from, asked);
+    // The moment the turns were read, so a running one is measured up to there.
+    const now = shared.at;
+    const since = DateTime.formatIso(DateTime.makeUnsafe(from));
+    const readAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+    const instances = new Set<string>(input.instanceIds);
+    const models = input.modelIds === undefined ? undefined : new Set<string>(input.modelIds);
+    const found = (yield* Fiber.join(shared.fiber)).filter(
+      (turn) =>
+        turn.instanceId !== null &&
+        instances.has(turn.instanceId) &&
+        (turn.end === null || turn.end >= since) &&
+        (models === undefined ||
+          (turn.model != null && models.has(turn.model)) ||
+          // A Claude chat on another model can still send subagents on these.
+          (turn.driver === "claudeAgent" && (turn.end === null || Boolean(turn.subagents)))),
     );
     const { modelIds } = input;
     const rows =

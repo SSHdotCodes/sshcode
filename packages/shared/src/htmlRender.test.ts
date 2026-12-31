@@ -139,6 +139,39 @@ describe("readHtmlRenderImageRequest", () => {
     });
     expect(readHtmlRenderImageRequest(image({ src: "javascript:alert(1)" }))).toBeUndefined();
     expect(readHtmlRenderImageRequest(image({ src: "data:text/html,<p>" }))).toBeUndefined();
+    // Publishing inlines an agent's local .svg chart like this. As a picture it runs no script.
+    expect(
+      readHtmlRenderImageRequest(image({ src: "data:image/svg+xml;base64,PHN2Zy8+" })),
+    ).toEqual({ src: "data:image/svg+xml;base64,PHN2Zy8+", name: "Image" });
+    expect(readHtmlRenderImageRequest(image({ src: "http://localhost:5173/chart.png" }))).toEqual({
+      src: "http://localhost:5173/chart.png",
+      name: "Image",
+    });
+    expect(
+      readHtmlRenderImageRequest(image({ src: "http://127.0.0.1:3773/api/assets/secret" })),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderImageRequest(image({ src: "http://127.0.0.1:3773/%61pi/assets/secret" })),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderImageRequest(image({ src: "http://localhost:3773/api/assets/secret" })),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderImageRequest(image({ src: "http://[::1]:3773/api/assets/secret" })),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderImageRequest(image({ src: "https://app.t3.codes/api/assets/secret" }), {
+        parentOrigin: "https://app.t3.codes",
+      }),
+    ).toBeUndefined();
+    expect(
+      readHtmlRenderImageRequest(image({ src: "https://cdn.example.com/chart.png" }), {
+        parentOrigin: "https://app.t3.codes",
+      }),
+    ).toEqual({
+      src: "https://cdn.example.com/chart.png",
+      name: "Image",
+    });
     expect(readHtmlRenderImageRequest(image({ src: "blob:null/1" }))).toBeUndefined();
   });
 });

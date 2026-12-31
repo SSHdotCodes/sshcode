@@ -6,6 +6,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
+/** A lost answer is asked for again within hours. Much later the same key means a new run. */
+const REQUEST_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_COMPLETED_BYTES = 512 * 1024 * 1024;
 const DELIVERED_FILE = ".delivered.json";
 const Delivered = Schema.fromJsonString(
@@ -26,6 +28,20 @@ export async function markJobLogDelivered(logPath: string, now: number): Promise
   ).catch((error: unknown) => {
     if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
   });
+}
+
+/** Forgets the request keys of old jobs, so that they do not pile up one small file each. */
+export async function sweepJobRequests(root: string, now: number): Promise<void> {
+  const names = await NodeFSP.readdir(root).catch((error: unknown) => {
+    if (missing(error)) return [];
+    throw error;
+  });
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}$/u.test(name)) continue;
+    const path = NodePath.join(root, name);
+    if (now - (await NodeFSP.lstat(path)).mtimeMs >= REQUEST_RETENTION_MS)
+      await NodeFSP.rm(path, { force: true });
+  }
 }
 
 /** Whole completed logs expire; live/recoverable logs and their byte offsets never change. */

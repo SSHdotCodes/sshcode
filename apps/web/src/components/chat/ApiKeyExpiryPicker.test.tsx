@@ -2,9 +2,6 @@ import { act, useState } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-vi.mock("../ui/button", () => ({
-  Button: (props: React.ComponentProps<"button">) => <button {...props} />,
-}));
 vi.mock("../ui/input", () => ({
   Input: (props: React.ComponentProps<"input">) => <input {...props} />,
 }));
@@ -39,7 +36,7 @@ async function click(label: string) {
   const button = renderer.root
     .findAllByType("button")
     .find((node) => node.children.includes(label))!;
-  await act(async () => button.props.onClick());
+  await act(async () => button.props.onClick({ nativeEvent: {} }));
 }
 
 it("switches from Never to a year and back", async () => {

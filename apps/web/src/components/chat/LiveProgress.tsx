@@ -5,51 +5,18 @@ import {
   liveProgressCard,
 } from "@t3tools/shared/liveProgress";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
-import { type ReactNode, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useState } from "react";
 
+import { useProgressClock } from "~/hooks/useProgressClock";
 import { cn } from "~/lib/utils";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-
-/**
- * One shared 15-second clock for time-left labels: minutes are the finest unit they show. It ticks
- * only while a progress card is mounted, and only those cards re-render.
- */
-const TICK_MS = 15_000;
-const listeners = new Set<() => void>();
-let now = Date.now();
-let timer: ReturnType<typeof setInterval> | null = null;
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  if (timer === null) {
-    now = Date.now();
-    timer = setInterval(() => {
-      now = Date.now();
-      for (const entry of listeners) entry();
-    }, TICK_MS);
-  }
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0 && timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
-  };
-}
-
-const idleSubscribe = () => () => {};
-const readNow = () => now;
 
 /** The card's model at the shared clock's time. */
 export function useLiveProgressCard(
   progress: OrchestrationV2LiveProgress | undefined,
 ): LiveProgressCardModel | null {
-  const nowMs = useSyncExternalStore(
-    progress === undefined ? idleSubscribe : subscribe,
-    readNow,
-    readNow,
-  );
+  const nowMs = useProgressClock(progress !== undefined);
   return progress === undefined
     ? null
     : liveProgressCard(progress, Math.max(nowMs, progress.reportedAt));

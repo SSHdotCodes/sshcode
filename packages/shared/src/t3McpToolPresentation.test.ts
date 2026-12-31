@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   resolveT3McpDispatch,
+  readT3McpDispatch,
   T3_MCP_TOOL_NAMES,
   resolveT3McpToolSummaryAction,
   resolveT3McpToolPresentation,
@@ -55,6 +56,26 @@ describe("resolveT3McpToolPresentation", () => {
       displayName: "List scheduled tasks",
       logo: "t3-code",
     });
+  });
+
+  it("labels team checks including the first and later pages", () => {
+    const title = (input: unknown) =>
+      resolveT3McpToolPresentation("task_status", input)?.displayName;
+    for (const input of [{}, { team: true }, { team: 0 }, { team: 10 }])
+      expect(title(input)).toBe("Check on the team");
+    expect(title({ taskId: "draft" })).toBe("Check on a subagent");
+  });
+
+  it("distinguishes a one-time schedule, a recurring one and an edit", () => {
+    const title = (input: unknown) =>
+      resolveT3McpToolPresentation("t3-code.schedule_task", input)?.displayName;
+    const schedule = { type: "once", runAt: "2027-01-15T14:30:00Z" };
+    expect(title({ schedule })).toBe("Schedule a one-time task");
+    expect(title({ schedule: { type: "fixed_time", timeOfDay: "09:00" } })).toBe(
+      "Schedule a recurring task",
+    );
+    expect(title({ schedule, scheduledTaskId: "tomorrow" })).toBe("Update a scheduled task");
+    expect(title({ schedule: { type: "webhook" } })).toBe("Schedule a task");
   });
 
   it("pretty prints worktree T3 MCP tool names", () => {
@@ -169,6 +190,18 @@ it("renders retained tool names and merged actions with the same labels", () => 
   );
   expect(resolveT3McpToolSummaryAction("schedule_task", {})).toBe("schedule-create");
   expect(resolveT3McpToolSummaryAction("t3_thread_configure", {})).toBe("thread-configuration");
+});
+
+it("runs a prefixed deferred merge check and labels it without claiming the changes landed", () => {
+  const input = { taskId: ["intro", "header"] };
+  const request = { name: "mcp__t3-code__merge_task", args: input };
+  expect(readT3McpDispatch(request)).toEqual({ name: "merge_task", input });
+  expect(resolveT3McpDispatch("t3_tool", request)).toEqual({
+    tool: "merge_task",
+    input,
+    lookup: false,
+  });
+  expect(resolveT3McpToolPresentation(request.name)?.displayName).toBe("Check a subagent merge");
 });
 
 it("reads a deferred call whose input is under another name or spread beside the tool's", () => {

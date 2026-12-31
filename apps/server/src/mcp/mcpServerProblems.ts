@@ -12,16 +12,12 @@ import {
   expandEnvironmentReferences,
 } from "./mcpEnvironmentReferences.ts";
 
-/**
- * Why servers that are on would stay out of a new chat, by name: the check a session makes before
- * it starts, for the settings page. Starts no server and reads no key.
- */
-export const make = Effect.gen(function* () {
+/** Reads the variables servers name, from this computer or its login shell. */
+export const makeReferenceReader = Effect.gen(function* () {
   const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
-  const keys = yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore);
   const environment = yield* HostProcess.Environment;
   const readLoginShellVariables = yield* loginShellEnvironmentCache;
-  return Effect.fn("mcpServerProblems")(function* (servers: ReadonlyArray<ResolvedMcpServer>) {
+  return Effect.fn("mcpReferenceReader")(function* (servers: ReadonlyArray<ResolvedMcpServer>) {
     const unset = environmentReferenceNames(servers).filter(
       (name) => !name.startsWith("key:") && environment[name] === undefined,
     );
@@ -31,9 +27,19 @@ export const make = Effect.gen(function* () {
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
           )
         : {};
-    const { leftOut } = expandEnvironmentReferences(servers, (name) =>
-      name.startsWith("key:") ? "" : (environment[name] ?? shell[name]),
-    );
+    return (name: string) => (name.startsWith("key:") ? "" : (environment[name] ?? shell[name]));
+  });
+});
+
+/**
+ * Why servers that are on would stay out of a new chat, by name: the check a session makes before
+ * it starts, for the settings page. Starts no server and reads no key.
+ */
+export const make = Effect.gen(function* () {
+  const keys = yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore);
+  const readReferences = yield* makeReferenceReader;
+  return Effect.fn("mcpServerProblems")(function* (servers: ReadonlyArray<ResolvedMcpServer>) {
+    const { leftOut } = expandEnvironmentReferences(servers, yield* readReferences(servers));
     const problems = yield* missingKeyReasons(servers, Option.getOrUndefined(keys)).pipe(
       Effect.orElseSucceed(() => new Map<string, string>()),
     );

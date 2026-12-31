@@ -23,6 +23,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
+import { PlannedRestart } from "../orchestration-v2/PlannedRestart.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -62,7 +63,13 @@ const fixture = Effect.gen(function* () {
   return { ...paths, control };
 });
 
-const send = (socketPath: string, method: string, path: string, authorization?: string) =>
+const send = (
+  socketPath: string,
+  method: string,
+  path: string,
+  authorization?: string,
+  body?: unknown,
+) =>
   Effect.promise(
     (signal) =>
       new Promise<{ readonly status: number; readonly body: string }>((resolve, reject) => {
@@ -85,7 +92,7 @@ const send = (socketPath: string, method: string, path: string, authorization?: 
           },
         );
         request.once("error", reject);
-        request.end();
+        request.end(body === undefined ? undefined : JSON.stringify(body));
       }),
   );
 
@@ -441,6 +448,92 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Unix control l
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.live("tells an update what a restart would cut only after a proof", () =>
+    Effect.gen(function* () {
+      const paths = yield* temp;
+      const review = { cut: [{ id: "a", name: "Command · Chat", ranSeconds: 5 }], kept: [] };
+      const control = yield* ControlListener.start({
+        ...paths,
+        desktop: true,
+        restartReview: Effect.succeed(review),
+      });
+      expect((yield* send(control.path, "GET", "/local/restart-review")).status).toBe(401);
+      const { id, proof } = yield* challenge({ control, challengeDir: paths.challengeDir });
+      const proven = yield* send(
+        control.path,
+        "GET",
+        "/local/restart-review",
+        `T3-Control ${id}.${proof}`,
+      );
+      expect(proven.status).toBe(200);
+      expect(JSON.parse(proven.body)).toEqual(review);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("tells a command that holds a key about its chat only after a proof", () =>
+    Effect.gen(function* () {
+      const paths = yield* temp;
+      const asked: string[] = [];
+      const control = yield* ControlListener.start({
+        ...paths,
+        desktop: true,
+        keyChat: (chatId) =>
+          Effect.sync(() => {
+            asked.push(chatId);
+            return chatId === "thread:private"
+              ? ("private" as const)
+              : chatId === "thread:linked"
+                ? ("ended" as const)
+                : ("unknown" as const);
+          }),
+      });
+      const ask = (chatId: unknown, proven = true) =>
+        Effect.gen(function* () {
+          const { id, proof } = yield* challenge({ control, challengeDir: paths.challengeDir });
+          return (yield* send(
+            control.path,
+            "POST",
+            "/local/key-chat",
+            proven ? `T3-Control ${id}.${proof}` : undefined,
+            { chatId },
+          )).status;
+        });
+      expect(yield* ask("thread:private", false)).toBe(401);
+      expect(asked).toEqual([]);
+      // Goes on, ends, and no answer: a server that starts cannot tell yet.
+      expect(yield* ask("thread:private")).toBe(204);
+      expect(yield* ask("thread:linked")).toBe(403);
+      expect(yield* ask("thread:starting")).toBe(503);
+      expect(yield* ask(7)).toBe(400);
+      expect(asked).toEqual(["thread:private", "thread:linked", "thread:starting"]);
+      // A build without the check is no answer either.
+      const older = yield* temp;
+      const plain = yield* ControlListener.start({ ...older, desktop: true });
+      const { id, proof } = yield* challenge({ control: plain, challengeDir: older.challengeDir });
+      expect(
+        (yield* send(plain.path, "POST", "/local/key-chat", `T3-Control ${id}.${proof}`, {
+          chatId: "thread:private",
+        })).status,
+      ).toBe(501);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("hears of a planned restart only after a proof", () =>
+    Effect.gen(function* () {
+      const paths = yield* temp;
+      const planned = { announcedAt: undefined as number | undefined };
+      const control = yield* ControlListener.start({ ...paths, desktop: true }).pipe(
+        Effect.provideService(PlannedRestart, planned),
+      );
+      const announce = (authorization?: string) =>
+        send(control.path, "POST", "/local/planned-restart", authorization);
+      expect((yield* announce()).status).toBe(401);
+      expect(planned.announcedAt).toBeUndefined();
+      const { id, proof } = yield* challenge({ control, challengeDir: paths.challengeDir });
+      expect((yield* announce(`T3-Control ${id}.${proof}`)).status).toBe(204);
+      expect(planned.announcedAt).toBeTypeOf("number");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
   it.live("replaces a leftover socket when the stale record's pid was reused", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

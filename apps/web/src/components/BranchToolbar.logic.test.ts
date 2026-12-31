@@ -160,6 +160,29 @@ describe("resolveBranchToolbarValue", () => {
 });
 
 describe("resolveBranchTriggerLabel", () => {
+  it("says that no branch is checked out, and names the one a rebase is about", () => {
+    const label = (
+      rebasedBranch: string | undefined,
+      resolvedActiveBranch: string | null,
+      isDetached = true,
+    ) =>
+      resolveBranchTriggerLabel({
+        activeWorktreePath: null,
+        effectiveEnvMode: "local",
+        resolvedActiveBranch,
+        resolvedActiveBranchIsRemote: null,
+        startFromOrigin: false,
+        isDetached,
+        rebasedBranch,
+      });
+    expect(label("faster-wake", null)).toBe("Rebasing faster-wake");
+    expect(label(undefined, null)).toBe("No branch");
+    expect(label(undefined, null, false)).toBe("Select branch");
+    expect(label("faster-wake", "the-chat-remembers")).toBe("Rebasing faster-wake");
+    expect(label(undefined, "the-chat-remembers")).toBe("No branch");
+    expect(label(undefined, "main", false)).toBe("main");
+  });
+
   it("shows the origin ref when a new worktree will start from origin", () => {
     expect(
       resolveBranchTriggerLabel({
@@ -170,6 +193,19 @@ describe("resolveBranchTriggerLabel", () => {
         startFromOrigin: true,
       }),
     ).toBe("From origin/main");
+  });
+
+  it("shows the local base when the project has no remote", () => {
+    expect(
+      resolveBranchTriggerLabel({
+        activeWorktreePath: null,
+        effectiveEnvMode: "worktree",
+        resolvedActiveBranch: "main",
+        resolvedActiveBranchIsRemote: false,
+        startFromOrigin: true,
+        hasPrimaryRemote: false,
+      }),
+    ).toBe("From main");
   });
 
   it("shows the origin ref for local branch names that contain slashes", () => {

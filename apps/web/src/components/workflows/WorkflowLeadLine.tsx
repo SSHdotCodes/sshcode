@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { WORKFLOW_AGENT_STATUS_LABEL } from "@t3tools/client-runtime/workflow-run";
 import { WorkflowIcon } from "lucide-react";
 
@@ -51,12 +52,15 @@ function runLabel({ status, agents }: WorkflowLeadSummary): string | null {
 }
 
 /** The screen-reader sentence for a lead's workflow line. */
-export function workflowLeadLabel(summary: WorkflowLeadSummary): string {
+export function workflowLeadLabel(
+  summary: WorkflowLeadSummary,
+  displayName = summary.name,
+): string {
   if (summary.incomplete)
-    return `Workflow ${summary.name}, incomplete. Required agents did not start.`;
+    return `Workflow ${displayName}, incomplete. Required agents did not start.`;
   const { total, done, needs, running, failed } = workflowLeadCounts(summary.agents);
   const label = runLabel(summary);
-  const name = `Workflow ${summary.name}${label ? `, ${label.toLowerCase()}` : ""}`;
+  const name = `Workflow ${displayName}${label ? `, ${label.toLowerCase()}` : ""}`;
   if (total === 0) return name;
   return [
     `${name}: ${done} of ${total} ${total === 1 ? "agent" : "agents"} done`,
@@ -73,6 +77,7 @@ export function workflowLeadLabel(summary: WorkflowLeadSummary): string {
  * per agent (done, needs you, working, waiting, not started, failed), then done/total.
  */
 export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSummary }) {
+  const name = usePrivacyLabel()("Task", summary.name, summary.name);
   const { total, done } = workflowLeadCounts(summary.agents);
   const label = runLabel(summary);
   // Segments carry no identity of their own: the nth segment of a status keeps its key.
@@ -88,7 +93,7 @@ export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSu
   return (
     <span
       role="img"
-      aria-label={workflowLeadLabel(summary)}
+      aria-label={workflowLeadLabel(summary, name)}
       className="@container/lead flex min-w-0 flex-1 items-center gap-1.5"
     >
       <WorkflowIcon
@@ -99,7 +104,7 @@ export function WorkflowLeadLine({ summary }: { readonly summary: WorkflowLeadSu
         aria-hidden
         className="hidden min-w-0 truncate text-muted-foreground @min-[7rem]/lead:block"
       >
-        {summary.name}
+        {name}
       </span>
       {summary.incomplete ? (
         <span aria-hidden className="max-w-full shrink-0 truncate text-warning-foreground">

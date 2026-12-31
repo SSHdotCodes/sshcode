@@ -149,8 +149,10 @@ export const terminalReplyIds = {
     unansweredReplies.set(sessionId, { text, requestId });
     return requestId;
   },
-  sent(sessionId: string): void {
-    unansweredReplies.delete(sessionId);
+  /** A late reply must not clear a retyped draft or a newer send's retry id. */
+  sent(sessionId: string, requestId: string): boolean {
+    if (unansweredReplies.get(sessionId)?.requestId !== requestId) return false;
+    return unansweredReplies.delete(sessionId);
   },
   /** Once its text is gone from the message box, the same words typed again are a new reply. */
   edited(sessionId: string, text: string): void {

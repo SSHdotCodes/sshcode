@@ -169,6 +169,54 @@ describe("preview stream downloads", () => {
   beforeEach(() => vi.stubGlobal("WebSocket", FakeSocket));
   afterEach(() => vi.unstubAllGlobals());
 
+  it("says why a page did not open and tries again only while that helps", () => {
+    vi.useFakeTimers();
+    try {
+      const onUnavailable = vi.fn();
+      const onUnauthorized = vi.fn();
+      createPreviewStreamClient(target, {
+        onFrame: vi.fn(),
+        onViewport: vi.fn(),
+        onConnectedChange: vi.fn(),
+        onUnauthorized,
+        onUnavailable,
+      });
+      const fails = (message: string, retrying: boolean) => {
+        const socket = FakeSocket.current;
+        socket.dispatchEvent(new Event("open"));
+        socket.message(JSON.stringify({ type: "unavailable", message, retrying }));
+        socket.dispatchEvent(
+          Object.assign(new Event("close"), { code: retrying ? 1013 : 1008, reason: "" }),
+        );
+        return socket;
+      };
+      const first = fails("Still downloading.", true);
+      expect(onUnavailable).toHaveBeenLastCalledWith({
+        message: "Still downloading.",
+        retrying: true,
+      });
+      vi.advanceTimersByTime(500);
+      const second = FakeSocket.current;
+      expect(second).not.toBe(first);
+      // The words stay until a page is there.
+      second.dispatchEvent(new Event("open"));
+      expect(onUnavailable).toHaveBeenCalledTimes(1);
+      second.message(JSON.stringify({ type: "viewport", width: 800, height: 600 }));
+      expect(onUnavailable).toHaveBeenLastCalledWith(null);
+
+      fails("The disk is full.", false);
+      expect(onUnavailable).toHaveBeenLastCalledWith({
+        message: "The disk is full.",
+        retrying: false,
+      });
+      vi.advanceTimersByTime(60_000);
+      expect(FakeSocket.current).toBe(second);
+      expect(onUnauthorized).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers a download at a URL carrying the stream's ticket", () => {
     const onDownload = vi.fn();
     createPreviewStreamClient(

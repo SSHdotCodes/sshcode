@@ -36,6 +36,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import { identity } from "effect/Function";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -88,6 +89,8 @@ import {
 } from "./AgentToolCatalog.ts";
 import {
   callerIgnoresOutputSchema,
+  callerReadsShortTexts,
+  callerShowsStructuredContent,
   resolveMcpProviderInstance,
   withCompactAgentCatalog,
   withoutOutputSchema,
@@ -106,6 +109,7 @@ import * as McpLiveNotifications from "./McpLiveNotifications.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import { presentBrowserAnswer } from "./toolkits/preview/answerText.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
 import { EnvironmentToolkit, McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
@@ -328,7 +332,12 @@ export const agentToolsListRewrite = (
     ...(claude && child ? [withTeamBoardToolMeta] : []),
     ...(current.grading ? [] : [withoutGrades]),
     ...(current.agentBehavior.tokens === "high" ? [withHighTokenToolMeta] : []),
-    ...(lowTokens || deferred || compact ? [withCompactAgentCatalog] : []),
+    ...(lowTokens ||
+    deferred ||
+    compact ||
+    callerReadsShortTexts(current.providerInstances, instanceId)
+      ? [withCompactAgentCatalog]
+      : []),
     ...(callerIgnoresOutputSchema(current.providerInstances, instanceId)
       ? [withoutOutputSchema]
       : []),
@@ -488,10 +497,15 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (!invocation) {
       // Without this the only symptom of a dead credential is the agent
       // quietly losing the whole `t3-code` toolkit for the rest of its
-      // session, with nothing on the server to explain why.
-      yield* Effect.logWarning("rejected MCP request with an unusable credential", {
-        reason: token.length === 0 ? "missing_bearer_token" : "unknown_or_expired_token",
-      });
+      // session, with nothing on the server to explain why. A teardown DELETE
+      // with a revoked token is normal client shutdown (e.g. Codex closing its
+      // MCP client after thread unload), not an active agent losing tools.
+      const reason = token.length === 0 ? "missing_bearer_token" : "unknown_or_expired_token";
+      if (request.method === "DELETE" && token.length > 0) {
+        yield* Effect.logDebug("rejected MCP request with an unusable credential", { reason });
+      } else {
+        yield* Effect.logWarning("rejected MCP request with an unusable credential", { reason });
+      }
       return unauthorized({
         request,
         presentedToken: token.length > 0,
@@ -628,9 +642,7 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
 /**
  * Claude Code moves an MCP result above its output limit to a file and hands
  * the agent a notice instead, so a snapshot that carries the full
- * accessibility tree and page text loses its locators too. Claude Code also
- * shows the model `structuredContent` in place of the text blocks when a
- * result has both, so both carry the same bounded snapshot. Keep it near
+ * accessibility tree and page text loses its locators too. Keep it near
  * 20 KB and tell the agent what was cut. The short `omitted` notes may go a
  * little over; the provider limit is far above this.
  */
@@ -821,6 +833,23 @@ const recordMcpToolCallResult = (
   );
 };
 
+/** Whether the calling chat's program shows its model an answer's data instead of its text. */
+const showsStructuredContent = Effect.gen(function* () {
+  const scope = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+  );
+  const { providerInstances } = yield* AgentToolPolicy.currentAgentToolPolicyState;
+  return callerShowsStructuredContent(providerInstances, scope?.thread?.providerInstanceId);
+});
+
+/** Presents a browser answer to the programs that would otherwise show its model escaped JSON. */
+const inPlainText = (result: McpSchema.CallToolResult) => {
+  const text = result.isError ? undefined : presentBrowserAnswer(result);
+  return text === undefined
+    ? Effect.succeed(result)
+    : Effect.map(showsStructuredContent, (shows) => (shows ? text : result));
+};
+
 /** Adds to an answer which arguments the call sent in vain, so nobody trusts a filter that never ran. */
 const tellIgnored =
   (note: string | undefined) =>
@@ -938,6 +967,10 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                     payload ?? {},
                   );
                   const metadata = {
+                    // The one tab it could mean, for an agent that did not say which.
+                    ...(payload?.tabId === undefined && snapshot.tabId !== undefined
+                      ? { tabId: snapshot.tabId }
+                      : {}),
                     ...observation,
                     ...reload,
                     ...(screenshotPath === undefined ? {} : { screenshotPath }),
@@ -954,16 +987,18 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                         }
                       : {}),
                   };
-                  return new McpSchema.CallToolResult({
-                    isError: false,
-                    structuredContent: metadata,
-                    content: [
-                      { type: "text", text: encodeJsonText(metadata) },
-                      ...(includeImage
-                        ? [{ type: "image" as const, data: png, mimeType: screenshot.mimeType }]
-                        : []),
-                    ],
-                  });
+                  return yield* inPlainText(
+                    new McpSchema.CallToolResult({
+                      isError: false,
+                      structuredContent: metadata,
+                      content: [
+                        { type: "text", text: encodeJsonText(metadata) },
+                        ...(includeImage
+                          ? [{ type: "image" as const, data: png, mimeType: screenshot.mimeType }]
+                          : []),
+                      ],
+                    }),
+                  );
                 }),
               ),
               Effect.provide(saveServices),
@@ -1266,6 +1301,35 @@ const withoutJsonTextAdvice = <E>(error: E) =>
       })
     : error;
 
+const decodeDelegationFailure = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestratorMcpFailure),
+);
+
+/** Effect encodes a declared refusal as JSON text. Keep the typed result for
+ * local callers and external clients, and preserve any extra provider details. */
+const agentDelegationReply = <A>(result: A) =>
+  Effect.gen(function* () {
+    if (!isCallToolResult(result) || !result.isError || result.structuredContent !== undefined)
+      return result;
+    const first = result.content[0];
+    if (first?.type !== "text" || result.content.length !== 1) return result;
+    const failure = Option.getOrUndefined(decodeDelegationFailure(first.text));
+    if (
+      !failure ||
+      failure.failure ||
+      Option.isNone(yield* Effect.serviceOption(HttpServerRequest.HttpServerRequest))
+    )
+      return result;
+    const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    if (Option.isNone(scope) || !scope.value.thread) return result;
+    return new McpSchema.CallToolResult({
+      ...result,
+      content: [
+        { type: "text", text: `[${failure.code}] ${failure.message.replace(/[\r\n]+/g, " ")}` },
+      ],
+    });
+  });
+
 /**
  * Register handlers that declared their access (see `McpToolAccess`), using
  * Effect's normal schemas and failure serialization with optional result presentation.
@@ -1282,7 +1346,7 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   presentResult?: (
     toolName: string,
     result: McpSchema.CallToolResult,
-  ) => string | McpSchema.CallToolResult | undefined,
+  ) => string | McpSchema.CallToolResult | Effect.Effect<McpSchema.CallToolResult> | undefined,
 ) => {
   const registration = Layer.effectDiscard(
     Effect.gen(function* () {
@@ -1326,23 +1390,29 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                     if (refused !== undefined) return Effect.succeed(refused);
                     return entry.handle(payload).pipe(
                       Effect.mapError(withoutJsonTextAdvice),
-                      Effect.map((result) => {
+                      Effect.flatMap((result) => {
                         if (
                           presentResult === undefined ||
                           !isCallToolResult(result) ||
                           result.isError
                         )
-                          return result;
+                          return Effect.succeed(result);
                         const summary = presentResult(entry.tool.name, result);
-                        return summary === undefined
-                          ? result
-                          : typeof summary !== "string"
-                            ? summary
-                            : new McpSchema.CallToolResult({
-                                ...result,
-                                content: [...result.content, { type: "text", text: summary }],
-                              });
+                        if (Effect.isEffect(summary)) return summary;
+                        return Effect.succeed(
+                          summary === undefined
+                            ? result
+                            : typeof summary !== "string"
+                              ? summary
+                              : new McpSchema.CallToolResult({
+                                  ...result,
+                                  content: [...result.content, { type: "text", text: summary }],
+                                }),
+                        );
                       }),
+                      entry.tool.name === "delegate_task"
+                        ? Effect.flatMap(agentDelegationReply)
+                        : identity,
                       tellIgnored(note),
                     );
                   }),
@@ -1400,6 +1470,7 @@ export const layerHtmlToolkit = Layer.mergeAll(
 const layerPreviewStandardToolkitRegistration = toolkitRegistration(
   PreviewStandardToolkit,
   PreviewHandlers.layerStandard,
+  (_toolName, result) => inPlainText(result),
 );
 
 const layerPreviewSnapshotRegistration = imageToolRegistration(

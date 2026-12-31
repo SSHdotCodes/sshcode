@@ -90,6 +90,25 @@ describe("summarizeProviderLimits", () => {
     expect(tightestProviderLimits(summary)?.driver).toBe("claudeAgent");
   });
 
+  it("reads the week while a short limit has room, and the short limit once it runs low", () => {
+    const shown = (session: LimitPoolWindow, ...longer: LimitPoolWindow[]) =>
+      summarizeProviderLimits([pool("antigravity", [session, ...longer])])[0]?.tightest.id;
+    const week = (used: number) => window("weekly", used, 7_000, "weekly");
+
+    // A new week with a little of the five hours spent is an empty ring.
+    expect(shown(window("5h", 11, 200), week(0))).toBe("weekly");
+    expect(shown(window("5h", 69, 200), week(3))).toBe("weekly");
+    expect(shown(window("5h", 70, 200), week(3))).toBe("5h");
+    expect(shown(window("5h", 80, 200), week(85))).toBe("weekly");
+    // The provider can call a window used up before its percentage says so.
+    expect(shown({ ...window("5h", 40, 200), limited: true }, week(60))).toBe("5h");
+    expect(shown(window("5h", 11, 200), week(0), window("month", 23, 9_000, "monthly"))).toBe(
+      "month",
+    );
+    // With nothing longer to read, the short limit is all there is.
+    expect(shown(window("5h", 11, 200))).toBe("5h");
+  });
+
   it("breaks ties by the sooner reset and skips providers without windows", () => {
     const summary = summarizeProviderLimits([
       pool("codex", [window("later", 50, 600), window("sooner", 50, 10)]),
@@ -98,6 +117,16 @@ describe("summarizeProviderLimits", () => {
 
     expect(summary).toHaveLength(1);
     expect(summary[0]?.tightest.id).toBe("sooner");
+  });
+
+  it("breaks ties by the next reset still ahead when one account already reset", () => {
+    const week = {
+      ...window("week", 80, null, "weekly"),
+      resets: [...window("past", 80, -5).resets, ...window("later", 80, 3_000).resets],
+    };
+    const [plan] = summarizeProviderLimits([pool("codex", [window("5h", 80, 30), week])], NOW);
+    expect(plan?.tightest.id).toBe("5h");
+    expect(resetsInShort(plan!.tightest, NOW)).toBe("30m");
   });
 
   it("prefers an active window over an expired 100% window when now is supplied", () => {

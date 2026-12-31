@@ -219,6 +219,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
           archivedThreads: [],
         };
       }),
+    getPhoneAlertBaseline: unused,
     readShellSnapshot: unused,
     ensureLegacyTranscript: unused,
     dispatch: unused,
@@ -1968,6 +1969,7 @@ describe("startup catch-up", { concurrent: false }, () => {
               threads: [],
               archivedThreads: [],
             }),
+          getPhoneAlertBaseline: unused,
           readShellSnapshot: unused,
           ensureLegacyTranscript: unused,
           dispatch: unused,

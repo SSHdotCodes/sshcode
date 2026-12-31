@@ -40,6 +40,7 @@ describe("mergeProviderInstanceEnvironment", () => {
         "T3CODE_HOME",
         "T3CODE_PORT",
         "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
+        "T3CODE_RESTART_JOBS",
       ];
       const tools = [
         "T3CODE_THREAD_ID",

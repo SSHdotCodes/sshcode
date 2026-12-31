@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { WorkflowIcon } from "lucide-react";
@@ -18,18 +19,20 @@ export function WorkflowRunCrumb({
   readonly threadId: ThreadId;
 }) {
   const run = useWorkflowRunForChat(environmentId, threadId);
+  const privateLabel = usePrivacyLabel();
   if (!run) return null;
+  const name = privateLabel("Task", run.name, run.name);
   return (
     <>
       <WorkspaceBreadcrumbItem>
         <Link
           to="/workflows/$environmentId/runs/$runId"
           params={{ environmentId, runId: run.runId }}
-          aria-label={`Back to the ${run.name} run`}
+          aria-label={`Back to the ${name} run`}
           className="inline-flex min-w-0 max-w-48 items-center gap-1.5 rounded-sm transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <WorkflowIcon className="size-3.5 shrink-0" />
-          <WorkspaceBreadcrumbText>{run.name}</WorkspaceBreadcrumbText>
+          <WorkspaceBreadcrumbText>{name}</WorkspaceBreadcrumbText>
         </Link>
       </WorkspaceBreadcrumbItem>
       <WorkspaceBreadcrumbSeparator>

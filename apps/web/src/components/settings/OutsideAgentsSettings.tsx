@@ -1,3 +1,4 @@
+import { useMcpAppName } from "../mcp/useMcpAppName";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
@@ -59,6 +60,7 @@ export function OutsideAgentsSettings(props: {
   readonly onDisconnect: (sessionId: AuthSessionId) => void;
 }) {
   const { environmentId } = props;
+  const accountName = useMcpAppName();
   const canWrite = useAtomValue(
     serverEnvironment.outsideAgentsCommand.permissionAtom(environmentId),
   );
@@ -165,7 +167,7 @@ export function OutsideAgentsSettings(props: {
             agents.map((agent) => (
               <SettingsRow
                 key={agent.sessionId}
-                title={agent.name}
+                title={accountName(agent.sessionId, agent.name)}
                 description={[
                   accessLabel(agent),
                   agent.connected

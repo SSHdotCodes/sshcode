@@ -34,6 +34,15 @@ describe("privacyLabel", () => {
     expect(privacyLabel(true, "Chat", "id-2", "A")).not.toBe(first);
   });
 
+  it("keeps a public forge but no account path or private host", () => {
+    for (const host of ["github.com", "gitlab.com", "https://bitbucket.org/"]) {
+      expect(privacyLabel(true, "Site", host, host)).toBe(host);
+    }
+    for (const site of ["github.com/example", "gitlab.com.example.invalid"]) {
+      expect(privacyLabel(true, "Site", site, site)).toMatch(/^Site /);
+    }
+  });
+
   it("hashes unicode, empty and long identities", () => {
     expect(privacyLabel(true, "Chat", "üñïçø😀", "Label")).toBe("Chat 1ni7wbd");
     expect(privacyLabel(true, "Chat", "", "Label")).toBe("Chat 0f7iyqr");

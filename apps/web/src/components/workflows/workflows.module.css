@@ -16,7 +16,7 @@
   --wf-card: var(--card);
   --wf-grid: color-mix(in srgb, var(--contrast-foreground) 9%, transparent);
   --wf-running: var(--info);
-  --wf-waiting: var(--warning);
+  --wf-waiting: var(--wf-muted);
   --wf-done: var(--success);
   --wf-failed: var(--destructive);
   --wf-selection: var(--primary);
@@ -385,6 +385,9 @@
 .node[data-status="waiting"] {
   --wf-tone: var(--wf-waiting);
 }
+.node[data-needs] {
+  --wf-tone: var(--warning);
+}
 .node[data-status="completed"] {
   --wf-tone: var(--wf-done);
 }
@@ -502,6 +505,9 @@
 }
 .fanCard[data-status="waiting"] {
   --wf-card-tone: var(--wf-waiting);
+}
+.fanCard[data-needs] {
+  --wf-card-tone: var(--warning);
 }
 .fanCard[data-status="completed"] {
   --wf-card-tone: var(--wf-done);

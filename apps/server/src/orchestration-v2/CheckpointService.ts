@@ -158,6 +158,8 @@ export interface CheckpointServiceV2Shape {
   }) => Effect.Effect<Effect.Effect<void> | null, CheckpointServiceV2Error>;
   readonly deleteStaleRefs: (input: {
     readonly scope: OrchestrationV2CheckpointScope;
+    readonly keptRef?: CheckpointRef;
+    readonly filesKept?: boolean;
     readonly checkpoints: ReadonlyArray<OrchestrationV2Checkpoint>;
   }) => Effect.Effect<void, CheckpointServiceV2Error>;
 }
@@ -419,10 +421,14 @@ export const layer: Layer.Layer<
           (yield* checkpointStore
             .fromAnotherFolder({ cwd: input.scope.cwd, checkpointRef })
             .pipe(Effect.orElseSucceed(() => false)));
-        yield* baselineTogether(
-          input.scope.cwd,
-          moved ? movedStartRef(checkpointRef) : checkpointRef,
-        );
+        if (!moved) return yield* baselineTogether(input.scope.cwd, checkpointRef);
+        // A file rewind can leave the previous move's starting point here. Reuse it
+        // for a retry in that folder, but replace it atomically after another move.
+        const startRef = movedStartRef(checkpointRef);
+        const { cwd } = input.scope;
+        if (yield* checkpointStore.fromAnotherFolder({ cwd, checkpointRef: startRef }))
+          return yield* captureTogether(cwd, startRef);
+        yield* baselineTogether(cwd, startRef);
       }).pipe(
         Effect.mapError(
           (cause) =>
@@ -582,7 +588,11 @@ export const layer: Layer.Layer<
           !takenHere(input.scope, input.ordinalWithinScope - 1) &&
           (yield* checkpointStore
             .hasCheckpointRef({ cwd: input.scope.cwd, checkpointRef: startRef })
-            .pipe(Effect.orElseSucceed(() => false)));
+            .pipe(Effect.orElseSucceed(() => false))) &&
+          !(yield* checkpointStore.fromAnotherFolder({
+            cwd: input.scope.cwd,
+            checkpointRef: startRef,
+          }));
         lastSnapshots.set(input.scope.id, {
           cwd: input.scope.cwd,
           ordinal: input.ordinalWithinScope,
@@ -751,9 +761,20 @@ export const layer: Layer.Layer<
     const deleteStaleRefs: CheckpointServiceV2Shape["deleteStaleRefs"] = (input) =>
       withWorkspaceLock(
         input.scope.cwd,
-        checkpointStore.deleteCheckpointRefs({
-          cwd: input.scope.cwd,
-          checkpointRefs: input.checkpoints.map((checkpoint) => checkpoint.ref),
+        Effect.gen(function* () {
+          // When we restored the files, this is still the snapshot for another rewind.
+          // A late capture owns only its own refs, never the preceding turn's marker.
+          const refs = new Set<CheckpointRef>();
+          if (input.filesKept && input.keptRef) refs.add(movedStartRef(input.keptRef));
+          for (const { ref } of input.checkpoints) {
+            refs.add(ref);
+            refs.add(movedStartRef(ref));
+          }
+          if (refs.size === 0) return;
+          yield* checkpointStore.deleteCheckpointRefs({
+            cwd: input.scope.cwd,
+            checkpointRefs: [...refs],
+          });
         }),
       ).pipe(
         Effect.mapError(

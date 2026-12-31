@@ -232,17 +232,18 @@ function draftToClear(key: string, draft: PersistedComposerThreadDraftState | un
   const raw = composerStorage.getItem(key);
   const saved = parseComposerEntry<PersistedComposerThread>(raw)?.draft;
   const last = lastLocalComposerEntries.get(key) as PersistedComposerThread | undefined;
-  if (
-    saved &&
-    persistedComposerDraftHasUserContent(saved) &&
-    !(draft && Equal.equals(persistedDraftUserContent(saved), persistedDraftUserContent(draft))) &&
-    !(
-      last?.draft &&
-      Equal.equals(persistedDraftUserContent(saved), persistedDraftUserContent(last.draft))
-    )
-  )
-    return undefined;
-  return raw;
+  if (!saved || !persistedComposerDraftHasUserContent(saved)) return raw;
+  const content = persistedDraftUserContent(saved);
+  if (draft && Equal.equals(content, persistedDraftUserContent(draft))) return raw;
+  if (!last?.draft) return undefined;
+  const previous = persistedDraftUserContent(last.draft);
+  if (Equal.equals(content, previous)) return raw;
+  // Hydration can add missing chips to this window's copy. That alone is not
+  // a newer draft written in another window.
+  return isPersistedComposerThreadDraft(saved) &&
+    Equal.equals({ ...content, prompt: hydratedPrompt(saved) }, previous)
+    ? raw
+    : undefined;
 }
 
 function withoutReviews(draft: PersistedComposerThreadDraftState | undefined) {
@@ -354,6 +355,8 @@ function receiveReviewComments(key: string, event: StorageEvent) {
   }
 }
 
+// Continuous typing may never leave a 300 ms pause before the tab disappears.
+let saveDraftBy = 0;
 const composerDebouncedStorage = new Debouncer(
   (name: string, value: StorageValue<ComposerPersistState>) => {
     if (!("capturedState" in value.state)) {
@@ -423,7 +426,10 @@ const composerDebouncedStorage = new Debouncer(
     for (const [key, entry] of refused) saveEntry(key, entry);
     keepStoredText();
   },
-  { wait: COMPOSER_PERSIST_DEBOUNCE_MS },
+  {
+    wait: () =>
+      Math.max(0, Math.min(COMPOSER_PERSIST_DEBOUNCE_MS, saveDraftBy - performance.now())),
+  },
 );
 
 function readComposerEntry<T>(key: string): T | null | undefined {
@@ -539,6 +545,7 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
         lastCapturedDrafts = drafts;
       }
     }
+    if (!composerDebouncedStorage.store.state.isPending) saveDraftBy = performance.now() + 2_000;
     composerDebouncedStorage.maybeExecute(name, value);
   },
   removeItem: (name) => {
@@ -553,9 +560,10 @@ const composerPersistStorage: PersistStorage<ComposerPersistState> = {
   },
 };
 
+export const flushComposerDrafts = () => composerDebouncedStorage.flush();
+
 // Flush pending composer draft writes before page unload to prevent data loss.
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  const flushComposerDrafts = () => composerDebouncedStorage.flush();
   window.addEventListener("beforeunload", flushComposerDrafts);
   window.addEventListener("t3code:flush-pending-storage", flushComposerDrafts);
 }
@@ -566,6 +574,7 @@ export const PersistedComposerImageAttachment = Schema.Struct({
   mimeType: Schema.String,
   sizeBytes: Schema.Number,
   source: Schema.optional(SnapShotSource),
+  /** Empty while `unsentAttachments.ts` keeps the picture itself. */
   dataUrl: Schema.String,
 });
 export type PersistedComposerImageAttachment = typeof PersistedComposerImageAttachment.Type;
@@ -1448,6 +1457,12 @@ function normalizeTerminalContextsForThread(
   return normalizedContexts;
 }
 
+/** Pictures of a draft that are kept apart from it and not read yet. */
+export const awaitedPictures = ({ images, persistedAttachments }: ComposerThreadDraftState) =>
+  persistedAttachments.filter(
+    ({ id, dataUrl }) => dataUrl === "" && !images.some((image) => image.id === id),
+  );
+
 function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
   return (
     draft.autoModel === undefined &&
@@ -1879,8 +1894,7 @@ function normalizePersistedAttachment(value: unknown): PersistedComposerImageAtt
     typeof sizeBytes !== "number" ||
     !Number.isFinite(sizeBytes) ||
     typeof dataUrl !== "string" ||
-    id.length === 0 ||
-    dataUrl.length === 0
+    id.length === 0
   ) {
     return null;
   }
@@ -2256,6 +2270,7 @@ function draftForStartedThread(
         prompt: original.prompt,
         ids: [
           ...original.images,
+          ...awaitedPictures(original),
           ...original.files,
           ...original.terminalContexts,
           ...original.previewAnnotations,
@@ -3074,6 +3089,27 @@ function readPersistedAttachmentIdsFromStorage(threadKey: string): string[] {
   }
 }
 
+/** Saved pictures may fill the browser's storage up to here. The rest is for what is typed. */
+const PICTURE_ROOM_CHARS = 4 * 1024 * 1024;
+
+/** The pictures of a draft that find room beside everything else. */
+function picturesWithRoom(
+  threadKey: string,
+  pictures: ReadonlyArray<PersistedComposerImageAttachment>,
+): PersistedComposerImageAttachment[] {
+  let room = PICTURE_ROOM_CHARS;
+  for (let index = 0; index < composerStorage.length; index++) {
+    const key = composerStorage.key(index);
+    if (key !== null && key !== `${draftEntryPrefix}${threadKey}`)
+      room -= key.length + (composerStorage.getItem(key)?.length ?? 0);
+  }
+  return pictures.filter(({ dataUrl }) => {
+    if (dataUrl !== "" && dataUrl.length > room) return false;
+    room -= dataUrl.length;
+    return true;
+  });
+}
+
 function verifyPersistedAttachments(
   threadKey: string,
   set: (
@@ -3099,9 +3135,12 @@ function verifyPersistedAttachments(
       return state;
     }
     const imageIdSet = new Set(current.images.map((image) => image.id));
+    const awaited = awaitedPictures(current);
     // The flush writes the latest draft, which may include another save's images.
     const persistedAttachments = current.persistedAttachments.filter(
-      (attachment) => imageIdSet.has(attachment.id) && persistedIdSet.has(attachment.id),
+      (attachment) =>
+        (imageIdSet.has(attachment.id) && persistedIdSet.has(attachment.id)) ||
+        awaited.includes(attachment),
     );
     const nonPersistedImageIds: string[] = [];
     for (const image of current.images) {
@@ -3183,6 +3222,16 @@ export function hydrateImagesFromPersisted(
   });
 }
 
+// Files predating inline references get a chip appended. Images stay shelf-only.
+function hydratedPrompt(draft: PersistedComposerThreadDraftState) {
+  return ensureInlineContextReferences(draft.prompt, [
+    ...(draft.reviewComments ?? []).map(reviewCommentContextReference),
+    ...(draft.previewAnnotations ?? []).map(previewAnnotationContextReference),
+    ...(draft.threadContexts ?? []).map(threadContextReference),
+    ...(draft.files ?? []).map(fileContextReference),
+  ]);
+}
+
 function toHydratedThreadDraft(
   persistedDraft: PersistedComposerThreadDraftState,
 ): ComposerThreadDraftState {
@@ -3208,13 +3257,7 @@ function toHydratedThreadDraft(
     })) ?? [];
 
   return {
-    // Files predating inline references get a chip appended; images stay shelf-only.
-    prompt: ensureInlineContextReferences(persistedDraft.prompt, [
-      ...(persistedDraft.reviewComments ?? []).map(reviewCommentContextReference),
-      ...(persistedDraft.previewAnnotations ?? []).map(previewAnnotationContextReference),
-      ...(persistedDraft.threadContexts ?? []).map(threadContextReference),
-      ...files.map(fileContextReference),
-    ]),
+    prompt: hydratedPrompt(persistedDraft),
     images: hydrateImagesFromPersisted(persistedDraft.attachments),
     files,
     nonPersistedImageIds: [],
@@ -4913,7 +4956,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             const nextDraft: ComposerThreadDraftState = {
               ...current,
-              persistedAttachments: [],
+              persistedAttachments: awaitedPictures(current),
               nonPersistedImageIds: [],
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
@@ -4925,11 +4968,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
-        syncPersistedAttachments: async (threadRef, attachments) => {
+        syncPersistedAttachments: async (threadRef, pictures) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           if (!threadKey) {
             return;
           }
+          const attachments = picturesWithRoom(threadKey, pictures);
           const attachmentIdSet = new Set(attachments.map((attachment) => attachment.id));
           set((state) => {
             const current = state.draftsByThreadKey[threadKey];
@@ -4939,7 +4983,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextDraft: ComposerThreadDraftState = {
               ...current,
               // Stage attempted attachments so persist middleware can try writing them.
-              persistedAttachments: attachments,
+              persistedAttachments: [...attachments, ...awaitedPictures(current)],
               nonPersistedImageIds: current.nonPersistedImageIds.filter(
                 (id) => !attachmentIdSet.has(id),
               ),
@@ -5052,13 +5096,19 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               0,
               PROVIDER_SEND_TURN_MAX_ATTACHMENTS -
                 destination.images.length -
+                awaitedPictures(destination).length -
                 destination.files.length,
             );
-            const movedImages = source.images.slice(0, remainingAttachmentSlots);
-            const movedImageIds = new Set(movedImages.map((image) => image.id));
+            // The chat can arrive before this window has read the pictures from storage.
+            const movedImageIds = new Set(
+              [...source.images, ...awaitedPictures(source)]
+                .slice(0, remainingAttachmentSlots)
+                .map(({ id }) => id),
+            );
+            const movedImages = source.images.filter(({ id }) => movedImageIds.has(id));
             const retainedImages = source.images.filter((image) => !movedImageIds.has(image.id));
             const movedFiles = transferableFiles
-              .slice(0, remainingAttachmentSlots - movedImages.length)
+              .slice(0, remainingAttachmentSlots - movedImageIds.size)
               .map((file) => {
                 // A byte-backed file moving across environments re-uploads at
                 // the destination. Keeping the source-environment upload id
@@ -5230,7 +5280,10 @@ function mergeDraftFromOtherWindow(
   const next = saved === undefined ? createEmptyThreadDraft() : toHydratedThreadDraft(saved);
   if (local === undefined) return next;
   const files = new Map(local.files.map((file) => [file.id, file]));
-  const images = new Map(local.images.map((image) => [image.id, image]));
+  // This window's own ones first: they are on screen already.
+  const images = new Map([...next.images, ...local.images].map((image) => [image.id, image]));
+  const savedIds = new Set(next.persistedAttachments.map((picture) => picture.id));
+  const nonPersistedImageIds = local.nonPersistedImageIds.filter((id) => !savedIds.has(id));
   return {
     ...next,
     files: next.files.map((file) => {
@@ -5238,12 +5291,88 @@ function mergeDraftFromOtherWindow(
       return own?.file ? { ...file, file: own.file } : file;
     }),
     images: [
-      ...next.images.map((image) => images.get(image.id) ?? image),
-      // Too large to save, so no other window can know of them.
-      ...local.images.filter((image) => local.nonPersistedImageIds.includes(image.id)),
+      ...next.persistedAttachments.flatMap(({ id }) => images.get(id) ?? []),
+      // Too large to save with the text, so what the other window saved does not name them.
+      ...local.images.filter((image) => nonPersistedImageIds.includes(image.id)),
     ],
-    nonPersistedImageIds: local.nonPersistedImageIds,
+    nonPersistedImageIds,
   };
+}
+
+/** Names a picture in a saved draft whose bytes are kept apart from it. */
+const pictureName = ({
+  id,
+  name,
+  mimeType,
+  sizeBytes,
+  source,
+}: ComposerImageAttachment): PersistedComposerImageAttachment => ({
+  id,
+  name,
+  mimeType,
+  sizeBytes,
+  dataUrl: "",
+  ...(source && { source }),
+});
+
+/** Gives a draft the attachments back that were kept apart from it. */
+export function restoreDraftAttachments(
+  threadKey: string,
+  attachments: ReadonlyArray<ComposerImageAttachment | ComposerFileAttachment>,
+): void {
+  useComposerDraftStore.setState((state) => {
+    const draft = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+    const images = new Map(draft.images.map((image) => [image.id, image]));
+    const files = new Map(draft.files.map((file) => [file.id, file]));
+    const named = new Map(draft.persistedAttachments.map((picture) => [picture.id, picture]));
+    const unnamed: ComposerFileAttachment[] = [];
+    for (const attachment of attachments) {
+      const { id } = attachment;
+      if (attachment.type === "image") {
+        if (images.has(id)) continue;
+        images.set(id, attachment);
+        if (!named.has(id)) named.set(id, pictureName(attachment));
+        continue;
+      }
+      const shown = files.get(id);
+      if (!shown) unnamed.push(attachment);
+      if (!shown?.file) files.set(id, { ...attachment, ...shown, file: attachment.file });
+    }
+    const order = [...named.keys()];
+    // One that was attached a moment ago has no name yet.
+    const place = ({ id }: ComposerImageAttachment) =>
+      named.has(id) ? order.indexOf(id) : order.length;
+    return {
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [threadKey]: {
+          ...draft,
+          prompt: ensureInlineContextReferences(draft.prompt, unnamed.map(fileContextReference)),
+          images: [...images.values()].toSorted((a, b) => place(a) - place(b)),
+          files: [...files.values()],
+          persistedAttachments: [...named.values()],
+        },
+      },
+    };
+  });
+}
+
+/** Drops the names of pictures that are nowhere any more, so that no empty draft stays for them. */
+export function forgetAwaitedPictures(threadKey: string, ids: ReadonlyArray<string>): void {
+  useComposerDraftStore.setState((state) => {
+    const draft = state.draftsByThreadKey[threadKey];
+    if (!draft) return state;
+    const lost = awaitedPictures(draft).filter(({ id }) => ids.includes(id));
+    if (lost.length === 0) return state;
+    const next = {
+      ...draft,
+      persistedAttachments: draft.persistedAttachments.filter((picture) => !lost.includes(picture)),
+    };
+    const { [threadKey]: _draft, ...others } = state.draftsByThreadKey;
+    return {
+      draftsByThreadKey: shouldRemoveDraft(next) ? others : { ...others, [threadKey]: next },
+    };
+  });
 }
 
 /**
@@ -5308,14 +5437,34 @@ export function applyComposerDraftFromOtherWindow(key: string, raw: string | nul
   if (nextEntry === undefined) lastLocalComposerEntries.delete(key);
   else lastLocalComposerEntries.set(key, nextEntry);
   lastCapturedDrafts = drafts;
-  useComposerDraftStore.setState({ draftsByThreadKey: drafts, draftThreadsByThreadKey: sessions });
+  takingOver = true;
+  try {
+    useComposerDraftStore.setState({
+      draftsByThreadKey: drafts,
+      draftThreadsByThreadKey: sessions,
+    });
+  } finally {
+    takingOver = false;
+  }
 }
+
+let takingOver = false;
+/** Whether the change a subscriber is told of just now was made in another window. */
+export const isChangeOfOtherWindow = (): boolean => takingOver;
 
 /** Messages this window is sending, by message id. */
 const heldSentDrafts = new Map<
   MessageId,
-  SentDraftIds & { readonly target: ComposerThreadTarget }
+  SentDraftIds & { readonly target: ComposerThreadTarget; readonly composerKey: string }
 >();
+const sentDraftSettled = new Set<() => void>();
+
+/** Whether a message is on its way from this draft. If the page ends now, it is a draft again. */
+export const isDraftLeaving = (threadKey: string): boolean =>
+  [...heldSentDrafts.values()].some(({ composerKey }) => composerKey === threadKey);
+
+/** Calls `listener` whenever a message has arrived, or is a draft again. */
+export const onSentDraftSettled = (listener: () => void) => void sentDraftSettled.add(listener);
 
 const readSavedDraft = (key: string) =>
   readComposerEntry<PersistedComposerThread>(`${draftEntryPrefix}${key}`)?.draft;
@@ -5352,12 +5501,20 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
   try {
     // Its saved draft goes first: storage may not have room for the same pictures twice.
     if (saved !== undefined) removeComposerEntry(draftEntryKey);
+    const pictures = new Map(persistedDraft.attachments.map((picture) => [picture.id, picture]));
     sentDrafts.hold({
       commandId: ids.commandId,
       messageId: ids.messageId,
       composerKey: key,
       sentAt: Date.now(),
-      draft: persistedDraft,
+      draft: {
+        ...persistedDraft,
+        // Also those that were attached only just now.
+        attachments: [
+          ...draft.images.map((image) => pictures.get(image.id) ?? pictureName(image)),
+          ...awaitedPictures(draft),
+        ],
+      },
       ...(session && { draftThread: persisted.draftThreadsByThreadKey[key]! }),
     });
     lastLocalComposerEntries.delete(draftEntryKey);
@@ -5366,7 +5523,7 @@ export function holdSentDraft(target: ComposerThreadTarget, ids: SentDraftIds): 
       restoredSentDrafts.delete(messageId);
       if (messageId !== ids.messageId) sentDrafts.forget(messageId);
     }
-    heldSentDrafts.set(ids.messageId, { ...ids, target });
+    heldSentDrafts.set(ids.messageId, { ...ids, target, composerKey: key });
   } catch (error) {
     console.error("[composer-draft] could not save a message being sent", error);
     if (saved != null) composerStorage.setItem(draftEntryKey, saved);
@@ -5384,6 +5541,7 @@ export function settleSentDraft(
   const held = heldSentDrafts.get(messageId);
   if (!held) return;
   heldSentDrafts.delete(messageId);
+  for (const listener of sentDraftSettled) listener();
   // A message that is a draft again is saved as one before its copy goes.
   composerDebouncedStorage.flush();
   const state = composerDraftStore.getState();
@@ -5496,10 +5654,13 @@ export function readRestoredSentDraft(
 const contentIds = (entries: ReadonlyArray<{ readonly id: string }>) =>
   entries.map((entry) => entry.id).join();
 
+const pictureIds = (draft: ComposerThreadDraftState) =>
+  contentIds([...draft.images, ...awaitedPictures(draft)]);
+
 /** By content, not by object: a draft that another window shared since is a new object. */
 const hasSameContent = (left: ComposerThreadDraftState, right: ComposerThreadDraftState) =>
   left.prompt === right.prompt &&
-  contentIds(left.images) === contentIds(right.images) &&
+  pictureIds(left) === pictureIds(right) &&
   contentIds(left.files) === contentIds(right.files) &&
   Equal.equals(left.terminalContexts, right.terminalContexts) &&
   Equal.equals(left.previewAnnotations, right.previewAnnotations) &&
@@ -5574,14 +5735,58 @@ export function applySyncedThreadDraft(threadRef: ScopedThreadRef, prompt: strin
   const threadKey = scopedThreadKey(threadRef);
   if (!prompt || resolveComposerDraftKey(state, threadRef) === threadKey) {
     state.setPrompt(threadRef, prompt);
-    return;
+  } else {
+    useComposerDraftStore.setState({
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [threadKey]: {
+          ...(state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft()),
+          prompt,
+        },
+      },
+    });
   }
-  useComposerDraftStore.setState({
-    draftsByThreadKey: {
-      ...state.draftsByThreadKey,
-      [threadKey]: { ...(state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft()), prompt },
-    },
-  });
+  // A reloading window can restore an unconfirmed send above this follow-up.
+  // Save the incoming batch together, before a delayed write could erase that recovery.
+  queueMicrotask(saveBeforeTheNextKey);
+}
+
+/** "Use other" already matches the server, so the other window only hears of it on disk.
+ * A later edit here, or a second save there, no longer belongs to the same choice. */
+export function receiveDraftChoice(
+  event: StorageEvent,
+  other: (key: string) => string | undefined,
+): void {
+  if (event.storageArea !== composerStorage || !event.key?.startsWith(draftEntryPrefix)) return;
+  const key = event.key.slice(draftEntryPrefix.length);
+  const expected = other(key);
+  if (expected === undefined || composerStorage.getItem(event.key) !== event.newValue) return;
+  const previous = parseComposerEntry<PersistedComposerThread>(event.oldValue)?.draft;
+  if (!previous || previous.prompt !== readComposerDraftStore().draftsByThreadKey[key]?.prompt)
+    return;
+  const next = parseComposerEntry<PersistedComposerThread>(event.newValue);
+  if ((next?.draft?.prompt ?? "") === expected)
+    applyComposerDraftFromOtherWindow(event.key, event.newValue);
+}
+
+/** Another window's local save can beat both its storage event and its write to the server. */
+export function refreshSavedComposerDraft(threadKey: string): void {
+  const key = draftEntryPrefix + threadKey;
+  const raw = composerStorage.getItem(key);
+  const draft = parseComposerEntry<PersistedComposerThread>(raw)?.draft;
+  if (
+    !draft ||
+    !isPersistedComposerThreadDraft(draft) ||
+    !persistedComposerDraftHasUserContent(draft)
+  )
+    return;
+  const previous = (lastLocalComposerEntries.get(key) as PersistedComposerThread | undefined)
+    ?.draft;
+  if (
+    !previous ||
+    !Equal.equals(persistedDraftUserContent(previous), persistedDraftUserContent(draft))
+  )
+    applyComposerDraftFromOtherWindow(key, raw);
 }
 
 /** Import a new chat in one update, without switching the selected draft in this project. */

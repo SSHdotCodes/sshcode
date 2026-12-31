@@ -54,6 +54,24 @@ describe("remote corrector", () => {
     expect(correct).not.toHaveBeenCalled();
   });
 
+  it("says that somebody types, but not with every letter", async () => {
+    const typing = vi.fn();
+    const { worker } = workerWith(async () => ({
+      correct: async () => null,
+      learnWord: () => {},
+      setPersonalWords: () => {},
+      typing,
+    }));
+    const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    const corrector = await startRemoteCorrector(() => worker);
+    for (let letter = 0; letter < 20; letter++) corrector.typing();
+    await vi.waitFor(() => expect(typing).toHaveBeenCalledOnce());
+    now.mockReturnValue(31_001);
+    corrector.typing();
+    await vi.waitFor(() => expect(typing).toHaveBeenCalledTimes(2));
+    now.mockRestore();
+  });
+
   it("passes on what it learns, and stops a check the text has moved past", async () => {
     const learned: string[] = [];
     let personal: ReadonlyMap<string, number> = new Map();

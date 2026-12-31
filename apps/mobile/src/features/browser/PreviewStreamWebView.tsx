@@ -545,7 +545,18 @@ function PreviewStreamDocumentView({
       ) : null}
       {!compact && control?.dialog ? (
         <View className="absolute inset-x-3 top-16 gap-3 rounded-xl border border-secondary-border bg-secondary p-4">
-          <AppText className="text-sm text-secondary-foreground">{control.dialog.message}</AppText>
+          {/* The words below are the page's. The box has this app's look, so it says whose. */}
+          {control.dialog.type === "beforeunload" ? null : (
+            <AppText className="text-xs text-foreground-muted">
+              {control.dialog.type === "alert" ? "The page says:" : "The page asks:"}
+            </AppText>
+          )}
+          <AppText className="text-sm text-secondary-foreground">
+            {/* Chrome gives no words for a page that asks before it is left. */}
+            {control.dialog.type === "beforeunload"
+              ? "Leave this page? Changes you made may not be saved."
+              : control.dialog.message}
+          </AppText>
           {control.controller === "you" ? (
             <>
               {control.dialog.type === "prompt" ? (
@@ -562,7 +573,9 @@ function PreviewStreamDocumentView({
                 <Pressable
                   accessibilityRole="button"
                   className="px-3 py-2"
-                  onPress={() => command({ type: "dialog", accept: false })}
+                  onPress={() =>
+                    command({ type: "dialog", dialogId: control.dialog?.dialogId, accept: false })
+                  }
                 >
                   <AppText className="text-secondary-foreground">Dismiss</AppText>
                 </Pressable>
@@ -572,6 +585,7 @@ function PreviewStreamDocumentView({
                   onPress={() =>
                     command({
                       type: "dialog",
+                      dialogId: control.dialog?.dialogId,
                       accept: true,
                       ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                     })

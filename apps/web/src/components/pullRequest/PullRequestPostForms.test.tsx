@@ -2,6 +2,7 @@ import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
   EnvironmentId,
   PullRequestOperationError,
+  SourceControlProviderKind,
   type PullRequestDetailView,
   type PullRequestRef,
 } from "@t3tools/contracts";
@@ -35,7 +36,17 @@ vi.mock("../ui/select", () => ({
   SelectTrigger: "div",
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+vi.mock("../ui/popover", () => ({
+  Popover: "section",
+  PopoverClose: "div",
+  PopoverPopup: "div",
+  PopoverTitle: "h2",
+  PopoverTrigger: "div",
+}));
+vi.mock("../ui/toggle-group", () => ({ Toggle: "div", ToggleGroup: "nav" }));
 
+import { deferred } from "../../test/deferred";
+import { PullRequestComposer } from "./PullRequestComposer";
 import { PullRequestCommentForm } from "./PullRequestCommentForm";
 import { PullRequestReviewForm } from "./PullRequestReviewForm";
 import { toastManager } from "../ui/toast";
@@ -112,23 +123,27 @@ it("posts a comment again under the id it had when its answer was lost", async (
   expect(another).not.toBe(first);
 });
 
-it("keeps the next comment after reopening while a post is still going out", async () => {
-  let posted!: () => void;
-  host.answers = [
-    new Promise<{ readonly _tag: string }>((resolve) => {
-      posted = () => resolve(AsyncResult.success(undefined));
-    }),
-  ];
-  await open(commentForm);
-  await write("First");
-  await post();
-  await act(() => renderer!.unmount());
-  await open(commentForm);
-  await write("Second");
-  await act(async () => posted());
-  expect(renderer!.root.findByType("textarea").props.value).toBe("Second");
-  await write("");
-});
+it.each(["Second", "First"])(
+  "keeps the next comment (%s) after reopening while a post is still going out",
+  async (next) => {
+    let posted!: () => void;
+    host.answers = [
+      new Promise<{ readonly _tag: string }>((resolve) => {
+        posted = () => resolve(AsyncResult.success(undefined));
+      }),
+    ];
+    await open(commentForm);
+    await write("First");
+    await post();
+    await act(() => renderer!.unmount());
+    await open(commentForm);
+    if (next === "First") await write("");
+    await write(next);
+    await act(async () => posted());
+    expect(renderer!.root.findByType("textarea").props.value).toBe(next);
+    await write("");
+  },
+);
 
 it("submits a review again under the id it had when its answer was lost", async () => {
   await open(
@@ -316,6 +331,100 @@ it.each([
   await post();
   expect(host.posts[1]?.input).toMatchObject({ verdict: "comment", body: "One more question" });
 });
+
+it("does not silently change an approval into a comment when the verdicts change", async () => {
+  const form = (canApprove: boolean) => (
+    <PullRequestReviewForm
+      environmentId={environmentId}
+      reference={reference}
+      headSha="first"
+      verdicts={canApprove ? ["comment", "approve"] : ["comment"]}
+      requestChangesSummaryRequired={false}
+      textareaRef={{ current: null }}
+      pending={false}
+      onPendingChange={() => {}}
+      onSubmitted={() => {}}
+      onRefused={() => {}}
+    />
+  );
+  const choose = (value: string) =>
+    act(() => {
+      renderer!.root
+        .find((node) => typeof node.props.onValueChange === "function")
+        .props.onValueChange(value);
+    });
+  await open(form(true));
+  host.answers = [AsyncResult.success(undefined)];
+  await write("Checked these lines");
+  await choose("approve");
+  await act(() => renderer!.update(form(false)));
+  await post();
+  expect(host.posts).toHaveLength(0);
+  expect(renderer!.root.findByType("textarea").props.value).toBe("Checked these lines");
+  await choose("comment");
+  await post();
+  expect(host.posts[0]?.input).toMatchObject({ verdict: "comment", body: "Checked these lines" });
+});
+
+it.each(["comment", "edited summary", "retyped summary", "reopened", "unchanged"])(
+  "a late review closes only its own composer (%s)",
+  async (next) => {
+    const reply = deferred<{ _tag: string }>();
+    host.answers = [reply.promise];
+    const refreshed = vi.fn();
+    usePullRequestReviewStore.setState({ drafts: {}, summaries: {} });
+    await open(
+      <PullRequestComposer
+        environmentId={environmentId}
+        reference={reference}
+        detail={{
+          ...detail,
+          provider: SourceControlProviderKind.make("github"),
+          capabilities: {
+            ...detail.capabilities,
+            comment: true,
+            review: { ...detail.capabilities.review, verdicts: ["comment"] },
+          },
+          viewerPermissions: { ...detail.viewerPermissions, comment: true, verdicts: ["comment"] },
+        }}
+        actionPending={false}
+        onCommented={vi.fn()}
+        onReviewRefused={vi.fn()}
+        onReviewSubmitted={refreshed}
+        onCommentAction={async () => ({ commentPosted: false })}
+      />,
+    );
+    const popup = () => renderer!.root.findByType("section").props;
+    const mode = (value: string) =>
+      act(() => renderer!.root.findByType("nav").props.onValueChange([value]));
+    const summary = () => renderer!.root.findByProps({ "aria-label": "Review summary" }).props;
+    const writeSummary = (value: string) => act(() => summary().onChange({ target: { value } }));
+    act(() => popup().onOpenChange(true));
+    mode("review");
+    writeSummary("Looks good");
+    const submitReview = renderer!.root
+      .findAllByType("button")
+      .find((button) => button.props.children === "Submit review")!;
+    await act(async () => submitReview.props.onClick());
+    expect(host.posts).toHaveLength(1);
+    if (next === "reopened") {
+      act(() => popup().onOpenChange(false));
+      act(() => popup().onOpenChange(true));
+    }
+    if (next === "comment") mode("comment");
+    if (next === "edited summary") writeSummary("One more thing");
+    if (next === "retyped summary") {
+      writeSummary("");
+      writeSummary("Looks good");
+    }
+    await act(async () => reply.resolve(AsyncResult.success(undefined)));
+    expect(refreshed).toHaveBeenCalledOnce();
+    expect(summary().value).toBe(
+      next === "edited summary" ? "One more thing" : next === "retyped summary" ? "Looks good" : "",
+    );
+    expect(popup().open).toBe(next !== "unchanged");
+  },
+);
 
 it("submits the selected verdict with Command+Return only when the button can submit", async () => {
   const form = (headSha: string) => (

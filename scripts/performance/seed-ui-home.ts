@@ -35,12 +35,20 @@ import {
   TurnItemId,
 } from "../../packages/contracts/src/index.ts";
 
-const windowDays = process.argv.includes("--window-days");
+// Small home with distinctive navigation labels for hide-names.ts.
+const hideNames = process.argv.includes("--hide-names");
+const windowDays = hideNames || process.argv.includes("--window-days");
 const distant = process.argv.includes("--long-chat");
 const windowActions = process.argv.includes("--window-actions");
 const [target, scaleText = "1", openText = "100"] = process.argv
   .slice(2)
-  .filter((v) => v !== "--window-actions" && v !== "--window-days" && v !== "--long-chat");
+  .filter(
+    (v) =>
+      v !== "--hide-names" &&
+      v !== "--window-actions" &&
+      v !== "--window-days" &&
+      v !== "--long-chat",
+  );
 if (!target) throw new Error("Usage: seed-ui-home.ts <empty-folder> [scale] [open chats]");
 const directory = NodePath.resolve(target);
 if (NodeFS.existsSync(directory) && NodeFS.readdirSync(directory).length > 0) {
@@ -80,11 +88,26 @@ NodeFS.writeFileSync(
       overrides: { automaticGitFetchInterval: 0, providerHealthRefreshInterval: 0 },
     },
     defaultModelSelection: { instanceId: "acpRegistry_qa", model: "qa-balanced" },
+    ...(hideNames && {
+      bots: {
+        enabled: true,
+        list: [
+          {
+            id: "test-bot",
+            threadId: "chat-8",
+            name: "Zuqbot",
+            color: "blue",
+            target: { instanceId: "acpRegistry_qa", model: "qa-balanced" },
+            createdAt: "2026-06-01T00:00:00Z",
+          },
+        ],
+      },
+    }),
     providerInstances: {
       ...disabled,
       acpRegistry_qa: {
         driver: "acpRegistry",
-        displayName: "QA Fixture",
+        displayName: hideNames ? "Zuqaccount" : "QA Fixture",
         enabled: true,
         config: {
           source: "local",
@@ -139,7 +162,7 @@ const threadCreated = (input: {
   const payload: OrchestrationV2AppThread = {
     id: input.id,
     projectId: input.projectId,
-    title: input.title,
+    title: hideNames ? `Zuqchat-${input.id}` : input.title,
     providerInstanceId: ProviderInstanceId.make(input.look.instance),
     modelSelection: {
       instanceId: ProviderInstanceId.make(input.look.instance),
@@ -147,7 +170,7 @@ const threadCreated = (input: {
     },
     runtimeMode: windowDays ? "approval-required" : "full-access",
     interactionMode: "default",
-    branch: null,
+    branch: hideNames ? "zuqbranch" : null,
     worktreePath: null,
     activeProviderThreadId: null,
     lineage: input.parent
@@ -399,12 +422,14 @@ const turn = (input: {
 const projectIds = Array.from({ length: windowDays ? 2 : 12 }, (_, index) =>
   ProjectId.make(`project-${index}`),
 );
-const PICTURE = NodePath.join(directory, "projects/project-0/screen.png");
+const root = (id: string) =>
+  NodePath.join(directory, "projects", id, hideNames ? `zuqfolder-${id}` : "");
+const PICTURE = NodePath.join(root("project-0"), "screen.png");
 
 const program = Effect.gen(function* () {
   const sink = yield* EventSink.EventSinkV2;
   for (const [index, projectId] of projectIds.entries()) {
-    const workspaceRoot = NodePath.join(directory, "projects", projectId);
+    const workspaceRoot = root(projectId);
     NodeFS.mkdirSync(NodePath.join(workspaceRoot, "src"), { recursive: true });
     for (const word of WORDS) {
       NodeFS.writeFileSync(
@@ -415,6 +440,13 @@ const program = Effect.gen(function* () {
     const git = (...args: ReadonlyArray<string>) =>
       NodeChildProcess.execFileSync("git", ["-C", workspaceRoot, ...args]);
     git("init", "-q");
+    if (hideNames) {
+      git("symbolic-ref", "HEAD", "refs/heads/zuqbranch");
+      NodeFS.writeFileSync(
+        NodePath.join(workspaceRoot, "zuqfile.ts"),
+        "export const answer = 1;\n",
+      );
+    }
     git("add", "-A");
     git(
       "-c",
@@ -425,6 +457,7 @@ const program = Effect.gen(function* () {
       "-qm",
       "First",
     );
+    if (hideNames) NodeFS.appendFileSync(NodePath.join(workspaceRoot, "zuqfile.ts"), "// change\n");
     // Something for the diff to show.
     NodeFS.appendFileSync(
       NodePath.join(workspaceRoot, "src/chat.ts"),
@@ -450,7 +483,7 @@ const program = Effect.gen(function* () {
         type: "project.created",
         payload: {
           projectId,
-          title: `Project ${pick(WORDS, index * 3)}`,
+          title: hideNames ? `Zuqproject${index}` : `Project ${pick(WORDS, index * 3)}`,
           workspaceRoot,
           defaultModelSelection: null,
           scripts: [],

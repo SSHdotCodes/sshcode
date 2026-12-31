@@ -617,6 +617,26 @@ describe("happening now", () => {
     expect(menu()).toBe(text);
   });
 
+  it("drops cached working chats while their computer is being checked, keeping chats that need you", () => {
+    const checking = EnvironmentId.make("machine-checking");
+    const threads = [
+      shell("working-here", { runtime: running }),
+      shell("working-checking", { environmentId: checking, runtime: running }),
+      shell("asking-checking", { environmentId: checking, hasPendingUserInput: true }),
+    ];
+    const picked = selectHappeningNow(threads, {
+      now,
+      connectionPhase: () => "connected",
+      connectionChecking: (id) => id === checking,
+    });
+    expect(picked.entries.map((entry) => entry.thread.id)).toEqual([
+      "asking-checking",
+      "working-here",
+    ]);
+    expect(picked.working).toBe(1);
+    expect(picked.needsYou).toBe(1);
+  });
+
   it("lists what waits on the user before what is working, and nothing else", () => {
     const result = select([
       shell("idle"),
@@ -630,6 +650,26 @@ describe("happening now", () => {
     );
     expect(result).toMatchObject({ needsYou: 2, working: 1 });
     expect(result.entries.at(-1)?.box).toMatchObject({ tone: "working", mascot: "working" });
+  });
+
+  it("counts a lead as working while its subagents run on after its turn", () => {
+    const lead = shell("lead", { runtime: { ...running, status: "idle" } });
+    const result = select([shell("resting"), lead, { ...lead, environmentId: away }]);
+    expect(result.entries.map(({ thread }) => thread.environmentId)).toEqual([environmentId]);
+    expect(result).toMatchObject({ needsYou: 0, working: 1 });
+    // As on the Board, one whose subagents a limit paused has not finished either.
+    const usageLimitPause = { resetAt: "2026-07-28T22:00:00.000Z", planName: "Codex" };
+    const pendingBackgroundTasks = [{ taskId: "a", kind: "subagent" as const, usageLimitPause }];
+    const resting = shell("paused", { pendingBackgroundTasks });
+    const paused = { ...resting, source: { ...resting.source, pendingBackgroundTasks } };
+    expect(select([paused])).toMatchObject({ needsYou: 0, working: 1 });
+    // Once settled, a paused team stays out of Happening now and the menu bar, like Board and Overview.
+    const settledPaused = {
+      ...paused,
+      settledOverride: "settled" as const,
+      source: { ...paused.source, settledOverride: "settled" as const },
+    };
+    expect(select([settledPaused])).toMatchObject({ entries: [], needsYou: 0, working: 0 });
   });
 
   it("keeps a chat whose failed turn is tried again by itself, until it gives up", () => {

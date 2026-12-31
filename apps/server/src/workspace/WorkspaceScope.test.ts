@@ -45,6 +45,7 @@ const TESTED_METHODS = [
   WS_METHODS.projectsListEntries,
   WS_METHODS.projectsReadFile,
   WS_METHODS.projectsWriteFile,
+  WS_METHODS.projectsChangeEntry,
   WS_METHODS.filesystemGetMetadata,
   WS_METHODS.filesystemBrowse,
   WS_METHODS.assetsCreateUrl,
@@ -453,6 +454,39 @@ describe("Workspace file-scope confinement", () => {
         assert.strictEqual(attachmentError._tag, "ProjectWriteFileError");
         assert.isFalse(yield* fs.exists(path.join(fx.attachmentsDir, "pwned.txt")));
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("lets only the owner with write access rename, copy and delete files", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture;
+      const fs = yield* FileSystem.FileSystem;
+      const entry = { path: "src/app.ts", deletedId: "00000000-0000-4000-8000-000000000001" };
+      const deletion = {
+        cwd: fx.projectRoot,
+        change: { kind: "delete", ...entry },
+      } as const;
+      for (const client of [
+        yield* fx.makeClient(FULL_SCOPES),
+        yield* fx.makeClient(RESTRICTED_READ_WRITE_SCOPES, { isOwner: true }),
+        yield* fx.makeClient(
+          FULL_SCOPES.filter((scope) => scope !== AuthFilesystemWriteScope),
+          { isOwner: true },
+        ),
+      ]) {
+        const error = yield* client[WS_METHODS.projectsChangeEntry](deletion).pipe(Effect.flip);
+        assert.strictEqual(error._tag, "EnvironmentAuthorizationError");
+      }
+      assert.isTrue(yield* fs.exists(fx.projectFilePath));
+
+      const owner = yield* fx.makeClient(FULL_SCOPES, { isOwner: true });
+      yield* owner[WS_METHODS.projectsChangeEntry](deletion);
+      assert.isFalse(yield* fs.exists(fx.projectFilePath));
+      yield* owner[WS_METHODS.projectsChangeEntry]({
+        cwd: fx.projectRoot,
+        change: { kind: "restore", ...entry },
+      });
+      assert.strictEqual(yield* fs.readFileString(fx.projectFilePath), "export const ok = true;\n");
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect.skipIf(!symlinksSupported)(

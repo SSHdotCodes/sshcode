@@ -36,6 +36,8 @@ export function isComputerAwayBehindRelay(error: ConnectionAttemptError): boolea
  */
 export function isRelayOutageError(error: ConnectionAttemptError | null | undefined): boolean {
   if (error == null || error._tag !== "ConnectionTransientError") return false;
+  // Reading the T3 Connect session failed before a request reached the computer.
+  if (error.source === "cloud-session") return true;
   if (isComputerAwayBehindRelay(error)) return false;
   if (error.source !== "relay") return false;
   if (error.relayCode === "environment_endpoint_timed_out") return false;

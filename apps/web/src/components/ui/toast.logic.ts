@@ -1,5 +1,27 @@
 import type { ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 
+/** First part of the address of every page that is not a chat or a terminal. */
+const PAGES = new Set([
+  "board",
+  "notes",
+  "overview",
+  "projects",
+  "pull-requests",
+  "settings",
+  "team",
+  "usage",
+  "workflows",
+  "wrapped",
+]);
+
+/**
+ * Where notices stand. A page keeps its main buttons at the top right and its switches along the
+ * right edge, so there they stand at the page's bottom left, beside nothing but text. A chat has
+ * its message box at the bottom, so there they stay at the top.
+ */
+export const toastPositionForPath = (pathname: string): "top-right" | "bottom-left" =>
+  PAGES.has(pathname.split("/")[1] ?? "") ? "bottom-left" : "top-right";
+
 /**
  * Base UI toast updates omit `undefined` fields, so callers that need to remove
  * an action must pass a defined `actionProps` whose `children` are empty.

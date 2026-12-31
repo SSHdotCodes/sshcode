@@ -335,7 +335,10 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
             </div>
             {isSearching && results.length === 0 ? (
               <div className="flex flex-col items-center gap-2 px-2 py-6 text-center">
-                <p role="status" className="text-xs text-sidebar-muted-foreground">
+                <p
+                  role="status"
+                  className="max-w-full text-xs wrap-anywhere text-sidebar-muted-foreground"
+                >
                   No settings match “{query.trim()}”
                 </p>
                 <Button
@@ -375,12 +378,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       >
                         <SettingsSectionIcon to={to} />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-sm font-medium text-sidebar-foreground">
+                          <span className="block text-sm font-medium wrap-anywhere whitespace-normal text-sidebar-foreground">
                             {result.kind === "page"
                               ? SETTINGS_SECTION_LABELS[to]
                               : result.item.title}
                           </span>
-                          <span className="block truncate text-2xs text-sidebar-muted-foreground">
+                          <span className="block text-2xs wrap-anywhere whitespace-normal text-sidebar-muted-foreground">
                             {/* A page names its sidebar group; a setting names its page. */}
                             {result.kind === "page"
                               ? (settingsNavGroupLabel(to) ?? "Settings")

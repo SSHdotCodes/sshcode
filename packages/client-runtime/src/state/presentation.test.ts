@@ -269,6 +269,40 @@ describe("shown connection phase", () => {
     }
   });
 
+  it("shows the drop at once when a silent connection was being checked before it", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const seen: Array<string | null> = [];
+    const checking = (silent: boolean) =>
+      AsyncResult.success({
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase: "connected" as const,
+        checking: silent,
+      });
+    h.registry.set(h.state, at("connected"));
+    const stop = h.registry.subscribe(h.shownPhaseAtom(FIRST), (phase) => void seen.push(phase), {
+      immediate: true,
+    });
+    try {
+      h.registry.set(h.state, checking(true));
+      vi.advanceTimersByTime(5_000);
+      expect(seen).toEqual(["connected"]);
+      h.registry.set(h.state, at("backoff"));
+      expect(seen).toEqual(["connected", "reconnecting"]);
+      // A silence that ended is no part of a later drop.
+      h.registry.set(h.state, checking(true));
+      vi.advanceTimersByTime(5_000);
+      h.registry.set(h.state, checking(false));
+      vi.advanceTimersByTime(5_000);
+      h.registry.set(h.state, at("backoff"));
+      expect(seen.at(-1)).toBe("connected");
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+
   it("hides a drop under two seconds even when a subscriber mounts mid-drop after an earlier connection", () => {
     vi.useFakeTimers();
     const h = harness();

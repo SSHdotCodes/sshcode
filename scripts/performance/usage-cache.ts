@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Standalone synthetic cache benchmark.
 // Run node scripts/performance/usage-cache.ts. No real provider homes or network access.
 import * as NodeAssert from "node:assert/strict";
+import * as Effect from "effect/Effect";
 import {
   type ScanCache,
   decodeScanCache,
@@ -32,7 +33,8 @@ for (let file = 0; file < 2_048; file++) {
   });
 }
 
-const raw = makeScanCacheWriter()(saved, { sources: {} });
+const { bytes } = await Effect.runPromise(makeScanCacheWriter()(saved, { sources: {} }));
+const raw = Buffer.from(bytes).toString();
 for (const scenario of ["unchanged", "mixed", "newer on disk"]) {
   // Parse the target independently, so equal keys need not share a representation.
   const current = decodeScanCache(JSON.parse(raw), TEST_FORMAT_MAP);

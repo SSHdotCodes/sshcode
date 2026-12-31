@@ -28,7 +28,11 @@ import { buildPhysicalToLogicalProjectKeyMap } from "~/sidebarProjectGrouping";
 import { useProjects } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 
-import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  type ComposerThreadDraftState,
+  type DraftId,
+  useComposerDraftStore,
+} from "~/composerDraftStore";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { usePreparePullRequestThreadAction } from "~/lib/sourceControlActions";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
@@ -42,6 +46,28 @@ import {
 import { handoffPrompt, handoffReviewComments, readableFailure } from "./pullRequestDetail.logic";
 import { pullRequestEntryKey, type EnvironmentPullRequestEntry } from "./pullRequestList.logic";
 import { playShowIfOn } from "../fun/shows";
+
+/** Whether the user edited or made an explicit pick in a draft; ignores mount-time model seeding. */
+function draftTouchedByUser(
+  before: ComposerThreadDraftState | null,
+  after: ComposerThreadDraftState | null,
+): boolean {
+  if (before === after || after === null) return false;
+  return (
+    after.prompt !== (before?.prompt ?? "") ||
+    after.images.length !== (before?.images.length ?? 0) ||
+    after.files.length !== (before?.files.length ?? 0) ||
+    after.persistedAttachments.length !== (before?.persistedAttachments.length ?? 0) ||
+    after.terminalContexts.length !== (before?.terminalContexts.length ?? 0) ||
+    after.previewAnnotations.length !== (before?.previewAnnotations.length ?? 0) ||
+    after.reviewComments.length !== (before?.reviewComments.length ?? 0) ||
+    after.threadContexts.length !== (before?.threadContexts.length ?? 0) ||
+    (after.modelSelectionExplicit === true && before?.modelSelectionExplicit !== true) ||
+    (after.modelAccountPinned === true && before?.modelAccountPinned !== true) ||
+    after.runtimeMode !== (before?.runtimeMode ?? null) ||
+    after.interactionMode !== (before?.interactionMode ?? null)
+  );
+}
 
 /** Resolve on demand so hidden quick actions do not rebuild the legacy project grouping. */
 export function usePullRequestDefaultMergeMethodResolver(
@@ -403,6 +429,7 @@ export function usePullRequestHandoffs({
       title: "Preparing the pull request checkout…",
     });
     const projectRef = scopeProjectRef(environmentId, detail.projectId);
+    const pressedAt = router.state.location;
     // The thread is opened before the checkout rather than after it, because the project's setup
     // script only runs for a checkout that knows which thread it is for — and a worktree with no
     // dependencies installed is not something anyone can test.
@@ -422,6 +449,8 @@ export function usePullRequestHandoffs({
       });
       return;
     }
+    const chat = router.state.location;
+    const draft = useComposerDraftStore.getState().getComposerDraft(opened.draftId);
     const prepared = await prepareThread.run({
       reference: detail.url,
       mode,
@@ -433,6 +462,17 @@ export function usePullRequestHandoffs({
         toastId,
         pullRequestCheckoutFailedToast(prepared, environmentId, opened.threadId, router),
       );
+      // The new chat holds nothing: the task and its comments are still where the button is.
+      // Unless the reader moved on or typed there, go back to them.
+      if (
+        chat.pathname !== pressedAt.pathname &&
+        router.state.location.pathname === chat.pathname &&
+        !draftTouchedByUser(
+          draft,
+          useComposerDraftStore.getState().getComposerDraft(opened.draftId),
+        )
+      )
+        router.history.replace(pressedAt.href);
       return;
     }
     // The same thread again, now that there is somewhere to point it at. A local checkout has

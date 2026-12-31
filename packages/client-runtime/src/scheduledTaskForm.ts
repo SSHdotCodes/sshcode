@@ -139,7 +139,10 @@ export const deleteScheduledTaskQuestion = (task: Pick<ScheduledTask, "title" | 
   message: `${task.schedule.type === "webhook" ? "Its webhook URL stops working. " : ""}Chats it already started are kept.`,
 });
 
-/** What a save is missing, named by the form's own labels in form order; null when complete. */
+/**
+ * What a save is missing, named by the form's own labels in form order; null when complete. A
+ * prompt names its task, so without one the name is not asked for as well.
+ */
 export function missingScheduledTaskFieldsMessage(fields: {
   readonly name: string;
   readonly prompt: string;
@@ -147,7 +150,7 @@ export function missingScheduledTaskFieldsMessage(fields: {
   readonly model: boolean;
 }): string | null {
   const missing = [
-    fields.name.trim() ? null : "Name",
+    fields.name.trim() || !fields.prompt.trim() ? null : "Name",
     fields.project ? null : "Project",
     fields.prompt.trim() ? null : "Prompt",
     fields.model ? null : "Model",

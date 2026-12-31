@@ -35,6 +35,10 @@ vi.mock("react", async (importOriginal) => ({
   useState: <A,>(initial: A) => [initial, () => {}],
 }));
 vi.mock("../../hooks/useCopyToClipboard", () => ({ writeTextToClipboard: vi.fn() }));
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return { usePrivacyLabel: () => privacyLabel.bind(null, true) };
+});
 vi.mock("../../localApi", () => ({
   readLocalApi: () => ({ contextMenu: { show: state.showMenu } }),
 }));
@@ -144,6 +148,18 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("keeps a picture's name and path out of its tooltip while recording", () => {
+  const text = (node: ReactNode): string => {
+    if (Array.isArray(node)) return node.map(text).join("");
+    if (isValidElement<{ children?: ReactNode }>(node)) return text(node.props.children);
+    return typeof node === "string" ? node : "";
+  };
+  const label = text(MediaActions({ source: hostSource(), children: createElement("img") }));
+  expect(label).toMatch(/^File /);
+  expect(label).not.toContain("image.png");
+  expect(label).not.toContain("/repo");
+});
 
 it.each(["workspace-file", "media-file"] as const)(
   "waits for the %s grant before enabling host menu actions",

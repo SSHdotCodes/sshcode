@@ -6,6 +6,7 @@ import {
   transferFile,
   transferLabel,
 } from "@t3tools/client-runtime/file-save";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -158,6 +159,11 @@ export interface TransferWords {
   readonly done: string;
   readonly doneDetail?: string;
   readonly failed: string;
+  readonly hidden?: {
+    readonly running: string;
+    readonly done: string;
+    readonly failed: string;
+  };
   readonly reason?: (error: unknown) => string;
 }
 
@@ -165,7 +171,7 @@ const reasonOf = (error: unknown) => (error instanceof Error ? error.message : "
 
 /** Says that it failed, in `toast` if that is still there. */
 export function showTransferFailure(
-  words: Pick<TransferWords, "failed" | "reason">,
+  words: Pick<TransferWords, "failed" | "hidden" | "reason">,
   error: unknown,
   toast?: string,
 ) {
@@ -174,6 +180,7 @@ export function showTransferFailure(
     title: words.failed,
     description: (words.reason ?? reasonOf)(error),
     actionProps: undefined,
+    ...(words.hidden ? { data: { whenNamesHidden: { title: words.hidden.failed } } } : {}),
   } as const;
   if (toast === undefined) toastManager.add(options);
   else toastManager.update(toast, options);
@@ -185,7 +192,13 @@ export function showTransferFailure(
  */
 export async function saveLinkedFile(file: LinkedFile): Promise<void> {
   const suggestedName = savedName(file.absolutePath);
+  const alias = privacyLabel(true, "File", file.absolutePath, suggestedName);
   const failed = `Could not save ${suggestedName}`;
+  const hidden = {
+    running: `Saving ${alias}…`,
+    done: `Saved ${alias}`,
+    failed: `Could not save ${alias}`,
+  };
   let destination: Destination | null;
   try {
     // Asked before the dialog: a file that can't be saved needs no place to go.
@@ -195,7 +208,7 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
       ? await pickDestination(pick, suggestedName)
       : memoryDestination(suggestedName);
   } catch (error) {
-    return showTransferFailure({ failed }, error);
+    return showTransferFailure({ failed, hidden }, error);
   }
   if (destination === null) return;
   const { name } = destination;
@@ -203,6 +216,7 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
     running: `Saving ${name}…`,
     done: `Saved ${name}`,
     failed,
+    hidden,
   });
 }
 
@@ -240,6 +254,7 @@ export async function transferLinkedFile(
     type: "loading",
     title: words.running,
     actionProps: { children: "Stop", onClick: () => stop.abort() },
+    data: words.hidden ? { whenNamesHidden: { title: words.hidden.running } } : undefined,
     onClose: () => {
       open = false;
     },
@@ -281,6 +296,7 @@ export async function transferLinkedFile(
     title: words.done,
     description: words.doneDetail,
     actionProps: undefined,
+    ...(words.hidden ? { data: { whenNamesHidden: { title: words.hidden.done } } } : {}),
   } as const;
   if (open) toastManager.update(toast, saved);
   else toastManager.add(saved);

@@ -13,11 +13,11 @@ describe("missingScheduledTaskFieldsMessage", () => {
     expect(missingScheduledTaskFieldsMessage(filled)).toBeNull();
     expect(missingScheduledTaskFieldsMessage({ ...filled, name: "  " })).toBe("Fill in Name.");
     expect(missingScheduledTaskFieldsMessage({ ...filled, name: "", prompt: "" })).toBe(
-      "Fill in Name and Prompt.",
+      "Fill in Prompt.",
     );
     expect(
       missingScheduledTaskFieldsMessage({ name: "", prompt: "", project: false, model: false }),
-    ).toBe("Fill in Name, Project, Prompt, and Model.");
+    ).toBe("Fill in Project, Prompt, and Model.");
   });
 });
 

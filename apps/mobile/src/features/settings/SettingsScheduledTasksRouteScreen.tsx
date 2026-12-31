@@ -24,6 +24,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
+import { scheduledTaskNameFromPrompt } from "@t3tools/client-runtime/scheduled-task-form";
 import { DEFAULT_WEBHOOK_PROMPT } from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   useCallback,
@@ -690,7 +691,7 @@ function TaskForm({
           label="Name"
           disabled={saving}
           value={draft.title}
-          placeholder="Check for issues"
+          placeholder={scheduledTaskNameFromPrompt(draft.prompt) || "Check for issues"}
           onChange={(title) => setDraft((current) => ({ ...current, title }))}
         />
         {promptField}

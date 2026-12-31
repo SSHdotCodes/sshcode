@@ -21,6 +21,7 @@ import {
   mcpAppFileName,
   type McpAppReference,
 } from "@t3tools/shared/mcpApp";
+import { saveFileName } from "@t3tools/shared/saveFileName";
 import { Minimize2Icon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -60,7 +61,7 @@ function saveBlob(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = name;
+  link.download = saveFileName(name);
   link.click();
   // Long after the browser has read it: some start the download a task or
   // more after the click, and a revoked URL saves nothing.

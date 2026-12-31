@@ -1,10 +1,12 @@
-import type { ModelTotals } from "@t3tools/shared/usageMerge";
+import type { InstanceTotals, ModelTotals } from "@t3tools/shared/usageMerge";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   cacheHitRate,
   costPerMillionTokens,
+  isMostlyUnpriced,
   modelShare,
+  sortInstances,
   sortModelsByTokens,
   foldSmallUsageRows,
 } from "./usageBreakdown";
@@ -48,6 +50,41 @@ describe("sortModelsByTokens", () => {
       "lower-cost",
     ]);
     expect(models.map((item) => item.model)).toEqual(["lower-cost", "more-tokens", "higher-cost"]);
+  });
+});
+
+describe("sortInstances", () => {
+  const account = (instanceId: string, totalTokens: number, costUsd: number): InstanceTotals => ({
+    provider: "codex",
+    instanceId,
+    totalTokens,
+    costUsd,
+    sessions: 1,
+    costShare: 0,
+    tokenShare: 0,
+  });
+
+  it("ranks the accounts of every provider by the figure on show", () => {
+    const accounts = [
+      account("small-dear", 34, 21),
+      account("big-cheap", 74, 9),
+      account("free", 46, 0),
+    ];
+    const names = (metric: "cost" | "tokens") =>
+      sortInstances(accounts, metric).map(({ instanceId }) => instanceId);
+
+    expect(names("tokens")).toEqual(["big-cheap", "free", "small-dear"]);
+    expect(names("cost")).toEqual(["small-dear", "big-cheap", "free"]);
+  });
+});
+
+describe("isMostlyUnpriced", () => {
+  it("counts tokens, not models", () => {
+    const free = model("free", 900, 0, { unpricedRecords: 1, unpricedTokens: 900 });
+
+    expect(isMostlyUnpriced([free, model("priced", 100, 1)])).toBe(true);
+    expect(isMostlyUnpriced([free, model("priced", 1_000, 1)])).toBe(false);
+    expect(isMostlyUnpriced([])).toBe(false);
   });
 });
 

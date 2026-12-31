@@ -1219,7 +1219,7 @@ it("keeps removed prompt mechanics in their advertised tool descriptions", () =>
     '`isolation:"worktree"` (needs a Git commit',
     "original brief, findings, replies and open objections",
     "Use `ask_user`, not prose",
-    "Before ending a turn while your own long work still runs",
+    "never in your shell or its background",
   ])
     expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(policy);
 });

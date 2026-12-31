@@ -24,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
+import { delegatedTaskQuestionIds } from "./delegatedTaskQuestionNotice.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -399,6 +400,44 @@ it.effect.each(["answered", "stopped"] as const)(
       assert.lengthOf(yield* notices, 0);
       assert.deepEqual(yield* Queue.clear(attempts), []);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a restart withdraws a queued notice of a question nobody can answer any more", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { question, parentThreadId } = yield* setup("restart-question");
+    const { reactor } = yield* makeReactor();
+    const lost = question("restart-lost", "user_input", "live");
+    const open = question("restart-open");
+    yield* sink.write({ events: [lost, open] });
+    yield* reactor.handle(lost);
+    yield* reactor.handle(open);
+    const queued = projections
+      .getThreadRecords(parentThreadId, ["runs"])
+      .pipe(
+        Effect.map(({ runs }) =>
+          runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+        ),
+      );
+    const { messageId: lostNotice } = delegatedTaskQuestionIds(parentThreadId, lost.payload.id);
+    const { messageId: openNotice } = delegatedTaskQuestionIds(parentThreadId, open.payload.id);
+    assert.deepEqual(yield* queued, [lostNotice, openNotice]);
+
+    // Recovery expires what the ended program waited for before the reactor listens again.
+    yield* sink.write({
+      events: [
+        {
+          ...lost,
+          id: EventId.make("event:restart-lost-expired"),
+          payload: { ...lost.payload, status: "expired", resolvedAt: yield* DateTime.now },
+        },
+      ],
+    });
+    yield* orchestrator.recoverDelegatedTasks;
+    assert.deepEqual(yield* queued, [openNotice]);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a parent finishing ignores closed tasks and tasks from other runs", () =>

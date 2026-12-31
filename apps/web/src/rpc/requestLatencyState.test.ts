@@ -92,6 +92,12 @@ describe("requestLatencyState", () => {
     ]);
   });
 
+  it("does not warn while a tool server that never answers is being checked", () => {
+    trackRpcRequestSent("1", WS_METHODS.toolsCheckMcpServer);
+    vi.advanceTimersByTime(LONG_RUNNING_RPC_ACK_THRESHOLD_MS - 1);
+    expect(getSlowRpcAckRequests()).toEqual([]);
+  });
+
   it("never calls an update slow: it answers when the install is done and shows its own progress", () => {
     trackRpcRequestSent("1", WS_METHODS.serverUpdateProvider, "server.updateProvider · env-1");
     trackRpcRequestSent("2", WS_METHODS.serverUpdateServer);

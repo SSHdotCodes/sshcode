@@ -13,6 +13,7 @@ import {
   CheckpointRef,
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -34,6 +35,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import { hasUnseenCompletion } from "@t3tools/client-runtime/state/chat-order";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -71,6 +73,7 @@ import {
   ROLLBACK_NOT_BEGUN_MESSAGE,
 } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { secretRequestAnswerCommand } from "./secretRequestAnswer.ts";
 import { slowProviderStartItem } from "./slowProviderStart.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -89,6 +92,7 @@ import { readDeletedWhileAway, shellStreamItemFromThreadShell } from "./ShellStr
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.merge(
@@ -2042,6 +2046,86 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             queued.id,
           );
         }
+      }),
+  );
+
+  // The mark that a message may join a turn stays on it when it gets a turn of its own.
+  it.effect(
+    "the queue goes on when a message meant for the last turn is cancelled as it starts",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const key = "cancelled-as-it-starts";
+        const threadId = ThreadId.make(key);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${key}:create`),
+          threadId,
+          projectId: ProjectId.make(`${key}:project`),
+          title: "Queue after a cancelled start",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const runOf = (name: string) =>
+          orchestrator
+            .getThreadProjection(threadId)
+            .pipe(
+              Effect.map(({ runs }) => runs.find((run) => run.userMessageId === `${key}:${name}`)!),
+            );
+        for (const name of ["first", "joins", "next"])
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${key}:${name}`),
+            threadId,
+            messageId: MessageId.make(`${key}:${name}`),
+            text: name,
+            attachments: [],
+            ...(name === "joins" ? { deliveryIntent: "steer" as const } : {}),
+            dispatchMode:
+              name === "next" ? { type: "queue_after_active" } : { type: "start_immediately" },
+          });
+        const first = yield* runOf("first");
+        assert.equal((yield* runOf("joins")).steerWhenLiveRunId, first.id);
+        const end = (run: typeof first, status: "completed" | "cancelled") =>
+          Effect.flatMap(DateTime.now, (now) =>
+            sink.write({
+              events: [
+                {
+                  id: EventId.make(`${key}:${status}`),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: { ...run, status, completedAt: now },
+                },
+              ],
+            }),
+          );
+        const starts = (name: string) =>
+          orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0 }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.userMessageId === `${key}:${name}` &&
+                event.payload.status === "starting",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+        yield* end(first, "completed");
+        yield* starts("joins");
+        const joins = yield* runOf("joins");
+        assert.isNull(joins.startedAt);
+        yield* end(joins, "cancelled");
+        yield* starts("next");
       }),
   );
 
@@ -6754,6 +6838,140 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect(
+    "refuses a second Try again while a turn is active or after the failed turn was undone",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("runtime-layer-continue-guard-thread");
+        const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make("continue-guard-project"),
+          title: "Continue guard",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const dispatchContinue = (key: string, continueWorkOfRunId?: RunId) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${key}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${key}`),
+            text: "Continue.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            deliveryIntent: "auto",
+            createdBy: "user",
+            creationSource: "web",
+            ...(continueWorkOfRunId === undefined ? {} : { continueWorkOfRunId }),
+          });
+        const now = yield* DateTime.now;
+        const setStatus = (run: OrchestrationV2Run, status: OrchestrationV2Run["status"]) =>
+          eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${run.id}:${status}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status, startedAt: now, completedAt: now },
+              },
+            ],
+          });
+
+        yield* dispatchContinue("first");
+        const failed = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        yield* setStatus(failed, "failed");
+
+        // Window 1 starts the continuation; Window 2 pressing Try again for the same failed run
+        // must be refused instead of steering or queueing a duplicate "Continue.".
+        yield* dispatchContinue("window-1", failed.id);
+        const duplicate = yield* dispatchContinue("window-2", failed.id).pipe(Effect.result);
+        assert.equal(duplicate._tag, "Failure");
+        const afterDuplicate = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(afterDuplicate.runs.length, 2);
+
+        // Once the active continuation finishes and the failed turn is undone (rolled_back),
+        // a stale Try again for that undone run must also be refused.
+        yield* setStatus(afterDuplicate.runs.at(-1)!, "completed");
+        yield* setStatus(failed, "rolled_back");
+        const afterUndo = yield* dispatchContinue("stale-after-undo", failed.id).pipe(
+          Effect.result,
+        );
+        assert.equal(afterUndo._tag, "Failure");
+      }),
+  );
+
+  it.effect("starts the work clock again when you answer a secret card hours later", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("runtime-layer-secret-answer-clock");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make("runtime-layer-secret-answer-clock-project"),
+        title: "Secret answer clock",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:prompt`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:prompt`),
+        text: "Upload the preview.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const latest = () =>
+        Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => runs.at(-1)!);
+      const asked = yield* latest();
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${asked.id}:asked`),
+            type: "run.updated",
+            threadId,
+            runId: asked.id,
+            occurredAt: now,
+            payload: { ...asked, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* TestClock.adjust("3 hours");
+      yield* orchestrator.dispatch(
+        secretRequestAnswerCommand(threadId, {
+          type: "secret-request.answered",
+          turnItemId: TurnItemId.make(`${threadId}:card`),
+          text: 'The user saved "Deploy key".',
+        }),
+      );
+      const answered = yield* latest();
+      assert.notEqual(answered.id, asked.id);
+      assert.isUndefined(answered.workStartedAt);
+    }),
+  );
+
   it.effect("starts a wake's work clock from the run that ran before it", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -8272,9 +8490,129 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       );
     }),
   );
+
+  it.effect("a chat taken out of the archive is not settled for the weeks it lay there", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-unarchive-settle");
+      const projectId = ProjectId.make("runtime-layer-unarchive-settle-project");
+      yield* projects.create({
+        commandId: CommandId.make("runtime-layer-unarchive-settle-project-create"),
+        projectId,
+        title: "Unarchive project",
+        workspaceRoot: "/tmp/runtime-layer-unarchive-settle-project",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("runtime-layer-unarchive-settle-create"),
+        threadId,
+        projectId,
+        title: "An old chat",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("runtime-layer-unarchive-settle-archive"),
+        threadId,
+      });
+      yield* TestClock.adjust("30 days");
+      yield* orchestrator.dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make("runtime-layer-unarchive-settle-unarchive"),
+        threadId,
+      });
+      const projections = yield* ProjectionStore.ProjectionStoreV2.pipe(
+        Effect.provide(ProjectionStore.layer),
+      );
+      const [candidate] = yield* projections.getSettlementCandidates(threadId);
+      assert.isDefined(candidate);
+      const settlesAfter = (days: number) =>
+        Effect.map(DateTime.now, (now) =>
+          resolveAutoSettlementAt({
+            // Its last turn is as old as the archive.
+            thread: { ...candidate, latestRunCompletedAt: candidate.createdAt },
+            pullRequest: null,
+            nowMs: DateTime.toEpochMillis(now) + days * 24 * 60 * 60 * 1_000,
+            autoSettleAfterDays: 3,
+            autoSettleOnMerge: true,
+          }),
+        );
+      assert.isNull(yield* settlesAfter(0));
+      assert.isNull(yield* settlesAfter(2));
+      assert.isNotNull(yield* settlesAfter(4));
+      // It comes back to where it was: only the settling clock starts again.
+      assert.isNull((yield* orchestrator.getThreadShell(threadId))?.unsettledAt ?? null);
+    }),
+  );
 });
 
 it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
+  it.effect("a new chat counts as seen up to its start, so an answer nobody opened is unread", () =>
+    Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projectId = ProjectId.make("runtime-layer-unopened-project");
+      yield* projects.create({
+        commandId: CommandId.make("runtime-layer-unopened-project-create"),
+        projectId,
+        title: "Unopened chats",
+        workspaceRoot: "/tmp/runtime-layer-unopened-project",
+      });
+      const create = (
+        name: string,
+        creationSource: "web" | "mcp" | "server",
+        remoteParent?: { environmentId: EnvironmentId; threadId: ThreadId },
+      ) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(`runtime-layer-unopened-${name}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource,
+            commandId: CommandId.make(`runtime-layer-unopened-${name}-create`),
+            threadId,
+            projectId,
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            ...(remoteParent === undefined ? {} : { remoteParent }),
+          });
+          const shell = yield* orchestrator.getThreadShell(threadId);
+          assert.isNotNull(shell);
+          return shell!;
+        });
+      const chat = yield* create("background", "web");
+      const seenAt = DateTime.formatIso(chat.lastVisitedAt!);
+      assert.equal(seenAt, DateTime.formatIso(chat.createdAt));
+      const answered = (completedAt: string) =>
+        hasUnseenCompletion({
+          latestRun: { status: "completed", completedAt },
+          lastVisitedAt: seenAt,
+        });
+      assert.isTrue(answered(DateTime.formatIso(DateTime.add(chat.createdAt, { seconds: 5 }))));
+
+      assert.isNotNull((yield* create("agent", "mcp")).lastVisitedAt);
+
+      // A repeating schedule would fill the list, and a subagent reports to its lead.
+      assert.isNull((yield* create("schedule", "server")).lastVisitedAt);
+      const lead = {
+        environmentId: EnvironmentId.make("elsewhere"),
+        threadId: ThreadId.make("lead"),
+      };
+      assert.isNull((yield* create("subagent", "mcp", lead)).lastVisitedAt);
+    }),
+  );
+
   it.effect("carries the visited watermark through the V2 shell projection", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
@@ -8304,7 +8642,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("visited projection", (it) => {
         worktreePath: null,
       });
       const created = yield* orchestrator.getThreadProjection(threadId);
-      assert.isNull(created.thread.lastVisitedAt);
+      assert.deepEqual(created.thread.lastVisitedAt, created.thread.createdAt);
       const createdUpdatedAt = created.thread.updatedAt;
 
       yield* TestClock.adjust("1 second");

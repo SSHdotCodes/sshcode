@@ -3,6 +3,9 @@ import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { MonitorError, ThreadId } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -10,13 +13,17 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { systemError } from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as Sink from "effect/Sink";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 import * as MonitorService from "./MonitorService.ts";
+import type * as WakeMatcher from "./WakeMatcher.ts";
 
 const threadId = ThreadId.make("monitor-io");
 const input = {
@@ -28,7 +35,20 @@ const input = {
   durable: true,
 };
 type Read = Effect.Success<ReturnType<DurableJobProcess.DurableJobProcess["Service"]["read"]>>;
+/** A matcher's real worker may start at any moment; this one never does. */
+const NEVER_STARTS = "^never starts";
+vi.mock("./WakeMatcher.ts", async (original) => {
+  const real = await original<typeof WakeMatcher>();
+  return {
+    ...real,
+    make: (source: string) =>
+      source === NEVER_STARTS
+        ? Effect.fail(new MonitorError({ reason: "match" }))
+        : real.make(source),
+  };
+});
 const fixture = Effect.gen(function* () {
+  let jobMemory: { unit: string } | undefined;
   const fs = yield* FileSystem.FileSystem;
   const base = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-io-" });
   const attempts = yield* Queue.unbounded<{
@@ -50,12 +70,20 @@ const fixture = Effect.gen(function* () {
   >();
   let failWrites = false;
   let failReads = false;
+  let failStarts = false;
+  let hangWrites = false;
+  /** A full disk still makes the file, and leaves it empty. */
+  let failKeys = false;
+  let failOpens = false;
   let startGate: Deferred.Deferred<void> | undefined;
   const journals = yield* Queue.unbounded<unknown>();
   const jobs = DurableJobProcess.DurableJobProcess.of({
+    adopt: () => Effect.die("unused"),
     start: ({ directory }) =>
       Effect.gen(function* () {
+        if (failStarts) return yield* new MonitorError({ reason: "spawn" });
         const job = {
+          ...(jobMemory ? { memory: jobMemory } : {}),
           pid: records.size + 100,
           startTime: "test",
           logPath: `${directory}/output.log`,
@@ -116,6 +144,16 @@ const fixture = Effect.gen(function* () {
         yield* fs.rename(from, to);
         if (journal !== undefined) yield* Queue.offer(journals, JSON.parse(journal));
       }),
+    open: (...args: Parameters<typeof fs.open>) => {
+      const failed = Effect.fail(
+        systemError({ _tag: "Unknown", module: "FileSystem", method: "open" }),
+      );
+      if (failOpens) return failed;
+      const file = fs.open(...args);
+      return failKeys
+        ? Effect.map(file, (opened) => Object.create(opened, { writeAll: { value: () => failed } }))
+        : file;
+    },
     writeFileString: (...args: Parameters<typeof fs.writeFileString>) =>
       Effect.gen(function* () {
         if (failWrites && args[0].endsWith("monitors.json.partial")) {
@@ -124,6 +162,7 @@ const fixture = Effect.gen(function* () {
             systemError({ _tag: "Unknown", module: "FileSystem", method: "writeFileString" }),
           );
         }
+        if (hangWrites && args[0].endsWith("monitors.json.partial")) return yield* Effect.never;
         return yield* fs.writeFileString(...args);
       }),
   };
@@ -151,6 +190,9 @@ const fixture = Effect.gen(function* () {
     run,
     records,
     nextAttempt,
+    scopedJob: (unit: string) => {
+      jobMemory = { unit };
+    },
     setStartGate: (gate: Deferred.Deferred<void>) => {
       startGate = gate;
     },
@@ -163,12 +205,60 @@ const fixture = Effect.gen(function* () {
     failWrites: (fail: boolean) => {
       failWrites = fail;
     },
+    hangWrites: (hang: boolean) => {
+      hangWrites = hang;
+    },
+    failStarts: (fail: boolean) => {
+      failStarts = fail;
+    },
+    failOpens: (fail: boolean) => {
+      failOpens = fail;
+    },
+    failKeys: (fail: boolean) => {
+      failKeys = fail;
+    },
     fs,
     base,
   };
 });
 const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.effect(
+  "a durable exit 0 warns both the agent and the row, even on replay after the scope is gone",
+  () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        f.scopedJob("t3code-job-test.scope");
+        yield* f.run((service) => service.start(input));
+        const record = [...f.records.values()][0]!;
+        yield* Deferred.succeed(record.read, { output: "", offset: 0, end: true, exitCode: 0 });
+        const recover = f.run((service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("ok"));
+            const [message] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            return message!;
+          }),
+        );
+        const event = yield* recover.pipe(
+          Effect.provideService(AgentScope, {
+            ...AgentScope.defaultValue(),
+            jobOom: ({ unit }) =>
+              Effect.succeed(
+                !record.stopped && unit === "t3code-job-test.scope" ? "job" : undefined,
+              ),
+          }),
+        );
+        const warning = "Linux closed a program of this job because memory ran out.";
+        expect(event.text).toContain(warning);
+        expect(event.text).toContain("exited with code 0");
+        expect(event.notification.summary).toContain(warning);
+        expect(event.notification.outcome).toBe("failed");
+        expect((yield* recover).text).toBe(event.text);
+      }),
+    ),
+);
 
 it.effect.each([
   [undefined, 0],
@@ -226,6 +316,52 @@ it.effect.each([
           yield* service.acknowledge(end);
         }),
       );
+    }),
+  ),
+);
+
+it.effect("durable jobs leave the eight watchers alone and only stop at a far guard", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(4_194_300),
+            stdin: Sink.drain,
+            stdout: Stream.never,
+            stderr: Stream.never,
+            all: Stream.never,
+            exitCode: Effect.never,
+            isRunning: Effect.succeed(true),
+            kill: () => Effect.void,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.never,
+            unref: Effect.succeed(Effect.void),
+          }),
+        ),
+      );
+      yield* f
+        .run((service) =>
+          Effect.gen(function* () {
+            const watcher = { ...input, durable: false };
+            yield* Effect.forEach(Array.from({ length: 64 }), () => service.start(input));
+            yield* Effect.forEach(Array.from({ length: 8 }), () => service.start(watcher));
+            expect(yield* service.list(threadId)).toHaveLength(72);
+            const watchers = yield* service.start(watcher).pipe(Effect.flip);
+            expect(watchers.reason).toBe("limit");
+            expect(watchers.message).toContain("8 monitors");
+            expect(watchers.message).toContain("monitor_stop");
+            expect(watchers.message).toContain("durable:true");
+            const jobs = yield* service.start(input).pipe(Effect.flip);
+            expect(jobs.reason).toBe("limit");
+            expect(jobs.message).toContain("64 durable jobs");
+            expect(jobs.message).toContain("monitor_stop");
+            // Another chat has its own.
+            yield* service.start({ ...input, threadId: ThreadId.make("monitor-io-2") });
+          }),
+        )
+        .pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     }),
   ),
 );
@@ -335,6 +471,223 @@ it.effect.each([false, true])(
     ),
 );
 
+it.effect("a retry after delivery and switch-off cannot repeat a paid command", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const request = { ...input, clientRequestId: "build:1" };
+      const first = yield* f
+        .run((service) =>
+          Effect.gen(function* () {
+            const [start, retry] = yield* Effect.all(
+              [service.start(request), service.start(request)],
+              {
+                concurrency: 2,
+              },
+            );
+            expect(retry).toEqual(start);
+            const record = [...f.records.values()][0]!;
+            yield* Deferred.succeed(record.read, {
+              output: "done",
+              offset: 4,
+              end: true,
+              exitCode: 0,
+            });
+            const exit = yield* service.events.pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+            yield* service.acknowledge(exit);
+            return start;
+          }),
+        )
+        .pipe(Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: "1" }));
+      for (const enabled of ["1", "0"]) {
+        yield* f
+          .run((service) =>
+            Effect.gen(function* () {
+              const retry = { ...request, requestNamespace: "another-session" };
+              expect(yield* service.start(retry)).toEqual({ ...first, untracked: true });
+              expect(service.hasOpenWork(threadId)).toBe(false);
+              // A new session rarely words its retry the same way: it hears of the earlier run too.
+              const { durable: _durable, ...plain } = retry;
+              for (const changed of [
+                { ...retry, description: "Build again" },
+                { ...retry, command: "another" },
+                plain,
+                { ...plain, restartable: true },
+              ]) {
+                expect(yield* service.start(changed)).toEqual({ ...first, untracked: true });
+              }
+              expect(f.records.size).toBe(1);
+            }),
+          )
+          .pipe(Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: enabled }));
+      }
+    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  ),
+);
+
+it.effect("a start that failed before its command ran can be tried again with its key", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const request = { ...input, clientRequestId: "build" };
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          for (const [fail, reason] of [
+            [f.failKeys, "storage"],
+            [f.failStarts, "spawn"],
+            [f.failWrites, "storage"],
+          ] as const) {
+            fail(true);
+            expect((yield* service.start(request).pipe(Effect.flip)).reason).toBe(reason);
+            fail(false);
+          }
+          const started = yield* service.start(request);
+          expect(started).not.toHaveProperty("untracked");
+          const released = () => [...f.records.values()].map((record) => record.releases);
+          expect(released()).toEqual([0, 1]);
+          // The plain retry of a running job is told how to follow it, not that it is over.
+          const { durable: _durable, ...plain } = request;
+          expect((yield* service.start(plain).pipe(Effect.flip)).reason).toBe("invalid-request");
+          yield* service.stopThread(threadId);
+
+          // Opening the gate failed, or only looked like it: that command may have run.
+          const unclear = { ...request, clientRequestId: "unclear" };
+          const gate = yield* Deferred.make<void>();
+          f.setStartGate(gate);
+          const start = yield* service
+            .start(unclear)
+            .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+          while (f.records.size < 3) yield* Effect.yieldNow;
+          [...f.records.values()][2]!.failAdopt = true;
+          yield* Deferred.succeed(gate, undefined);
+          expect((yield* Fiber.join(start)).reason).toBe("adopt");
+          expect(yield* service.start(unclear)).toMatchObject({ untracked: true });
+          // A bad moment on a later try must not free the key of the earlier one.
+          f.failOpens(true);
+          expect((yield* service.start(unclear).pipe(Effect.flip)).reason).toBe("storage");
+          f.failOpens(false);
+          expect(yield* service.start(unclear)).toMatchObject({ untracked: true });
+          expect(f.records.size).toBe(3);
+        }),
+      );
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: "1" }),
+    ),
+  ),
+);
+
+it.effect(
+  "a Stop is on disk before the signal, and a hanging disk does not hold the signal up",
+  () =>
+    provide(
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.run((service) =>
+          Effect.gen(function* () {
+            // Without a key: every job stays stopped, not only the ones that can be retried.
+            yield* service.start(input);
+            yield* f.nextAttempt("read", 100);
+            const saved = yield* f.savedJournals;
+            const held = yield* Deferred.make<void>();
+            [...f.records.values()][0]!.stopGate = held;
+            const stopping = yield* Effect.forkChild(service.stopThread(threadId));
+            yield* f.nextAttempt("stop", 100);
+            const beforeSignal = yield* Queue.clear(saved);
+            yield* Deferred.succeed(held, undefined);
+            yield* Fiber.join(stopping);
+            expect(beforeSignal).toEqual([
+              expect.objectContaining({
+                monitors: [expect.objectContaining({ stopRequested: true })],
+              }),
+            ]);
+
+            yield* service.start(input);
+            yield* f.nextAttempt("read", 101);
+            f.hangWrites(true);
+            yield* Effect.forkChild(service.stopThread(threadId));
+            const signalled = yield* Effect.forkChild(f.nextAttempt("stop", 101));
+            yield* TestClock.adjust("300 millis");
+            expect(signalled.pollUnsafe()).toBeDefined();
+            f.hangWrites(false);
+            yield* TestClock.adjust("1 minute");
+
+            // With a full disk the Stop only stays in memory. Recovery finishes it, and never adopts.
+            const started = yield* service.start(input);
+            yield* f.nextAttempt("read", 102);
+            f.failWrites(true);
+            const refused = yield* service
+              .stop(threadId, started.monitorId)
+              .pipe(Effect.flip, Effect.forkChild);
+            // The Stop itself, then its result, which is tried three times.
+            yield* f.nextAttempt("storage");
+            yield* f.nextAttempt("storage");
+            for (let retry = 0; retry < 2; retry++) {
+              yield* TestClock.adjust("1 second");
+              yield* f.nextAttempt("storage");
+            }
+            expect((yield* Fiber.join(refused)).reason).toBe("storage");
+            f.failWrites(false);
+            yield* service.recover(() => Effect.succeed("ok"));
+            expect(service.hasOpenWork(threadId)).toBe(false);
+          }),
+        );
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: "0" }),
+      ),
+    ),
+);
+
+it.effect("an unreadable reservation cannot launch again or block another chat", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const request = { ...input, clientRequestId: "../../run" };
+      const directory = `${f.base}/userdata/job-requests`;
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          yield* service.start(request);
+          yield* service.stopThread(threadId);
+        }),
+      );
+      const keys = yield* f.fs.readDirectory(directory);
+      expect(keys).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)]);
+      const file = `${directory}/${keys[0]}`;
+      expect(yield* f.fs.readFileString(file)).not.toContain(request.command);
+      yield* f.fs.writeFileString(file, "{");
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          expect((yield* service.start(request).pipe(Effect.flip)).reason).toBe("storage");
+          expect(f.records.size).toBe(1);
+          const other = ThreadId.make("other");
+          yield* service.start({ ...request, threadId: other });
+          expect(f.records.size).toBe(2);
+          yield* service.stopThread(other);
+        }),
+      );
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: "1" }),
+    ),
+  ),
+);
+
+it.effect("leaves new request IDs alone when switched off", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.run((service) =>
+        Effect.gen(function* () {
+          yield* service.start({ ...input, clientRequestId: "normal" });
+          yield* service.stopThread(threadId);
+        }),
+      );
+      expect(yield* f.fs.exists(`${f.base}/userdata/job-requests`)).toBe(false);
+    }).pipe(Effect.provideService(HostProcess.Environment, { T3CODE_RESTART_JOBS: "0" })),
+  ),
+);
+
 it.effect("protects running and recoverable job cwd ancestors, but not sibling paths", () =>
   provide(
     Effect.gen(function* () {
@@ -420,6 +773,8 @@ it.effect("stop returns a bounded storage failure and retains the completion for
           const stopping = yield* service
             .stop(threadId, started.monitorId)
             .pipe(Effect.flip, Effect.forkChild);
+          // The Stop is saved first, then its result.
+          yield* f.nextAttempt("storage");
           yield* f.nextAttempt("storage");
           expect(record.stopped).toBe(true);
           // Each retry includes a real filesystem step before its next clock wait.
@@ -431,9 +786,7 @@ it.effect("stop returns a bounded storage failure and retains the completion for
           expect(service.hasOpenWork(threadId)).toBe(true);
           f.failWrites(false);
           yield* service.recover(() => Effect.succeed("ok"));
-          const event = yield* service.events.pipe(Stream.runHead, Effect.map(Option.getOrThrow));
-          expect(event.notification.outcome).toBe("cancelled");
-          yield* service.acknowledge(event);
+          // Recovery finishes the Stop. A stopped job never told its chat anything.
           expect(service.hasOpenWork(threadId)).toBe(false);
         }),
       );
@@ -477,6 +830,42 @@ it.effect.each(["the disk has room again", "the server stops"] as const)(
         );
       }),
     ),
+);
+
+it.effect("a chat that lost full access hears why its job was stopped, also after a crash", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const { logPath } = yield* f.run((service) => service.start(input));
+      const [record] = f.records.values();
+      // The first server ends before the chat has the message.
+      const told = yield* Effect.forEach(["cut", "delivered"], (life) =>
+        f.run((service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("denied"));
+            expect(record!.stopped).toBe(true);
+            const event = yield* service.events.pipe(Stream.runHead, Effect.map(Option.getOrThrow));
+            if (life === "delivered") yield* service.acknowledge(event);
+            return event;
+          }),
+        ),
+      );
+      expect(told[0]!.notification).toEqual({
+        source: { kind: "monitor" },
+        outcome: "failed",
+        summary: "Build: stopped because this chat no longer has full access",
+        detail: `Log: ${logPath}`,
+      });
+      expect(told[1]).toMatchObject({
+        sequence: told[0]!.sequence,
+        notification: told[0]!.notification,
+      });
+      yield* f.run((service) => {
+        expect(service.hasOpenWork(threadId)).toBe(false);
+        return Effect.void;
+      });
+    }),
+  ),
 );
 
 it.effect.each(["adopt", "stop"] as const)(
@@ -553,12 +942,10 @@ it.effect("says that wakeOn is off when its matcher cannot start", () =>
       const f = yield* fixture;
       yield* f.run((service) =>
         Effect.gen(function* () {
-          yield* service.start({ ...input, wakeOn: "^READY" });
-          // The matcher runs outside the server, which takes longer than this clock does.
-          yield* TestClock.adjust("5 seconds");
-          yield* f.nextAttempt("read");
+          yield* service.start({ ...input, wakeOn: NEVER_STARTS });
           const events = yield* collect(service);
-          expect((yield* Queue.take(events)).notification.summary).toBe("Build: wakeOn disabled");
+          const disabled = yield* Queue.take(events);
+          expect(disabled.notification.summary).toBe("Build: wakeOn disabled");
           yield* service.stopThread(threadId);
         }),
       );
@@ -1071,6 +1458,62 @@ it.effect("a durable job that exited while the server was down never wakes as ov
           expect(yield* Queue.size(events)).toBe(0);
         }),
       );
+    }),
+  ),
+);
+
+it.effect("a corrected clock neither ends a durable job nor calls it overdue", () =>
+  provide(
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const feed = makeFeed(f);
+      const clock = yield* Clock.Clock;
+      let ahead = 0;
+      const now = () => clock.currentTimeMillisUnsafe() + ahead;
+      yield* f
+        .run((service) =>
+          Effect.gen(function* () {
+            const events = yield* collect(service);
+            yield* service.start({ ...input, expectMinutes: 60, timeoutMs: 2 * 3_600_000 });
+            yield* f.nextAttempt("read");
+            yield* TestClock.adjust("1 minute");
+            ahead = 5 * 3_600_000;
+            yield* TestClock.adjust("80 minutes");
+            yield* feed("");
+            const [record] = [...f.records.values()];
+            expect(record?.stopped).toBe(false);
+            expect(yield* Queue.size(events)).toBe(0);
+            // It really ran this long now, whatever the clock says.
+            yield* TestClock.adjust("9 minutes");
+            yield* feed("");
+            expect((yield* Queue.take(events)).notification.summary).toContain(
+              "still running after 1.5 h",
+            );
+            yield* TestClock.adjust("29 minutes");
+            yield* feed("");
+            expect(record?.stopped).toBe(false);
+            // Not past the deadline: the journal's own time limits would end before its real writes.
+            yield* TestClock.adjust("1 minute");
+            // One last look whether it had ended by itself.
+            yield* f.nextAttempt("read");
+            const lastLook = record!.read;
+            record!.read = yield* Deferred.make<Read, MonitorError>();
+            yield* Deferred.succeed(lastLook, {
+              output: "",
+              offset: 0,
+              end: false,
+              exitCode: undefined,
+            });
+            expect((yield* Queue.take(events)).notification.summary).toBe("Build: timed out");
+          }),
+        )
+        .pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillisUnsafe: now,
+            currentTimeMillis: Effect.sync(now),
+          }),
+        );
     }),
   ),
 );

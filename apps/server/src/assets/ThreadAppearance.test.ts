@@ -8,12 +8,16 @@ import {
   type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 import { TestClock } from "effect/testing";
 import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 import * as Config from "../config.ts";
@@ -21,6 +25,7 @@ import * as Management from "../orchestration-v2/ThreadManagementService.ts";
 import * as Projections from "../orchestration-v2/ProjectionStore.ts";
 import * as Projects from "../orchestration-v2/ProjectStore.ts";
 import { createAttachmentId, resolveAttachmentPathById } from "../attachmentStore.ts";
+import { BackgroundChoresDelay, ServerActivation } from "../serverActivation.ts";
 import * as Appearance from "./ThreadAppearance.ts";
 
 const isChatAttachmentId = Schema.is(ChatAttachmentId);
@@ -281,6 +286,99 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("opening a chat gets its picture while startup scans wait for other chores", () =>
+  Effect.gen(function* () {
+    const reads = yield* Queue.unbounded<ThreadId>();
+    const now = yield* DateTime.now;
+    const fresh = (id: ThreadId) => ({
+      ...v2Projection.thread,
+      id,
+      updatedAt: now,
+      archivedAt: null,
+      worktreePath: null,
+      detectedPicture: null,
+    });
+    const first = fresh(ThreadId.make("first"));
+    const opened = fresh(ThreadId.make("opened"));
+    const services = Layer.mergeAll(
+      Layer.succeed(BackgroundChoresDelay, Duration.minutes(1)),
+      Layer.mock(Management.ThreadManagementService)({}),
+      Layer.mock(Projects.ProjectStoreV2)({ getShell: () => Effect.succeed(Option.none()) }),
+      Layer.mock(Projections.ProjectionStoreV2)({
+        getThread: (id) => Queue.offer(reads, id).pipe(Effect.as(fresh(id))),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const pictures = yield* Appearance.ThreadAppearance;
+      yield* pictures.schedule([first, opened]);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Queue.size(reads)).toBe(0);
+      yield* pictures.schedule([opened], [], { onDemand: true });
+      expect(yield* Queue.take(reads)).toBe(opened.id);
+      // The remaining lookups run before the first idle memory check.
+      yield* TestClock.adjust("10 seconds");
+      yield* Effect.yieldNow;
+      expect(yield* Queue.size(reads)).toBe(1);
+      expect(yield* Queue.take(reads)).toBe(first.id);
+      yield* TestClock.adjust("45 seconds");
+      expect(yield* Queue.size(reads)).toBe(0);
+    }).pipe(Effect.provide(Appearance.layer.pipe(Layer.provide(services))));
+  }).pipe(
+    Effect.provide(
+      Config.layerTest(process.cwd(), { prefix: "appearance-boot-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);
+
+it.effect("stopping within the ten-second startup delay leaves no background scan running", () =>
+  Effect.gen(function* () {
+    const reads = yield* Queue.unbounded<ThreadId>();
+    const activated = yield* Deferred.make<void>();
+    const now = yield* DateTime.now;
+    const fresh = (id: ThreadId) => ({
+      ...v2Projection.thread,
+      id,
+      updatedAt: now,
+      archivedAt: null,
+      worktreePath: null,
+      detectedPicture: null,
+    });
+    const chat = fresh(ThreadId.make("stopped-early"));
+    const services = Layer.mergeAll(
+      Layer.succeed(ServerActivation, Deferred.await(activated)),
+      Layer.succeed(BackgroundChoresDelay, Duration.minutes(1)),
+      Layer.mock(Management.ThreadManagementService)({}),
+      Layer.mock(Projects.ProjectStoreV2)({ getShell: () => Effect.succeed(Option.none()) }),
+      Layer.mock(Projections.ProjectionStoreV2)({
+        getThread: (id) => Queue.offer(reads, id).pipe(Effect.as(fresh(id))),
+      }),
+    );
+    const runScope = yield* Scope.make();
+    const ctx = yield* Layer.buildWithScope(
+      Appearance.layer.pipe(Layer.provide(services)),
+      runScope,
+    );
+    const svc = yield* Appearance.ThreadAppearance.pipe(Effect.provide(ctx));
+    yield* svc.schedule([chat]);
+    yield* Deferred.succeed(activated, undefined);
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Queue.size(reads)).toBe(0);
+    // Close the server scope before the ten seconds elapse.
+    yield* Scope.close(runScope, Exit.void);
+    yield* TestClock.adjust("60 seconds");
+    yield* Effect.yieldNow;
+    expect(yield* Queue.size(reads)).toBe(0);
+  }).pipe(
+    Effect.provide(
+      Config.layerTest(process.cwd(), { prefix: "appearance-stop-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
 );
 
 it.effect(

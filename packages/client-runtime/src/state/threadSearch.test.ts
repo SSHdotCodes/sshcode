@@ -539,6 +539,34 @@ it("uses scratch folder words, and project names only for a real repository", ()
   ]);
 });
 
+it("prefers whole words in loaded and remote titles over newer fragments", () => {
+  const recent = { key: "recent", title: "Headlamp notes", at: "2026-12-03" };
+  const older = { key: "older", title: "Desk lamp", at: "2026-12-01" };
+  const merged = mergeThreadSearchResults({
+    query: "lamp",
+    threads: [recent, older],
+    matches: [
+      {
+        environmentId: envB,
+        threadId: ThreadId.make("other"),
+        projectId: ProjectId.make("project"),
+        title: "Lamp wiring",
+        source: "user",
+        snippet: "",
+        messageId: null,
+        messageCreatedAt: null,
+        activityAt: "2026-12-02",
+      },
+    ],
+    keyOf: (t) => t.key,
+    titleOf: (t) => t.title,
+    activityAt: (t) => t.at,
+    contextTerms: (t) => [t.title],
+    fromMatch: (match) => match,
+  });
+  expect(merged.map((row) => row.title)).toEqual(["Lamp wiring", "Desk lamp", "Headlamp notes"]);
+});
+
 it("keeps an exact title first as other computers supply longer title matches", () => {
   const recent = { key: "more", title: "Garden planner notes", at: "2026-11-20" };
   const exact = { key: "exact", title: "Garden planner", at: "2026-10-20" };

@@ -34,6 +34,7 @@ const state = vi.hoisted(() => ({
   live: true,
   runId: "run-1",
   completedAt: null as string | null,
+  replyPreview: null as string | null,
   archivedAt: null as string | null,
   snoozedUntil: null as string | null,
   input: false,
@@ -120,6 +121,7 @@ function mockThreadShell() {
         ? { id: "request-1", kind: "command", createdAt: SHELL_NOW }
         : null,
     latestVisibleMessage: null,
+    replyPreview: state.replyPreview,
     latestUserMessageAt: null,
     hasActionableProposedPlan: state.plan,
     pendingBackgroundTasks: state.background,
@@ -324,6 +326,7 @@ beforeEach(() => {
     live: true,
     runId: "run-1",
     completedAt: null,
+    replyPreview: null,
     archivedAt: null,
     snoozedUntil: null,
     input: false,
@@ -538,6 +541,30 @@ describe("thread notifications", () => {
     },
   );
 
+  it("doesn't call a chat finished while a usage limit pauses its subagents", async () => {
+    const review = { taskId: "review", kind: "subagent" } as const;
+    const usageLimitPause = { resetAt: "2026-09-13T12:00:00.000Z", planName: "Codex" };
+    await render();
+    state.completedAt = "2026-09-13T10:00:00.000Z";
+    state.background = [review];
+    await render();
+    state.background = [{ ...review, usageLimitPause }];
+    await render();
+    await advance(6_000);
+    expect(state.add).not.toHaveBeenCalled();
+    // The limit reset, and the report woke the lead for its last turn.
+    state.background = [];
+    state.runId = "run-2";
+    state.completedAt = null;
+    await render();
+    state.completedAt = "2026-09-13T10:01:00.000Z";
+    await render();
+    await advance(6_000);
+    expect(state.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Finished" }),
+    );
+  });
+
   it("restarts confirmation after a late wake and preserves it across unrelated renders", async () => {
     await render();
     state.completedAt = "2026-09-13T10:00:00.000Z";
@@ -581,6 +608,18 @@ describe("thread notifications", () => {
       expect(state.sound).toHaveBeenCalledOnce();
     },
   );
+
+  it("keeps an overnight finish quiet when its confirmation timer finally runs", async () => {
+    enableNative();
+    state.soundEvents = "all";
+    await render();
+    state.completedAt = new Date().toISOString();
+    await render();
+    vi.setSystemTime(Date.now() + 8 * 60 * 60_000);
+    await advance();
+    expect(state.showNative).not.toHaveBeenCalled();
+    expect(state.sound).not.toHaveBeenCalled();
+  });
 
   it("does not carry a pending confirmation over to a different run after reconnecting", async () => {
     await render();
@@ -1035,6 +1074,37 @@ describe("thread notifications", () => {
     });
   });
 
+  it.each(["answered", "muted", "opened", "removed"] as const)(
+    "withdraws a toast and a sound still loading when the request is %s",
+    async (change) => {
+      state.mode = "notifications-and-sound";
+      await render();
+      state.input = true;
+      await render();
+      const shouldPlay = state.sound.mock.calls[0]![1];
+      expect(shouldPlay()).toBe(true);
+      if (change === "answered") state.input = false;
+      if (change === "muted") state.muted = true;
+      if (change === "opened") state.active.threadId = "thread-1";
+      if (change === "removed") {
+        await act(() => renderer?.unmount());
+        renderer = undefined;
+      } else await render();
+      expect(shouldPlay()).toBe(false);
+      expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+    },
+  );
+
+  it("withdraws the lead's toast when opening the subagent that asked", async () => {
+    await render();
+    state.awayRequest = true;
+    await render();
+    expect(state.add).toHaveBeenCalledOnce();
+    state.active = { environmentId: "env-2", threadId: "away" };
+    await render();
+    expect(state.close).toHaveBeenCalledExactlyOnceWith("toast-1");
+  });
+
   it("closes the chat's open in-app alert when it is muted", async () => {
     await render();
     state.input = true;
@@ -1258,6 +1328,16 @@ function enableNative(platform = "darwin") {
   state.loadProjection.mockResolvedValue({ _tag: "Success", value: projection() });
 }
 
+function delayProjection() {
+  let finish!: (details: unknown) => void;
+  state.loadProjection.mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  return finish;
+}
+
 async function nativeResponse(
   response:
     | Omit<Extract<DesktopNotificationResponse, { type: "action" }>, "id">
@@ -1272,6 +1352,74 @@ async function nativeResponse(
 }
 
 describe("mac notification responses", () => {
+  it("cancels a sound still decoding when the Mac alert has been used", async () => {
+    enableNative();
+    await render();
+    state.input = true;
+    await render();
+    const shouldPlay = state.sound.mock.calls[0]![1];
+    expect(shouldPlay()).toBe(true);
+    await nativeResponse({ type: "click" });
+    expect(shouldPlay()).toBe(false);
+  });
+
+  it("leaves a question with private choices for the chat", async () => {
+    enableNative();
+    const options = [
+      { label: "ghp_madeUp0123456789abcdefABCDEF", description: "First choice" },
+      { label: "Second choice", description: "Second choice" },
+    ];
+    state.loadProjection.mockResolvedValue({
+      _tag: "Success",
+      value: projection({ questions: [{ ...question, options }] }),
+    });
+    await render();
+    state.input = true;
+    await render();
+    expect(state.showNative.mock.calls[0]![0].actions).toEqual([]);
+    await nativeResponse({ type: "click" });
+    expect(state.navigate).toHaveBeenCalledOnce();
+  });
+
+  it.each(["mac", "browser", "fallback", "in-app"] as const)(
+    "includes the result on %s without another chat read",
+    async (surface) => {
+      if (surface !== "in-app") enableNative(surface === "browser" ? "linux" : "darwin");
+      if (surface === "fallback") state.showNative.mockResolvedValue(false);
+      await render();
+      state.replyPreview = "Fixed the form. Token ghp_madeUp0123456789abcdefABCDEF";
+      await complete();
+      const reply = "Fixed the form. Token [REDACTED]";
+      if (surface === "mac") {
+        expect(state.showNative.mock.calls[0]![0]).toMatchObject({
+          title: "Finished",
+          subtitle: "Fix the login form",
+          body: reply,
+        });
+      } else {
+        const text =
+          surface === "in-app"
+            ? state.add.mock.calls[0]![0].description
+            : state.notification.mock.calls[0]![1].body;
+        expect(text).toContain("Fix the login form");
+        expect(text).toContain(reply);
+        expect(text).not.toContain("ghp_");
+      }
+      expect(state.loadProjection).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["private", "overview"] as const)("keeps the reply out of a %s alert", async (mode) => {
+    enableNative();
+    state.privacy = mode === "private";
+    state.overview = mode === "overview";
+    await render();
+    state.replyPreview = "Unpublished report";
+    await complete();
+    expect(state.showNative).toHaveBeenCalledOnce();
+    expect(JSON.stringify(state.showNative.mock.calls)).not.toContain("Unpublished report");
+  });
+
   it("opens Overview on a Mac click without exposing the question or answer", async () => {
     enableNative();
     state.overview = true;
@@ -1324,14 +1472,26 @@ describe("mac notification responses", () => {
     expect(state.navigate).toHaveBeenCalledOnce();
   });
 
+  it("withdraws the plain alert if a late snapshot shows an answer elsewhere", async () => {
+    enableNative();
+    const finish = delayProjection();
+    await render();
+    state.input = true;
+    await render();
+    await advance(6_000);
+    expect(state.showNative).toHaveBeenCalledOnce();
+    expect(setNotificationBadge).toHaveBeenLastCalledWith(1);
+    await act(async () => finish({ _tag: "Success", value: projection({ status: "resolved" }) }));
+    expect(state.closeNative).toHaveBeenCalledExactlyOnceWith(
+      state.showNative.mock.calls[0]![0].id,
+    );
+    expect(setNotificationBadge).toHaveBeenLastCalledWith(0);
+    expect(state.nativeListeners.size).toBe(0);
+  });
+
   it("alerts once even when loading an approval stalls", async () => {
     enableNative();
-    let finish!: (details: unknown) => void;
-    state.loadProjection.mockReturnValue(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
+    const finish = delayProjection();
     await render();
     state.approval = true;
     await render();
@@ -1807,12 +1967,7 @@ describe("mac notification responses", () => {
 
   it("drops details that arrive after names are hidden", async () => {
     enableNative();
-    let finish!: (details: unknown) => void;
-    state.loadProjection.mockReturnValue(
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
-    );
+    const finish = delayProjection();
     await render();
     state.input = true;
     await render();

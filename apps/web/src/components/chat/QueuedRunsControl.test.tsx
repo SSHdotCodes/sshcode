@@ -18,7 +18,10 @@ const state = vi.hoisted(() => ({
   toast: vi.fn(),
 }));
 
-vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
+vi.mock("../ui/toast", () => ({
+  toastManager: { add: state.toast },
+  anchoredToastManager: { add: vi.fn() },
+}));
 vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => true }));
 
 vi.mock("@t3tools/client-runtime/environment", () => ({
@@ -60,6 +63,8 @@ import { AsyncResult } from "effect/reactivity";
 import { QueuedRunsControl } from "./QueuedRunsControl";
 
 it("masks chat mentions in pending and saved queue previews while recording", async () => {
+  const writeText = vi.fn();
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
   const environmentId = EnvironmentId.make("local");
   const chat = threadContextRecord(
     { environmentId, threadId: ThreadId.make("other") },
@@ -102,6 +107,14 @@ it("masks chat mentions in pending and saved queue previews while recording", as
       `Compare ${privacyLabel(true, "Chat", chat.threadId, chat.title)}`,
     );
     expect(host.textContent).toContain("Pending: Compare Chat");
+    const copy = host.querySelectorAll<HTMLButtonElement>('[aria-label="Copy queued text"]');
+    expect(copy).toHaveLength(2);
+    await act(async () => copy[0]!.click());
+    await act(async () => copy[1]!.click());
+    expect(writeText.mock.calls).toEqual([
+      [`Compare ${privacyLabel(true, "Chat", chat.threadId, chat.title)}`],
+      ["Pending: Compare Chat"],
+    ]);
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -235,6 +248,24 @@ describe("QueuedRunsControl refused actions", () => {
     };
   }
 
+  it("copies the chosen message with its line breaks without changing the queue", async () => {
+    const { host, show, cleanup } = setupQueue();
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const text = "  Run the checks\n    then tell me which failed.";
+    try {
+      await show("first", text);
+      const copy = host.querySelectorAll<HTMLButtonElement>('[aria-label="Copy queued text"]');
+      expect(copy).toHaveLength(2);
+      await act(async () => copy[1]!.click());
+      expect(writeText.mock.calls).toEqual([[text]]);
+      expect(state.other).not.toHaveBeenCalled();
+      expect(host.querySelectorAll("li")).toHaveLength(2);
+    } finally {
+      await cleanup();
+    }
+  });
+
   it("moves the chosen message as the queue changes under the menu and ignores a departed one", async () => {
     const { host, show, cleanup } = setupQueue();
     const open = (index: number) =>
@@ -272,6 +303,51 @@ describe("QueuedRunsControl refused actions", () => {
       await cleanup();
     }
   });
+
+  it.each(["before", "after", "gone"])(
+    "keeps a queue drop with its target row (%s)",
+    async (side) => {
+      const { host, show, cleanup } = setupQueue();
+      const data = new Map<string, string>();
+      const dataTransfer = {
+        setData: (type: string, value: string) => data.set(type, value),
+        getData: (type: string) => data.get(type) ?? "",
+      };
+      const grip = (index: number) =>
+        host.querySelectorAll<HTMLElement>('[aria-label^="Reorder queued"]')[index]!;
+      const drag = (row: number, type: string) =>
+        act(async () => {
+          const event = new MouseEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            clientY: side === "after" ? 1 : -1,
+          });
+          Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+          grip(row).closest("li")!.dispatchEvent(event);
+        });
+      try {
+        await show("one", "two", "three", "four", "five");
+        act(() => {
+          grip(4).dispatchEvent(new Event("pointerdown", { bubbles: true }));
+        });
+        await drag(4, "dragstart");
+        await drag(2, "dragover");
+        if (side === "gone") {
+          await show("one", "two", "four", "five");
+          await drag(2, "drop");
+          expect(state.other).not.toHaveBeenCalled();
+        } else {
+          await show("two", "three", "four", "five");
+          await drag(1, "drop");
+          expect(state.other.mock.lastCall?.[0]).toMatchObject({
+            input: { runId: "run:five", beforeRunId: side === "after" ? "run:four" : "run:three" },
+          });
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+  );
 
   it("removes one message, not the one that moves up, on a double click", async () => {
     const { host, show, cleanup } = setupQueue();
@@ -349,7 +425,7 @@ it.each(holds)("offers the correct queue action and notice for %s", async (reaso
     expect(buttons.some((button) => button.textContent?.trim() === "Steer")).toBe(false);
     expect(host.textContent).toContain(
       isHeld
-        ? "Queue held"
+        ? "Queue paused"
         : "The agent can't take messages during this turn. Queued messages go next.",
     );
     expect(host.textContent?.includes("Starts when the earlier background work finishes.")).toBe(

@@ -4,6 +4,7 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { act, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const git = vi.hoisted(() => ({
@@ -18,6 +19,9 @@ const git = vi.hoisted(() => ({
   switching: null as Promise<void> | null,
   moreFailed: false,
   noBranch: false,
+  chats: [] as Array<Record<string, unknown>>,
+  asked: [] as string[],
+  goOn: true,
 }));
 
 // Rows are drawn by a virtual list, which needs a real layout.
@@ -68,12 +72,22 @@ vi.mock("~/hooks/usePrivacyMode", () => {
   return { usePrivacyLabel: () => label, privateNameNow: label };
 });
 vi.mock("../localApi", () => ({
-  readLocalApi: () => ({ contextMenu: { show: async () => "copy-branch-name" } }),
+  readLocalApi: () => ({
+    contextMenu: { show: async () => "copy-branch-name" },
+    dialogs: {
+      confirm: async (question: string) => {
+        git.asked.push(question);
+        return git.goOn;
+      },
+    },
+  }),
 }));
 vi.mock("../hooks/useCopyToClipboard", () => ({ writeTextToClipboard: async () => true }));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<object>()),
   useProject: () => ({ id: "project", workspaceRoot: "/repo" }),
+  readProject: () => ({ id: "project", workspaceRoot: "/repo" }),
+  readThreadShells: () => git.chats,
   useThreadShellPart: (_ref: unknown, select: (shell: unknown) => unknown) =>
     git.isDraft
       ? null
@@ -157,6 +171,9 @@ beforeEach(async () => {
   git.moreFailed = false;
   git.noBranch = false;
   git.switched = [];
+  git.chats = [];
+  git.asked = [];
+  git.goOn = true;
   container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
   await act(async () =>
@@ -264,10 +281,65 @@ it("says a branch's name was copied without showing it while names are hidden", 
       .querySelector("button")!
       .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
   });
-  expect(add).toHaveBeenCalledWith(
-    expect.objectContaining({ title: "Branch name copied", description: "Branch hidden" }),
-  );
+  const toast = add.mock.calls[0]![0];
+  expect(toast.title).toBe("Branch name copied");
+  expect(renderToStaticMarkup(toast.description)).toBe("Branch hidden");
   add.mockRestore();
+});
+
+const pick = (branch: string) =>
+  act(async () =>
+    [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((row) => row.textContent === branch)!
+      .click(),
+  );
+const chat = (title: string, status: string, over: Record<string, unknown> = {}) => ({
+  id: title,
+  title,
+  environmentId: "computer",
+  projectId: "project",
+  worktreePath: null,
+  runtime: { status },
+  ...over,
+});
+
+it("asks before the files change under agents at work in the same folder", async () => {
+  git.chats = [
+    chat("Fix the login", "running"),
+    chat("Done long ago", "idle"),
+    chat("In a worktree", "running", { worktreePath: "/worktrees/one" }),
+    chat("On another computer", "running", { environmentId: "tower" }),
+  ];
+  git.goOn = false;
+  await pick("old-login");
+  expect(git.asked).toEqual([
+    "Switch to “old-login”?\nThe agent of “Fix the login” is working in this folder. The files change under it, and what it writes next lands on that branch.",
+  ]);
+  expect(git.switched).toEqual([]);
+
+  git.chats.push(chat("Waits for an answer", "waiting"));
+  git.goOn = true;
+  await act(async () => container.querySelector("button")!.click());
+  await pick("old-login");
+  expect(git.asked[1]).toContain("agents of “Fix the login” and 1 more chat are working");
+  expect(git.switched).toEqual(["old-login"]);
+});
+
+it("asks before Enter creates a branch under a working agent", async () => {
+  git.chats = [chat("Nested work", "running", { worktreePath: "/repo/" })];
+  git.goOn = false;
+  await type("brand new");
+  await enter();
+  await answer("brand-new");
+  expect(git.created).toEqual([]);
+  expect(git.asked[0]).toContain("Nested work");
+});
+
+it("switches at once where no agent works in the folder", async () => {
+  git.chats = [chat("Done long ago", "completed")];
+  await pick("old-login");
+  expect(git.asked).toEqual([]);
+  expect(git.switched).toEqual(["old-login"]);
 });
 
 it("leaves a new chat where it was moved to while a branch was still being switched", async () => {

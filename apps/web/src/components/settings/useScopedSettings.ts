@@ -1,4 +1,3 @@
-import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
 import {
@@ -23,7 +22,9 @@ import {
   useClientSettings,
   useMigrateModelPreferences,
 } from "../../hooks/useSettings";
+import { settingSaveNotice } from "../../state/settingSaveNotice";
 import { toastManager } from "../ui/toast";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import {
   persistScopedSettingsPatch,
@@ -76,12 +77,13 @@ export function useScopedSettingsMixed(keys: readonly (keyof ServerSettings)[]):
 function useRunScopedPlan() {
   const persistServer = useSaveServerSettings();
   return useCallback(
-    (plan: ReturnType<typeof planScopedSettingsPatch>) => {
+    (plan: ReturnType<typeof planScopedSettingsPatch>, hiddenReason?: string | null) => {
       if (plan.unavailableReason) {
         toastManager.add({
           type: "warning",
           title: "Setting not saved",
           description: plan.unavailableReason,
+          ...(hiddenReason ? { data: { whenNamesHidden: { description: hiddenReason } } } : {}),
         });
         return;
       }
@@ -103,23 +105,9 @@ function useRunScopedPlan() {
           return persistServer(request);
         },
         persistClientSettingsPatch,
-      ).then(({ failedEnvironments, savedEnvironments, savedEnvironmentCount }) => {
-        if (failedEnvironments.length === 0) return;
-        const shown = (computer: { readonly environmentId: string; readonly label: string }) =>
-          privateNameNow("Computer", computer.environmentId, computer.label);
-        toastManager.add({
-          type: "error",
-          title:
-            savedEnvironmentCount > 0 ? "Setting saved on some computers" : "Setting not saved",
-          description: [
-            ...failedEnvironments.map(
-              (computer) => `Could not save on ${shown(computer)}: ${computer.message}`,
-            ),
-            ...(savedEnvironmentCount > 0
-              ? [`Saved on ${savedEnvironments.map(shown).join(", ")}.`]
-              : []),
-          ].join("\n"),
-        });
+      ).then(({ failedEnvironments, savedEnvironments }) => {
+        if (failedEnvironments.length > 0)
+          toastManager.add(settingSaveNotice(failedEnvironments, savedEnvironments));
       });
     },
     [persistServer],
@@ -131,12 +119,17 @@ export function useUpdateScopedSettings() {
   const run = useRunScopedPlan();
   return useCallback(
     (update: ScopedSettingsUpdate) => {
+      const plan = planScopedSettingsPatch(scope, environments, update);
       // The label only names the computer in the reason why nothing can be saved.
-      const named =
-        scope.kind === "environment"
-          ? { ...scope, label: privateNameNow("Computer", scope.environmentId, scope.label) }
-          : scope;
-      run(planScopedSettingsPatch(named, environments, update));
+      const hiddenReason =
+        plan.unavailableReason && scope.kind === "environment"
+          ? planScopedSettingsPatch(
+              { ...scope, label: privacyLabel(true, "Computer", scope.environmentId, scope.label) },
+              environments,
+              update,
+            ).unavailableReason
+          : null;
+      run(plan, hiddenReason);
     },
     [environments, run, scope],
   );

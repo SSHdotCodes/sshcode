@@ -19,6 +19,7 @@
  *
  * @module usageTranscriptReader
  */
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
@@ -109,6 +110,34 @@ const STAT_CONCURRENCY = 32;
 /** Directory reads kept in flight per walk without flooding the libuv thread pool. */
 const READDIR_CONCURRENCY = 8;
 const CARRIAGE_RETURN = 0x0d;
+/** Non-blocking read flags so opening a FIFO fails the regular-file check instead of hanging. */
+const OPEN_REGULAR_FLAGS = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0);
+
+/**
+ * Opens `filePath` read-only only if it is an ordinary file, returning `null`
+ * immediately for FIFOs, sockets, devices, directories, or missing files.
+ */
+export async function openRegularFileReadOnly(
+  filePath: string,
+): Promise<NodeFSP.FileHandle | null> {
+  let handle: NodeFSP.FileHandle;
+  try {
+    handle = await NodeFSP.open(filePath, OPEN_REGULAR_FLAGS);
+  } catch {
+    return null;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    return handle;
+  } catch {
+    await handle.close().catch(() => undefined);
+    return null;
+  }
+}
 
 function selectUsageFields(fields: SelectedFields) {
   return (path: ReadonlyArray<string | number | null>): boolean => {
@@ -221,6 +250,7 @@ export async function listTranscriptFiles(
     for (const [index, path] of queue) {
       try {
         const stats = await NodeFSP.stat(path);
+        if (!stats.isFile()) continue;
         if (stats.mtimeMs >= (isCompressedTranscript(path) ? compressedSinceMs : sinceMs)) {
           found[index] = {
             path,
@@ -297,14 +327,14 @@ async function zstdContentSize(handle: NodeFSP.FileHandle): Promise<number | nul
  * file it replaced without decompressing it.
  */
 export async function readZstdContentSize(path: string): Promise<number | null> {
-  let handle: NodeFSP.FileHandle | undefined;
+  const handle = await openRegularFileReadOnly(path);
+  if (!handle) return null;
   try {
-    handle = await NodeFSP.open(path, "r");
     return await zstdContentSize(handle);
   } catch {
     return null;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -371,12 +401,8 @@ export async function readTranscriptRecords<State>(
   options?: { readonly streamingThresholdBytes?: number; readonly captureSessionDetails?: boolean },
 ): Promise<TranscriptParseResult | null> {
   const streamingThresholdBytes = options?.streamingThresholdBytes ?? STREAMING_THRESHOLD_BYTES;
-  let handle: NodeFSP.FileHandle;
-  try {
-    handle = await NodeFSP.open(filePath, "r");
-  } catch {
-    return null;
-  }
+  const handle = await openRegularFileReadOnly(filePath);
+  if (!handle) return null;
 
   try {
     const codec = format.state;

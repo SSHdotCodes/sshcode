@@ -5774,7 +5774,8 @@ export type ClientRequest__FunctionCallOutputContentItem =
       readonly type: "input_image";
       readonly file_id: string;
     }
-  | { readonly audio_url: string; readonly type: "input_audio" }
+  | { readonly type: "input_audio"; readonly audio_url: string }
+  | { readonly type: "input_audio"; readonly file_id: string }
   | { readonly encrypted_content: string; readonly type: "encrypted_content" };
 export const ClientRequest__FunctionCallOutputContentItem = Schema.Union(
   [
@@ -5800,12 +5801,20 @@ export const ClientRequest__FunctionCallOutputContentItem = Schema.Union(
         file_id: Schema.String,
       }).annotate({ title: "FileIdFunctionCallOutputContentItem" }),
     ]).annotate({ title: "InputImageFunctionCallOutputContentItem" }),
-    Schema.Struct({
-      audio_url: Schema.String,
-      type: Schema.Literal("input_audio").annotate({
-        title: "InputAudioFunctionCallOutputContentItemType",
-      }),
-    }).annotate({ title: "InputAudioFunctionCallOutputContentItem" }),
+    Schema.Union([
+      Schema.Struct({
+        type: Schema.Literal("input_audio").annotate({
+          title: "InputAudioFunctionCallOutputContentItemType",
+        }),
+        audio_url: Schema.String,
+      }).annotate({ title: "AudioUrlFunctionCallOutputContentItem" }),
+      Schema.Struct({
+        type: Schema.Literal("input_audio").annotate({
+          title: "InputAudioFunctionCallOutputContentItemType",
+        }),
+        file_id: Schema.String,
+      }).annotate({ title: "FileIdFunctionCallOutputContentItem" }),
+    ]).annotate({ title: "InputAudioFunctionCallOutputContentItem" }),
     Schema.Struct({
       encrypted_content: Schema.String,
       type: Schema.Literal("encrypted_content").annotate({
@@ -5832,7 +5841,8 @@ export type ClientRequest__ContentItem =
       readonly type: "input_image";
       readonly file_id: string;
     }
-  | { readonly audio_url: string; readonly type: "input_audio" }
+  | { readonly type: "input_audio"; readonly audio_url: string }
+  | { readonly type: "input_audio"; readonly file_id: string }
   | { readonly text: string; readonly type: "output_text" };
 export const ClientRequest__ContentItem = Schema.Union(
   [
@@ -5852,10 +5862,16 @@ export const ClientRequest__ContentItem = Schema.Union(
         file_id: Schema.String,
       }).annotate({ title: "FileIdContentItem" }),
     ]).annotate({ title: "InputImageContentItem" }),
-    Schema.Struct({
-      audio_url: Schema.String,
-      type: Schema.Literal("input_audio").annotate({ title: "InputAudioContentItemType" }),
-    }).annotate({ title: "InputAudioContentItem" }),
+    Schema.Union([
+      Schema.Struct({
+        type: Schema.Literal("input_audio").annotate({ title: "InputAudioContentItemType" }),
+        audio_url: Schema.String,
+      }).annotate({ title: "AudioUrlContentItem" }),
+      Schema.Struct({
+        type: Schema.Literal("input_audio").annotate({ title: "InputAudioContentItemType" }),
+        file_id: Schema.String,
+      }).annotate({ title: "FileIdContentItem" }),
+    ]).annotate({ title: "InputAudioContentItem" }),
     Schema.Struct({
       text: Schema.String,
       type: Schema.Literal("output_text").annotate({ title: "OutputTextContentItemType" }),
@@ -8302,6 +8318,7 @@ export type ClientRequest__UserInput =
       readonly type: "localImage";
     }
   | { readonly type: "audio"; readonly url: string }
+  | { readonly type: "audio"; readonly fileId: string }
   | { readonly path: string; readonly type: "localAudio" }
   | { readonly name: string; readonly path: string; readonly type: "skill" }
   | { readonly name: string; readonly path: string; readonly type: "mention" };
@@ -8334,10 +8351,16 @@ export const ClientRequest__UserInput = Schema.Union(
       path: Schema.String,
       type: Schema.Literal("localImage").annotate({ title: "LocalImageUserInputType" }),
     }).annotate({ title: "LocalImageUserInput" }),
-    Schema.Struct({
-      type: Schema.Literal("audio").annotate({ title: "AudioUserInputType" }),
-      url: Schema.String,
-    }).annotate({ title: "AudioUserInput" }),
+    Schema.Union([
+      Schema.Struct({
+        type: Schema.Literal("audio").annotate({ title: "AudioUserInputType" }),
+        url: Schema.String,
+      }).annotate({ title: "UrlUserInput" }),
+      Schema.Struct({
+        type: Schema.Literal("audio").annotate({ title: "AudioUserInputType" }),
+        fileId: Schema.String,
+      }).annotate({ title: "FileIdUserInput" }),
+    ]).annotate({ title: "AudioUserInput" }),
     Schema.Struct({
       path: Schema.String,
       type: Schema.Literal("localAudio").annotate({ title: "LocalAudioUserInputType" }),

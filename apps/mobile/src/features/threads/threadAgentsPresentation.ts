@@ -11,9 +11,11 @@ import {
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
+  isTerminalSubagentStatus,
   subagentPromptTitle,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@t3tools/contracts";
+import { copySorted } from "@t3tools/shared/Array";
 
 export type SubagentRowTone = "needs-you" | "working" | "completed" | "failed" | "stopped";
 
@@ -69,7 +71,7 @@ export function resolveSubagentRowPresentation(
     return {
       title: rowTitle(subagent),
       detail: null,
-      statusLabel: connectionWorkLabel(connection),
+      statusLabel: needsYou ? "Needs you" : connectionWorkLabel(connection),
       tone: "stopped",
       live: false,
       canOpenThread: subagent.childThreadId !== null,
@@ -83,6 +85,22 @@ export function resolveSubagentRowPresentation(
     live,
     canOpenThread: subagent.childThreadId !== null,
   };
+}
+
+/**
+ * Forty rows are several screens, so the sheet opens on the ones that wait for the user, then
+ * those that work, then those that failed. Within each, the turn's own order stays.
+ */
+export function agentsSheetOrder<Subagent extends Pick<OrchestrationV2Subagent, "status">>(
+  subagents: ReadonlyArray<Subagent>,
+  asks: (subagent: Subagent) => boolean,
+): ReadonlyArray<Subagent> {
+  const rank = (subagent: Subagent) => {
+    if (isActiveSubagentStatus(subagent.status) && asks(subagent)) return 0;
+    if (!isTerminalSubagentStatus(subagent.status)) return 1;
+    return subagent.status === "failed" ? 2 : 3;
+  };
+  return copySorted(subagents, (left, right) => rank(left) - rank(right));
 }
 
 /**

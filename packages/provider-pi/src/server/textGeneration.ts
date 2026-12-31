@@ -20,6 +20,7 @@ import {
   findReportedPiModel,
   isAmbiguousPiModel,
   piRecordField,
+  piRecordString,
 } from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -96,13 +97,38 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         });
       }
 
-      yield* connection.request({ type: "prompt", message: prompt });
-      yield* Effect.gen(function* () {
-        while (true) {
-          const event = yield* Queue.take(connection.events);
-          if (event["type"] === "agent_settled") return;
+      const accepted = yield* connection.request({ type: "prompt", message: prompt });
+      if (piRecordField(accepted, "disposition") === "handled") {
+        return yield* new TextGenerationError({
+          operation,
+          detail: `${flavor.label} handled the prompt without starting a reply.`,
+        });
+      }
+      // get_last_assistant_text can return partial or earlier text. Wait for Pi's
+      // own retries, then check the last attempt before using even valid JSON.
+      let stopReason: string | undefined;
+      while (true) {
+        const event = yield* Queue.take(connection.events);
+        if (
+          event["type"] === "message_end" &&
+          piRecordField(event["message"], "role") === "assistant"
+        )
+          stopReason = piRecordString(event["message"], "stopReason");
+        if (event["type"] !== "agent_settled") continue;
+        if (
+          event["aborted"] === true ||
+          event["failure"] != null ||
+          stopReason === "length" ||
+          stopReason === "error" ||
+          stopReason === "aborted"
+        ) {
+          return yield* new TextGenerationError({
+            operation,
+            detail: `${flavor.label} did not finish the reply. Try again.`,
+          });
         }
-      });
+        break;
+      }
       const data = yield* connection.request({ type: "get_last_assistant_text" });
       const text =
         typeof data === "object" &&

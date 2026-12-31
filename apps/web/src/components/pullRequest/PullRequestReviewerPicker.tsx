@@ -19,9 +19,12 @@ import { useEnvironmentQuery } from "~/state/query";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 
 import { toastManager } from "../ui/toast";
-import { PullRequestCandidatePicker } from "./PullRequestCandidatePicker";
+import {
+  CandidateName,
+  CandidateFailure,
+  PullRequestCandidatePicker,
+} from "./PullRequestCandidatePicker";
 import { PullRequestActorLabel } from "./pullRequestPresentation";
-import { readableFailure } from "./pullRequestDetail.logic";
 
 /** Long lists are common — an organisation repository lists everyone — so what arrived can be
  * narrowed here. It narrows only what arrived: the host is asked once, when the menu opens. */
@@ -74,24 +77,31 @@ export function PullRequestReviewerPicker({
       },
     });
     setPending(null);
+    const login = <CandidateName kind="Person" name={candidate.login} />;
     if (result._tag === "Failure") {
       toastManager.add({
         type: "error",
-        title: candidate.isRequested
-          ? `Could not take back the review request to ${candidate.login}`
-          : `Could not ask ${candidate.login} for a review`,
-        description: readableFailure(
-          squashAtomCommandFailure(result),
-          "The host refused it. Check that you have write access on this repository, and that they still have access to it.",
+        title: candidate.isRequested ? (
+          <>Could not take back the review request to {login}</>
+        ) : (
+          <>Could not ask {login} for a review</>
+        ),
+        description: (
+          <CandidateFailure
+            failure={squashAtomCommandFailure(result)}
+            hint="The host refused it. Check that you have write access on this repository, and that they still have access to it."
+          />
         ),
       });
       return;
     }
     toastManager.add({
       type: "success",
-      title: candidate.isRequested
-        ? `Review request to ${candidate.login} taken back`
-        : `Review requested from ${candidate.login}`,
+      title: candidate.isRequested ? (
+        <>Review request to {login} taken back</>
+      ) : (
+        <>Review requested from {login}</>
+      ),
     });
   };
 

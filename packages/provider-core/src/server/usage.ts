@@ -116,6 +116,12 @@ export interface TranscriptUsageFormat<State> {
      */
     readonly initial: (filePath: string) => State | Promise<State>;
     readonly schema: Schema.Codec<State, unknown>;
+    /**
+     * What to keep of a state once its file has been quiet for a day, for a format whose state is
+     * large. The server holds one per transcript, and most are finished. Returns the same object
+     * when there is nothing to drop. Needs a schema that saves the state as it is.
+     */
+    settled?(state: State): State;
   };
   /**
    * Whether one session's records may appear in several files, such as a
@@ -150,6 +156,8 @@ export interface ProviderUsageInstance<Config> {
 /** One source a `scan` reader read. */
 export interface ProviderUsageScan {
   readonly dir: string;
+  /** Logins sharing this store. The server attributes their replies using saved run bindings. */
+  readonly instanceIds?: readonly ProviderInstanceId[];
   readonly instanceId?: string;
   readonly displayName?: string;
   /** Identity of the source across hosts. Defaults to the filesystem identity of `dir`. */

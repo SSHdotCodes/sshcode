@@ -10,14 +10,15 @@ import {
   type ProjectId,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
-import { TriangleAlertIcon } from "lucide-react";
+import { CircleCheckIcon, InfoIcon, TriangleAlertIcon } from "lucide-react";
 import { useMemo, useState } from "react";
+import { cn } from "../../lib/utils";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -26,6 +27,8 @@ import { searchableSetting } from "./settingsSearch";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { mcpFormText, readMcpForm, renamedProjectChoices } from "./mcpServerForm";
+import { useEnvironmentSettingsSave } from "./useEnvironmentSettingsSave";
+import { useMcpServerChecks, type McpServerCheckState } from "./useMcpServerChecks";
 
 /** Where an edit lands: the environment's list, or one project's own entries. */
 type Target = { readonly kind: "environment" } | { readonly kind: "project"; projectId: ProjectId };
@@ -54,30 +57,6 @@ function transportSummary(transport: McpServerTransport): string {
     : transport.url;
 }
 
-/** One environment's settings writes, shared by the MCP and skill-default sections. */
-function useEnvironmentSettingsSave(environmentId: EnvironmentId) {
-  const update = useAtomCommand(serverEnvironment.updateSettings, {
-    label: "MCP server settings",
-    reportFailure: false,
-  });
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const save = async (patch: ServerSettingsPatch): Promise<boolean> => {
-    if (busy) return false;
-    setBusy(true);
-    setError("");
-    try {
-      const result = await update({ environmentId, input: { patch } });
-      if (result._tag === "Success") return true;
-      setError("This computer could not save the change.");
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
-  return { save, busy, error, setError };
-}
-
 function ServerEditor({
   editor,
   busy,
@@ -103,6 +82,8 @@ function ServerEditor({
         <span className="text-xs font-medium text-muted-foreground">Name</span>
         <Input
           aria-label="Server name"
+          // A new server's form can open away from the button that asked for it.
+          autoFocus={editor.original === undefined}
           disabled={busy}
           placeholder="github"
           value={editor.name}
@@ -161,6 +142,37 @@ function ServerEditor({
   );
 }
 
+function ServerCheckLine({
+  state,
+  onAgain,
+}: {
+  readonly state: McpServerCheckState;
+  readonly onAgain: () => void;
+}) {
+  if (state === "checking") return "Checking…";
+  const Icon = state.works ? CircleCheckIcon : state.works === null ? InfoIcon : TriangleAlertIcon;
+  return (
+    <span className="flex items-start gap-1.5">
+      <Icon
+        aria-hidden
+        className={cn(
+          "mt-px size-3.5 shrink-0",
+          state.works ? "text-success" : state.works === false && "text-warning",
+        )}
+      />
+      <span className="wrap-anywhere">
+        {state.text}
+        {state.works === true ? null : (
+          <>
+            {" "}
+            <InlineButton onClick={onAgain}>Check again</InlineButton>
+          </>
+        )}
+      </span>
+    </span>
+  );
+}
+
 /** MCP servers agents get next to SSHCode's own tools, for the environment and the selected project. */
 export function McpServersSettings({ environmentId }: { environmentId: EnvironmentId }) {
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
@@ -182,6 +194,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
   const tools = useEnvironmentQuery(serverEnvironment.toolsList({ environmentId, input: {} }));
   const problems = new Map(tools.data?.mcpServers.map(({ name, problem }) => [name, problem]));
 
+  const checks = useMcpServerChecks(environmentId, settings?.mcpServers);
   const servers = settings?.mcpServers ?? {};
   const issues = settings?.mcpServerIssues ?? [];
   const projectEntries = (projectId: ProjectId) =>
@@ -271,7 +284,10 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
           ),
         }),
       });
-      if (saved) edit(null);
+      if (!saved) return;
+      edit(null);
+      if (checks.supported && canManage && config.enabled)
+        void checks.check([[editor.name, config.transport]]);
       return;
     }
     const projectId = editor.target.projectId;
@@ -330,6 +346,27 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
     ) : null;
 
   const serverNames = Object.keys(servers);
+  const checkable = checks.supported
+    ? serverNames.flatMap((name) => {
+        const server = servers[name]!;
+        return server.enabled && problems.get(name) === undefined
+          ? [[name, server.transport] as const]
+          : [];
+      })
+    : [];
+  const found = checkable.map(
+    ([name, transport]) => [name, checks.stateOf(name, transport)] as const,
+  );
+  const checking = found.some(([, state]) => state === "checking");
+  const allChecked = found.length > 1 && !checking && found.every(([, state]) => state !== null);
+  const notWorking = serverNames.filter(
+    (name) =>
+      servers[name]!.enabled &&
+      (problems.get(name) !== undefined ||
+        found.some(
+          ([server, state]) => server === name && state !== "checking" && state?.works === false,
+        )),
+  );
   const hasEnvironmentContent = serverNames.length > 0 || issues.some((issue) => !issue.projectId);
 
   return (
@@ -346,6 +383,16 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
             >
               {imports === null ? "Import" : "Hide import"}
             </Button>
+            {checkable.length > 0 ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={!canManage || checking}
+                onClick={() => void checks.check(checkable)}
+              >
+                {checking ? "Checking…" : "Check servers"}
+              </Button>
+            ) : null}
             <Button
               size="xs"
               variant="outline"
@@ -365,9 +412,54 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
             description="Add a command or URL server, or import the ones your other agents use."
           />
         ) : null}
+        {/* Right below their buttons: under a long list of servers nobody would see them open. */}
+        {editorFor({ kind: "environment" })}
+        {imports === "loading" ? (
+          <SettingsRow title="Reading your agents' settings…" />
+        ) : imports !== null && imports.servers.length === 0 ? (
+          <SettingsRow
+            title="Nothing to import"
+            description="None of your other agents has an MCP server set up."
+          />
+        ) : imports !== null ? (
+          imports.servers.map((found) => (
+            <SettingsRow
+              key={JSON.stringify([found.name, found.transport, found.unsupported])}
+              title={found.name}
+              description={`From ${[...new Set(found.sources.map((source) => source.agent))].join(", ")}`}
+              control={
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={!found.transport || busy}
+                  onClick={() =>
+                    found.transport &&
+                    edit({
+                      target: { kind: "environment" },
+                      name: suggestMcpServerName(found.name, new Set(serverNames)),
+                      text: mcpFormText(found.transport),
+                      enabled: !found.sources.every((source) => source.disabled),
+                      notice: [...found.valuesToEnter, ...found.dropped].join(", "),
+                    })
+                  }
+                >
+                  {found.unsupported ? "Not supported" : "Review"}
+                </Button>
+              }
+            />
+          ))
+        ) : null}
+        {allChecked ? (
+          <p role="status" className="px-3 py-2 text-xs text-muted-foreground sm:px-4">
+            {notWorking.length > 0
+              ? `Not working: ${notWorking.join(", ")}.`
+              : "No problems found."}
+          </p>
+        ) : null}
         {serverNames.map((name) => {
           const server = servers[name]!;
           const problem = server.enabled ? problems.get(name) : undefined;
+          const checked = server.enabled ? checks.stateOf(name, server.transport) : null;
           return (
             <div key={name}>
               <SettingsRow
@@ -376,7 +468,14 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
                   <span className="font-mono text-2xs">{transportSummary(server.transport)}</span>
                 }
                 status={
-                  problem === undefined ? undefined : (
+                  problem === undefined ? (
+                    checked === null ? undefined : (
+                      <ServerCheckLine
+                        state={checked}
+                        onAgain={() => void checks.check([[name, server.transport]])}
+                      />
+                    )
+                  ) : (
                     <span className="flex items-start gap-1.5">
                       <TriangleAlertIcon className="mt-px size-3.5 shrink-0 text-warning" />
                       Not loaded: {problem}.
@@ -432,42 +531,6 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
               description={`Not loaded: ${issue.reason} Fix it in this computer's settings.json.`}
             />
           ))}
-        {editorFor({ kind: "environment" })}
-        {imports === "loading" ? (
-          <SettingsRow title="Reading your agents' settings…" />
-        ) : imports !== null && imports.servers.length === 0 ? (
-          <SettingsRow
-            title="Nothing to import"
-            description="None of your other agents has an MCP server set up."
-          />
-        ) : imports !== null ? (
-          imports.servers.map((found) => (
-            <SettingsRow
-              key={JSON.stringify([found.name, found.transport, found.unsupported])}
-              title={found.name}
-              description={`From ${[...new Set(found.sources.map((source) => source.agent))].join(", ")}`}
-              control={
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={!found.transport || busy}
-                  onClick={() =>
-                    found.transport &&
-                    edit({
-                      target: { kind: "environment" },
-                      name: suggestMcpServerName(found.name, new Set(serverNames)),
-                      text: mcpFormText(found.transport),
-                      enabled: !found.sources.every((source) => source.disabled),
-                      notice: [...found.valuesToEnter, ...found.dropped].join(", "),
-                    })
-                  }
-                >
-                  {found.unsupported ? "Not supported" : "Review"}
-                </Button>
-              }
-            />
-          ))
-        ) : null}
         {error && editor === null ? (
           <p role="alert" className="px-3 py-2 text-xs text-destructive-foreground sm:px-4">
             {error}
@@ -498,6 +561,7 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
               </Button>
             }
           >
+            {editorFor(target)}
             {serverNames.map((name) => {
               const entry = own[name];
               const value: keyof typeof PROJECT_SWITCH_LABELS =
@@ -613,68 +677,9 @@ export function McpServersSettings({ environmentId }: { environmentId: Environme
                 description="Servers added here load only in this project's chats."
               />
             ) : null}
-            {editorFor(target)}
           </SettingsSection>
         );
       })}
     </>
-  );
-}
-
-/** Which installed skills agents start with on this computer. */
-export function SkillDefaultsSettings({ environmentId }: { environmentId: EnvironmentId }) {
-  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
-  const canSetDefaults = useAtomValue(
-    serverEnvironment.updateSettings.permissionAtom(environmentId),
-  );
-  const skills = useEnvironmentQuery(serverEnvironment.toolsList({ environmentId, input: {} }));
-  const { save, busy, error } = useEnvironmentSettingsSave(environmentId);
-  const list = skills.data?.skills ?? [];
-  return (
-    <SettingsSection {...searchableSetting("skill-defaults")}>
-      {skills.error ? (
-        <SettingsRow title="Could not load skills" />
-      ) : !skills.data ? (
-        <SettingsRow title="Loading skills…" />
-      ) : list.length === 0 ? (
-        <SettingsRow
-          title="No skills found"
-          description="Skills you add above, or install for an agent, show up here."
-        />
-      ) : (
-        list.map((skill) => (
-          <SettingsRow
-            key={skill.name}
-            serverScoped
-            title={skill.name}
-            control={
-              <Switch
-                aria-label={`Start agents with ${skill.name}`}
-                checked={skill.settingsEnabled}
-                disabled={busy || !canSetDefaults || !settings}
-                onCheckedChange={(enabled) => {
-                  const others = (settings?.disabledSkills ?? []).filter(
-                    (name) => name.toLowerCase() !== skill.name.toLowerCase(),
-                  );
-                  void save({
-                    disabledSkillName: skill.name,
-                    disabledSkills: enabled ? others : [...others, skill.name],
-                  });
-                }}
-              />
-            }
-          />
-        ))
-      )}
-      {error ? (
-        <p role="alert" className="px-3 py-2 text-xs text-destructive-foreground sm:px-4">
-          {error}
-        </p>
-      ) : null}
-      <SettingsRow
-        title="Agents that use these"
-        description="Claude Code, Codex and OpenCode. Each chat can still turn a skill on or off."
-      />
-    </SettingsSection>
   );
 }

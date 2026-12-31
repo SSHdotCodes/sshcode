@@ -1,4 +1,5 @@
 import {
+  memo,
   useInsertionEffect,
   useLayoutEffect,
   useState,
@@ -30,6 +31,20 @@ function rememberCard(card: HTMLElement | null) {
   };
 }
 
+type Density = ReturnType<typeof resolveThreadDetailsCardDensity>;
+
+// Measuring the card and placing it on the canvas can take several passes.
+// Only build its contents while open, and keep them when just the position changes.
+const CardContents = memo(function CardContents({
+  density,
+  children,
+}: {
+  density: Density;
+  children: (density: Density) => ReactNode;
+}) {
+  return children(density);
+});
+
 /** One card owns its placement and folds content only when that content cannot fit. */
 export function ThreadDetailsCard({
   threadRef,
@@ -44,7 +59,7 @@ export function ThreadDetailsCard({
   handle: ReturnType<typeof PopoverCreateHandle>;
   onPresentationChange: (presentation: ThreadPanelPresentation) => void;
   defaultInlineOpen?: boolean;
-  children: (density: "full" | "compact" | "essential") => ReactNode;
+  children: (density: Density) => ReactNode;
 }) {
   const canvas = useChatCanvas();
   const paneHidden = useKeptChatPaneHidden();
@@ -179,7 +194,9 @@ export function ThreadDetailsCard({
       data-thread-details-card
     >
       <ScrollArea scrollFade className="min-h-0">
-        <div ref={setContentElement}>{children(density)}</div>
+        <div ref={setContentElement}>
+          <CardContents density={density}>{children}</CardContents>
+        </div>
       </ScrollArea>
     </div>
   );

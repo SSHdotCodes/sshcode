@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { DeviceHostUpdates } from "./DeviceHostUpdates";
 import type {
   DevicePlatform,
@@ -47,6 +48,14 @@ export function DevicePanel(props: {
   const [pendingDevice, setPendingDevice] = useState<DeviceSummary | null>(null);
   const pendingDeviceKey = pendingDevice ? deviceKey(pendingDevice) : null;
 
+  const label = usePrivacyLabel();
+  const hidden = usePrivacyMode();
+  const hostDetail = hidden ? undefined : state.hostStatusDetail;
+  const deviceName = (device: DeviceSummary) => label("Computer", device.name, device.name);
+  const hostName = (id: string) => {
+    const host = state.hosts.find((h) => h.id === id);
+    return host && label("Computer", id, host.label);
+  };
   const hostDisabled = state.hostStatus === "disabled";
 
   // Opening setup never grants permission to install or start helpers.
@@ -147,7 +156,11 @@ export function DevicePanel(props: {
   const unavailablePlatforms = state.hosts.flatMap((host) =>
     host.platforms
       .filter((platform) => !platform.available)
-      .map((platform) => ({ ...platform, hostId: host.id, hostLabel: host.label })),
+      .map((platform) => ({
+        ...platform,
+        hostId: host.id,
+        hostLabel: label("Computer", host.id, host.label),
+      })),
   );
 
   if (loaded && (!state.onboardingCompleted || hostDisabled)) {
@@ -167,18 +180,18 @@ export function DevicePanel(props: {
 
   return (
     <PreviewPanelShell mode={props.mode}>
-      {hostReady && !activeDevice && state.hostStatusDetail ? (
+      {hostReady && !activeDevice && hostDetail ? (
         <div
           role="status"
           className="whitespace-pre-line border-b px-3 py-2 text-xs text-muted-foreground"
         >
-          {state.hostStatusDetail}
+          {hostDetail}
         </div>
       ) : null}
       <DeviceHostUpdates state={state} environmentId={environmentId} />
       {bootingDevices.length > 0 ? (
         <div role="status" className="border-b px-3 py-2 text-xs text-muted-foreground">
-          Starting {bootingDevices.map((device) => device.name).join(", ")}… This can take a minute.
+          Starting {bootingDevices.map(deviceName).join(", ")}… This can take a minute.
         </div>
       ) : null}
       {operationError ? (
@@ -186,7 +199,9 @@ export function DevicePanel(props: {
           role="alert"
           className="flex items-start gap-2 border-b bg-destructive/5 px-3 py-2 text-xs text-destructive"
         >
-          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">{operationError}</p>
+          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+            {hidden ? "Could not update this device." : operationError}
+          </p>
           <Button
             size="icon-xs"
             variant="ghost"
@@ -203,10 +218,8 @@ export function DevicePanel(props: {
             key={`${environmentId}\u0000${deviceKey(activeDevice)}`}
             environmentId={environmentId}
             device={activeDevice}
-            hostLabel={
-              state.hosts.find((host) => host.id === activeDevice.hostId)?.label ?? "Device host"
-            }
-            hostDiagnostics={state.hostStatusDetail}
+            hostLabel={hostName(activeDevice.hostId) ?? "Device host"}
+            hostDiagnostics={hostDetail}
             visible={props.visible}
             onFloat={floatActive}
             onClose={() => closeActive(false)}
@@ -214,10 +227,10 @@ export function DevicePanel(props: {
           />
         ) : pendingDevice || hostBusy || !loaded ? (
           <DeviceLoadingView
-            name={pendingDevice?.name ?? "Devices"}
+            name={pendingDevice ? deviceName(pendingDevice) : "Devices"}
             description={
               pendingDevice
-                ? `${state.hosts.find((host) => host.id === pendingDevice.hostId)?.label ?? "Device host"} · ${pendingDevice.version}`
+                ? `${hostName(pendingDevice.hostId) ?? "Device host"} · ${pendingDevice.version}`
                 : ""
             }
             stage="opening"
@@ -227,7 +240,7 @@ export function DevicePanel(props: {
                   ? "Opening device…"
                   : "Starting device…"
                 : state.hostStatus === "installing"
-                  ? (state.hostStatusDetail ?? "Installing device support…")
+                  ? (hostDetail ?? "Installing device support…")
                   : "Finding devices…"
             }
           />
@@ -244,7 +257,7 @@ export function DevicePanel(props: {
                   <Smartphone className="size-6 opacity-60" />
                   <p className="max-w-sm">
                     {state.hostStatus === "failed"
-                      ? (state.hostStatusDetail ?? "The device hub failed to start.")
+                      ? (hostDetail ?? "The device hub failed to start.")
                       : "No simulators or emulators were found on this computer."}
                   </p>
                 </>
@@ -266,10 +279,10 @@ export function DevicePanel(props: {
                                 <Smartphone className="size-4" />
                               </span>
                             }
-                            title={device.name}
-                            description={`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
+                            title={deviceName(device)}
+                            description={`${hostName(device.hostId)} · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
                             disabled={pendingDeviceKey !== null}
-                            aria-label={`${device.booted ? "Open" : "Start"} ${device.name}`}
+                            aria-label={`${device.booted ? "Open" : "Start"} ${deviceName(device)}`}
                             onClick={() => void selectDevice(deviceKey(device))}
                             action={
                               pendingDeviceKey === deviceKey(device) ? (

@@ -1,5 +1,8 @@
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
+  ORCHESTRATION_V2_WS_METHODS,
+  WorkflowId,
   EnvironmentAuthorizationError,
   EnvironmentId,
   SideChatId,
@@ -12,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -42,12 +46,14 @@ import {
   EnvironmentRpcRequestObserver,
   request,
   requestGuarded,
+  runGitActionGuarded,
   RpcPermissionGuard,
   runStream,
   subscribe,
   subscribeDynamic,
   subscribeDynamicWithSession,
 } from "./client.ts";
+import { sendConnectedCommand } from "./pendingSend.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -75,6 +81,10 @@ function session(client: WsRpcProtocolClient): RpcSession.RpcSession {
     closed: Effect.never,
   };
 }
+
+const socketLost = new RpcClientError.RpcClientError({
+  reason: new RpcClientError.RpcClientDefect({ message: "socket closed", cause: undefined }),
+});
 
 const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
   const state = yield* SubscriptionRef.make<SupervisorConnectionState>(AVAILABLE_CONNECTION_STATE);
@@ -159,6 +169,348 @@ const makeSocketBackedProtocolClient = Effect.fn(
     takeSentMessage,
     pushServerMessage,
   };
+});
+
+describe("edits on an older computer", () => {
+  const threadId = ThreadId.make("chat");
+  const workflowId = WorkflowId.make("drawing");
+  const archivedAt = DateTime.makeUnsafe(2000);
+  const bot = { id: "bot", name: "Today", personality: "Brief", threadId };
+  const writes = ({
+    checkedEdits = false,
+    empty = false,
+    restored = false,
+    offline = false,
+  } = {}) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const sent: unknown[] = [];
+      const write = (value: unknown) =>
+        Effect.sync(() => {
+          sent.push(value);
+        });
+      const client = {
+        [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
+          Effect.succeed({ archivedAt: restored ? null : archivedAt, deletedAt: null }),
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: write,
+        [WS_METHODS.serverGetSettings]: () =>
+          offline ? Effect.fail(socketLost) : Effect.succeed({ bots: { list: [bot] } }),
+        [WS_METHODS.botsMutate]: write,
+        [WS_METHODS.workflowsSubscribe]: () =>
+          offline
+            ? Stream.fail(socketLost)
+            : empty
+              ? Stream.empty
+              : Stream.make({ workflows: [{ id: workflowId, updatedAt: "today" }] }),
+        [WS_METHODS.workflowsMutate]: write,
+        [WS_METHODS.workflowsStart]: write,
+      } as unknown as WsRpcProtocolClient;
+      yield* SubscriptionRef.set(
+        harness.activeSession,
+        Option.some({
+          ...session(client),
+          initialConfig: Effect.succeed({
+            environment: { capabilities: checkedEdits ? { checkedEdits } : {} },
+          } as never),
+        }),
+      );
+      const run = <A, E>(
+        effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+      ) =>
+        effect.pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        );
+      return { sent, run };
+    });
+  const archive = (expectedArchivedAt: DateTime.Utc, type: "thread.delete" | "thread.unarchive") =>
+    requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+      type,
+      commandId: CommandId.make("command"),
+      threadId,
+      expectedArchivedAt,
+    });
+  const remove = (expectedUpdatedAt: string) =>
+    requestGuarded(WS_METHODS.workflowsMutate, {
+      type: "delete",
+      id: workflowId,
+      expectedUpdatedAt,
+    });
+
+  it.effect("a later archive cannot be deleted or restored by an earlier menu", () =>
+    Effect.gen(function* () {
+      const { run, sent } = yield* writes();
+      for (const type of ["thread.delete", "thread.unarchive"] as const) {
+        const failure = yield* run(Effect.flip(archive(DateTime.makeUnsafe(1000), type)));
+        expect(failure.message).toContain("archive");
+      }
+      expect(sent).toEqual([]);
+      yield* run(archive(archivedAt, "thread.delete"));
+      expect(sent).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "checks a bot's home and the words being edited, including a retry after a lost reply",
+    () =>
+      Effect.gen(function* () {
+        const { run, sent } = yield* writes();
+        for (const input of [
+          { type: "delete", botId: bot.id, expectedName: "Yesterday" },
+          { type: "delete", botId: bot.id, expectedThreadId: ThreadId.make("old") },
+          { type: "update", botId: bot.id, name: "New", expectedName: "Yesterday" },
+          { type: "update", botId: bot.id, personality: "New", expectedPersonality: "Old" },
+        ] as const) {
+          const failure = yield* run(Effect.flip(requestGuarded(WS_METHODS.botsMutate, input)));
+          expect(failure.message).toContain("bot changed");
+        }
+        expect(sent).toEqual([]);
+        yield* run(
+          requestGuarded(WS_METHODS.botsMutate, {
+            type: "update",
+            botId: bot.id,
+            name: bot.name,
+            expectedName: "Yesterday",
+          }),
+        );
+        expect(sent).toHaveLength(1);
+        yield* run(
+          requestGuarded(WS_METHODS.botsMutate, {
+            type: "update",
+            botId: bot.id,
+            name: `  ${bot.name} `,
+            personality: ` ${bot.personality}\n`,
+            expectedName: "Yesterday",
+            expectedPersonality: "Old",
+          }),
+        );
+        expect(sent).toHaveLength(2);
+      }),
+  );
+
+  it.effect(
+    "returns the workflow conflict before a stale save, delete or start reaches the server",
+    () =>
+      Effect.gen(function* () {
+        const { run, sent } = yield* writes();
+        const expectedUpdatedAt = "yesterday";
+        const workflow = {
+          version: 1,
+          id: workflowId,
+          name: "Mine",
+          description: "",
+          nodes: [],
+          edges: [],
+          rootNodeId: null,
+          createdAt: "then",
+          updatedAt: "now",
+        } as const;
+        for (const action of [
+          remove(expectedUpdatedAt),
+          requestGuarded(WS_METHODS.workflowsMutate, { type: "save", workflow, expectedUpdatedAt }),
+          requestGuarded(WS_METHODS.workflowsStart, { workflowId, expectedUpdatedAt, task: "Go" }),
+        ]) {
+          expect(yield* run(Effect.flip(Effect.asVoid(action)))).toMatchObject({ changed: true });
+        }
+        expect(sent).toEqual([]);
+        yield* run(remove("today"));
+        yield* run(requestGuarded(WS_METHODS.workflowsMutate, { type: "save", workflow }));
+        expect(sent).toHaveLength(2);
+      }),
+  );
+
+  it.effect(
+    "never writes after a failed check, and lets newer computers make their own check",
+    () =>
+      Effect.gen(function* () {
+        const old = yield* writes({ empty: true });
+        yield* old.run(Effect.flip(remove("today")));
+        expect(old.sent).toEqual([]);
+        const current = yield* writes({ checkedEdits: true, empty: true });
+        yield* current.run(remove("yesterday"));
+        expect(current.sent).toHaveLength(1);
+      }),
+  );
+
+  it.effect.each(["thread.delete", "thread.unarchive"] as const)(
+    "replays %s with the same ID when the first answer was lost",
+    (type) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const sent: string[] = [];
+        const connection = (applied: boolean): RpcSession.RpcSession => ({
+          ...session({
+            [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
+              Effect.succeed({
+                archivedAt: applied && type === "thread.unarchive" ? null : archivedAt,
+                deletedAt: applied && type === "thread.delete" ? DateTime.makeUnsafe(3000) : null,
+              }),
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: { commandId: string }) => {
+              sent.push(command.commandId);
+              return applied
+                ? Effect.succeed({ sequence: 1 })
+                : SubscriptionRef.set(harness.activeSession, Option.some(connection(true))).pipe(
+                    Effect.andThen(Effect.fail(socketLost)),
+                  );
+            },
+          } as unknown as WsRpcProtocolClient),
+          initialConfig: Effect.succeed({ environment: { capabilities: {} } } as never),
+        });
+        yield* SubscriptionRef.set(harness.activeSession, Option.some(connection(false)));
+        const reply = yield* sendConnectedCommand(archive(archivedAt, type)).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        );
+        expect(reply.sequence).toBe(1);
+        expect(sent).toEqual(["command", "command"]);
+      }),
+  );
+
+  it.effect.each(["drop", "timeout"] as const)(
+    "includes the archive check in the send and recovers after a %s",
+    (problem) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const events: string[] = [];
+        const initialConfig = Effect.succeed({ environment: { capabilities: {} } } as never);
+        const replacement = {
+          ...session({
+            [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
+              Effect.sync(() => {
+                events.push("recheck");
+                return { archivedAt, deletedAt: null };
+              }),
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: () =>
+              Effect.sync(() => {
+                events.push("sent");
+                return { sequence: 1 };
+              }),
+          } as unknown as WsRpcProtocolClient),
+          initialConfig,
+        };
+        const first = {
+          ...session({
+            [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
+              Effect.gen(function* () {
+                events.push("check");
+                yield* SubscriptionRef.set(harness.activeSession, Option.some(replacement));
+                return yield* problem === "timeout" ? Effect.never : Effect.fail(socketLost);
+              }),
+          } as unknown as WsRpcProtocolClient),
+          initialConfig,
+        };
+        yield* SubscriptionRef.set(harness.activeSession, Option.some(first));
+        const fiber = yield* sendConnectedCommand(archive(archivedAt, "thread.delete")).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+          Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+          Effect.provideService(EnvironmentRpcRequestObserver, {
+            observe: () =>
+              Effect.sync(() => {
+                events.push("start");
+                return Effect.sync(() => {
+                  events.push("finish");
+                });
+              }),
+          }),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("11 seconds");
+        expect(fiber.pollUnsafe()).toBeDefined();
+        expect((yield* Fiber.join(fiber)).sequence).toBe(1);
+        expect(events).toEqual(["start", "check", "finish", "start", "recheck", "sent", "finish"]);
+      }),
+  );
+
+  it.effect("keeps transport errors when checking a bot or workflow before a write", () =>
+    Effect.gen(function* () {
+      const { run, sent } = yield* writes({ offline: true });
+      const edit = requestGuarded(WS_METHODS.botsMutate, {
+        type: "delete",
+        botId: bot.id,
+        expectedName: bot.name,
+      });
+      expect(yield* run(Effect.flip(edit))).toBe(socketLost);
+      expect(yield* run(Effect.flip(remove("today")))).toBe(socketLost);
+      expect(sent).toEqual([]);
+    }),
+  );
+
+  it.effect("does not delete a chat that is back out of the archive", () =>
+    Effect.gen(function* () {
+      const { run, sent } = yield* writes({ restored: true });
+      yield* run(Effect.flip(archive(archivedAt, "thread.delete")));
+      expect(sent).toEqual([]);
+    }),
+  );
+});
+
+describe("commit review on an older computer", () => {
+  const commit = (
+    paths: string[],
+    reviewedPaths: string[],
+    merging = false,
+    filePaths?: string[],
+  ) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const sent: unknown[] = [];
+      const client = {
+        [WS_METHODS.vcsRefreshStatus]: () =>
+          Effect.succeed({
+            workingTree: { files: paths.map((path) => ({ path, insertions: 0, deletions: 1 })) },
+            ...(merging ? { unfinishedWork: { kind: "merge" } } : {}),
+          }),
+        [WS_METHODS.gitRunStackedAction]: (input: unknown) => {
+          sent.push(input);
+          return Stream.empty;
+        },
+      } as unknown as WsRpcProtocolClient;
+      yield* SubscriptionRef.set(
+        harness.activeSession,
+        Option.some({
+          ...session(client),
+          initialConfig: Effect.succeed({ environment: { capabilities: {} } } as never),
+        }),
+      );
+      const result = yield* runGitActionGuarded({
+        actionId: "once",
+        action: "commit",
+        cwd: "/folder",
+        reviewedPaths,
+        ...(filePaths ? { filePaths } : {}),
+      }).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+        Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+        Effect.result,
+      );
+      return { result, sent };
+    });
+
+  it.effect("refuses an extra path before starting Git", () =>
+    Effect.gen(function* () {
+      const { result, sent } = yield* commit(["one", "two"], ["one"]);
+      expect(result._tag).toBe("Failure");
+      expect(sent).toHaveLength(0);
+    }),
+  );
+
+  it.effect("keeps a staged deletion out of a selection and keeps a merge whole", () =>
+    Effect.gen(function* () {
+      const paths = ["one", "two/"];
+      const regular = yield* commit(paths, paths);
+      // An old Git server stages a selected path from disk even after git rm --cached.
+      expect(regular.sent).toHaveLength(1);
+      expect(regular.sent[0]).not.toHaveProperty("filePaths");
+      const selected = yield* commit([...paths, "unchecked"], paths, false, paths);
+      expect(selected.sent).toMatchObject([{ filePaths: paths }]);
+      const merge = yield* commit(paths, paths, true);
+      expect(merge.sent).toHaveLength(1);
+      expect(merge.sent[0]).not.toHaveProperty("filePaths");
+      const empty = yield* commit([], [], true);
+      expect(empty.sent).toHaveLength(0);
+    }),
+  );
 });
 
 describe("environment RPC", () => {

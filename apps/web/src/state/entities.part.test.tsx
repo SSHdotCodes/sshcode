@@ -2,8 +2,9 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { RunId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { act } from "react";
+import { act, memo } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -54,17 +55,20 @@ it("updates a working row's preview independently and rebuilds the list for a qu
   const node = document.createElement("div");
   const root = createRoot(node);
   let draws = 0;
-  function Row({ listed }: { listed: EnvironmentThreadShell }) {
+  let rowDraws = 0;
+  const Row = memo(function Row({ listed }: { listed: EnvironmentThreadShell }) {
+    rowDraws++;
     return useSidebarRowThread(listed, true).source.replyPreview ?? "";
-  }
+  });
   function List() {
     draws++;
-    const [first] = useAttentionThreadShells(true);
+    const [first, second] = useAttentionThreadShells(true);
     return first ? (
       <>
         {first.title}
         {first.hasPendingUserInput ? "?" : ""}
         <Row listed={first} />
+        {second?.hasPendingUserInput ? "Other chat needs input" : ""}
       </>
     ) : null;
   }
@@ -91,15 +95,30 @@ it("updates a working row's preview independently and rebuilds the list for a qu
       }),
     );
     readTitle.mockClear();
-    const progress = {
+    const visited = {
       ...thread,
+      lastVisitedAt: "2026-01-02T00:10:30.000Z",
+      source: { ...thread.source, lastVisitedAt: DateTime.makeUnsafe("2026-01-02T00:10:30.000Z") },
+    };
+    act(() => registry.set(row, visited));
+    expect(draws).toBe(before);
+    const progress = {
+      ...visited,
       visibleItemCount: 4,
-      source: { ...thread.source, replyPreview: "Reading", visibleItemCount: 4 },
+      source: { ...visited.source, replyPreview: "Reading", visibleItemCount: 4 },
     };
     act(() => registry.set(row, progress));
     expect(readTitle).not.toHaveBeenCalled();
     expect(node.textContent).toBe(thread.title + "Reading");
     expect(draws).toBe(before);
+    // The first row already drew the new preview. Updating the list for a
+    // question in a different chat should leave that row alone.
+    const afterPreview = rowDraws;
+    act(() => registry.set(otherRow, { ...other, hasPendingUserInput: true }));
+    expect(node.textContent).toBe(thread.title + "ReadingOther chat needs input");
+    expect(rowDraws).toBe(afterPreview);
+    act(() => registry.set(otherRow, other));
+    expect(rowDraws).toBe(afterPreview);
     act(() => registry.set(row, { ...progress, hasPendingUserInput: true }));
     expect(node.textContent).toBe(thread.title + "?Reading");
     act(() => registry.set(row, { ...progress, title: "Renamed" }));
@@ -194,6 +213,20 @@ it("redraws the open chat for what happens to it, not for each step of a working
     show(at("10:01", 2, "running"));
     show(at("10:02", 3, "running"));
     expect(draws).toBe(before);
+    const visited = {
+      ...at("10:02", 3, "running"),
+      lastVisitedAt: "2026-01-02T00:10:30.000Z",
+      source: { ...base.source, lastVisitedAt: DateTime.makeUnsafe("2026-01-02T00:10:30.000Z") },
+    };
+    show(visited);
+    expect(draws).toBe(before);
+    // A visit can dismiss the wake mark even before a working chat finishes.
+    const woke = { ...visited, snoozedUntil: "2026-01-02T00:10:31.000Z" };
+    show(woke);
+    const atWake = draws;
+    show({ ...woke, lastVisitedAt: "2026-01-02T00:10:32.000Z" });
+    expect(draws).toBeGreaterThan(atWake);
+    show(at("10:02", 3, "running"));
     show({ ...at("10:03", 4, "running"), title: "Renamed" });
     expect(node.textContent).toBe("Renamed 4 10:03");
     // A chat at rest is always exact.

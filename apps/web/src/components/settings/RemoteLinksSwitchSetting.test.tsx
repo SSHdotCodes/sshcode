@@ -60,6 +60,7 @@ it("shows the switch without guest sharing, renders a single control, and toggle
     '[data-slot="switch"][aria-label="Link chats with other computers"]',
   )!;
   expect(onToggle.getAttribute("aria-checked")).toBe("true");
+  expect(container.textContent).not.toContain("Off until");
   act(() => onToggle.click());
   expect(settingsMock.update).toHaveBeenCalledExactlyOnceWith({ remoteLinks: false });
 });

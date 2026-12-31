@@ -41,6 +41,9 @@ const storage = vi.hoisted(() => {
   return storage;
 });
 
+const isPictureKept = vi.hoisted(() => vi.fn(async () => false));
+vi.mock("../../unsentAttachments", () => ({ isPictureKept }));
+
 const environmentId = EnvironmentId.make("snap-shot-environment");
 const projectRef = scopeProjectRef(environmentId, ProjectId.make("snap-shot-project"));
 
@@ -364,6 +367,41 @@ describe("durable snapshot delivery", () => {
       }
     },
   );
+});
+
+it("takes a capture that found no room beside the text once it is safe elsewhere", async () => {
+  const target = scopeThreadRef(environmentId, ThreadId.make("full-thread"));
+  const capture = {
+    id: "12345678-1234-1234-1234-123456789abc",
+    name: "window.png",
+    mimeType: "image/png" as const,
+    sizeBytes: 3,
+    dataUrl: "data:image/png;base64,AQID",
+    source: {
+      kind: "snap-shot" as const,
+      capturedAt: "2026-09-01T00:00:00.000Z",
+      appName: "Editor",
+      windowTitle: "main.ts",
+    },
+  };
+  const acknowledgeSnapShot = vi.fn(async () => undefined);
+  const bridge = {
+    readSnapShot: async () => capture,
+    acknowledgeSnapShot,
+  } as unknown as DesktopSnapShotBridge;
+  vi.stubGlobal("window", { localStorage: storage, dispatchEvent: vi.fn() });
+  const write = storage.setItem.getMockImplementation()!;
+  storage.setItem.mockImplementation(() => {
+    throw new Error("QuotaExceededError");
+  });
+  isPictureKept.mockResolvedValueOnce(true);
+  try {
+    await deliverSnapShot(bridge, capture, target);
+  } finally {
+    storage.setItem.mockImplementation(write);
+  }
+  expect(acknowledgeSnapShot).toHaveBeenCalledExactlyOnceWith(capture.id);
+  expect(useComposerDraftStore.getState().getComposerDraft(target)?.images).toHaveLength(1);
 });
 
 describe("snapshot destination ownership", () => {

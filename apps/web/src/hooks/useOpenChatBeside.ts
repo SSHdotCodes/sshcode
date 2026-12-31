@@ -5,6 +5,7 @@ import { isChatWindow } from "../chatWindow/chatWindowRole";
 import { openChatWindow } from "../chatWindow/chatWindows";
 import { readThreadShell } from "../state/entities";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import { keepResultWalk } from "../subagentResults";
 import { useSplitChatStore } from "../splitChatStore";
 
 export function isSplittableChat(ref: ScopedThreadRef) {
@@ -21,7 +22,11 @@ export function useOpenChatBeside() {
       // A chat's own window shows one chat, so the other one gets a window too.
       if (isChatWindow()) return openChatWindow(beside);
       useSplitChatStore.getState().openBeside(from, beside);
-      await navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(beside) });
+      await navigate({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(beside),
+        state: keepResultWalk(active),
+      });
     },
     [active, navigate],
   );

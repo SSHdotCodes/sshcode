@@ -88,10 +88,35 @@ export function liveProgressWorkStart(threadId: string): number | undefined {
   return threads.get(threadId)?.workStartedAt;
 }
 
-/** A run of other work began: earlier progress no longer describes the chat. */
-export function beginLiveProgressWork(threadId: string, workStartedAt: number) {
+/** Keep progress across a connection wait and clear it when other work begins. */
+export function beginLiveProgressWork(
+  threadId: string,
+  workStartedAt: number,
+  resumedAfterOutage = false,
+) {
   const existing = threads.get(threadId);
   if (existing === undefined || existing.workStartedAt === workStartedAt) return;
+  if (resumedAfterOutage) {
+    // Move the estimate and stage clocks with the work clock. The actual
+    // updates keep their dates, and completed stages keep their durations.
+    const pause = workStartedAt - existing.workStartedAt;
+    const resume = (progress: OrchestrationV2LiveProgress | undefined) =>
+      progress && {
+        ...progress,
+        startedAt: workStartedAt,
+        reportedAt: progress.reportedAt + pause,
+        ...(progress.etaAt === undefined ? {} : { etaAt: progress.etaAt + pause }),
+        stages: progress.stages.map((stage) =>
+          stage.startedAt === undefined ? stage : { ...stage, startedAt: stage.startedAt + pause },
+        ),
+      };
+    touch(threadId, {
+      workStartedAt,
+      report: resume(existing.report),
+      todo: resume(existing.todo),
+    });
+    return;
+  }
   threads.delete(threadId);
   if (shown(existing) !== undefined && liveProgressEnabled()) announceBoxChange(threadId);
 }

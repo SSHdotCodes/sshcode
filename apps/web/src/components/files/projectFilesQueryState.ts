@@ -5,6 +5,7 @@ import {
   type ProjectListEntriesResult,
   ProjectReadFileError,
   type ProjectReadFileResult,
+  T3_PROJECT_FILE_NAME,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -19,6 +20,7 @@ import { useProjectPathSearch } from "~/state/queries";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 
 import { mergeFileEdits } from "./mergeFileEdits";
+import { keepUnsavedFile, type UnsavedFile, type UnsavedFileRecord } from "./unsavedFileRecords";
 
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
@@ -37,13 +39,98 @@ export function optimisticFileAtom(
   return projectEnvironment.optimisticFile({ environmentId, cwd, relativePath });
 }
 
-// Dirty contents must survive a closed preview, including failed or unauthorized saves.
-const unsavedFileMounts = new Map<ReturnType<typeof optimisticFileAtom>, () => void>();
+// Dirty contents must survive a closed preview, including failed or unauthorized saves, and the
+// end of this window.
+const unsavedFileMounts = new Map<
+  ReturnType<typeof optimisticFileAtom>,
+  {
+    readonly file: Pick<UnsavedFile, "environmentId" | "cwd" | "relativePath">;
+    /** What went out to be saved without an answer. It may have reached the disk. */
+    readonly sent: Set<string>;
+    readonly recovered: boolean;
+    readonly write: () => Promise<void>;
+    readonly release: () => void;
+  }
+>();
+
+export function getProjectFileContentsSent(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): Set<string> | undefined {
+  return unsavedFileMounts.get(optimisticFileAtom(environmentId, cwd, relativePath))?.sent;
+}
+
+/** The files of a project with an edit that no save has confirmed. */
+export function unsavedProjectFilePaths(environmentId: EnvironmentId, cwd: string): string[] {
+  return [...unsavedFileMounts.values()].flatMap(({ file }) =>
+    file.environmentId === environmentId && file.cwd === cwd ? [file.relativePath] : [],
+  );
+}
+
+/** Reads a file again that was renamed, deleted or put back. */
+export function refreshProjectFileQuery(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): void {
+  appAtomRegistry.refresh(getProjectFileQueryAtom(environmentId, cwd, relativePath));
+}
+
+function holdUnsavedFile(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+  recovered?: UnsavedFileRecord,
+) {
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  if (unsavedFileMounts.has(atom)) return;
+  const sent = new Set(recovered?.sent);
+  const record = keepUnsavedFile(() => {
+    const edit = appAtomRegistry.get(atom);
+    return edit && edit.confirmedAgainst === undefined
+      ? {
+          environmentId,
+          cwd,
+          relativePath,
+          contents: edit.data.contents,
+          base: edit.base,
+          sent: [...sent],
+        }
+      : null;
+  }, recovered?.key);
+  const unsubscribe = appAtomRegistry.subscribe(atom, record.changed);
+  unsavedFileMounts.set(atom, {
+    file: { environmentId, cwd, relativePath },
+    sent,
+    recovered: recovered !== undefined,
+    write: record.write,
+    release: () => {
+      unsubscribe();
+      record.forget();
+    },
+  });
+}
 
 function releaseUnsavedFile(atom: ReturnType<typeof optimisticFileAtom>): void {
-  const unmount = unsavedFileMounts.get(atom);
+  const held = unsavedFileMounts.get(atom);
   unsavedFileMounts.delete(atom);
-  unmount?.();
+  held?.release();
+}
+
+/** Takes on an edit that a window left behind, unless this one has an edit of the file already. */
+export async function restoreUnsavedProjectFile(file: UnsavedFileRecord): Promise<boolean> {
+  const { environmentId, cwd, relativePath, contents, base } = file;
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  if (unsavedFileMounts.has(atom)) return false;
+  holdUnsavedFile(environmentId, cwd, relativePath, file);
+  appAtomRegistry.set(atom, {
+    confirmedAgainst: undefined,
+    data: wholeFile(relativePath, contents),
+    base,
+  });
+  await unsavedFileMounts.get(atom)?.write();
+  return true;
 }
 
 /** Has the browser ask before it leaves a page that still holds edits no save has confirmed. */
@@ -89,7 +176,12 @@ export function getProjectFileQueryAtom(
 ) {
   return projectEnvironment.readFile({
     environmentId,
-    input: { cwd, relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH },
+    input: {
+      cwd,
+      relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH,
+      // Settings write the project file back whole, so it has to be plain UTF-8.
+      ...(relativePath === T3_PROJECT_FILE_NAME ? {} : { anyEncoding: true as const }),
+    },
   });
 }
 
@@ -109,9 +201,7 @@ export function setProjectFileQueryData(
   displayedBase?: ProjectReadFileResult | null,
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
-  if (!unsavedFileMounts.has(atom)) {
-    unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
-  }
+  holdUnsavedFile(environmentId, cwd, relativePath);
   const read =
     displayedBase ??
     Option.getOrNull(
@@ -135,6 +225,21 @@ function wholeFile(relativePath: string, contents: string): ProjectReadFileResul
     byteLength: new TextEncoder().encode(contents).byteLength,
     truncated: false,
   };
+}
+
+/** Even an edit with a revision may be going to an older server after a restart. */
+export function checkBeforeFileSave(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+  retrying: boolean,
+) {
+  const atom = optimisticFileAtom(environmentId, cwd, relativePath);
+  const base = appAtomRegistry.get(atom)?.base;
+  return (
+    base !== undefined &&
+    (retrying || base.revision === undefined || unsavedFileMounts.get(atom)?.recovered === true)
+  );
 }
 
 /** No base means a restore. Older servers give us a base without a revision. */
@@ -202,22 +307,31 @@ export async function rebaseProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
-): Promise<{ readonly contents: string } | { readonly conflict: FileConflict } | null> {
+): Promise<
+  | { readonly contents: string; readonly onDisk: boolean }
+  | { readonly conflict: FileConflict }
+  | null
+> {
   const disk = await readProjectFileAgain(environmentId, cwd, relativePath);
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   const current = appAtomRegistry.get(atom);
   if (!current || current.confirmedAgainst !== undefined || disk === null) return null;
   if (disk === "gone") return { conflict: { reason: "gone" } };
   if (disk.truncated) return { conflict: { reason: "tooLong", disk } };
-  if (!current.base || current.base.truncated) return { conflict: { reason: "sameLines", disk } };
-  const merged = mergeFileEdits(current.base.contents, current.data.contents, disk.contents);
+  const sent = unsavedFileMounts.get(atom)?.sent;
+  // Such a save did reach the disk, only its answer got lost. The edit goes on from there.
+  const base = sent?.has(disk.contents) ? disk : current.base;
+  // No other can reach it any more: each was to replace a revision that is gone.
+  sent?.clear();
+  if (!base || base.truncated) return { conflict: { reason: "sameLines", disk } };
+  const merged = mergeFileEdits(base.contents, current.data.contents, disk.contents);
   if (merged === null) return { conflict: { reason: "sameLines", disk } };
   appAtomRegistry.set(atom, {
     confirmedAgainst: undefined,
     data: wholeFile(relativePath, merged),
     base: disk,
   });
-  return { contents: merged };
+  return { contents: merged, onDisk: merged === disk.contents };
 }
 
 /** Accept the conflicting lines on disk. Return any other edits that still need saving. */
@@ -257,6 +371,7 @@ export async function keepProjectFileQueryData(
   cwd: string,
   relativePath: string,
   conflict: FileConflict,
+  stillAsked: () => boolean,
 ): Promise<string | null> {
   // The answer covers the change that prompted the question. A later change must
   // go through the ordinary revision check and merge, even after the editor closed.
@@ -265,6 +380,8 @@ export async function keepProjectFileQueryData(
     (conflict.reason === "tooLong" && conflict.disk.revision !== undefined)
       ? conflict.disk
       : await readProjectFileAgain(environmentId, cwd, relativePath);
+  // A new question or a decision to drop the edit can overtake the read.
+  if (!stillAsked()) return null;
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   const current = appAtomRegistry.get(atom);
   if (!current || current.confirmedAgainst !== undefined || disk === null) return null;

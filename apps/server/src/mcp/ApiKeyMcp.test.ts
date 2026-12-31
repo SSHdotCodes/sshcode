@@ -7,6 +7,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ApiKeyError,
   EnvironmentId,
   ProviderInstanceId,
   ThreadId,
@@ -485,7 +486,6 @@ it.effect(
           suggestedScope: "chat",
         });
         expect((yield* ask({ name, provider: "ANTHROPIC_API_KEY" })).isError).toBe(true);
-        expect((yield* ask({ name: "SIDE_KEY", provider: "EXAMPLE_API_KEY" })).isError).toBe(true);
         expect(cards).toHaveLength(1);
         // What the owner's save stores from that card.
         yield* store.save({
@@ -511,8 +511,8 @@ it.effect(
         // The agent reads what to do next, not only a code.
         expect(JSON.stringify(elsewhere)).toContain("Use request_api_key");
         current = threadId;
-        // A key saved without a provider tells the agent how to fix it; the card then asks the
-        // owner to confirm that very key instead of pasting it again.
+        // A key saved without a provider works as it is. Naming one still asks the owner to
+        // confirm that very key instead of pasting it again.
         const side = yield* store.save({
           name: "SIDE_KEY",
           label: "Side key",
@@ -521,10 +521,9 @@ it.effect(
           expiresAt: null,
           value: Redacted.make("fixture-private-only"),
         });
-        const stuck = yield* call("prepare_api_key", { name: "SIDE_KEY" });
-        expect(stuck.isError).toBe(true);
-        expect(JSON.stringify(stuck)).toContain("Call request_api_key with its name and provider");
-        expect(JSON.stringify(stuck)).toContain("nothing is pasted again");
+        expect((yield* call("prepare_api_key", { name: "SIDE_KEY" })).structuredContent).toEqual({
+          command: expect.stringContaining("It gets SIDE_KEY."),
+        });
         const routed = { name: "SIDE_KEY", provider: "OPENROUTER_API_KEY" };
         expect((yield* ask(routed)).isError).toBe(false);
         expect(cards.at(-1)?.apiKey).toMatchObject({ ...routed, savedId: side.id });
@@ -538,6 +537,42 @@ it.effect(
         const asked = cards.length;
         expect((yield* ask(routed)).structuredContent).toMatchObject({ status: "api_key_saved" });
         expect((yield* call("prepare_api_key", { name: "SIDE_KEY" })).isError).toBe(false);
+        // A standard provider variable saved before cards named providers still needs its
+        // destination confirmed. The next call must find the same key without another paste.
+        const legacy = yield* store.save({
+          name: "GITHUB_TOKEN",
+          label: "GitHub",
+          scope: "all",
+          threadId,
+          expiresAt: null,
+          value: Redacted.make("fixture-private-only"),
+        });
+        const unconfirmed = yield* call("prepare_api_key", { name: legacy.name });
+        expect(unconfirmed.isError).toBe(true);
+        expect(JSON.stringify(unconfirmed)).toContain("request_api_key");
+        for (const options of [{}, { provider: "OTHER_KEY" }]) {
+          yield* ask({ name: legacy.name, ...options });
+          expect(cards.pop()?.apiKey).toMatchObject({
+            name: legacy.name,
+            savedId: legacy.id,
+            provider: legacy.name,
+          });
+        }
+        yield* store.allowSaved({
+          id: legacy.id,
+          thread: { id: threadId, title: "Sample" },
+          name: legacy.name,
+          provider: legacy.name,
+          fits: () => true,
+        });
+        expect((yield* call("prepare_api_key", { name: legacy.name })).structuredContent).toEqual({
+          command: expect.stringContaining("SDK variables"),
+        });
+        for (const part of ["MODAL_TOKEN_SECRET", "MODAL_TOKEN_ID"]) {
+          const result = yield* ask({ name: part });
+          expect(result.isError).toBe(true);
+          expect(JSON.stringify(result)).toContain("Modal");
+        }
         // A name the owner answered with another saved key works like any approved key.
         const main = yield* store.save({
           name: "MY_CLAUDE",
@@ -577,6 +612,453 @@ it.effect(
       ),
       Effect.scoped,
     ),
+);
+
+it.effect("a key for a provider SSHCode does not know works in the chat that got it", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "unknown-provider-key-",
+    });
+    const index = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => registerThreadLinkAndLineageCheck(index)),
+      () => Effect.sync(() => unregisterThreadLinkAndLineageCheck(index)),
+    );
+    const cards: OrchestratorMcpRequestSecretInput[] = [];
+    const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          liveThreadsLayer,
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+          Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+            keyCaller: ({ thread }) =>
+              Effect.succeed({
+                thread: thread!.threadId,
+                project: { id: "id", name: "Sample" },
+                chat: { id: thread!.threadId, device: "Remote" as const, title: "Sample" },
+                privateNow: () => true,
+                current: async () => true,
+              }),
+            // No chat here was allowed a program on a card of its own.
+            connectRequests: () => Effect.succeed({ mine: [], asked: [] }),
+            requestSecret: (_, input) =>
+              Effect.sync(() => {
+                cards.push(input);
+                return { status: "asked", clientRequestId: "sample", note: "Awaiting owner." };
+              }),
+          }),
+          ApiKeyStore.layerForDevice("Remote").pipe(
+            Layer.provide(
+              Layer.mergeAll(ApiKeyVault.layerMemory, ServerConfig.layerTest(directory, directory)),
+            ),
+          ),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const store = yield* ApiKeyStore.ApiKeyStore;
+      const name = "PARALLEL_API_KEY";
+      const seen: unknown[] = [];
+      const callIn = (thread: ThreadId) => (tool: string, args: Record<string, unknown>) =>
+        server.callTool({ name: tool, arguments: args }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            thread: { ...scope.thread!, threadId: thread },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.tap((result) => Effect.sync(() => seen.push(result))),
+        );
+      const about = { label: "Parallel", reason: "Search the web" };
+      const script = ["/opt/probe env/run_probe.py", "it's"];
+      const program = {
+        device: "Remote",
+        kind: "command",
+        tool: "python",
+        variable: name,
+        target: "/opt/probe/bin/python",
+        args: script,
+        delivery: "env",
+      };
+      const route = {
+        device: "Remote",
+        kind: "api",
+        tool: "parallel",
+        variable: name,
+        target: "https://api.example.invalid/v1beta/search",
+        delivery: "env",
+      };
+      const ready = (command: string) => ({
+        command: expect.stringMatching(
+          new RegExp(
+            `secret project --ticket '[0-9a-f:]+' -- ${command}  # Works with any command`,
+          ),
+        ),
+      });
+      /** Every call the agents made that night, in its order. */
+      const recorded = (call: ReturnType<typeof callIn>) =>
+        Effect.gen(function* () {
+          const open = ready("<command> \\[args\\.\\.\\.\\]");
+          expect((yield* call("prepare_api_key", { name })).structuredContent).toEqual(open);
+          expect(
+            (yield* call("prepare_api_key", { name, connect: route })).structuredContent,
+          ).toEqual(open);
+          for (const provider of [name, "PARALLEL_AI_KEY"])
+            expect(
+              (yield* call("request_api_key", { name, provider, ...about })).structuredContent,
+            ).toMatchObject({ status: "api_key_saved" });
+          expect(
+            (yield* call("prepare_api_key", { name, connect: program })).structuredContent,
+          ).toEqual(ready("/opt/probe/bin/python '/opt/probe env/run_probe\\.py' 'it'\\\\''s'"));
+          // The script may read another variable than the key is saved under.
+          expect(
+            (yield* call("prepare_api_key", {
+              name,
+              connect: { ...program, variable: "SEARCH_KEY" },
+            })).structuredContent,
+          ).toEqual(
+            ready(`sh -c 'SEARCH_KEY="\\$${name}" exec "\\$@"' sh /opt/probe/bin/python .*`),
+          );
+          // SSHCode writes no command that sets a loader or shell setting to the key.
+          for (const variable of ["LD_PRELOAD", "PATH", "NODE_OPTIONS", "BASH_ENV"])
+            expect(
+              (yield* call("prepare_api_key", { name, connect: { ...program, variable } }))
+                .structuredContent,
+            ).toEqual(open);
+          expect((yield* call("prepare_api_key", { names: [name] })).structuredContent).toEqual(
+            open,
+          );
+        });
+
+      // The card asks for the key alone: nothing on it is about a provider.
+      const first = callIn(threadId);
+      for (const provider of [undefined, name]) {
+        yield* first("request_api_key", { name, ...about, ...(provider ? { provider } : {}) });
+        expect(cards.pop()?.apiKey).toEqual({ name, syncSupported: true });
+      }
+      // Saved with "This chat only".
+      yield* store.save({
+        name,
+        label: "Parallel",
+        scope: "chat",
+        threadId,
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      yield* recorded(first);
+      expect(cards).toEqual([]);
+
+      // Saved with "All chats": the first use elsewhere asks once, by the chat's access card.
+      const lead = ThreadId.make("api-key-all-chats");
+      const second = callIn(lead);
+      const saved = yield* store.save({
+        name,
+        label: "Parallel",
+        scope: "all",
+        threadId: lead,
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      for (const args of [{ name }, { name, connect: program }]) {
+        const asked = yield* second("prepare_api_key", args);
+        expect(asked.structuredContent).toMatchObject({ status: "asked" });
+      }
+      const asked = yield* second("request_api_key", { name, provider: name, ...about });
+      expect(asked.structuredContent).toMatchObject({ status: "asked" });
+      expect(cards).toHaveLength(3);
+      expect(new Set(cards.map((card) => JSON.stringify(card))).size).toBe(1);
+      expect(cards[0]?.apiKey?.access?.keys).toEqual([
+        expect.objectContaining({ title: "Parallel", savedAs: name, id: saved.id, endpoint: null }),
+      ]);
+      yield* store.projectCommands!.approve(lead, cards[0]!.apiKey!.access!);
+      cards.length = 0;
+      yield* recorded(second);
+      // The chat that saved its own key keeps using that one, and no card opened in either.
+      yield* recorded(first);
+      expect(cards).toEqual([]);
+
+      // What a key's own chat allows is not a lasting connection for every chat.
+      expect((yield* store.list()).flatMap((key) => key.connections ?? [])).toEqual([]);
+      // A service still waits for the owner: a card here asks for exactly this one.
+      const sh = yield* (yield* FileSystem.FileSystem).realPath("/bin/sh");
+      const daemon = { target: sh, args: ["/opt/probe env/serve.py", "a b"], kind: "service" };
+      const waiting = yield* second("prepare_api_key", { name, connect: daemon });
+      expect(waiting.structuredContent).toEqual({
+        status: "asked",
+        note: expect.stringMatching(
+          /^The owner is asked on a card here: "Let serve\.py use your Parallel key\?" .*, with the command to run\./,
+        ),
+      });
+      const card = cards.pop()!;
+      expect(card).toMatchObject({
+        reason: `${sh.slice(sh.lastIndexOf("/") + 1)} serve.py with 1 more argument, on Remote`,
+        apiKey: {
+          name,
+          connect: {
+            keyId: saved.id,
+            args: daemon.args,
+            connection: { device: "Remote", kind: "service", tool: "serve.py", target: sh },
+          },
+        },
+      });
+      const { connection } = card.apiKey!.connect!;
+      yield* store.manage({ action: "connect", id: saved.id, connection });
+      const connected = yield* second("prepare_api_key", { name, connect: daemon });
+      expect(connected.structuredContent).toEqual({
+        launch: expect.stringMatching(
+          new RegExp(
+            `^The owner already connected this\\. Run: .* secret exec --kind service --tool serve\\.py -- ${sh} '/opt/probe env/serve\\.py' 'a b'$`,
+          ),
+        ),
+      });
+      expect(cards).toEqual([]);
+      // The same file name in another folder is another program: it gets a name of its own, so
+      // allowing it does not end the first one.
+      const elsewhere = { ...daemon, args: ["/opt/other/serve.py", "a b"] };
+      yield* second("prepare_api_key", { name, connect: elsewhere });
+      expect(cards.pop()).toMatchObject({
+        reason: `${sh.slice(sh.lastIndexOf("/") + 1)} serve.py with 1 more argument, on Remote`,
+        apiKey: { connect: { args: elsewhere.args, connection: { tool: "serve.py-2" } } },
+      });
+      // Each refusal says what to pass instead.
+      for (const [target, answer] of [
+        [
+          "https://api.example.invalid/v1/search?q=1#a",
+          "Pass target as https://api.example.invalid/v1/search.",
+        ],
+        [
+          "venv/bin/python",
+          "Pass target as an absolute path or HTTPS address, not venv/bin/python.",
+        ],
+        ["/opt/gone", "There is no program at /opt/gone."],
+        ["/opt/bin/codex", "There is no program at /opt/bin/codex."],
+      ]) {
+        const refused = yield* second("prepare_api_key", {
+          name,
+          connect: {
+            target,
+            kind: target!.startsWith("https:") ? "api" : "service",
+            device: "Remote",
+          },
+        });
+        // An address this chat may already use needs no request at all.
+        if (target!.startsWith("https:")) expect(refused.structuredContent).toEqual(ready(".*"));
+        else expect(JSON.stringify(refused)).toContain(answer);
+      }
+      // A chat-only key stays out of services; the answer names what works.
+      const service = yield* first("prepare_api_key", {
+        name: "PARALLEL_CHAT_KEY",
+        connect: { ...program, kind: "service" },
+      });
+      expect(JSON.stringify(service)).toContain("Use request_api_key");
+      yield* store.save({
+        name: "PARALLEL_CHAT_KEY",
+        label: "Parallel",
+        scope: "chat",
+        threadId,
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      const chatOnly = yield* first("prepare_api_key", {
+        name: "PARALLEL_CHAT_KEY",
+        connect: { ...program, kind: "service" },
+      });
+      expect(chatOnly.isError).toBe(true);
+      expect(JSON.stringify(chatOnly)).toContain("Call prepare_api_key with");
+      expect(JSON.stringify([seen, cards])).not.toContain("fixture-private-only");
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        McpServer.McpServer.layer,
+        NodeHttpServer.layerTest,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      ),
+    ),
+    Effect.scoped,
+  ),
+);
+
+it.effect("a yes in a chat is the last card for that key there, also for the chat's own key", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "program-covers-chat-",
+    });
+    const index = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        registerThreadLinkAndLineageCheck(index);
+      }),
+      () =>
+        Effect.sync(() => {
+          unregisterThreadLinkAndLineageCheck(index);
+        }),
+    );
+    const cards: OrchestratorMcpRequestSecretInput[] = [];
+    const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          liveThreadsLayer,
+          Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+          Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+          Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+            keyCaller: ({ thread }) =>
+              Effect.succeed({
+                thread: thread!.threadId,
+                project: { id: "id", name: "Sample" },
+                chat: { id: thread!.threadId, device: "Remote" as const, title: "Sample" },
+                privateNow: () => true,
+                current: async () => true,
+              }),
+            connectRequests: () => Effect.succeed({ mine: [], asked: [] }),
+            requestSecret: (_, input) =>
+              Effect.sync(() => {
+                cards.push(input);
+                return { status: "asked", clientRequestId: "sample", note: "Awaiting owner." };
+              }),
+          }),
+          ApiKeyStore.layerForDevice("Remote").pipe(
+            Layer.provide(
+              Layer.mergeAll(ApiKeyVault.layerMemory, ServerConfig.layerTest(directory, directory)),
+            ),
+          ),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const store = yield* ApiKeyStore.ApiKeyStore;
+      const seen: unknown[] = [];
+      const callIn = (thread: ThreadId) => (connect: Record<string, unknown>) =>
+        server.callTool({ name: "prepare_api_key", arguments: { name, connect } }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...scope,
+            thread: { ...scope.thread!, threadId: thread },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.tap((result) => Effect.sync(() => seen.push(result))),
+          Effect.map((result) => result.structuredContent),
+        );
+      // A key SSHCode knows the provider of, so a chat's approval sends it only there.
+      const name = "OPENAI_WORK_KEY";
+      const saved = yield* store.save({
+        name,
+        provider: "OPENAI_API_KEY",
+        label: "OpenAI",
+        scope: "all",
+        threadId: null,
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      const sh = yield* (yield* FileSystem.FileSystem).realPath("/bin/sh");
+      const asked = {
+        status: "asked",
+        note: expect.stringContaining("The owner is asked on a card"),
+      };
+      const access = {
+        status: "asked",
+        note: expect.stringContaining("The owner has the access card"),
+      };
+      const first = callIn(threadId);
+      const elsewhere = callIn(ThreadId.make("api-key-other-chat"));
+      const ready = (command: string) => ({
+        command: expect.stringMatching(
+          new RegExp(
+            `secret project --ticket '[0-9a-f:]+' -- ${command}  # Works with any command in this chat, on this computer, once per call\\. It gets ${name}\\.$`,
+          ),
+        ),
+      });
+
+      // A chat without any yes: a program asks on its own card, which makes the offer.
+      expect(yield* first({ target: sh, args: ["/w/run.py", "--step", "1"] })).toEqual(asked);
+      const card = cards.pop()!;
+      expect(card.apiKey?.connect).toMatchObject({ keyId: saved.id, forChat: true });
+      // Nothing is the chat's before the owner answers: another step asks again.
+      expect(yield* first({ target: sh, args: ["/w/run.py", "--step", "2"] })).toEqual(asked);
+      expect(cards.pop()?.apiKey?.connect?.forChat).toBe(true);
+      // Only a command on this computer makes that offer.
+      for (const kind of ["service", "job"]) {
+        expect(yield* first({ target: sh, args: ["/w/serve.py"], kind })).toEqual(asked);
+        expect(cards.pop()?.apiKey?.connect).not.toHaveProperty("forChat");
+      }
+
+      yield* store.allowConnection({
+        id: saved.id,
+        connection: card.apiKey!.connect!.connection,
+        thread: { id: threadId, title: "Sample" },
+        forChat: true,
+      });
+      // Other arguments, another script, another program: each gets the key under its own name,
+      // in the words an agent knows from a key without a provider.
+      expect(yield* first({ target: sh, args: ["/w/run.py", "--step", "2"] })).toEqual(
+        ready(`${sh} /w/run\\.py --step 2`),
+      );
+      expect(yield* first({ target: sh, args: ["/w/train.py"] })).toEqual(
+        ready(`${sh} /w/train\\.py`),
+      );
+      const env = yield* (yield* FileSystem.FileSystem).realPath("/usr/bin/env");
+      expect(yield* first({ target: env, args: ["true"] })).toEqual(ready(`${env} true`));
+      // The program may read another variable than the key is saved under.
+      expect(yield* first({ target: env, args: ["true"], variable: "OPENAI_API_KEY" })).toEqual(
+        ready(`sh -c 'OPENAI_API_KEY="\\$${name}" exec "\\$@"' sh ${env} true`),
+      );
+      expect(cards).toEqual([]);
+      expect((yield* store.list())[0]?.connections).toHaveLength(1);
+
+      // A service, an address and another chat are still questions of their own.
+      expect(yield* first({ target: sh, args: ["/w/serve.py"], kind: "service" })).toEqual(asked);
+      expect(yield* first({ target: "https://api.openai.com/v1/responses" })).toEqual(asked);
+      expect(yield* elsewhere({ target: sh, args: ["/w/run.py", "--step", "2"] })).toEqual(asked);
+      expect(cards).toHaveLength(3);
+      cards.length = 0;
+
+      // The chat's own key, saved before its card said that commands get it: asked once, on the
+      // chat's access card, where it was refused outright before.
+      const own = "OPENAI_SIDE_KEY";
+      yield* store.save({
+        name: own,
+        provider: "OPENAI_API_KEY",
+        label: "OpenAI",
+        scope: "chat",
+        threadId,
+        expiresAt: null,
+        value: Redacted.make("fixture-private-only"),
+      });
+      const program = { target: sh, args: ["/w/run.py"] };
+      const call = (connect: Record<string, unknown>) =>
+        server.callTool({ name: "prepare_api_key", arguments: { name: own, connect } }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.tap((result) => Effect.sync(() => seen.push(result))),
+          Effect.map((result) => result.structuredContent),
+        );
+      expect(yield* call(program)).toEqual(access);
+      const mine = cards.pop()!;
+      expect(mine.apiKey).toMatchObject({ itself: true, access: { keys: [{ name: own }] } });
+      yield* store.projectCommands!.approve(threadId, mine.apiKey!.access!, undefined, true);
+      expect(yield* call(program)).toEqual({
+        command: expect.stringMatching(
+          new RegExp(
+            ` -- ${sh} /w/run\\.py  # Works with any command in this chat, .* It gets ${own}\\.$`,
+          ),
+        ),
+      });
+      expect(cards).toEqual([]);
+      expect(JSON.stringify([seen, cards])).not.toContain("fixture-private-only");
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        McpServer.McpServer.layer,
+        NodeHttpServer.layerTest,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      ),
+    ),
+    Effect.scoped,
+  ),
 );
 
 it.effect(
@@ -691,7 +1173,7 @@ it.effect(
         expect(reused.structuredContent).toMatchObject({
           status: "api_key_saved",
           // Asking again opens no card, so the note says how a refused key gets replaced.
-          note: "Project key ready. Use prepare_api_key with OPENROUTER_API_KEY. If the provider refuses it, ask the user to replace it in Settings › API keys.",
+          note: "Project key ready. Use prepare_api_key with OPENROUTER_API_KEY. If the provider refuses it, ask the user to replace it in Settings › Providers.",
         });
         const prep = yield* call("prepare_api_key", { name: alias });
         expect(prep.structuredContent).toMatchObject({
@@ -861,4 +1343,270 @@ it.effect("D-1: linked chats get no keys, while unlinked chats keep working", ()
     ),
     Effect.scoped,
   ),
+);
+
+it.effect(
+  "a computer by itself: one Allow for a saved key, and no card or answer speaks of a second computer",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "one-computer-key-" });
+      const index = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => registerThreadLinkAndLineageCheck(index)),
+        () => Effect.sync(() => unregisterThreadLinkAndLineageCheck(index)),
+      );
+      const cards: OrchestratorMcpRequestSecretInput[] = [];
+      const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            liveThreadsLayer,
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+            Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+              connectRequests: () => Effect.succeed({ mine: [], asked: [] }),
+              keyCaller: ({ thread }) =>
+                Effect.succeed({
+                  thread: thread!.threadId,
+                  project: { id: "id", name: "Sample" },
+                  chat: { id: thread!.threadId, device: "Mac" as const, title: "Sample" },
+                  privateNow: () => true,
+                  current: async () => true,
+                }),
+              requestSecret: (_, input) =>
+                Effect.sync(() => {
+                  cards.push(input);
+                  return { status: "asked", clientRequestId: "sample", note: "Awaiting owner." };
+                }),
+            }),
+            // What an installed app or server builds: see `ApiKeyStore.layerLive`.
+            ApiKeyStore.layerForDevice("Mac", true).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ApiKeyVault.layerMemory,
+                  ServerConfig.layerTest(directory, directory),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const store = yield* ApiKeyStore.ApiKeyStore;
+        const name = "PARALLEL_API_KEY";
+        const seen: unknown[] = [];
+        const call = (tool: string, args: Record<string, unknown>) =>
+          server.callTool({ name: tool, arguments: args }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+            Effect.tap((result) => Effect.sync(() => seen.push(result))),
+          );
+
+        // Nothing saved yet: the paste card offers no sync between computers.
+        yield* call("request_api_key", { name, label: "Parallel", reason: "Search the web" });
+        expect(cards.pop()?.apiKey).toEqual({ name });
+
+        // Saved once in Settings, for all chats.
+        const [saved] = yield* store.manage({
+          action: "save",
+          name,
+          replaceId: null,
+          secret: Redacted.make("fixture-private-only"),
+        });
+        expect((yield* call("prepare_api_key", { name })).structuredContent).toMatchObject({
+          status: "asked",
+        });
+        const access = cards.pop()!;
+        expect(access.apiKey).toEqual({
+          name,
+          alone: true,
+          itself: true,
+          access: {
+            chat: { id: threadId, device: "Mac", title: "Sample" },
+            keys: [expect.objectContaining({ title: "Parallel", id: saved!.id, endpoint: null })],
+          },
+        });
+
+        // One Allow, then every command of the chat.
+        yield* store.projectCommands!.approve(threadId, access.apiKey!.access!);
+        for (const args of [{ name }, { names: [name] }, { name }])
+          expect((yield* call("prepare_api_key", args)).structuredContent).toEqual({
+            command: expect.stringMatching(
+              /secret project --ticket '[0-9a-f:]+' -- <command> \[args\.\.\.\]  # Works with any command in this chat/,
+            ),
+          });
+        expect(
+          (yield* call("request_api_key", { name, label: "Parallel", reason: "Again" }))
+            .structuredContent,
+        ).toMatchObject({ status: "api_key_saved" });
+        expect(cards).toEqual([]);
+
+        // A lasting connection to one program is asked on a card that names no computer.
+        const sh = yield* fs.realPath("/bin/sh");
+        const daemon = { target: sh, args: ["/opt/probe/serve.py", "a b"], kind: "service" };
+        expect(
+          (yield* call("prepare_api_key", { name, connect: daemon })).structuredContent,
+        ).toMatchObject({ status: "asked" });
+        const connect = cards.pop()!;
+        expect(connect.reason).toBe(
+          `${sh.slice(sh.lastIndexOf("/") + 1)} serve.py with 1 more argument`,
+        );
+        expect(connect.apiKey).toMatchObject({ name, alone: true });
+        const { connection } = connect.apiKey!.connect!;
+        yield* store.manage({ action: "connect", id: saved!.id, connection });
+        expect(
+          (yield* call("prepare_api_key", { name, connect: daemon })).structuredContent,
+        ).toEqual({
+          launch: expect.stringMatching(
+            /^The owner already connected this\. Run: .* secret exec --kind service --tool serve\.py -- /,
+          ),
+        });
+
+        // There is no other computer, so either name an agent picks means this one.
+        const other = { ...daemon, args: ["/opt/probe/other.py"], device: "Remote" };
+        expect(
+          (yield* call("prepare_api_key", { name, connect: other })).structuredContent,
+        ).toMatchObject({ status: "asked" });
+        expect(cards.pop()!.apiKey!.connect!.connection.device).toBe("Mac");
+        const said = JSON.stringify([seen, cards, access, connect.reason, connect.label]);
+        expect(said).not.toMatch(/Remote|sync/i);
+        expect(said).not.toContain("fixture-private-only");
+        // The list on disk is what the previous version reads: no revision, no other computer.
+        const rows = JSON.parse(
+          yield* fs.readFileString(`${directory}/userdata/sshcode-api-keys.json`),
+        ) as ReadonlyArray<Record<string, unknown>>;
+        expect(rows.map((row) => [row.revision, row.devices, row.macManaged])).toEqual([
+          [undefined, undefined, undefined],
+        ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpServer.McpServer.layer,
+          NodeHttpServer.layerTest,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "request_api_key matches prepare_api_key when a reboot erased an approved key's vault value",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+        prefix: "api-key-reboot-test-",
+      });
+      const index = { isLive: () => true, isLinked: () => false, lineageOf: () => undefined };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          registerThreadLinkAndLineageCheck(index);
+        }),
+        () =>
+          Effect.sync(() => {
+            unregisterThreadLinkAndLineageCheck(index);
+          }),
+      );
+      const vaultEntries = new Map<string, Redacted.Redacted<string>>();
+      const vault = ApiKeyVault.ApiKeyVault.of({
+        openEnrollment: () => Effect.fail(new ApiKeyError({ reason: "storage" })),
+        get: (id) => Effect.sync(() => vaultEntries.get(id)),
+        set: (id, value) =>
+          Effect.sync(() => {
+            vaultEntries.set(id, value);
+          }),
+        remove: (id) =>
+          Effect.sync(() => {
+            vaultEntries.delete(id);
+          }),
+      });
+      const cards: ProjectKeyAccess[] = [];
+      const layer = McpHttpServer.toolkitRegistration(OrchestratorToolkit, Handlers.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            liveThreadsLayer,
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+            Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+              keyCaller: () =>
+                Effect.succeed({
+                  thread: threadId,
+                  project: { id: "id", name: "Sample" },
+                  chat: { id: threadId, device: "Remote" as const, title: "Sample" },
+                  ancestors: [],
+                  privateNow: () => true,
+                  current: async () => true,
+                }),
+              requestSecret: (_, input) =>
+                Effect.sync(() => {
+                  if (input.apiKey?.access) cards.push(input.apiKey.access);
+                  return { status: "asked", clientRequestId: "sample", note: "Awaiting approval." };
+                }),
+            }),
+            ApiKeyStore.layerForDevice("Remote").pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ApiKeyVault.ApiKeyVault, vault),
+                  ServerConfig.layerTest(directory, directory),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const store = yield* ApiKeyStore.ApiKeyStore;
+        const saved = yield* store.save({
+          threadId,
+          label: "OpenAI",
+          name: "OPENAI_API_KEY",
+          scope: "all",
+          expiresAt: null,
+          value: Redacted.make("fixture-reboot-key"),
+        });
+        yield* store.manage({
+          action: "assign",
+          id: saved.id,
+          previous: null,
+          replaceId: null,
+          projectKey: { provider: "OPENAI_API_KEY" },
+        });
+        const call = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+        yield* call("prepare_api_key", { name: "OPENAI_API_KEY" });
+        yield* store.projectCommands!.approve(threadId, cards[0]!);
+        // Simulate a Linux reboot wiping the kernel keyring while metadata remains.
+        vaultEntries.clear();
+        const prep = yield* call("prepare_api_key", { name: "OPENAI_API_KEY" });
+        const req = yield* call("request_api_key", {
+          name: "OPENAI_API_KEY",
+          label: "OpenAI",
+          reason: "Test",
+        });
+        expect(prep.isError).toBe(true);
+        expect(req.isError).toBe(true);
+        expect(req.content).toEqual(prep.content);
+        expect(JSON.stringify(req)).not.toContain("Approved");
+        expect(cards).toHaveLength(1);
+      }).pipe(Effect.provide(layer));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpServer.McpServer.layer,
+          NodeHttpServer.layerTest,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
 );

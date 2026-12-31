@@ -21,7 +21,7 @@ const texts = (projection: OrchestrationV2ThreadProjection | undefined) =>
  * thread's turn ends while that grandchild runs. Ending the foreground call
  * leaves the grandchild running: the run waits on it, its report reaches
  * the subagent that started it, and that subagent's answer is a second turn
- * on its own thread. Only then does the run complete.
+ * on its own thread. That answer can arrive after the root run completes.
  */
 export function assertOpenCode2NestedBackgroundOutput(
   result: OrchestratorV2ScenarioResult,
@@ -68,9 +68,18 @@ export function assertOpenCode2NestedBackgroundOutput(
       event.payload.id === projection.runs[0]?.id &&
       event.payload.status === "completed",
   );
+  const middleReplyDone = indexOf(
+    (event) =>
+      event.type === "provider-turn.updated" &&
+      event.threadId === middleThread.thread.id &&
+      event.payload.ordinal === 2 &&
+      event.payload.status === "completed",
+  );
   assert.isAtLeast(rootTurnEnded, 0);
   assert.isAbove(grandchildDone, rootTurnEnded, "the thread's turn ends before the grandchild");
   assert.isAbove(runCompleted, grandchildDone, "the run waits for the grandchild");
+
+  assert.isAbove(middleReplyDone, runCompleted, "the middle subagent replied after the checkpoint");
 
   const shell = result.shellSnapshot.threads.find((thread) => thread.id === projection.thread.id);
   assert.deepEqual(shell?.pendingBackgroundTasks ?? [], []);

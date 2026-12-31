@@ -37,7 +37,7 @@ const list = {
   truncated: false,
   nextCursors: {},
 };
-function detail(number: number) {
+export function detail(number: number, review: boolean) {
   return {
     ...entries[number - 1],
     body: `Check the new sidebar width for change ${number}.\n\n- Open a chat\n- Resize the window\n- Check the scroll position`,
@@ -49,14 +49,14 @@ function detail(number: number) {
     mergeCapabilities: { merge: false, squash: false, rebase: false },
     viewerPermissions: {
       actions: [],
-      comment: false,
+      comment: review,
       resolve: false,
       verdicts: [],
       requestReviewers: false,
     },
     capabilities: {
-      diff: false,
-      comment: false,
+      diff: review,
+      comment: review,
       actions: [],
       mergeMethods: [],
       search: true,
@@ -65,8 +65,43 @@ function detail(number: number) {
     },
   };
 }
-export async function servePullRequests(page: Page) {
-  await page.routeWebSocket(/\/ws\?/, (socket) => {
+export const reviewReplies: Record<string, unknown> = {
+  "pullRequests.activity": {
+    comments: [],
+    commentCount: 0,
+    commentsTruncated: false,
+    reviewThreads: [],
+    commits: [],
+  },
+  "pullRequests.filesViewed": { files: [], truncated: false },
+  "pullRequests.checks": { state: "open", checks: [] },
+  "pullRequests.listStats": { stats: [] },
+  "pullRequests.linkedThreads": { threads: [] },
+};
+
+export async function servePullRequests(page: Page, review = false) {
+  if (review) {
+    await page.route("**/api/pull-requests/diff", (route) =>
+      route.fulfill({
+        json: {
+          patch: [
+            "diff --git a/src/chat.ts b/src/chat.ts",
+            "--- a/src/chat.ts",
+            "+++ b/src/chat.ts",
+            "@@ -1 +1 @@",
+            "-export const width = 3;",
+            "+export const width = 4;",
+            "",
+          ].join("\n"),
+          truncated: false,
+          nextCursor: null,
+        },
+      }),
+    );
+  }
+  // The preview stream also ends in /ws, but has its own frame source.
+  const rpc = (url: URL) => url.pathname === "/ws";
+  await page.routeWebSocket(rpc, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
       if (typeof message === "string" && message.includes('"tag":"pullRequests.')) {
@@ -75,8 +110,10 @@ export async function servePullRequests(page: Page) {
           tag === "pullRequests.list"
             ? list
             : tag === "pullRequests.detail"
-              ? detail(payload.number ?? payload.reference?.number)
-              : undefined;
+              ? detail(payload.number ?? payload.reference?.number, review)
+              : review
+                ? reviewReplies[tag]
+                : undefined;
         if (value !== undefined) {
           socket.send(
             JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value } }),

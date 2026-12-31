@@ -75,6 +75,50 @@ describe("chat composer connection notice", () => {
     expect(sending.description).not.toContain("write a draft");
   });
 
+  it("promises no saved messages to a chat that has none here yet", () => {
+    const unloaded = { ...failed("unreachable"), messagesMissing: true };
+    expect(environmentRecoveryBannerItem(unloaded)?.description).toMatch(
+      /Messages load once connected\. You can write a draft\.$/,
+    );
+    expect(
+      environmentRecoveryBannerItem({ ...unloaded, waitingToSend: true })?.description,
+    ).toMatch(/Waiting to send · Your draft stays here$/);
+    const offline = environmentRecoveryBannerItem({
+      ...unloaded,
+      connection: connection("offline"),
+      issue: null,
+    });
+    expect(offline?.description).toBe("Messages load once connected");
+  });
+
+  it.each(["offline", "available"] as const)(
+    "shows the unsent draft instead of promising chat history while %s",
+    (phase) => {
+      const input = {
+        ...failed("unreachable"),
+        connection: connection(phase),
+        issue: null,
+        draftOnly: true,
+      };
+      expect(environmentRecoveryBannerItem(input)?.description).toBe("Your draft stays here");
+      expect(
+        environmentRecoveryBannerItem({ ...input, connection: connection("connected") }),
+      ).toBeNull();
+    },
+  );
+
+  it("explains a pending send before the first connection has reported an issue", () => {
+    const input = {
+      ...failed("unreachable"),
+      connection: connection("connecting"),
+      issue: null,
+      waitingToSend: true,
+    };
+    expect(environmentRecoveryBannerItem(input)?.description).toBe(
+      "Waiting to send · Your draft stays here",
+    );
+  });
+
   it("points a chat with an expired pairing to Connections instead of retrying it", async () => {
     const input = failed("expired");
     const item = environmentRecoveryBannerItem(input)!;
@@ -121,11 +165,18 @@ describe("chat composer connection notice", () => {
     expect(screen).not.toContain("once Desk is back");
   });
 
-  it("shows a quiet reconnect as working, with nothing to press", () => {
+  it("shows a quiet reconnect as working, with nothing to press", async () => {
     const item = banner(connection("reconnecting"));
     expect(item).toMatchObject({ variant: "default", title: "Reconnecting to Mac mini…" });
     expect(item?.description).toBeUndefined();
     expect(item?.actions).toBeUndefined();
+    await show(item?.icon);
+    // A transform on the SVG itself wakes Chromium's main thread at each refresh.
+    const moving = container
+      .querySelector("svg")
+      ?.closest<HTMLElement>('[class~="motion-safe:visible-animate-spin"]');
+    expect(moving).toBeInstanceOf(HTMLElement);
+    expect(moving?.style.getPropertyValue("--visible-animation-state")).toBe("paused");
   });
 
   it("keeps a failing reconnect neutral and puts its raw cause in the details", async () => {
@@ -148,6 +199,44 @@ describe("chat composer connection notice", () => {
     const disconnected = banner(connection("available"));
     expect(disconnected).toMatchObject({ title: "Mac mini is disconnected" });
     expect(await show(disconnected?.actions)).toBe("Reconnect");
+  });
+
+  it("opens Connections from a draft or an unloaded chat when it can update the computer", async () => {
+    const input = {
+      ...failed("unreachable"),
+      label: "Computer A",
+      hideDetails: true,
+      connection: connection("unsupported", "Update SSHCode on Desk."),
+      issue: null,
+      serverUpdateRequired: true,
+      draftOnly: true,
+    };
+    const item = environmentRecoveryBannerItem(input)!;
+    expect(item.title).toBe("Update SSHCode on Computer A");
+    expect(item.description).toBe("Your draft stays here");
+    expect(await show(item.actions)).toBe("Open Connections");
+    await act(async () => container.querySelector("button")!.click());
+    const screen = await show(<EnvironmentRecoveryScreen {...input} />);
+    expect(screen).not.toMatch(/Desk|draft|once .* is back/);
+    expect(screen).toContain("Messages load once connected");
+    expect(screen).toContain("Open Connections");
+    await act(async () => container.querySelector("button")!.click());
+    expect(input.onOpenConnections).toHaveBeenCalledTimes(2);
+    expect(input.onRetry).not.toHaveBeenCalled();
+    expect(
+      environmentRecoveryBannerItem({ ...input, connection: connection("connected") }),
+    ).toBeNull();
+  });
+
+  it("keeps the instruction to update this device when the remote computer is newer", async () => {
+    const input = {
+      ...failed("unreachable"),
+      connection: connection("unsupported", "Update SSHCode on this device."),
+      serverUpdateRequired: false,
+    };
+    const screen = await show(<EnvironmentRecoveryScreen {...input} />);
+    expect(screen).toContain("Update SSHCode on this device.");
+    expect(container.querySelector("button")).toBeNull();
   });
 
   it("uses amber only when the connection has stopped for the owner to fix", async () => {

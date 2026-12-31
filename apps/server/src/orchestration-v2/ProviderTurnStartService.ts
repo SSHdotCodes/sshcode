@@ -12,6 +12,7 @@ import {
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { appDurableJobs } from "../monitors/appMonitorCounts.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import type { NoticeDelivery } from "../teamBoard/TeamBoardMailbox.ts";
 import { participatesInTeamBoard, TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
@@ -101,10 +102,11 @@ import * as HandoffBriefService from "./HandoffBriefService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { deliverContextHandoffs } from "./ContextHandoffDelivery.ts";
 import { nativeContextState } from "./nativeContextState.ts";
-import { withUnreadMessages } from "./MidTurnMessageReplay.ts";
+import { AGENT_WORK_ITEM_TYPES, withUnreadMessages } from "./MidTurnMessageReplay.ts";
 import { wholeTurnStartHistory } from "./turnStartHistory.ts";
 import {
   delegatedCompletionWakeDetail,
+  isAgentSentMessage,
   isProviderStartedTurn,
   requestLength,
   resultsForNextTurn,
@@ -374,6 +376,73 @@ export const layer: Layer.Layer<
         input.currentRunOrdinal <= 1
           ? Effect.succeed([])
           : projectionStore.getInheritedBackgroundTurnItems(input);
+    // A turn can be on disk before its prompt reaches the native session. Only check
+    // a silent cut, never repeat a request the agent already acted on.
+    const missingRestartRequest = Effect.fnUntraced(function* (
+      run: OrchestrationV2Run,
+      projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerTurns">,
+      providerThread: OrchestrationV2ThreadProjection["providerThreads"][number],
+      check: NonNullable<ProviderAdapter.ProviderAdapterV2SessionRuntime["hasRestartPrompt"]>,
+    ) {
+      const cut = new Set<RunId>();
+      let source = run;
+      while (source.restartContinuationOfRunId !== undefined) {
+        const previous = projection.runs.find((r) => r.id === source.restartContinuationOfRunId);
+        if (
+          !previous ||
+          previous.providerThreadId !== providerThread.id ||
+          previous.status !== "cancelled" ||
+          cut.has(previous.id)
+        )
+          return;
+        cut.add(previous.id);
+        source = previous;
+      }
+      const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
+      if (!turn || turn.status !== "cancelled" || turn.promptDropped) return;
+      const { messages, turnItems } = yield* projectionStore.getThreadRecords(
+        run.threadId,
+        ["messages", "turnItems"],
+        {
+          messageIds: [source.userMessageId],
+          turnItemRunIds: [...cut],
+          turnItemTypes: [
+            ...AGENT_WORK_ITEM_TYPES,
+            "assistant_message",
+            "approval_request",
+            "user_input_request",
+          ],
+        },
+      );
+      if (
+        turnItems.some(
+          (item) => item.providerTurnId != null && item.runId !== null && cut.has(item.runId),
+        )
+      )
+        return;
+      const request = messages.find((m) => m.id === source.userMessageId);
+      if (
+        !request ||
+        (request.createdBy !== "user" && !isAgentSentMessage(request)) ||
+        (!request.text.trim() && request.attachments.length === 0) ||
+        isSlashCommand(request.text) ||
+        fromLinkedChat(request)
+      )
+        return;
+      const text = linkedPeerPrompt(
+        request.linkedPeer,
+        projectComposerContextForProvider({
+          text: request.text,
+          records: request.context?.records ?? [],
+        }),
+        request.senderThreadId,
+        request.senderLabel,
+      );
+      const present = yield* check({ providerThread, turn, text }).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      return present === false ? { text, attachments: request.attachments } : undefined;
+    });
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
     const leftOutNotices = makeLeftOutNotices();
@@ -1048,6 +1117,10 @@ export const layer: Layer.Layer<
             activeAttemptId: attempt.id,
             expectedStatus: "starting",
             events: [...events, ...(input.additionalEvents ?? [])],
+            effects:
+              status === "failed" && item?.type === "error"
+                ? RunExecutionService.remoteLimitContinuation(projection.thread, run, item.failure)
+                : [],
           });
           if (!written.committed) return "stopped" as const;
           if (status === "starting") return "switched" as const;
@@ -2062,6 +2135,11 @@ export const layer: Layer.Layer<
                   threadId: projection.thread.id,
                   modelSelection,
                   runtimePolicy: resolvedRuntimePolicy,
+                  hasTurns: projection.attempts.some(
+                    (source) =>
+                      source.providerThreadId === providerThread.id &&
+                      source.nativeThreadId === providerThread.nativeThreadRef?.nativeId,
+                  ),
                   copyWhenHeld: true,
                 }),
           );
@@ -2139,6 +2217,29 @@ export const layer: Layer.Layer<
           yield* writeProviderStart(
             endProviderStartItem(slowStart, "completed", yield* DateTime.now),
           );
+        const missing =
+          run.restartContinuationOfRunId !== undefined &&
+          !resumeFellBack &&
+          !run.accountMoveContinuation &&
+          attempt.reason !== "steering_restart" &&
+          session.hasRestartPrompt
+            ? yield* missingRestartRequest(
+                run,
+                projection,
+                loadedProviderThread,
+                session.hasRestartPrompt,
+              )
+            : undefined;
+        const promptAttachments = missing
+          ? [
+              ...new Map(
+                [...missing.attachments, ...providerMessage.attachments].map((file) => [
+                  file.id,
+                  file,
+                ]),
+              ).values(),
+            ]
+          : providerMessage.attachments;
         const projectedText = projectComposerContextForProvider({
           text: providerMessage.text,
           records: providerMessage.context?.records ?? [],
@@ -2220,7 +2321,7 @@ export const layer: Layer.Layer<
           const budgetInput = {
             tokenCap: DEFAULT_HANDOFF_TOKEN_CAP,
             userText: originalUserText,
-            attachments: providerMessage.attachments,
+            attachments: promptAttachments,
             providerThread: { ...loadedProviderThread, contextUsage: usage },
             nativeContextEstimate,
             modelContextWindow: knownModelWindow ?? usage?.maxTokens,
@@ -2240,7 +2341,7 @@ export const layer: Layer.Layer<
               knownModelWindow !== undefined &&
               (usage?.usedTokens ?? nativeContextEstimate) +
                 Buffer.byteLength(originalUserText) +
-                attachmentTokenAllowance(providerMessage.attachments) >
+                attachmentTokenAllowance(promptAttachments) >
                 knownModelWindow) ||
             needsFreshHandoff
           ) {
@@ -2306,6 +2407,11 @@ export const layer: Layer.Layer<
         };
         const carriedTasks = takesNotes ? resultsForNextTurn(projection) : [];
         const carriedTaskIds = carriedTasks.map((task) => task.id);
+        // Opening a session can take long enough for a stopped task to report before
+        // we even commit this run. Remember what this prompt actually says.
+        const carriedStopTaskIds = carriedTasks.flatMap((task) =>
+          "stopping" in task ? [task.id] : [],
+        );
         // A retry can quote the original wake inside a new system message. Keep ownership
         // of those results on this run, but don't prepend them to the prompt again.
         const repeated =
@@ -2326,6 +2432,7 @@ export const layer: Layer.Layer<
           status: "running",
           startedAt: run.startedAt ?? now,
           ...(carriedTaskIds.length ? { carriedTaskIds } : {}),
+          ...(carriedStopTaskIds.length ? { carriedStopTaskIds } : {}),
         };
         const runningAttempt: OrchestrationV2RunAttempt = {
           ...attempt,
@@ -2540,7 +2647,11 @@ export const layer: Layer.Layer<
         const restartNote =
           restartCancelledWork.length === 0 || !takesNotes
             ? ""
-            : restartCancelledBackgroundWorkNote(restartCancelledWork);
+            : restartCancelledBackgroundWorkNote(
+                restartCancelledWork,
+                false,
+                appDurableJobs(input.threadId),
+              );
         const fixedTokenCap = yield* handoffTokenCapConfig.pipe(
           Effect.orElseSucceed(() => Option.none<number>()),
         );
@@ -2780,6 +2891,9 @@ export const layer: Layer.Layer<
             ? `${chatControls.subagentsEnabled(projection.thread.id) ? SUBAGENTS_ON_USER_LINE : SUBAGENTS_OFF_USER_LINE}\n`
             : "";
         const userText =
+          (missing === undefined
+            ? ""
+            : `The saved chat lacks this request. Check what ran before repeating work.\n${missing.text}\n\n`) +
           (cutMessages.length === 0
             ? ""
             : projectComposerContextForProvider({
@@ -2895,7 +3009,7 @@ export const layer: Layer.Layer<
                       restartNote === ""
                         ? turnInput.message.text
                         : `${restartNote}\n\n${turnInput.message.text}`,
-                    attachments: providerMessage.attachments,
+                    attachments: promptAttachments,
                     providerThread: budgetProviderThread,
                     nativeContextEstimate:
                       budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -3211,7 +3325,7 @@ export const layer: Layer.Layer<
             // The messages a cut turn never read are asked for now too, unless untrusted text
             // or a non-request turn would be brought into the skill-dispatch suffix.
             requestLength: cutExtendsRequest ? userText.length : currentRequestLength,
-            attachments: [...cut.attachments, ...providerMessage.attachments],
+            attachments: [...cut.attachments, ...promptAttachments],
             createdBy: message.createdBy,
             creationSource: message.creationSource,
             ...(message.scheduledTaskId === undefined

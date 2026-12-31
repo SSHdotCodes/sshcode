@@ -206,6 +206,136 @@ describe("what the lead reads about a subagent the user started", () => {
     assert.isAtMost(Buffer.byteLength(sections[3]!), 16_384);
   });
 
+  it("shows every check and the start of every report when 100 siblings finish together", () => {
+    const tasks = Array.from({ length: 100 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:delegated-task:parent:task-${index}`),
+        title: `Review changes in module ${index}`,
+        status: index === 99 ? "failed" : "completed",
+        result: `Outcome ${index} ready. ${"界📚".repeat(1_500)}`,
+        seen: {
+          commands: 10,
+          files: 2,
+          check: { passed: index !== 99, command: `vp test src/module-${index}.test.ts` },
+          commits: ["1234abc"],
+          seconds: 217,
+        },
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    assert.include(wake, "check FAILED: vp test src/module-99.test.ts");
+    const [howToRead, ...reports] = wake.split("\n\n");
+    assert.include(howToRead!, "task_status({taskId:<id>,summaryOffset:<next>})");
+    assert.lengthOf(reports, tasks.length);
+    for (const [index, section] of reports.entries()) {
+      const child = tasks[index]!;
+      assert.include(section, `(${taskReference(child.id)})`);
+      assert.include(section, child.seen!.check!.command);
+      const excerpt = section.split("\n").at(-1)!;
+      assert.isTrue(excerpt.startsWith(`Outcome ${index} ready.`));
+      assert.isTrue(excerpt.isWellFormed());
+      const offset = Number(/next (\d+)/u.exec(section)?.[1]);
+      assert.equal(excerpt.length, offset);
+      assert.equal(excerpt + child.result!.slice(offset), child.result);
+      assert.include(section, `${Buffer.byteLength(child.result!.slice(offset))} B omitted`);
+    }
+
+    const mixed = [
+      task({ createdBy: "user", result: "x".repeat(18_000) }),
+      task({ id: NodeId.make("brief"), result: "Nothing changed." }),
+      ...tasks.slice(2),
+    ];
+    const joined = delegatedCompletionWakeDetail(
+      mixed.map(({ id }) => id),
+      mixed,
+    );
+    assert.isAtMost(Buffer.byteLength(joined), 24 * 1024);
+    assert.include(joined, 't3_thread_read({threadId:"thread:child"})');
+    assert.include(joined, "Nothing changed.");
+    assert.include(joined, "Outcome 99 ready.");
+  });
+
+  it("keeps short answers that cost less than their read instructions on a busy board", () => {
+    const tasks = Array.from({ length: 100 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:board-task-${index}`),
+        title: `Review changes in module ${index}`,
+        result: `Fixed the retry in file ${index}. Tests passed. ✅`,
+        seen: { commands: 10, files: 2, commits: ["1234abc"], seconds: 217 },
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+      () => "Board: claims src/module.ts, src/module.test.ts; handoffs 1234abc; overlaps —.",
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    const sections = wake.split("\n\n");
+    assert.lengthOf(sections, tasks.length);
+    for (const [index, child] of tasks.entries()) {
+      assert.include(sections[index]!, taskReference(child.id));
+      assert.isTrue(sections[index]!.endsWith(child.result!));
+    }
+  });
+
+  it("never repeats a cheerful answer without the failed check that contradicts it", () => {
+    const tasks = Array.from({ length: 100 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:failing-task-${index}`),
+        result: "Tests passed.",
+        seen: {
+          commands: 10,
+          files: 2,
+          commits: ["1234abc"],
+          seconds: 217,
+          check: { passed: false, command: `vp test src/module-${index}.test.ts` },
+        },
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+      () => "Board: claims src/module.ts, src/module.test.ts; handoffs 1234abc; overlaps —.",
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    const cheerful = wake.split("\n\n").filter((section) => section.includes("Tests passed."));
+    for (const section of cheerful) assert.include(section, "check FAILED");
+    for (const child of tasks) assert.include(wake, taskReference(child.id));
+  });
+
+  it("keeps a late failed check ahead of routine details without moving the reports", () => {
+    const tasks = Array.from({ length: 100 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:checked-task-${index}`),
+        result: "Tests passed.",
+        seen: {
+          commands: 10,
+          files: 2,
+          commits: ["1234abc"],
+          seconds: 217,
+          check: { passed: index !== 99, command: `vp test src/module-${index}.test.ts` },
+        },
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+      () => "Board: claims src/module.ts, src/module.test.ts; handoffs 1234abc; overlaps —.",
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    const sections = wake.split("\n\n");
+    assert.lengthOf(sections, tasks.length);
+    assert.include(sections.at(-1)!, "App saw: check FAILED: vp test src/module-99.test.ts");
+    for (const [index, child] of tasks.entries()) {
+      assert.include(sections[index]!, taskReference(child.id));
+      assert.include(sections[index]!, "Tests passed.");
+    }
+  });
+
   it("stays within 24 KiB for 32 children with long board headers without dropping any child or offset", () => {
     const report = "界".repeat(6_000);
     const crowded = Array.from({ length: 32 }, (_, index) =>
@@ -247,6 +377,47 @@ describe("what the lead reads about a subagent the user started", () => {
       const reference = taskReference(child.id);
       assert.include(wake, `task_status({taskId:"${reference}",summaryOffset:0})`);
     }
+  });
+
+  it("names all of 400 subagents within 24 KiB, also without a report or started by the user", () => {
+    const emptyTasks = Array.from({ length: 400 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:delegated-task:lead:null-${index}`),
+        result: null,
+      }),
+    );
+    const nullWake = delegatedCompletionWakeDetail(
+      emptyTasks.map(({ id }) => id),
+      emptyTasks,
+    );
+    assert.isAtMost(Buffer.byteLength(nullWake), 24 * 1024);
+    for (const { id } of emptyTasks) assert.include(nullWake, taskReference(id));
+
+    const userTasks = Array.from({ length: 400 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:delegated-task:lead:user-${index}`),
+        createdBy: "user",
+        result: "Done.",
+      }),
+    );
+    const userWake = delegatedCompletionWakeDetail(
+      userTasks.map(({ id }) => id),
+      userTasks,
+    );
+    assert.isAtMost(Buffer.byteLength(userWake), 24 * 1024);
+    assert.include(userWake, "t3_thread_read({threadId:<id>})");
+
+    // A late failure still gets its own line, before the many that went well.
+    const mixed = emptyTasks.map((child, index) =>
+      index === 399 ? { ...child, status: "failed" as const } : child,
+    );
+    const mixedWake = delegatedCompletionWakeDetail(
+      mixed.map(({ id }) => id),
+      mixed,
+    );
+    assert.isAtMost(Buffer.byteLength(mixedWake), 24 * 1024);
+    assert.match(mixedWake.split("\n", 1)[0]!, /FAILED/);
+    assert.include(mixedWake.split("\n", 1)[0]!, taskReference(mixed[399]!.id));
   });
 });
 

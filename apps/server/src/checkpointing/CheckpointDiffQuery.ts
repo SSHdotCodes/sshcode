@@ -7,6 +7,7 @@
  * @module CheckpointDiffQuery
  */
 import {
+  type CheckpointRef,
   OrchestrationGetTurnDiffResult,
   type OrchestrationGetFullThreadDiffInput,
   type OrchestrationGetFullThreadDiffResult,
@@ -14,6 +15,7 @@ import {
   type OrchestrationGetTurnDiffResult as OrchestrationGetTurnDiffResultType,
   type ThreadId,
 } from "@t3tools/contracts";
+import { isNotebookFile } from "@t3tools/shared/notebookPreview";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -73,7 +75,7 @@ export class CheckpointDiffQuery extends Context.Service<
      */
     readonly getTurnDiff: (
       input: OrchestrationGetTurnDiffInput,
-      policy?: { readonly requireAuthoredPaths: true },
+      policy?: { readonly requireAuthoredPaths?: true; readonly canReadFiles?: boolean },
     ) => Effect.Effect<OrchestrationGetTurnDiffResultType, CheckpointServiceError>;
 
     /**
@@ -115,7 +117,10 @@ export const make = Effect.gen(function* () {
   const getTurnDiff: CheckpointDiffQuery["Service"]["getTurnDiff"] = Effect.fn("getTurnDiff")(
     function* (input, policy) {
       const operation = "CheckpointDiffQuery.getTurnDiff";
-      const ignoreWhitespace = input.ignoreWhitespace ?? true;
+      const notebook = input.notebookPath;
+      if (notebook !== undefined && (!policy?.canReadFiles || !isNotebookFile(notebook)))
+        return buildTurnDiffResult(input, "");
+      const ignoreWhitespace = notebook === undefined && (input.ignoreWhitespace ?? true);
       yield* Effect.annotateCurrentSpan({
         "checkpoint.thread_id": input.threadId,
         "checkpoint.from_turn_count": input.fromTurnCount,
@@ -168,10 +173,10 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const toCheckpoint = readyCheckpoints.find(
+      const requested = readyCheckpoints.find(
         (checkpoint) => checkpoint.appRunOrdinal === input.toTurnCount,
       );
-      if (toCheckpoint === undefined) {
+      if (requested === undefined) {
         return yield* new CheckpointRefUnavailableError({
           operation,
           threadId: input.threadId,
@@ -180,9 +185,7 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const toScope = projection.checkpointScopes.find(
-        (scope) => scope.id === toCheckpoint.scopeId,
-      );
+      const toScope = projection.checkpointScopes.find((scope) => scope.id === requested.scopeId);
       if (toScope === undefined) {
         return yield* new CheckpointWorkspacePathMissingError({
           operation,
@@ -231,19 +234,75 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const startRef = movedStartRef(lastCheckpointRef);
-      const fromCheckpointRef =
-        input.fromTurnCount > 0 &&
-        (yield* checkpointStore
-          .hasCheckpointRef({ cwd: toScope.cwd, checkpointRef: startRef })
-          .pipe(Effect.orElseSucceed(() => false)))
-          ? startRef
-          : lastCheckpointRef;
+      // A move leaves a second baseline beside the previous turn's checkpoint. A rewind
+      // can leave that baseline behind. Only the next kept turn can say if it still belongs.
+      const inside = readyCheckpoints
+        .flatMap(({ appRunOrdinal, ref }) =>
+          appRunOrdinal !== null &&
+          appRunOrdinal > input.fromTurnCount &&
+          appRunOrdinal < input.toTurnCount
+            ? [{ turn: appRunOrdinal, ref }]
+            : [],
+        )
+        .sort((a, b) => a.turn - b.turn);
+      if (input.fromTurnCount > 0)
+        inside.unshift({ turn: input.fromTurnCount, ref: lastCheckpointRef });
+      const readFolders = (checkpointRefs: ReadonlyArray<CheckpointRef>) =>
+        checkpointStore.checkpointFolders({ cwd: toScope.cwd, checkpointRefs });
+      const starts =
+        inside.length === 0
+          ? null
+          : yield* readFolders(inside.map(({ ref }) => movedStartRef(ref)));
+      // Most chats never moved. Only read the snapshots on either side of a marker.
+      const around = new Set(
+        inside.flatMap(({ ref }, index) =>
+          starts?.has(movedStartRef(ref)) ? [ref, inside[index + 1]?.ref ?? requested.ref] : [],
+        ),
+      );
+      if (around.size) around.add(requested.ref);
+      let folders = around.size === 0 ? null : yield* readFolders([...around]);
+      if (folders && !folders.has(requested.ref)) {
+        return yield* new CheckpointRefUnavailableError({
+          operation,
+          threadId: input.threadId,
+          turnCount: input.toTurnCount,
+          checkpoint: "to",
+        });
+      }
+      // If a snapshot next to a move is gone, use the next one still available.
+      let available = inside;
+      if (folders && folders.size < around.size) {
+        const remaining = yield* readFolders([...inside.map(({ ref }) => ref), requested.ref]);
+        folders = remaining;
+        available = inside.filter(({ ref }) => remaining.has(ref));
+      }
+      let toTurnCount = input.toTurnCount;
+      let toCheckpointRef = requested.ref;
+      let fromCheckpointRef = lastCheckpointRef;
+      for (const [index, { turn, ref }] of available.entries()) {
+        const start = movedStartRef(ref);
+        const from = starts?.get(start);
+        const to = folders?.get(available[index + 1]?.ref ?? requested.ref);
+        // A rename keeps the worktree id, a recreated worktree keeps its folder.
+        if (
+          !from ||
+          !to ||
+          (from.folder !== to.folder && (from.worktree === "?" || from.worktree !== to.worktree))
+        )
+          continue;
+        if (turn === input.fromTurnCount) fromCheckpointRef = start;
+        else {
+          toTurnCount = turn;
+          toCheckpointRef = ref;
+          break;
+        }
+      }
+      const range = { ...input, toTurnCount };
 
       const comparison = {
         cwd: toScope.cwd,
         fromCheckpointRef,
-        toCheckpointRef: toCheckpoint.ref,
+        toCheckpointRef,
         fallbackFromToHead: false,
         ignoreWhitespace,
       };
@@ -254,23 +313,26 @@ export const make = Effect.gen(function* () {
         .listAuthoredPaths(comparison)
         .pipe(Effect.option);
       if (policy?.requireAuthoredPaths && Option.isNone(authoredResult))
-        return buildTurnDiffResult(input, "");
+        return buildTurnDiffResult(range, "");
       const authoredPaths = Option.getOrNull(authoredResult);
       const files =
-        authoredPaths === null
+        authoredPaths === null && notebook === undefined
           ? []
           : yield* checkpointStore.diffCheckpoints({ ...comparison, format: "numstat" }).pipe(
               Effect.map(parseTurnDiffFilesFromNumstat),
               Effect.orElseSucceed(() => null),
             );
-      if (policy?.requireAuthoredPaths && files === null) return buildTurnDiffResult(input, "");
+      if (policy?.requireAuthoredPaths && files === null) return buildTurnDiffResult(range, "");
       const knownFiles = files ?? [];
       if (policy?.requireAuthoredPaths && authoredPaths !== null && knownFiles.length === 0)
-        return buildTurnDiffResult(input, "");
-      const retainedFiles = knownFiles.filter((file) => !isGitImport(file, authoredPaths));
+        return buildTurnDiffResult(range, "");
+      const retainedFiles = knownFiles.filter(
+        (file) =>
+          (notebook === undefined || file.path === notebook) && !isGitImport(file, authoredPaths),
+      );
       // Select retained paths before generating a patch, so imported bulk cannot exhaust its output limit.
       const diff =
-        retainedFiles.length === knownFiles.length
+        notebook === undefined && retainedFiles.length === knownFiles.length
           ? yield* checkpointStore
               .diffCheckpoints(comparison)
               .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"))
@@ -278,12 +340,16 @@ export const make = Effect.gen(function* () {
               batchFilePaths(retainedFiles),
               (filePaths) =>
                 checkpointStore
-                  .diffCheckpoints({ ...comparison, filePaths })
+                  .diffCheckpoints({
+                    ...comparison,
+                    filePaths,
+                    ...(notebook !== undefined && { fullContext: true }),
+                  })
                   .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints")),
               { concurrency: 4 },
             )).join("");
 
-      const turnDiff = buildTurnDiffResult(input, collapseBinaryFormatPatches(diff));
+      const turnDiff = buildTurnDiffResult(range, collapseBinaryFormatPatches(diff));
       if (!isTurnDiffResult(turnDiff)) {
         return yield* new CheckpointDiffResultInvalidError({
           operation,

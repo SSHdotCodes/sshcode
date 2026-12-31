@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
@@ -36,6 +37,8 @@ export function ProjectFaviconPickerDialog(props: {
   readonly open: boolean;
   readonly projectName: string;
 }) {
+  const label = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const [query, setQuery] = useState("");
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
   const [isPickingExternal, setIsPickingExternal] = useState(false);
@@ -49,6 +52,7 @@ export function ProjectFaviconPickerDialog(props: {
   const resolvedTheme = useResolvedTheme();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const pickExternal = props.onPickExternal;
+  const onSelect = props.onSelect;
   const fileManagerName = getLocalFileManagerName(
     typeof navigator === "undefined" ? "" : navigator.platform,
   );
@@ -58,12 +62,12 @@ export function ProjectFaviconPickerDialog(props: {
         kind: "action",
         value: `project-favicon:${match.path}`,
         searchTerms: [match.name, match.path],
-        title: match.name,
-        description: match.path,
+        title: label("File", match.path, match.name),
+        description: hidden ? undefined : match.path,
         icon: <PierreEntryIcon pathValue={match.path} kind="file" theme={resolvedTheme} />,
-        run: async () => props.onSelect(match.path),
+        run: async () => onSelect(match.path),
       })),
-    [props.onSelect, resolvedTheme, result.entries, result.matchedQuery],
+    [label, hidden, onSelect, resolvedTheme, result.entries, result.matchedQuery],
   );
 
   // Rows kept from the last search raise no highlight event, so the first one is marked here.
@@ -100,6 +104,7 @@ export function ProjectFaviconPickerDialog(props: {
                         toastManager.add({
                           type: "error",
                           title: "Could not open image picker",
+                          data: { whenNamesHidden: { description: "Could not select this file." } },
                           description:
                             error instanceof Error ? error.message : "An error occurred.",
                         });
@@ -127,7 +132,13 @@ export function ProjectFaviconPickerDialog(props: {
             <CommandPaletteResults
               groups={
                 items.length > 0
-                  ? [{ value: "project-favicon-files", label: props.projectName, items }]
+                  ? [
+                      {
+                        value: "project-favicon-files",
+                        label: label("Project", props.cwd, props.projectName),
+                        items,
+                      },
+                    ]
                   : []
               }
               highlightedItemValue={markedItemValue}
@@ -138,7 +149,11 @@ export function ProjectFaviconPickerDialog(props: {
                 props.onOpenChange(false);
                 void item.run();
               }}
-              emptyStateMessage={emptyMessage(query, result.error, result.isPending)}
+              emptyStateMessage={emptyMessage(
+                query,
+                hidden && result.error ? "Could not search project files." : result.error,
+                result.isPending,
+              )}
             />
           </CommandPaletteContent>
         </CommandDialogPopup>

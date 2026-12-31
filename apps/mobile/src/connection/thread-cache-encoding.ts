@@ -34,6 +34,8 @@ const MAX_JSON_LENGTH = 4 * 1024 * 1024;
 const {
   thread: ThreadJson,
   updatedAt: UpdatedAtJson,
+  // Only for the first screen of a load from the server; the app never asks for it.
+  openingImages: _openingImages,
   ...lists
 } = OrchestrationV2ThreadProjection.fields;
 const encodeEnvelope = Schema.encodeEffect(

@@ -9,6 +9,11 @@ describe("browser prompt response", () => {
     expect(previewPromptText(prompt, { ...prompt }, "Alice")).toBe("Alice");
   });
 
+  it("resets the draft for a second prompt with identical words", () => {
+    const first = { ...prompt, dialogId: "first" };
+    expect(previewPromptText(first, { ...first, dialogId: "next" }, "Draft")).toBe("Guest");
+  });
+
   it("preserves an intentionally empty response", () => {
     expect(previewPromptText(prompt, { ...prompt }, "")).toBe("");
   });

@@ -1,6 +1,16 @@
 import * as Schema from "effect/Schema";
 import { ThreadId, IsoDateTime } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { AutoModelRoute } from "./orchestrationV2.ts";
+
+const AutoModelPicks = Schema.Struct({
+  leaveOut: Schema.Array(Schema.String),
+  leaveOutRoutes: Schema.Array(AutoModelRoute),
+  /** Original picks for chats and subagents, by the kind of work Auto named. */
+  byWork: Schema.Array(
+    Schema.Struct({ model: Schema.String, work: Schema.String, count: Schema.Int }),
+  ),
+});
 
 /** How Auto's picks went in the chats started since a moment, such as the start of the month. */
 export const AutoModelReport = Schema.Struct({
@@ -9,6 +19,8 @@ export const AutoModelReport = Schema.Struct({
   kept: Schema.Int,
   /** The kinds of work whose pick was changed most, in the words of `AutoModelWhy.work`. */
   mostChanged: Schema.Array(Schema.String),
+  /** Requested by Usage. Absent on earlier servers and without Auto. */
+  modelPicks: Schema.optionalKey(AutoModelPicks),
 });
 export type AutoModelReport = typeof AutoModelReport.Type;
 

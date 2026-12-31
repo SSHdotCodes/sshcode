@@ -915,6 +915,14 @@ describe("orchestration V2 contracts", () => {
     expect(fileChange.fileName).toBe("package.json");
     expect(fileChange.additions).toBe(4);
     expect(dynamicTool.id).toBe(TurnItemId.make("turn-item-dynamic-1"));
+    if (dynamicTool.type !== "dynamic_tool") throw new Error("expected dynamic_tool");
+    const { input, ...withoutInput } = dynamicTool;
+    expect(input).toEqual({ query: "fixture" });
+    expect(decodeOrchestrationV2TurnItem(withoutInput)).toEqual({ ...dynamicTool, input: {} });
+    expect(decodeOrchestrationV2TurnItemJson(JSON.parse(JSON.stringify(withoutInput)))).toEqual({
+      ...dynamicTool,
+      input: {},
+    });
   });
 
   it("decodes bounded provider failures as expected error turn items", () => {

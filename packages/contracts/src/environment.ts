@@ -159,8 +159,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server runs Settings > Bots (bots.subscribe / bots.mutate). Absent on older servers, which
       would drop the connection on those calls, so clients hide Bots for them. */
   bots: Schema.optionalKey(Schema.Boolean),
+  /** Checks the archive time, bot fields and workflow version with the action itself. */
+  checkedEdits: Schema.optionalKey(Schema.Boolean),
   storageCleanup: Schema.optionalKey(Schema.Boolean),
   worktreeKeptPaths: Schema.optionalKey(Schema.Boolean),
+  /** Answers `server.getStorageUse`. */
+  storageUse: Schema.optionalKey(Schema.Boolean),
+  /** Answers `tools.checkMcpServer`. */
+  mcpServerCheck: Schema.optionalKey(Schema.Boolean),
   storageCleanupRun: Schema.optionalKey(Schema.Boolean),
   storageMaintenance: Schema.optionalKey(Schema.Boolean),
   /** Server checks OTLP endpoints for the telemetry export settings. */
@@ -203,6 +209,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   usagePriceOverrides: Schema.optionalKey(Schema.Boolean),
   /** Server persists model mappings and folds mapped usage into the target model. */
   usageModelAliases: Schema.optionalKey(Schema.Boolean),
+  /** Server can take back the last commit nobody else has (vcs.undoCommit). */
+  vcsUndoCommit: Schema.optionalKey(Schema.Boolean),
   /** Server keeps chat tabs (chatTabs.command, `chatTab` on thread shells). */
   chatTabs: Schema.optionalKey(Schema.Boolean),
   /** Server persists model comparisons and can settle the other members. */
@@ -296,6 +304,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** A git action goes on when its client disconnects, and the client can ask for it again
       (`GitRunStackedActionInput.resume`). Older servers stop it, and would run it twice. */
   gitActionResume: Schema.optionalKey(Schema.Boolean),
+  /** Checks the proposed commit against reviewedPaths before committing all files. */
+  gitReviewedPaths: Schema.optionalKey(Schema.Boolean),
+  /** A commit can finish a merge even when the resulting tree is unchanged. */
+  gitEmptyMerge: Schema.optionalKey(Schema.Boolean),
   /** Server keeps its host awake while runs are active (`keepAwakeWhileAgentsWork`). Absent on
       desktop-hosted servers, whose app keeps the computer awake itself. */
   serverKeepAwake: Schema.optionalKey(Schema.Boolean),

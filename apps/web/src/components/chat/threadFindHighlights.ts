@@ -1,7 +1,11 @@
 import { observeResize } from "~/lib/observeResize";
-import { findThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { fileChipPath } from "../../lib/fileChipPath";
+import {
+  countThreadSearchOccurrences,
+  findThreadSearchOccurrences,
+} from "@t3tools/shared/threadSearch";
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindText";
+import { fileLocationAlias, THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindText";
 
 const THREAD_FIND_HIGHLIGHT_NAME = "t3-thread-find";
 const THREAD_FIND_ACTIVE_HIGHLIGHT_NAME = "t3-thread-find-active";
@@ -82,6 +86,22 @@ export function collectThreadFindRanges(container: HTMLElement, query: string): 
     const visit = (node: Node, inPre = false) => {
       const element = node.nodeType === 1 ? (node as Element) : null;
       if (element?.matches("svg")) return;
+      if (element?.hasAttribute("data-markdown-file-link")) {
+        const filePath = fileChipPath(element);
+        const label = element.textContent ?? "";
+        const source = element.getAttribute("data-markdown-copy");
+        const alias =
+          source === filePath || source?.startsWith("`")
+            ? fileLocationAlias(filePath, label)
+            : null;
+        if (alias && countThreadSearchOccurrences(alias, query)) {
+          flush();
+          text = query;
+          nodes.push({ node: element, start: 0, end: text.length, whole: true });
+          flush();
+          return;
+        }
+      }
       if (element?.hasAttribute("data-markdown-math")) {
         visitFormula(element, element.getAttribute("data-markdown-copy") ?? "");
         return;

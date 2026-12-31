@@ -1,3 +1,4 @@
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "../composerContextReferences.ts";
 import type { HashedLinearModel } from "./model.ts";
 import { hashedLinearPredict, hashedLinearScores } from "./model.ts";
 import type { SessionBoxTopic } from "./taxonomy.ts";
@@ -109,7 +110,11 @@ export function labelTokenFeatures(tokens: ReadonlyArray<TitleToken>, index: num
 
 /** Features for the topic classifier: words, word pairs and a few character n-grams. */
 export function topicFeatures(text: string): string[] {
-  const words = featureWords(cleanSessionTitle(text));
+  return cleanedTopicFeatures(cleanSessionTitle(text));
+}
+
+function cleanedTopicFeatures(cleaned: string): string[] {
+  const words = featureWords(cleaned);
   const features = ["bias"];
   for (let index = 0; index < words.length; index++) {
     const word = words[index]!;
@@ -161,7 +166,7 @@ export function sessionBoxTopic(title: string): SessionBoxTopic {
     return "general";
   const model = sessionBoxLabelModels.topic;
   if (model) {
-    const prediction = hashedLinearPredict<SessionBoxTopic>(model, topicFeatures(title));
+    const prediction = hashedLinearPredict<SessionBoxTopic>(model, cleanedTopicFeatures(cleaned));
     if (prediction.probability >= 0.35) return prediction.label;
   }
   return ruleTopic(title) ?? "general";
@@ -287,6 +292,8 @@ export function sameSessionTopic(left: string, right: string): boolean {
  * ("yes, do it") or mostly repeats the title.
  */
 export function sessionBoxNow(request: string, title: string): string | null {
+  // Files sent without a word: the text the agent gets for them is not the user's.
+  if (request.startsWith(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT)) return null;
   // The first line or sentence carries the ask; the rest is detail.
   const first =
     request

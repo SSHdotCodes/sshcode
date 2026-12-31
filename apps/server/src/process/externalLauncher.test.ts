@@ -235,6 +235,34 @@ it.effect.skipIf(windowsHost)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("rejects non-http(s) URLs and local paths in launchBrowser", () => {
+  let spawned = 0;
+  return Effect.gen(function* () {
+    const launcher = yield* ExternalLauncher.ExternalLauncher;
+    for (const badTarget of [
+      "file:///Applications/Calculator.app",
+      "smb://attacker.test/share",
+      "javascript:alert(1)",
+      "-a",
+      "/bin/sh",
+      "https://example.com/\n--flag",
+    ]) {
+      const error = yield* Effect.flip(launcher.launchBrowser(badTarget));
+      assert.equal(error._tag, "ExternalLauncherBrowserSpawnError");
+    }
+    assert.equal(spawned, 0);
+  }).pipe(
+    Effect.provide(
+      layerTest({
+        platform: "darwin",
+        onSpawn: () => {
+          spawned += 1;
+        },
+      }),
+    ),
+  );
+});
+
 it.effect("launches the default browser through the platform command", () => {
   let spawned: ChildProcess.StandardCommand | undefined;
   let didUnref = false;
@@ -620,7 +648,8 @@ for (const kind of ["browser", "reveal"] as const) {
                   assert.ok(ChildProcess.isStandardCommand(command));
                   const source = Buffer.from(command.args.at(-1) ?? "", "base64")
                     .toString("utf16le")
-                    .replace("'explorer.exe'", `'${recorderPath.replaceAll("'", "''")}'`);
+                    .replace("'explorer.exe'", `'${recorderPath.replaceAll("'", "''")}'`)
+                    .replace("'https://example.test'", `'${recorderPath.replaceAll("'", "''")}'`);
                   return realSpawner.spawn(
                     ChildProcess.make(
                       command.command,
@@ -636,7 +665,7 @@ for (const kind of ["browser", "reveal"] as const) {
                   Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, recordingSpawner),
                 );
                 if (kind === "browser") {
-                  yield* launcher.launchBrowser(recorderPath);
+                  yield* launcher.launchBrowser("https://example.test");
                 } else {
                   yield* launcher.launchEditor({
                     editor: "file-manager",

@@ -288,10 +288,10 @@ export const layer = Layer.effectDiscard(
       lock.withLock(
         event.threadId,
         Effect.gen(function* () {
-          if (!monitors.canDeliver(event)) return yield* monitors.acknowledge(event);
           const key = `${event.threadId}\u0000${event.monitorId}`;
-          if (event.notification.outcome === "cancelled") {
-            // An explicit stop from the user or agent ends the monitor without waking the chat.
+          // Stopping a chat invalidates delivery before the monitor's final event arrives.
+          // Discard its timer and pending output just as for an individual monitor stop.
+          if (!monitors.canDeliver(event) || event.notification.outcome === "cancelled") {
             const existing = states.get(key);
             if (existing !== undefined) {
               states.delete(key);
@@ -406,7 +406,8 @@ export const layer = Layer.effectDiscard(
         Effect.map((thread): MonitorService.MonitorRecoveryAccess =>
           thread === null || thread.archivedAt != null || thread.deletedAt != null
             ? "gone"
-            : thread.runtimeMode === "full-access" && thread.interactionMode === "default"
+            : // Plan mode is how the chat talks, not a safety choice: what runs goes on.
+              thread.runtimeMode === "full-access"
               ? "ok"
               : "denied",
         ),

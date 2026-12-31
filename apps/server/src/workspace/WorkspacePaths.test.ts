@@ -698,6 +698,25 @@ it.layer(layerTest)("WorkspacePathsLive", (it) => {
       }),
     );
 
+    it.effect("keeps a space at the end of a name that has one on disk", () =>
+      Effect.gen(function* () {
+        const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+        const cwd = yield* makeTempDir();
+        yield* writeTextFile(cwd, "notes.txt");
+        yield* writeTextFile(cwd, "notes.txt ");
+        yield* writeTextFile(cwd, " first/a.txt");
+        const resolve = (relativePath: string) =>
+          workspacePaths
+            .resolveRelativePathWithinRoot({ workspaceRoot: cwd, relativePath })
+            .pipe(Effect.map((resolved) => resolved.relativePath));
+
+        expect(yield* resolve("notes.txt ")).toBe("notes.txt ");
+        expect(yield* resolve(" first/a.txt")).toBe(" first/a.txt");
+        // As an agent may write it.
+        expect(yield* resolve(" notes.txt\n")).toBe("notes.txt");
+      }),
+    );
+
     it.effect("rejects paths that escape the workspace root", () =>
       Effect.gen(function* () {
         const workspacePaths = yield* WorkspacePaths.WorkspacePaths;

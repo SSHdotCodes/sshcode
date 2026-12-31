@@ -8,7 +8,7 @@ import {
   linkCandidates,
   linkDirectionNote,
   linkModelDisplayName,
-  linkShortFolder,
+  linkFolderDisplay,
   linkWorkspaceThreadId,
   matchesLinkSearch,
   type LinkFolderChoice,
@@ -81,9 +81,8 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const threads = useThreadShells();
-  const remoteSupported = supportsRemoteThreadLinks(
-    useEnvironmentServerConfig(source.environmentId)?.environment.capabilities ?? {},
-  );
+  const config = useEnvironmentServerConfig(source.environmentId);
+  const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
   const activePane = remoteSupported ? pane : "local";
   const projects = useProjects();
   const providers =
@@ -103,36 +102,38 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
   );
   const directory = (thread: EnvironmentThreadShell) =>
     thread.worktreePath ?? roots.get(thread.projectId) ?? null;
-  const folderLabel = (path: string | null) =>
-    path === null ? "No folder" : privacy ? "Folder hidden" : path;
-  const shortFolder = (path: string | null) =>
-    path === null || privacy ? folderLabel(path) : linkShortFolder(path);
+  const displayFolder = (path: string | null) =>
+    linkFolderDisplay(path, config?.scratchWorkspaceRoot, privacy);
   const modelLabel = (thread: EnvironmentThreadShell) =>
     linkModelDisplayName(thread.modelSelection, providers);
   const candidates = useMemo(() => linkCandidates(threads, source), [source, threads]);
-  const peer = candidates.find((thread) => thread.id === peerId);
+  const visibleCandidates = candidates.filter((thread) => {
+    const folder = displayFolder(directory(thread));
+    return matchesLinkSearch(
+      [
+        privateLabel("Chat", thread.id, thread.title),
+        folder.path ?? folder.label,
+        modelLabel(thread),
+        thread.modelSelection.model,
+      ],
+      query,
+    );
+  });
+  const peer = visibleCandidates.find((thread) => thread.id === peerId);
   const sourcePath = directory(source);
   const peerPath = peer === undefined ? null : directory(peer);
   const sameFolder = sourcePath === peerPath;
+  const sourceFolder = displayFolder(sourcePath);
+  const peerFolder = displayFolder(peerPath);
   const peerTitle = peer === undefined ? "" : privateLabel("Chat", peer.id, peer.title);
   const direction =
     peer === undefined
       ? null
       : linkDirectionNote(source, peer, privateLabel("Chat", source.id, source.title), peerTitle);
-  const visibleCandidates = candidates.filter((thread) =>
-    matchesLinkSearch(
-      [
-        privateLabel("Chat", thread.id, thread.title),
-        folderLabel(directory(thread)),
-        modelLabel(thread),
-        thread.modelSelection.model,
-      ],
-      query,
-    ),
-  );
+
   const folderChoices: ReadonlyArray<readonly [LinkFolderChoice, string, string | undefined]> = [
-    ["from", `This chat's folder · ${shortFolder(sourcePath)}`, folderLabel(sourcePath)],
-    ["other", `“${peerTitle}” folder · ${shortFolder(peerPath)}`, folderLabel(peerPath)],
+    ["from", `This chat's folder · ${sourceFolder.label}`, sourceFolder.path],
+    ["other", `“${peerTitle}” folder · ${peerFolder.label}`, peerFolder.path],
     ["separate", "Each keeps its own", undefined],
   ];
 
@@ -228,7 +229,7 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
                   <ListChoiceRow
                     key={thread.id}
                     label={privateLabel("Chat", thread.id, thread.title)}
-                    description={`${shortFolder(directory(thread))} · ${modelLabel(thread)}`}
+                    description={`${displayFolder(directory(thread)).label} · ${modelLabel(thread)}`}
                     selected={peerId === thread.id}
                     onPress={() => {
                       void Haptics.selectionAsync();
@@ -255,8 +256,8 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
             >
               {sameFolder ? (
                 <ListRowLayout
-                  label={shortFolder(sourcePath)}
-                  description={folderLabel(sourcePath)}
+                  label={sourceFolder.label}
+                  {...(sourceFolder.path === undefined ? {} : { description: sourceFolder.path })}
                 />
               ) : (
                 folderChoices.map(([choice, label, path]) => (

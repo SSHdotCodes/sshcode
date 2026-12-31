@@ -13,6 +13,7 @@ export interface AutocorrectHostChannel {
 export interface AutocorrectHostEngine extends AutocorrectEngine {
   readonly getStatus?: () => AutocorrectBackendStatus;
   readonly subscribeStatus?: (listener: (status: AutocorrectBackendStatus) => void) => () => void;
+  readonly typing?: () => void;
 }
 
 function parseRequest(data: unknown): AutocorrectHostRequest | null {
@@ -83,6 +84,12 @@ export function startAutocorrectHost(
       case "cancel":
         running.get(message.id)?.abort();
         running.delete(message.id);
+        return;
+      case "typing":
+        engine.then(
+          (loaded) => loaded.typing?.(),
+          () => {},
+        );
         return;
       case "learn":
         void engine.then((loaded) => {

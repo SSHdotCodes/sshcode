@@ -10,8 +10,11 @@ import {
   serializeEditorDoc,
 } from "./composer-rich-text-doc";
 
-/** Types `text` letter by letter, as a person does, and returns what would be sent. */
-function type(text: string) {
+/**
+ * Types `text` letter by letter, as a person does, and returns what would be sent. Given `pieces`,
+ * each arrives in one go, as from dictation, a text replacement or a snippet tool.
+ */
+function type(text: string, pieces: readonly string[] = [...text]) {
   const editor = new Editor({
     element: document.createElement("div"),
     extensions: [
@@ -33,11 +36,11 @@ function type(text: string) {
     ],
     content: buildDocJson("", (name) => ({ label: name, description: null })),
   });
-  for (const char of text) {
+  for (const piece of pieces) {
     const { from, to } = editor.state.selection;
-    const insert = () => editor.state.tr.insertText(char, from, to);
+    const insert = () => editor.state.tr.insertText(piece, from, to);
     const handled = editor.view.someProp("handleTextInput", (handle) =>
-      handle(editor.view, from, to, char, insert),
+      handle(editor.view, from, to, piece, insert),
     );
     if (!handled) editor.view.dispatch(insert());
   }
@@ -78,5 +81,21 @@ describe("typed text", () => {
     ["say `code`", "say <code>code</code>"],
   ])("still styles %j", (text, html) => {
     expect(type(text)).toEqual({ sent: text, html: `<p>${html}</p>` });
+  });
+
+  it.each([
+    [["Run `npm test`"]],
+    [["`npm test`"]],
+    [["Run ", "`npm test`"]],
+    [["Run `npm ", "test`"]],
+    [["It is **very bold**"]],
+    [["**bo", "ld**"]],
+    [["It is *it*"]],
+    [["a ~~gone~~"]],
+    [["see __init__"]],
+    [["_it_"]],
+  ])("keeps %j when each piece arrives in one go", (pieces) => {
+    const text = pieces.join("");
+    expect(type(text, pieces).sent).toBe(text);
   });
 });

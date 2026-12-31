@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
 import type {
   PullRequestReviewGuideAttention,
@@ -82,6 +83,7 @@ export function GuideStop({
   onFinish: (() => void) | null;
   onOpenFile: (path: string) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   const { lettered, byExcerpt } = useMemo(() => letterStopNotes(stop), [stop]);
   const excerptPaths = new Set(stop.excerpts.map((excerpt) => excerpt.path));
   // Files the stop owns without excerpting, and excerpted ones listed again with a note.
@@ -211,7 +213,7 @@ export function GuideStop({
                             className="size-3.5 shrink-0 text-muted-foreground"
                           />
                           <span className="min-w-0 truncate font-mono text-foreground">
-                            {file.path}
+                            {privateLabel("File", file.path, file.path)}
                           </span>
                           {file.note !== undefined && file.note.trim() !== "" ? (
                             <span className="ml-auto min-w-0 truncate text-muted-foreground @max-[30rem]/guide:hidden">

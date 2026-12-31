@@ -220,7 +220,10 @@ it("copies the /ws RPC composition token for token, except the declared differen
     ],
     // §5.4: plain JSON; compression and framing live in the record layer.
     ["withChunkedMessages(request,requestUrl.value)", "inner"],
-    ["ownerRpcSerializationLayerFor(requestUrl.value)", "layerSharedUpdatesJson"],
+    [
+      'ownerRpcSerializationLayerFor(requestUrl.value,request.headers["sec-websocket-extensions"])',
+      "layerSharedUpdatesJson",
+    ],
   ];
   let ws = composition(read("../ws.ts"), "return yield* Effect.acquireUseRelease");
   for (const [from, to] of DIFFERENCES) {

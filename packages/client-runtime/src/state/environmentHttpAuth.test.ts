@@ -48,7 +48,7 @@ import {
   fetchEnvironmentThreadHistoryPage,
   fetchEnvironmentThreadMediaPage,
 } from "./threadHistoryHttp.ts";
-import { v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
 const encodeThreadSnapshot = Schema.encodeSync(OrchestrationV2ThreadDetailSnapshot);
 const encodeBoundedSnapshot = Schema.encodeSync(OrchestrationV2ThreadBoundedSnapshot);
@@ -402,6 +402,27 @@ describe("authenticated environment HTTP requests", () => {
       }
       expect(PREPARED.httpAuthorization).toMatchObject({ accessToken: "expired-token" });
     }),
+  );
+
+  it.effect(
+    "requests both navigation shortcuts and still accepts an older server's full counts",
+    () =>
+      Effect.gen(function* () {
+        const full = {
+          ...SHELL,
+          threads: [{ ...v2ThreadShell, itemCount: 80, visibleItemCount: 81 }],
+        };
+        const harness = makeHarness(() => Response.json(full));
+        const snapshot = yield* fetchEnvironmentShellSnapshot({
+          ...harness.input,
+          itemCountLimit: 1,
+          omitIdleAppOwnedSubagents: true,
+        }).pipe(Effect.provide(harness.httpLayer));
+        const url = new URL(harness.calls[0]!.url);
+        expect(url.searchParams.get("itemCountLimit")).toBe("1");
+        expect(url.searchParams.get("omitIdleSubagents")).toBe("2");
+        expect(snapshot.threads[0]).toMatchObject({ itemCount: 80, visibleItemCount: 81 });
+      }),
   );
 
   it.effect("only asks for a downloadable transcript on explicit export", () =>

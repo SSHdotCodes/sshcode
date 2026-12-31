@@ -62,3 +62,9 @@ it("loads a chat window without the app's once-only work", () => {
   // Nor does the main window carry the chat window's page.
   expect(main.has("chatWindow/ChatWindowShell.tsx")).toBe(false);
 });
+
+it("shows the chat's limit banner without loading the Usage page's account list", () => {
+  const chat = loadedBy("components/ChatView.tsx");
+  expect(chat.has("components/chat/ComposerUsageLimits.tsx")).toBe(true);
+  expect(chat.has("components/usage/UsageLimitsPooled.tsx")).toBe(false);
+});

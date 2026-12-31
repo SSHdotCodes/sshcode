@@ -450,6 +450,9 @@ describe("scheduledTaskInput", () => {
         workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
       },
     });
+    expect(scheduledTaskInput({ ...ready, title: " " }, now)).toMatchObject({
+      input: { title: "Check the build" },
+    });
     expect(problem({ ...ready, prompt: " " })).toBe("Scheduled task is incomplete");
     expect(problem({ ...ready, workspace: "existing_worktree" })).toBe("Checkout path is required");
     expect(problem({ ...ready, schedule: { ...ready.schedule, weekdays: [] } })).toBe(
@@ -792,4 +795,18 @@ it("reads a typed time in either clock and rejects what is not one", () => {
     null,
     null,
   ]);
+});
+
+it("keeps the next hour as the one-time default when clocks go back", () => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.useFakeTimers({ now: Date.parse("2027-11-07T05:30:20Z"), toFake: ["Date"] });
+  try {
+    expect(scheduleFromDraft({ ...createDraft(null, null).schedule, mode: "once" })).toEqual({
+      type: "once",
+      runAt: "2027-11-07T06:30:00.000Z",
+    });
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
 });

@@ -68,27 +68,96 @@ def main():
 `,
 };
 
-function startVibe(ownMeta: unknown, files: Record<string, string> = {}) {
+function launchVibe(ownMeta: unknown, files: Record<string, string> = {}) {
   const root = makeTempDir("vibe-session-");
   for (const [name, source] of Object.entries({ ...VIBE, ...files })) {
     const file = NodePath.join(root, "vibe", name);
     NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
     NodeFS.writeFileSync(file, source);
   }
-  const { stdout, stderr } = NodeChildProcess.spawnSync(
-    "python3",
-    ["-B", "-c", VIBE_SESSION_MAIN],
-    {
-      cwd: root,
-      env: { PATH: process.env.PATH, PYTHONPATH: root, OWN_META: JSON.stringify(ownMeta) },
-      encoding: "utf8",
-    },
-  );
+  return NodeChildProcess.spawnSync("python3", ["-B", "-c", VIBE_SESSION_MAIN], {
+    cwd: root,
+    env: { PATH: process.env.PATH, PYTHONPATH: root, OWN_META: JSON.stringify(ownMeta) },
+    encoding: "utf8",
+  });
+}
+
+function startVibe(ownMeta: unknown, files: Record<string, string> = {}) {
+  const { stdout, stderr } = launchVibe(ownMeta, files);
   expect(stderr).toBe("");
   return JSON.parse(stdout) as Record<string, unknown>;
 }
 
 describe("a Vibe session", () => {
+  it("still refuses an unknown version without session-only model choices", () => {
+    const result = launchVibe(null, {
+      "__init__.py": '__version__ = "3.9.0"',
+      "app_server/_runtime_resources.py": "class ModelConfigWriteParams:\n    model_fields = {}\n",
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("cannot keep model changes in the session");
+    expect(result.stdout).toBe("");
+  });
+
+  it("keeps model picks in memory on 2.26.1, before session_only existed", () => {
+    const result = startVibe(null, {
+      "__init__.py": '__version__ = "2.26.1"',
+      "app_server/_runtime_resources.py": "class ModelConfigWriteParams:\n    model_fields = {}\n",
+      "core/config/layers/user.py": `
+class UserConfigLayer:
+    async def _build_config_snapshot(self):
+        return "from disk"
+    async def _save_to_store(self, value):
+        raise AssertionError("overwrote config.toml")
+`,
+      "core/config/layers/discovered.py": `
+class DiscoveredConfigLayer:
+    async def _build_config_snapshot(self):
+        return self._data
+    async def _save_to_store(self, value):
+        self._data = value
+        return "fingerprint"
+`,
+      "acp/entrypoint.py": `
+import asyncio, json
+from vibe.core.config.layers.user import UserConfigLayer
+async def pick():
+    first, second = UserConfigLayer(), UserConfigLayer()
+    before = await first._build_config_snapshot()
+    await first._save_to_store("selected")
+    return [before, await first._build_config_snapshot(), await second._build_config_snapshot()]
+def main():
+    print(json.dumps({"models": asyncio.run(pick())}))
+`,
+    });
+    expect(result.models).toEqual(["from disk", "selected", "from disk"]);
+  });
+
+  it("opens the saved conversation without a second turn racing SSHCode's continuation", () => {
+    const reopened = startVibe(null, {
+      "app_server/session.py": `
+class SessionResumeParams:
+    model_fields = {"interrupt_left_turn": None}
+    def __init__(self, *, session_id, interrupt_left_turn=False):
+        self.session_id = session_id
+        self.interrupt_left_turn = interrupt_left_turn
+
+def open_chat(session_id):
+    params = SessionResumeParams(session_id=session_id)
+    return {"session": params.session_id, "started": [] if params.interrupt_left_turn else ["unfinished"]}
+`,
+      "acp/entrypoint.py": `
+import json
+from vibe.app_server.session import open_chat
+def main():
+    chat = open_chat("saved")
+    chat["started"].append("continuation")
+    print(json.dumps(chat))
+`,
+    });
+    expect(reopened).toEqual({ session: "saved", started: ["continuation"] });
+  });
+
   it("hands a message to the working turn, and leaves it to the queue when nothing works", () => {
     expect(startVibe({ kept: 1 })).toEqual({
       meta: { steering: { supported: true }, kept: 1 },

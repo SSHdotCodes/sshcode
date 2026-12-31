@@ -150,6 +150,25 @@ const createRun = Effect.fn(function* (
   return runId;
 });
 
+it.effect("a damaged subagent item does not hide the other chats that need a card refresh", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const parent = yield* createThread("parent");
+    const working = yield* createThread("working", {
+      lineage: { parentThreadId: parent, relationshipToParent: "subagent", rootThreadId: parent },
+    });
+    yield* createRun(working, "running");
+    const damaged = yield* createThread("damaged");
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+      VALUES ('item:damaged', ${damaged}, 1, 'subagent', 'running', '0', '{"child')
+    `;
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("subagent-activity"), [working]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("restores other chats' working folders when one saved path is unreadable", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -887,6 +906,15 @@ it.effect("recovers terminal subagent results until their cross-thread transfer 
       new Set(yield* projections.getUnreadableThreadIds()),
       new Set([parent, completed]),
     );
+    // A cut-off queue record in another chat must not hide these two results.
+    yield* sql`
+      UPDATE orchestration_v2_projection_runs SET payload_json = '{'
+      WHERE thread_id = ${children[5]!} AND status = 'queued'
+    `;
+    assert.deepEqual(
+      new Set(yield* projections.getRecoveryThreadIds("subagent-results")),
+      new Set([archivedChild, children[4]!]),
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1488,7 +1516,7 @@ it.effect("bounds runtime provider-thread reads by ownership and preserves recov
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("finds the chats whose last run was cut after a steer without reading every steer", () =>
+it.effect("finds cut turns and completed turns with unread news without reading every steer", () =>
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -1524,6 +1552,12 @@ it.effect("finds the chats whose last run was cut after a steer without reading 
         },
       ]);
     });
+    const damaged = yield* createThread("wake-damaged");
+    const badRun = yield* createRun(damaged, "cancelled");
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '' WHERE run_id = ${badRun}`;
+    const badSteer = yield* createThread("steer-damaged");
+    yield* steer(badSteer, yield* createRun(badSteer, "cancelled"));
+    yield* sql`UPDATE orchestration_v2_effect_outbox SET payload_json = '{' WHERE thread_id = ${badSteer}`;
     const cut = yield* createThread("wake-cut");
     yield* createRun(cut, "completed");
     yield* steer(cut, yield* createRun(cut, "cancelled", { ordinal: 2, completedAt: later }));
@@ -1537,6 +1571,42 @@ it.effect("finds the chats whose last run was cut after a steer without reading 
     yield* createRun(resumed, "completed", { ordinal: 2, completedAt: later });
     const finished = yield* createThread("wake-finished");
     yield* steer(finished, yield* createRun(finished, "completed"));
+    const unread = yield* createThread("wake-unread");
+    const unreadRun = yield* createRun(unread, "completed");
+    const notice = (threadId: ThreadId, runId: RunId, status: "pending" | "completed") =>
+      projections.apply({
+        id: EventId.make(`event:news:${runId}:${status}`),
+        type: "turn-item.updated",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:news:${runId}`),
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: ProviderTurnId.make("turn:news"),
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          type: "notification",
+          source: { kind: "monitor" },
+          outcome: "completed",
+          summary: "Build finished.",
+          status,
+          title: null,
+          startedAt: now,
+          completedAt: status === "completed" ? later : null,
+          updatedAt: status === "completed" ? later : now,
+        },
+      });
+    yield* notice(unread, unreadRun, "pending");
+    const sentNow = yield* createThread("wake-sent-now");
+    yield* notice(sentNow, yield* createRun(sentNow, "interrupted"), "pending");
+    const wentOn = yield* createThread("wake-went-on");
+    yield* notice(wentOn, yield* createRun(wentOn, "completed", { completedAt: now }), "pending");
+    yield* createRun(wentOn, "completed", { ordinal: 2, completedAt: later });
     const deleted = yield* createThread("wake-deleted", { deletedAt: now });
     yield* steer(deleted, yield* createRun(deleted, "cancelled", { completedAt: now }));
 
@@ -1552,14 +1622,22 @@ it.effect("finds the chats whose last run was cut after a steer without reading 
           .getRecoveryThreadIds("unread-wakes")
           .pipe(Effect.provideService(Statement.CurrentTransformer, observe)),
       ),
-      new Set([cut, withdrawn]),
+      new Set([cut, withdrawn, unread, sentNow]),
     );
     const [query, params] = statements[0]!;
     const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
     // The outbox keeps every steer for a week, thousands of them in a busy one.
     assert.isFalse(
-      plan.some((row) => row.detail.startsWith("SCAN steer")),
+      plan.some((row) => row.detail.startsWith("SCAN steer") || row.detail.startsWith("SCAN item")),
       JSON.stringify(plan),
+    );
+    yield* notice(unread, unreadRun, "completed");
+    assert.deepEqual(
+      new Set(yield* projections.getRecoveryThreadIds("unread-wakes")),
+      new Set([cut, withdrawn, sentNow]),
+    );
+    assert.isEmpty(
+      yield* sql`SELECT 1 FROM orchestration_v2_pending_user_messages WHERE thread_id = ${unread}`,
     );
   }).pipe(Effect.provide(layerTest)),
 );

@@ -22,7 +22,7 @@ interface Target {
 }
 const workspace = vi.hoisted(() => ({
   projectsKnown: true,
-  projects: [] as ReadonlyArray<unknown>,
+  projects: [] as ReadonlyArray<ReturnType<typeof project>>,
 }));
 const hosts = vi.hoisted(() => ({
   version: 0,
@@ -216,6 +216,7 @@ const open = async (url = "/pull-requests") => {
   });
   await router.load();
   await act(async () => root.render(<RouterProvider router={router as never} />));
+  return router;
 };
 
 // The route splits its page into a chunk of its own, which is slow to build the first time.
@@ -390,6 +391,48 @@ describe("the pull requests page", () => {
       expect(rows()).toEqual(["mac Change 1: close"]);
     },
   );
+
+  it("opens a cached row once when its project is no longer available", async () => {
+    const stale = pullRequest("mac", 12, {
+      projectId: ProjectId.make("removed"),
+      host: "forge.invalid",
+    });
+    hosts.answer = () => listed([stale]);
+    await open();
+    const row = container.querySelector<HTMLElement>("[data-row]")!;
+    await act(async () => row.click());
+    await act(async () => row.click());
+    expect(tabs()).toHaveLength(1);
+    expect(tabs()[0]).not.toContain("removed");
+  });
+
+  it.each([false, true])(
+    "opens a host search result once on its own computer (other checkout first: %s)",
+    async (otherFirst) => {
+      if (otherFirst) workspace.projects = workspace.projects.toReversed();
+      const { projectId: _projectId, ...entry } = pullRequest("mac", 12);
+      hosts.answer = () => listed([entry]);
+      await open();
+      await act(async () => container.querySelector<HTMLElement>("[data-row]")!.click());
+      expect(tabs()).toHaveLength(1);
+      expect(tabs()[0]).toContain(project("mac").id);
+    },
+  );
+
+  it("keeps one review open when the list switches to another computer", async () => {
+    const review = pullRequest("mac", 12);
+    hosts.answer = () => listed([review]);
+    const router = await open();
+    await act(async () => container.querySelector<HTMLElement>("[data-row]")!.click());
+    const original = tabs();
+    expect(original).toHaveLength(1);
+    const otherComputer = workspace.projects[1]!.environmentId;
+    const url = router.state.location.href;
+    await act(async () => router.navigate({ href: `${url}&environmentId=${otherComputer}` }));
+    expect(tabs()).toEqual(original);
+    await act(async () => router.navigate({ href: url }));
+    expect(tabs()).toEqual(original);
+  });
 
   it("opens one tab for a linked pull request, before its project is known and after", async () => {
     hosts.answer = () => listed([pullRequest("mac", 1)]);

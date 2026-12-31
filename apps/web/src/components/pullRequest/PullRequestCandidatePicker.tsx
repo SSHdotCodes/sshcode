@@ -8,6 +8,8 @@
  */
 import type { ReactNode } from "react";
 
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
+import { readableFailure } from "./pullRequestDetail.logic";
 import { Button } from "../ui/button";
 import {
   Combobox,
@@ -19,6 +21,15 @@ import {
 } from "../ui/combobox";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { PullRequestPeopleGhost } from "./PullRequestGhosts";
+
+// Toast content can outlive the menu and the privacy setting at the time of the request.
+export function CandidateName({ kind, name }: { kind: "Person" | "Tag"; name: string }) {
+  return usePrivacyLabel()(kind, name.toLowerCase(), name);
+}
+
+export function CandidateFailure({ failure, hint }: { failure: unknown; hint: string }) {
+  return usePrivacyMode() ? hint : readableFailure(failure, hint);
+}
 
 export function PullRequestCandidatePicker<T>({
   icon,
@@ -72,6 +83,7 @@ export function PullRequestCandidatePicker<T>({
   onSelect: (candidate: T) => void;
   children: (candidate: T) => ReactNode;
 }) {
+  const hidden = usePrivacyMode();
   if (!allowed) {
     return (
       <Tooltip>
@@ -134,7 +146,7 @@ export function PullRequestCandidatePicker<T>({
             <PullRequestPeopleGhost rows={4} />
           ) : error !== null ? (
             <p className="p-2 text-xs text-muted-foreground">
-              {errorLabel} {error}
+              {errorLabel} {hidden ? null : error}
             </p>
           ) : candidates.length === 0 ? (
             <p className="p-2 text-xs text-muted-foreground">

@@ -76,7 +76,11 @@ export function getArm64IntelBuildWarningDescription(state: DesktopUpdateState):
   return "This Mac has Apple Silicon, but SSHCode is still running the Intel build under Rosetta. The next app update will replace it with the native Apple Silicon build.";
 }
 
-export function getDesktopUpdateButtonTooltip(state: DesktopUpdateState): string {
+export function getDesktopUpdateButtonTooltip(
+  state: DesktopUpdateState,
+  workflowWait?: string | null,
+): string {
+  if (workflowWait) return `${workflowWait}. Click to restart now.`;
   if (
     state.notAppliedVersion !== undefined &&
     (state.status === "available" || state.status === "downloaded") &&
@@ -136,6 +140,7 @@ export function getDesktopUpdateInstallConfirmationMessage(
   const named = version ? ` ${version}` : "";
   if (state.installWhenIdle !== undefined) {
     const { working } = state.installWhenIdle;
+    if (working === 0) return `Restart SSHCode now to install${named}?`;
     return `Restart SSHCode now to install${named}?\n\n${working} working ${working === 1 ? "chat" : "chats"} will be interrupted.`;
   }
   return options.waitsForIdle

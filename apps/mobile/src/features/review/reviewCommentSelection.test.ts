@@ -222,3 +222,15 @@ describe("buildReviewCommentPatch", () => {
     expect(patch.split("\n").slice(-2)).toEqual(["@@ -5,1 +5,1 @@", " "]);
   });
 });
+
+it("keeps a file comment without inventing code when its lines disappeared", () => {
+  const target = { ...makeTarget(), lines: [] };
+  const [comment] = parseReviewInlineComments(formatReviewCommentContext(target, "Still needed"));
+  expect(comment).toMatchObject({
+    filePath: target.filePath,
+    rangeLabel: "File comment",
+    text: "Still needed",
+    diff: "",
+  });
+  expect(buildReviewCommentPatch(comment!)).toBe("");
+});

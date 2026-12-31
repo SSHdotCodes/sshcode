@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - Playwright callbacks run outside the Effect runtime.
 
 import {
+  PREVIEW_WAIT_TEXT_CASE_MISMATCH,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type PreviewAutomationClickInput,
   type PreviewAutomationConsoleEntry,
@@ -124,19 +125,34 @@ const navigationInterrupted = (cause: unknown): boolean =>
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 interface PageRefs {
-  generation: string;
+  generation: number;
   /** Of refs inside the page's frames, which navigate on their own, as adverts do. */
-  frameGeneration: string;
+  frameGeneration: number;
   navigation: number;
+  /** Playwright's own ref for each one the latest snapshot shows. */
   refs: Map<string, string>;
+  /** The number each of Playwright's refs goes by while its document stays. */
+  readonly numbers: Map<string, string>;
+  /** Fields already seen as hidden in each frame, so a "show password" toggle stays masked. */
+  readonly seenHidden: Map<Frame, JSHandle<WeakSet<object>>>;
 }
 
 const pageRefs = new WeakMap<Page, PageRefs>();
-// Refs appear on every control, so they stay short. Generations start at a
-// random four-character point, so refs from before a server restart don't
-// alias new ones.
-let refGeneration = NodeCrypto.randomInt(36 ** 3, 36 ** 4 - 1_000_000);
-const nextRefGeneration = () => (++refGeneration).toString(36);
+let refGeneration = 0;
+const nextRefGeneration = () => ++refGeneration;
+// Refs appear on every control, and a plain number costs a model about half of what mixed
+// letters do. One count for all tabs from a random start, so a ref from another page, another
+// tab or before a server restart never names a new element.
+const FIRST_REF = 100_000;
+const AFTER_LAST_REF = 1_000_000;
+let nextRef = NodeCrypto.randomInt(FIRST_REF, AFTER_LAST_REF);
+const newRef = () => {
+  const ref = `e${nextRef}`;
+  nextRef = nextRef + 1 === AFTER_LAST_REF ? FIRST_REF : nextRef + 1;
+  return ref;
+};
+/** A page that replaces its elements for days would otherwise keep a number for each. */
+const MAX_NUMBERED_REFS = 20_000;
 
 /** A takeover revokes previously issued refs even when the document stays unchanged. */
 export const invalidateRefs = (page: Page) => {
@@ -145,6 +161,7 @@ export const invalidateRefs = (page: Page) => {
     state.generation = nextRefGeneration();
     state.frameGeneration = nextRefGeneration();
     state.refs.clear();
+    state.numbers.clear();
   }
 };
 
@@ -154,6 +171,8 @@ const isFrameRef = (nativeRef: string) => nativeRef.startsWith("f");
 const invalidateFrameRefs = (state: PageRefs) => {
   state.frameGeneration = nextRefGeneration();
   for (const [ref, nativeRef] of state.refs) if (isFrameRef(nativeRef)) state.refs.delete(ref);
+  for (const nativeRef of state.numbers.keys())
+    if (isFrameRef(nativeRef)) state.numbers.delete(nativeRef);
 };
 
 const refsFor = (page: Page) => {
@@ -164,13 +183,32 @@ const refsFor = (page: Page) => {
       frameGeneration: nextRefGeneration(),
       navigation: 0,
       refs: new Map<string, string>(),
+      numbers: new Map<string, string>(),
+      seenHidden: new Map<Frame, JSHandle<WeakSet<object>>>(),
     };
     pageRefs.set(page, state);
     const current = state;
+    const forgetHidden = (frame?: Frame) => {
+      if (frame !== undefined) {
+        const handle = current.seenHidden.get(frame);
+        if (handle) {
+          current.seenHidden.delete(frame);
+          void handle.dispose().catch(constVoid);
+        }
+        return;
+      }
+      for (const handle of current.seenHidden.values()) void handle.dispose().catch(constVoid);
+      current.seenHidden.clear();
+    };
     const navigated = (frame: Frame) => {
       current.navigation++;
-      if (frame === page.mainFrame()) invalidateRefs(page);
-      else invalidateFrameRefs(current);
+      if (frame === page.mainFrame()) {
+        forgetHidden();
+        invalidateRefs(page);
+      } else {
+        forgetHidden(frame);
+        invalidateFrameRefs(current);
+      }
     };
     page.on("framenavigated", navigated);
     page.on("framedetached", navigated);
@@ -178,18 +216,68 @@ const refsFor = (page: Page) => {
   return state;
 };
 
-/** The ref in a locator that is only a ref, however it was copied: `[ref=ab12-e3]`, `ab12-e3`. */
+/**
+ * The ref in a locator that is only a ref, however it was copied: `[ref=e123456]`, `e123456`.
+ * `ab12-e3` is one from before refs were numbers, which an agent may still have in its chat.
+ */
 const refIn = (page: Page, selector: string): string | undefined => {
   const ref = selector.replace(/^[\s@[]*(?:(?:aria-)?ref\s*=)?[\s"'<[]*|[\s"'>\]]*$/g, "");
-  return pageRefs.get(page)?.refs.has(ref) || /^[0-9a-z]{4}-(?:f\d+)?e\d+$/.test(ref)
+  return pageRefs.get(page)?.refs.has(ref) || /^(?:[0-9a-z]{4}-)?(?:f\d+)?e\d+$/.test(ref)
     ? ref
     : undefined;
 };
 
-const targetLocator = (
+const visibleTarget = (locator: Locator): Locator =>
+  typeof locator.filter === "function" ? locator.filter({ visible: true }) : locator;
+
+/** When a visible-only locator times out as absent, report "hidden" if matching hidden nodes exist. */
+const reclassifyHiddenTimeout = async <A>(
+  rawLocators: ReadonlyArray<Locator | null | undefined>,
+  run: () => Promise<A>,
+): Promise<A> => {
+  try {
+    return await run();
+  } catch (cause) {
+    const error = toOperationError(cause);
+    const detail =
+      typeof error.detail === "object" && error.detail !== null
+        ? (error.detail as { readonly reason?: string; readonly notRun?: boolean })
+        : undefined;
+    if (error.tag === "PreviewAutomationTimeoutError" && detail?.reason === "absent") {
+      for (const raw of rawLocators) {
+        if (!raw || typeof raw.count !== "function") continue;
+        const [total, visible] = await withDeadline(
+          Promise.all([raw.count(), visibleTarget(raw).count()]),
+          150,
+          () => new Error("timeout"),
+        ).catch(() => [0, 0] as const);
+        if (total > 0 && visible === 0) {
+          throw new ServerBrowserOperationError(error.tag, error.message, {
+            ...detail,
+            reason: "hidden",
+          });
+        }
+      }
+    }
+    throw cause;
+  }
+};
+
+interface ResolvedTarget {
+  readonly locator: Locator;
+  /** Non-null when visibility filtering was applied to a non-ref locator. */
+  readonly raw: Locator | null;
+}
+
+const resolveTarget = async (
   page: Page,
-  input: { readonly locator?: string | undefined; readonly selector?: string | undefined },
-): Locator | null => {
+  input: {
+    readonly locator?: string | undefined;
+    readonly selector?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+  mode: "action" | "wait" | "upload" = "action",
+): Promise<ResolvedTarget | null> => {
   const selector = input.locator ?? input.selector;
   if (selector === undefined) return null;
   // Ignore quoted/escaped CSS values when looking for a selector-engine boundary.
@@ -197,21 +285,50 @@ const targetLocator = (
     /\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g,
     " ",
   );
+  const count = (locator: Locator) =>
+    withDeadline(
+      locator.count(),
+      input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      () =>
+        new ServerBrowserOperationError(
+          "PreviewAutomationTimeoutError",
+          "The page did not answer.",
+          { notRun: true },
+        ),
+    );
   const ref = refIn(page, selector);
   if (ref !== undefined || /(?:^|>>)\s*\*?aria-ref\s*=/.test(engines)) {
     const nativeRef = ref === undefined ? undefined : pageRefs.get(page)?.refs.get(ref);
-    if (nativeRef === undefined) {
+    // A ref names a node that was already present. Waiting for a replacement
+    // wastes the action timeout and could act on the next document instead.
+    const locator = nativeRef === undefined ? undefined : page.locator(`aria-ref=${nativeRef}`);
+    if (!locator || (await count(locator)) === 0 || !pageRefs.get(page)?.refs.has(ref!)) {
       throw new ServerBrowserOperationError(
         "PreviewAutomationInvalidSelectorError",
         "This element ref is stale or belongs to another tab. Take a fresh snapshot and use its locator.",
         { staleRef: true },
       );
     }
-    return page.locator(`aria-ref=${nativeRef}`);
+    return { locator, raw: null };
   }
-  // Playwright's strict locators reject ambiguous controls rather than acting on row one.
-  return page.locator(selector);
+  const locator = page.locator(selector);
+  // Responsive layouts can have hidden and visible copies of a control, including ones
+  // that render after the call starts. Keep strict matching among visible copies.
+  if (mode === "upload") return { locator, raw: null };
+  if (mode === "wait") return (await count(locator)) > 0 ? { locator, raw: null } : null;
+  const visible = visibleTarget(locator);
+  return { locator: visible, raw: visible === locator ? null : locator };
 };
+
+const targetLocator = async (
+  page: Page,
+  input: {
+    readonly locator?: string | undefined;
+    readonly selector?: string | undefined;
+    readonly timeoutMs?: number | undefined;
+  },
+  mode: "action" | "wait" | "upload" = "action",
+): Promise<Locator | null> => (await resolveTarget(page, input, mode))?.locator ?? null;
 
 /** Shows the agent's pointer to viewers before an action lands at that point. */
 export type PointerReporter = (
@@ -229,12 +346,28 @@ const shownView = (page: Page) =>
     "({ width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio })",
   ) as Promise<{ readonly width: number; readonly height: number; readonly pixelRatio: number }>;
 
+/** Scrolling and showing the cursor spend the same timeout as the input.
+ * Playwright treats zero as unlimited. Never start late input with it. */
+const pointerDeadline = (timeoutMs = DEFAULT_TIMEOUT_MS) => {
+  const deadline = performance.now() + timeoutMs;
+  return () => {
+    const left = Math.ceil(deadline - performance.now());
+    if (left <= 0)
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationTimeoutError",
+        "The target was not ready in time.",
+        { notRun: true },
+      );
+    return left;
+  };
+};
+
 /** The viewport point an action will hit: the target's center after scrolling it into view. */
 const targetPoint = async (
   page: Page,
   locator: Locator | null,
   input: { readonly x?: number | undefined; readonly y?: number | undefined },
-  timeout: number,
+  remaining: () => number,
 ) => {
   if (locator === null) {
     const point = { x: input.x ?? 0, y: input.y ?? 0 };
@@ -247,20 +380,18 @@ const targetPoint = async (
       );
     return point;
   }
-  const giveUpAt = Date.now() + timeout;
   for (;;) {
     try {
-      await locator.scrollIntoViewIfNeeded({ timeout: Math.max(1, giveUpAt - Date.now()) });
+      await locator.scrollIntoViewIfNeeded({ timeout: remaining() });
       break;
     } catch (cause) {
       // The page drew the element anew in that moment. Actions wait for the next one by themselves,
       // while a ref names just the one that is gone.
       const message = String(cause);
       if (!/not attached to the DOM/.test(message) || /aria-ref/.test(message)) throw cause;
-      if (Date.now() >= giveUpAt) throw cause;
     }
   }
-  const box = await locator.boundingBox({ timeout });
+  const box = await locator.boundingBox({ timeout: remaining() });
   if (box) return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
   const view = await shownView(page);
   return { x: view.width / 2, y: view.height / 2 };
@@ -410,6 +541,8 @@ const MIN_INFIX_MASK_LENGTH = 4;
 const HIDDEN_FIELDS_READ_TIMEOUT_MS = 2_000;
 /** How long the tree waits for frames that answered nothing until then; they stay empty in it. */
 const SILENT_FRAMES_TREE_TIMEOUT_MS = 3_000;
+// Fit one Playwright retry (1 s) inside the two seconds for an action's observation.
+const PENDING_FRAMES_TREE_TIMEOUT_MS = 1_200;
 // What one snapshot checks. Past this the tree is withheld; values are never
 // shortened to fit.
 const HIDDEN_FIELD_LIMITS = { fields: 200, length: 8_192 };
@@ -448,7 +581,13 @@ interface HiddenFieldSnapshot {
  */
 const hiddenFieldsInFrame = (
   elements: ReadonlyArray<unknown>,
-  limits: { readonly fields: number; readonly length: number },
+  {
+    limits,
+    seen,
+  }: {
+    readonly limits: { readonly fields: number; readonly length: number };
+    readonly seen?: WeakSet<object> | undefined;
+  },
 ): HiddenFieldSnapshot | null => {
   const values: Array<string> = [];
   const allCovered: Array<boolean> = [];
@@ -473,8 +612,12 @@ const hiddenFieldsInFrame = (
     const hidden =
       dots ||
       field.type === "password" ||
-      /\b(?:current|new)-password\b/i.test(field.getAttribute("autocomplete") ?? "");
+      /\b(?:(?:current|new)-password|one-time-code|cc-(?:number|csc))\b/i.test(
+        field.getAttribute("autocomplete") ?? "",
+      ) ||
+      seen?.has(field) === true;
     if (!hidden) continue;
+    seen?.add(field);
     const value = field.value;
     if (values.length === limits.fields || value.length > limits.length) return null;
     const covered = dots || value === "";
@@ -489,43 +632,13 @@ const hiddenFieldsInFrame = (
   return { values, covered: allCovered, rects };
 };
 
-const hiddenFieldValues = (
-  elements: ReadonlyArray<unknown>,
-  limits: { readonly fields: number; readonly length: number },
-) => {
-  const values: Array<string> = [];
-  for (const element of elements) {
-    const field = element as {
-      readonly type: string;
-      readonly value: string;
-      getAttribute(name: string): string | null;
-    };
-    const hidden =
-      field.type === "password" ||
-      /\b(?:current|new)-password\b/i.test(field.getAttribute("autocomplete") ?? "") ||
-      !/^(?:none)?$/.test(
-        (
-          globalThis as unknown as {
-            getComputedStyle(element: unknown): { getPropertyValue(name: string): string };
-          }
-        )
-          .getComputedStyle(field)
-          .getPropertyValue("-webkit-text-security"),
-      );
-    if (!hidden) continue;
-    const value = field.value;
-    if (values.length === limits.fields || value.length > limits.length) return null;
-    values.push(value);
-  }
-  return values;
-};
-
 type HiddenFieldRead =
   | (Omit<HiddenFieldSnapshot, "rects"> & { readonly rects: HiddenFieldSnapshot["rects"] | null })
   | "overflow"
   | "unread";
 
 interface HiddenFieldEditCount {
+  readonly seen: WeakSet<object>;
   stop(): number;
 }
 
@@ -538,33 +651,62 @@ interface HiddenFieldEditCount {
  * page's globals, DOM or prototypes. Edits a script makes without an event are
  * not counted; the reads around the tree still catch those that stay.
  */
-const HIDDEN_FIELD_EDIT_COUNT = `(() => {
-  const hiddenFieldValues = ${hiddenFieldValues.toString()};
-  const one = { fields: 1, length: Infinity };
+const startHiddenFieldEditCount = (existing?: WeakSet<object>): HiddenFieldEditCount => {
+  const seen = existing ?? new WeakSet<object>();
+  const isHidden = (element: unknown) => {
+    const field = element as {
+      readonly type?: string;
+      getAttribute?(name: string): string | null;
+    };
+    const hidden =
+      field.type === "password" ||
+      /\b(?:(?:current|new)-password|one-time-code|cc-(?:number|csc))\b/i.test(
+        field.getAttribute?.("autocomplete") ?? "",
+      ) ||
+      !/^(?:none)?$/.test(
+        (
+          globalThis as unknown as {
+            getComputedStyle(element: unknown): { getPropertyValue(name: string): string };
+          }
+        )
+          .getComputedStyle(field)
+          .getPropertyValue("-webkit-text-security"),
+      ) ||
+      seen.has(field);
+    if (hidden) seen.add(field);
+    return hidden;
+  };
   const types = ["input", "reset"];
   let edits = 0;
-  const onEdit = (event) => {
+  const onEdit = (event: unknown) => {
     try {
-      const target = event.composedPath()[0];
+      const target = (event as { composedPath(): ReadonlyArray<unknown> }).composedPath()[0] as
+        | { readonly localName?: string; readonly elements?: ArrayLike<unknown> }
+        | undefined;
       const fields =
         target?.localName === "form"
-          ? Array.from(target.elements)
+          ? Array.from(target.elements ?? [])
           : target?.localName === "input" || target?.localName === "textarea"
             ? [target]
             : [];
-      if (fields.some((field) => hiddenFieldValues([field], one)?.length !== 0)) edits++;
+      if (fields.some(isHidden)) edits++;
     } catch {
       edits++;
     }
   };
-  for (const type of types) window.addEventListener(type, onEdit, true);
+  const win = globalThis as unknown as {
+    addEventListener(type: string, listener: (event: unknown) => void, capture: boolean): void;
+    removeEventListener(type: string, listener: (event: unknown) => void, capture: boolean): void;
+  };
+  for (const type of types) win.addEventListener(type, onEdit, true);
   return {
+    seen,
     stop: () => {
-      for (const type of types) window.removeEventListener(type, onEdit, true);
+      for (const type of types) win.removeEventListener(type, onEdit, true);
       return edits;
     },
   };
-})()`;
+};
 
 /** Stops a count, returning its edits, or null when it was lost with its document. */
 const stopEditCount = async (count: JSHandle<HiddenFieldEditCount>) => {
@@ -582,17 +724,37 @@ const stopEditCount = async (count: JSHandle<HiddenFieldEditCount>) => {
   }
 };
 
+// Evaluating in a frame with no document waits for navigation. A sandboxed
+// srcdoc can also have an empty URL, so check for its root before skipping it.
+const awaitingDocument = async (page: Page, frame: Frame) => {
+  if (frame === page.mainFrame() || frame.url() !== "") return false;
+  return frame
+    .locator(":root")
+    .waitFor({ state: "attached", timeout: 50 })
+    .then(
+      () => false,
+      () => true,
+    );
+};
+
 /**
  * Starts counting hidden-field edits in every frame. `stop` ends that: each frame's edits, or null
  * where a count was not running. `silent` are the frames in the page that did not answer at all.
  */
-const countHiddenFieldEdits = async (page: Page) => {
+const countHiddenFieldEdits = async (page: Page, state: PageRefs) => {
   const silent = new Set<Frame>();
+  const navigation = state.navigation;
   const counts = await Promise.all(
     page.frames().map(async (frame) => {
+      // Mask it like any silent frame. A commit during capture triggers a retry.
+      if (await awaitingDocument(page, frame)) {
+        silent.add(frame);
+        return [frame, undefined] as const;
+      }
       let started: Promise<JSHandle<HiddenFieldEditCount>> | undefined;
+      const existingSeen = state.seenHidden.get(frame);
       try {
-        started = frame.evaluateHandle(HIDDEN_FIELD_EDIT_COUNT) as Promise<
+        started = frame.evaluateHandle(startHiddenFieldEditCount, existingSeen) as Promise<
           JSHandle<HiddenFieldEditCount>
         >;
         const count = await withDeadline(
@@ -600,9 +762,27 @@ const countHiddenFieldEdits = async (page: Page) => {
           HIDDEN_FIELDS_READ_TIMEOUT_MS,
           () => new FrameSilent("Counting hidden field edits timed out."),
         );
+        if (!existingSeen && typeof count.getProperty === "function") {
+          const seenHandle = await withDeadline(
+            count.getProperty("seen") as Promise<JSHandle<WeakSet<object>>>,
+            HIDDEN_FIELDS_READ_TIMEOUT_MS,
+            () => new FrameSilent("Saving hidden field tracker timed out."),
+          );
+          if (state.navigation === navigation && !frame.isDetached()) {
+            const previous = state.seenHidden.get(frame);
+            state.seenHidden.set(frame, seenHandle);
+            void previous?.dispose().catch(constVoid);
+          } else {
+            void seenHandle.dispose().catch(constVoid);
+          }
+        }
         return [frame, count] as const;
       } catch (cause) {
         if (cause instanceof FrameSilent && frame !== page.mainFrame()) silent.add(frame);
+        else if (existingSeen && state.seenHidden.get(frame) === existingSeen) {
+          state.seenHidden.delete(frame);
+          void existingSeen.dispose().catch(constVoid);
+        }
         // A count that starts after its deadline must not keep listening.
         void started?.then(stopEditCount, constVoid);
         return [frame, undefined] as const;
@@ -736,14 +916,19 @@ const readHiddenFields = async (
   page: Page,
   silent: ReadonlySet<Frame>,
   includeRects: boolean,
+  seenHidden: ReadonlyMap<Frame, JSHandle<WeakSet<object>>>,
 ): Promise<ReadonlyMap<Frame, HiddenFieldRead>> => {
   const frames = page.frames().filter((frame) => !silent.has(frame));
   return new Map(
     await Promise.all(
       frames.map(async (frame): Promise<readonly [Frame, HiddenFieldRead]> => {
         try {
+          const seen = seenHidden.get(frame);
           const snapshot = await withDeadline(
-            frame.locator("input, textarea").evaluateAll(hiddenFieldsInFrame, HIDDEN_FIELD_LIMITS),
+            frame.locator("input, textarea").evaluateAll(hiddenFieldsInFrame, {
+              limits: HIDDEN_FIELD_LIMITS,
+              ...(seen === undefined ? {} : { seen: seen as unknown as WeakSet<object> }),
+            }),
             HIDDEN_FIELDS_READ_TIMEOUT_MS,
             () => new Error("Reading hidden fields timed out."),
           );
@@ -1301,11 +1486,12 @@ const captureBetweenReads = async (
   input: SnapshotInput,
   scale: number,
   silent: ReadonlySet<Frame>,
+  seenHidden: ReadonlyMap<Frame, JSHandle<WeakSet<object>>>,
 ) => {
   const wantScreenshot = input.captureScreenshot !== false;
   // Read before the tree too, so a field that stops hiding or disappears
   // while Playwright walks the page still has its value masked.
-  const before = await readHiddenFields(input.page, silent, wantScreenshot);
+  const before = await readHiddenFields(input.page, silent, wantScreenshot, seenHidden);
   // A drawing or other XML opened by itself has no body, which Playwright would wait for.
   const bodiless =
     (await input.page.evaluate("document.body === null && document.readyState !== 'loading'")) ===
@@ -1320,7 +1506,12 @@ const captureBetweenReads = async (
     (bodiless ? input.page.locator(":root") : input.page).ariaSnapshot({
       mode: "ai",
       boxes: input.compact !== true,
-      timeout: silent.size > 0 ? SILENT_FRAMES_TREE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS,
+      timeout:
+        silent.size === 0
+          ? DEFAULT_TIMEOUT_MS
+          : [...silent].every((frame) => frame.url() === "")
+            ? PENDING_FRAMES_TREE_TIMEOUT_MS
+            : SILENT_FRAMES_TREE_TIMEOUT_MS,
     }),
     !wantScreenshot
       ? Promise.resolve("")
@@ -1341,7 +1532,7 @@ const captureBetweenReads = async (
     throw cause;
   });
   const [after, tree, silentRects] = await Promise.all([
-    readHiddenFields(input.page, silent, wantScreenshot),
+    readHiddenFields(input.page, silent, wantScreenshot, seenHidden),
     input.compact === true ? printed : withPageBoxes(input.page, printed),
     wantScreenshot && silent.size > 0
       ? Promise.all([...silent].map((frame) => frameViewportOuterRect(input.page, frame)))
@@ -1360,11 +1551,12 @@ const captureSnapshot = async (
   const state = refsFor(input.page);
   const { generation, frameGeneration, navigation } = state;
   // The count runs from before the first read until after the second.
-  const counting = await countHiddenFieldEdits(input.page);
+  const counting = await countHiddenFieldEdits(input.page, state);
   const { before, page, tree, data, after, unchecked, silentRects } = await captureBetweenReads(
     input,
     scale,
     counting.silent,
+    state.seenHidden,
   ).catch(async (cause: unknown) => {
     await counting.stop();
     throw cause;
@@ -1409,12 +1601,17 @@ const captureSnapshot = async (
   const accessibilityTree = shown.replace(
     /\[ref=((?:f\d+)?e\d+)\]/g,
     (_match, nativeRef: string) => {
-      const ref = `${isFrameRef(nativeRef) ? frameGeneration : generation}-${nativeRef}`;
+      const ref = state.numbers.get(nativeRef) ?? newRef();
+      state.numbers.set(nativeRef, ref);
       nextRefs.set(ref, nativeRef);
       return `[ref=${ref}]`;
     },
   );
   state.refs = nextRefs;
+  if (state.numbers.size > MAX_NUMBERED_REFS) {
+    state.numbers.clear();
+    for (const [ref, nativeRef] of nextRefs) state.numbers.set(nativeRef, ref);
+  }
   return {
     ...page,
     accessibilityTree,
@@ -1455,26 +1652,30 @@ export const click = async (
   input: PreviewAutomationClickInput,
   pointer: PointerReporter = noPointer,
 ): Promise<{ readonly x: number; readonly y: number }> => {
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const locator = targetLocator(page, input);
-  const point = await targetPoint(page, locator, input, timeout);
-  await pointer(point, "click");
-  const options = { button: input.button ?? "left", clickCount: input.clickCount ?? 1 } as const;
-  const clicked =
-    locator === null
-      ? page.mouse.click(point.x, point.y, options)
-      : locator.click({ ...options, timeout });
-  let onDialog = constVoid;
-  const dialogOpened = new Promise<"dialog">((resolve) => {
-    onDialog = () => resolve("dialog");
-    page.once("dialog", onDialog);
+  const remaining = pointerDeadline(input.timeoutMs);
+  const resolved = await resolveTarget(page, { ...input, timeoutMs: remaining() });
+  const locator = resolved?.locator ?? null;
+  return reclassifyHiddenTimeout([resolved?.raw], async () => {
+    const point = await targetPoint(page, locator, input, remaining);
+    await pointer(point, "click");
+    const timeout = remaining();
+    const options = { button: input.button ?? "left", clickCount: input.clickCount ?? 1 } as const;
+    const clicked =
+      locator === null
+        ? page.mouse.click(point.x, point.y, options)
+        : locator.click({ ...options, timeout });
+    let onDialog = constVoid;
+    const dialogOpened = new Promise<"dialog">((resolve) => {
+      onDialog = () => resolve("dialog");
+      page.once("dialog", onDialog);
+    });
+    try {
+      if ((await Promise.race([clicked, dialogOpened])) === "dialog") void clicked.catch(constVoid);
+    } finally {
+      page.off("dialog", onDialog);
+    }
+    return point;
   });
-  try {
-    if ((await Promise.race([clicked, dialogOpened])) === "dialog") void clicked.catch(constVoid);
-  } finally {
-    page.off("dialog", onDialog);
-  }
-  return point;
 };
 
 const ACTIVE_ELEMENT = `(() => {
@@ -1524,189 +1725,217 @@ const focusedElement = async (page: Page): Promise<Locator> => {
 };
 
 export const type = async (page: Page, input: PreviewAutomationTypeInput) => {
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const locator = targetLocator(page, input);
-  // Older Chromium builds keep CRLF in the field. Use the same line endings for insertion and readback.
-  const normalizeLineBreaks = (value: string) => value.replace(/\r\n?/g, "\n");
-  const text = normalizeLineBreaks(input.text);
-  const readValue = (element: unknown) => {
-    const control = element as {
-      value?: string;
-      textContent: string | null;
-      innerText?: string;
-      isContentEditable?: boolean;
-    };
-    const value = control.value ?? control.innerText ?? control.textContent ?? "";
-    const contentEditable = control.isContentEditable === true;
-    // Empty rich editors keep a <br> for the caret. Chromium reports it as a newline.
-    const placeholder = contentEditable && value === "\n" && control.textContent === "";
-    return { value, contentEditable, placeholder };
-  };
-  const target = locator ?? (await focusedElement(page));
-  const hasTarget = locator !== null || (await target.count()) > 0;
-  const terminal =
-    hasTarget &&
-    (await target.evaluate((field) => field.matches("textarea.t3-ghostty-input"), undefined, {
-      timeout,
-    }));
-  // Clearing the IME textarea cannot replace text already sent to the terminal.
-  if (terminal && input.clear) {
-    throw new ServerBrowserOperationError(
-      "PreviewAutomationExecutionError",
-      "Cannot clear a terminal's input line as a text field. No text was sent.",
-    );
-  }
-  const verify = (after: ReturnType<typeof readValue>, expected: string | undefined) => {
-    if (expected === "" && after.placeholder) return;
-    // Chromium may preserve a rich-text space as NBSP while editing inline nodes,
-    // and reads the gap between two paragraphs as two breaks.
-    // Passwords and ordinary inputs still require the exact literal value.
-    const normalize = (value: string) => {
-      const lines = normalizeLineBreaks(value);
-      return after.contentEditable ? lines.replace(/\u00a0/g, " ").replace(/\n+/g, "\n") : lines;
-    };
-    if (
-      expected !== undefined
-        ? normalize(after.value) !== normalize(expected)
-        : text.length > 0 && !normalize(after.value).includes(normalize(text))
-    ) {
-      throw new ServerBrowserOperationError(
-        "PreviewAutomationExecutionError",
-        "The field did not retain the exact requested text. Its input handler may have formatted, changed or rejected it. Inspect the page before retrying.",
-      );
-    }
-  };
-  if (locator !== null && input.clear) {
-    await locator.fill(text, { timeout });
-    const after = await locator.evaluate(readValue, undefined, { timeout }).catch((cause) => {
-      throw new ServerBrowserOperationError(
-        "PreviewAutomationExecutionError",
-        `The text was typed, but the field could not be read back: ${toOperationError(cause).message}`,
-      );
-    });
-    verify(after, text);
-    return;
-  }
-  const focused =
-    hasTarget &&
-    (await target.evaluate(
-      (element) => {
-        // Like the desktop host: an enabled text control or contenteditable
-        // that actually takes focus. Anything else would swallow the text or
-        // send it to whichever field had focus before.
-        const control = element as unknown as {
-          readonly type?: string;
-          readonly disabled?: boolean;
-          readonly readOnly?: boolean;
-          readonly isContentEditable?: boolean;
-          readonly focus?: () => void;
-        };
-        const nonText = [
-          "button",
-          "checkbox",
-          "color",
-          "file",
-          "hidden",
-          "image",
-          "radio",
-          "range",
-          "reset",
-          "submit",
-        ];
-        const textControl =
-          element.tagName === "TEXTAREA" ||
-          (element.tagName === "INPUT" && !nonText.includes(control.type ?? "text"));
-        if (!(textControl || control.isContentEditable) || control.disabled || control.readOnly) {
-          return false;
-        }
-        control.focus?.();
-        const root = element.getRootNode() as { readonly activeElement?: typeof element | null };
-        const active = root.activeElement;
-        return active != null && (active === element || element.contains(active));
-      },
-      undefined,
-      { timeout },
-    ));
-  if (focused !== true) {
-    throw new ServerBrowserOperationError(
-      "PreviewAutomationTargetNotEditableError",
-      "The target is not an enabled text field, so no text was typed.",
-    );
-  }
-  const element = await target.elementHandle({ timeout });
-  if (element === null) {
-    throw new ServerBrowserOperationError(
-      "PreviewAutomationTargetNotEditableError",
-      "The text field disappeared before typing.",
-    );
-  }
-  try {
-    if (terminal) {
-      const received = await typeTerminalInput(page, element, input.text);
-      verify({ value: received, contentEditable: false, placeholder: false }, input.text);
-      return;
-    }
-    if (input.clear) {
-      await page.keyboard.press("ControlOrMeta+A");
-      await page.keyboard.press("Delete");
-    }
-    const selection = await element.evaluate((element) => {
-      const control = element as unknown as {
+  const remaining = pointerDeadline(input.timeoutMs);
+  const resolved = await resolveTarget(page, { ...input, timeoutMs: remaining() });
+  const locator = resolved?.locator ?? null;
+  return reclassifyHiddenTimeout([resolved?.raw], async () => {
+    // Older Chromium builds keep CRLF in the field. Use the same line endings for insertion and readback.
+    const normalizeLineBreaks = (value: string) => value.replace(/\r\n?/g, "\n");
+    const text = normalizeLineBreaks(input.text);
+    const readValue = (element: unknown) => {
+      const control = element as {
         value?: string;
         textContent: string | null;
         innerText?: string;
         isContentEditable?: boolean;
-        selectionStart?: number | null;
-        selectionEnd?: number | null;
       };
       const value = control.value ?? control.innerText ?? control.textContent ?? "";
-      if (control.isContentEditable) {
-        const selection = element.ownerDocument.getSelection();
-        const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
-        if (
-          value === control.textContent &&
-          range &&
-          element.contains(range.startContainer) &&
-          element.contains(range.endContainer)
-        ) {
-          const prefix = range.cloneRange();
-          prefix.selectNodeContents(element);
-          prefix.setEnd(range.startContainer, range.startOffset);
-          const start = prefix.toString().length;
-          return { value, start, end: start + range.toString().length };
-        }
-      }
-      return {
-        value,
-        start: control.selectionStart,
-        end: control.selectionEnd,
-      };
-    });
-    const stillFocused = await element.evaluate((element) => {
-      const root = element.getRootNode() as { readonly activeElement?: typeof element | null };
-      return (
-        root.activeElement != null &&
-        (root.activeElement === element || element.contains(root.activeElement))
-      );
-    });
-    if (!stillFocused) {
+      const contentEditable = control.isContentEditable === true;
+      // Empty rich editors keep a <br> for the caret. Chromium reports it as a newline.
+      const placeholder = contentEditable && value === "\n" && control.textContent === "";
+      // CSS can capitalize words or collapse spaces in innerText. textContent
+      // preserves the typed characters but drops breaks between blocks.
+      const literal =
+        contentEditable &&
+        value.length > 0 &&
+        !value.includes("\n") &&
+        value !== control.textContent
+          ? control.textContent
+          : null;
+      return { value, contentEditable, placeholder, literal };
+    };
+    const target = locator ?? (await focusedElement(page));
+    const hasTarget = locator !== null || (await target.count()) > 0;
+    const terminal =
+      hasTarget &&
+      (await target.evaluate((field) => field.matches("textarea.t3-ghostty-input"), undefined, {
+        timeout: remaining(),
+      }));
+    // Clearing the IME textarea cannot replace text already sent to the terminal.
+    if (terminal && input.clear) {
       throw new ServerBrowserOperationError(
-        "PreviewAutomationTargetNotEditableError",
-        "The page moved focus before typing. Inspect the field and try again; no text was inserted.",
+        "PreviewAutomationExecutionError",
+        "Cannot clear a terminal's input line as a text field. No text was sent.",
       );
     }
-    await page.keyboard.insertText(text);
-    // Pin readback to the original field: input handlers may move focus to the next field.
-    const after = await element.evaluate(readValue);
-    const expected = input.clear
-      ? text
-      : typeof selection.start === "number" && typeof selection.end === "number"
-        ? selection.value.slice(0, selection.start) + text + selection.value.slice(selection.end)
-        : undefined;
-    verify(after, expected);
-  } finally {
-    await element.dispose();
-  }
+    const verify = (after: ReturnType<typeof readValue>, expected: string | undefined) => {
+      if (expected === "" && after.placeholder) return;
+      // Chromium may preserve a rich-text space as NBSP while editing inline nodes,
+      // and reads the gap between two paragraphs as two breaks.
+      // Passwords and ordinary inputs still require the exact literal value.
+      const normalize = (value: string) => {
+        const lines = normalizeLineBreaks(value);
+        return after.contentEditable ? lines.replace(/\u00a0/g, " ").replace(/\n+/g, "\n") : lines;
+      };
+      if (
+        after.literal !== null &&
+        (expected !== undefined
+          ? normalize(after.literal) === normalize(expected)
+          : text.length > 0 && normalize(after.literal).includes(normalize(text)))
+      ) {
+        return;
+      }
+      if (
+        expected !== undefined
+          ? normalize(after.value) !== normalize(expected)
+          : text.length > 0 && !normalize(after.value).includes(normalize(text))
+      ) {
+        throw new ServerBrowserOperationError(
+          "PreviewAutomationExecutionError",
+          "Field did not retain text (formatted, changed or rejected). Check preview_snapshot before retyping.",
+        );
+      }
+    };
+    if (locator !== null && input.clear) {
+      await locator.fill(text, { timeout: remaining() });
+      const after = await locator
+        .evaluate(readValue, undefined, { timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS })
+        .catch((cause) => {
+          throw new ServerBrowserOperationError(
+            "PreviewAutomationExecutionError",
+            `The text was typed, but the field could not be read back: ${toOperationError(cause).message}`,
+          );
+        });
+      verify(after, text);
+      return;
+    }
+    const focused =
+      hasTarget &&
+      (await target.evaluate(
+        (element) => {
+          // Like the desktop host: an enabled text control or contenteditable
+          // that actually takes focus. Anything else would swallow the text or
+          // send it to whichever field had focus before.
+          const control = element as unknown as {
+            readonly type?: string;
+            readonly disabled?: boolean;
+            readonly readOnly?: boolean;
+            readonly isContentEditable?: boolean;
+            readonly focus?: () => void;
+          };
+          const nonText = [
+            "button",
+            "checkbox",
+            "color",
+            "file",
+            "hidden",
+            "image",
+            "radio",
+            "range",
+            "reset",
+            "submit",
+          ];
+          const textControl =
+            element.tagName === "TEXTAREA" ||
+            (element.tagName === "INPUT" && !nonText.includes(control.type ?? "text"));
+          if (!(textControl || control.isContentEditable) || control.disabled || control.readOnly) {
+            return false;
+          }
+          control.focus?.();
+          const root = element.getRootNode() as { readonly activeElement?: typeof element | null };
+          const active = root.activeElement;
+          return active != null && (active === element || element.contains(active));
+        },
+        undefined,
+        { timeout: remaining() },
+      ));
+    if (focused !== true) {
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationTargetNotEditableError",
+        "The target is not an enabled text field, so no text was typed.",
+      );
+    }
+    const element = await target.elementHandle({ timeout: remaining() });
+    if (element === null) {
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationTargetNotEditableError",
+        "The text field disappeared before typing.",
+      );
+    }
+    try {
+      if (terminal) {
+        remaining();
+        const received = await typeTerminalInput(page, element, input.text);
+        verify(
+          { value: received, contentEditable: false, placeholder: false, literal: null },
+          input.text,
+        );
+        return;
+      }
+      if (input.clear) {
+        remaining();
+        await page.keyboard.press("ControlOrMeta+A");
+        await page.keyboard.press("Delete");
+      }
+      const selection = await element.evaluate((element) => {
+        const control = element as unknown as {
+          value?: string;
+          textContent: string | null;
+          innerText?: string;
+          isContentEditable?: boolean;
+          selectionStart?: number | null;
+          selectionEnd?: number | null;
+        };
+        const value = control.value ?? control.innerText ?? control.textContent ?? "";
+        if (control.isContentEditable) {
+          const selection = element.ownerDocument.getSelection();
+          const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+          if (
+            value === control.textContent &&
+            range &&
+            element.contains(range.startContainer) &&
+            element.contains(range.endContainer)
+          ) {
+            const prefix = range.cloneRange();
+            prefix.selectNodeContents(element);
+            prefix.setEnd(range.startContainer, range.startOffset);
+            const start = prefix.toString().length;
+            return { value, start, end: start + range.toString().length };
+          }
+        }
+        return {
+          value,
+          start: control.selectionStart,
+          end: control.selectionEnd,
+        };
+      });
+      const stillFocused = await element.evaluate((element) => {
+        const root = element.getRootNode() as { readonly activeElement?: typeof element | null };
+        return (
+          root.activeElement != null &&
+          (root.activeElement === element || element.contains(root.activeElement))
+        );
+      });
+      if (!stillFocused) {
+        throw new ServerBrowserOperationError(
+          "PreviewAutomationTargetNotEditableError",
+          "The page moved focus before typing. Inspect the field and try again; no text was inserted.",
+        );
+      }
+      remaining();
+      await page.keyboard.insertText(text);
+      // Pin readback to the original field: input handlers may move focus to the next field.
+      const after = await element.evaluate(readValue);
+      const expected = input.clear
+        ? text
+        : typeof selection.start === "number" && typeof selection.end === "number"
+          ? selection.value.slice(0, selection.start) + text + selection.value.slice(selection.end)
+          : undefined;
+      verify(after, expected);
+    } finally {
+      await element.dispose();
+    }
+  });
 };
 
 /** Hovering by locator moves the real mouse, so CSS :hover and pointer events both apply. */
@@ -1715,58 +1944,66 @@ export const hover = async (
   input: PreviewAutomationHoverInput,
   pointer: PointerReporter = noPointer,
 ) => {
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const locator = targetLocator(page, input);
-  await pointer(await targetPoint(page, locator, input, timeout), "move");
-  if (locator === null) {
-    await page.mouse.move(input.x ?? 0, input.y ?? 0);
-    return;
-  }
-  await locator.hover({ timeout });
+  const remaining = pointerDeadline(input.timeoutMs);
+  const resolved = await resolveTarget(page, { ...input, timeoutMs: remaining() });
+  const locator = resolved?.locator ?? null;
+  await reclassifyHiddenTimeout([resolved?.raw], async () => {
+    await pointer(await targetPoint(page, locator, input, remaining), "move");
+    const timeout = remaining();
+    if (locator === null) {
+      await page.mouse.move(input.x ?? 0, input.y ?? 0);
+      return;
+    }
+    await locator.hover({ timeout });
+  });
 };
 
 export const select = async (
   page: Page,
   input: PreviewAutomationSelectInput,
 ): Promise<PreviewAutomationSelectResult> => {
-  const locator = targetLocator(page, input)!;
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  // Each entry matches an option by value first, then by its visible label.
-  const options = await locator.evaluate(
-    (element) =>
-      element.tagName === "SELECT"
-        ? Array.from(
-            (element as unknown as { options: ArrayLike<{ value: string; label: string }> })
-              .options,
-            ({ value, label }) => ({ value, label: label.trim() }),
-          )
-        : null,
-    undefined,
-    { timeout },
-  );
-  const values =
-    options &&
-    input.values.map(
-      (entry) =>
-        (
-          options.find((option) => option.value === entry) ??
-          options.find((option) => option.label === entry.trim())
-        )?.value ?? entry,
+  const remaining = pointerDeadline(input.timeoutMs);
+  const resolved = (await resolveTarget(page, { ...input, timeoutMs: remaining() }))!;
+  const locator = resolved.locator;
+  return reclassifyHiddenTimeout([resolved.raw], async () => {
+    // Each entry matches an option by value first, then by its visible label.
+    const options = await locator.evaluate(
+      (element) =>
+        element.tagName === "SELECT"
+          ? Array.from(
+              (element as unknown as { options: ArrayLike<{ value: string; label: string }> })
+                .options,
+              ({ value, label }) => ({ value, label: label.trim() }),
+            )
+          : null,
+      undefined,
+      { timeout: remaining() },
     );
-  if (values === null)
-    throw new ServerBrowserOperationError(
-      "PreviewAutomationTargetNotEditableError",
-      "This element is not a <select>. Click a custom dropdown, then click its option.",
-    );
-  try {
-    return { selected: await locator.selectOption(values, { timeout }) };
-  } catch (cause) {
-    if (!(cause instanceof Error) || !/did not find some options/.test(cause.message)) throw cause;
-    throw new ServerBrowserOperationError("PreviewAutomationTimeoutError", cause.message, {
-      unmet: `no option ${input.values.map((value) => JSON.stringify(value)).join(" or ")}`,
-      notRun: true,
-    });
-  }
+    const values =
+      options &&
+      input.values.map(
+        (entry) =>
+          (
+            options.find((option) => option.value === entry) ??
+            options.find((option) => option.label === entry.trim())
+          )?.value ?? entry,
+      );
+    if (values === null)
+      throw new ServerBrowserOperationError(
+        "PreviewAutomationTargetNotEditableError",
+        "This element is not a <select>. Click a custom dropdown, then click its option.",
+      );
+    try {
+      return { selected: await locator.selectOption(values, { timeout: remaining() }) };
+    } catch (cause) {
+      if (!(cause instanceof Error) || !/did not find some options/.test(cause.message))
+        throw cause;
+      throw new ServerBrowserOperationError("PreviewAutomationTimeoutError", cause.message, {
+        unmet: `no option ${input.values.map((value) => JSON.stringify(value)).join(" or ")}`,
+        notRun: true,
+      });
+    }
+  });
 };
 
 export const drag = async (
@@ -1774,27 +2011,39 @@ export const drag = async (
   input: PreviewAutomationDragInput,
   pointer: PointerReporter = noPointer,
 ) => {
-  const timeout = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const source = targetLocator(page, { locator: input.source })!;
-  const target = targetLocator(page, { locator: input.target })!;
-  await pointer(await targetPoint(page, source, {}, timeout), "move");
-  // The cursor travels with the drag; the page sees one continuous gesture. Observe the drag's
-  // outcome as it starts: a rejection nobody handles while the cursor moves exits the server.
-  // Sortable lists use the first motion to start dragging and later moves to
-  // locate the drop target. A single jump to the destination can drop in place.
-  const dragFailure = source.dragTo(target, { timeout, steps: 8 }).then(
-    () => null,
-    (error: unknown) => ({ error }),
-  );
-  const end = await target.boundingBox({ timeout }).catch(() => null);
-  if (end) await pointer({ x: end.x + end.width / 2, y: end.y + end.height / 2 }, "move");
-  const failure = await dragFailure;
-  if (failure) throw failure.error;
+  const remaining = pointerDeadline(input.timeoutMs);
+  const [sourceResolved, targetResolved] = await Promise.all([
+    resolveTarget(page, { locator: input.source, timeoutMs: remaining() }),
+    resolveTarget(page, { locator: input.target, timeoutMs: remaining() }),
+  ]);
+  const source = sourceResolved?.locator;
+  const target = targetResolved?.locator;
+  if (!source || !target)
+    throw new ServerBrowserOperationError(
+      "PreviewAutomationInvalidSelectorError",
+      "Missing drag target.",
+    );
+  await reclassifyHiddenTimeout([sourceResolved?.raw, targetResolved?.raw], async () => {
+    await pointer(await targetPoint(page, source, {}, remaining), "move");
+    const timeout = remaining();
+    // The cursor travels with the drag; the page sees one continuous gesture. Observe the drag's
+    // outcome as it starts: a rejection nobody handles while the cursor moves exits the server.
+    // Sortable lists use the first motion to start dragging and later moves to
+    // locate the drop target. A single jump to the destination can drop in place.
+    const dragFailure = source.dragTo(target, { timeout, steps: 8 }).then(
+      () => null,
+      (error: unknown) => ({ error }),
+    );
+    const end = await target.boundingBox({ timeout }).catch(() => null);
+    if (end) await pointer({ x: end.x + end.width / 2, y: end.y + end.height / 2 }, "move");
+    const failure = await dragFailure;
+    if (failure) throw failure.error;
+  });
 };
 
 /** Sets files on one file input; false when no locator or selector names one. */
 export const setInputFiles = async (page: Page, input: PreviewAutomationUploadInput) => {
-  const locator = targetLocator(page, input);
+  const locator = await targetLocator(page, input, "upload");
   if (locator === null) return false;
   await locator.setInputFiles([...input.paths], { timeout: input.timeoutMs ?? DEFAULT_TIMEOUT_MS });
   return true;
@@ -1868,13 +2117,15 @@ export const press = async (page: Page, input: PreviewAutomationPressInput) => {
 
 export const scroll = async (page: Page, input: PreviewAutomationScrollInput) => {
   const delta = [input.deltaX ?? 0, input.deltaY ?? 0] as const;
-  const locator = targetLocator(page, input);
-  if (locator === null) {
+  const resolved = await resolveTarget(page, input);
+  if (resolved === null) {
     // Page-side code is passed as source: the server compiles without DOM types.
     await page.evaluate(`scrollBy(${delta[0]}, ${delta[1]})`);
     return;
   }
-  await locator.evaluate((element, [x, y]) => element.scrollBy(x, y), delta);
+  await reclassifyHiddenTimeout([resolved.raw], () =>
+    resolved.locator.evaluate((element, [x, y]) => element.scrollBy(x, y), delta),
+  );
 };
 
 /** What a script failed with. Scripts also throw plain text and objects, which carry no message. */
@@ -1902,6 +2153,14 @@ const scriptError = async (
       functionDeclaration: "function () { return JSON.stringify(this); }",
     });
     if (typeof result.value === "string") reason = `${text}: ${result.value}`;
+  }
+  const missing =
+    /^TypeError: Cannot read properties of (null|undefined) \(reading '([^'\r\n]+)'\)/.exec(
+      reason ?? "",
+    );
+  if (missing) {
+    const at = /at <anonymous>:(\d+:\d+)/.exec(reason ?? "")?.[1];
+    reason = `TypeError${at ? ` at ${at}` : ""}: ${missing[1]} has no '${missing[2]}'. Check value or use preview_wait_for`;
   }
   return new ServerBrowserOperationError("PreviewAutomationExecutionError", reason ?? text);
 };
@@ -1961,28 +2220,48 @@ export const evaluate = async (
   cdp: CDPSession,
   input: PreviewAutomationEvaluateInput,
   timeoutMs: number,
+  loading?: { readonly page: Page; readonly signal: AbortSignal },
 ) => {
+  let waiting = loading !== undefined;
+  let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       // Stops a busy script; an awaited promise is abandoned and settles unread.
-      void cdp.send("Runtime.terminateExecution").catch(constVoid);
+      stopped = true;
+      if (!waiting) void cdp.send("Runtime.terminateExecution").catch(constVoid);
       reject(
         new ServerBrowserOperationError(
           "PreviewAutomationTimeoutError",
-          `Evaluation did not finish within ${timeoutMs}ms and was stopped.`,
+          `Evaluation did not finish within ${timeoutMs}ms.`,
         ),
       );
     }, timeoutMs);
   });
-  const evaluation = runScript(cdp, input);
+  const evaluation = (async () => {
+    // A navigation can commit before the parser reaches the requested control.
+    // Give it a moment before running the script once. Images need not load.
+    if (loading) {
+      await loading.page
+        .waitForLoadState("domcontentloaded", {
+          timeout: Math.min(500, Math.ceil(timeoutMs / 4)),
+        })
+        .catch((cause: unknown) => {
+          if (!(cause instanceof Error && cause.name === "TimeoutError")) throw cause;
+        });
+      if (stopped) return;
+      loading.signal.throwIfAborted();
+      waiting = false;
+    }
+    return runScript(cdp, input);
+  })();
   void evaluation.catch(constVoid);
   const value = await Promise.race([evaluation, expired])
     .catch((cause: unknown) => {
       if (navigationInterrupted(cause))
         throw new ServerBrowserOperationError(
           "PreviewAutomationExecutionError",
-          "The page navigated before the script finished",
+          "Navigated mid-script. Check preview_snapshot",
         );
       if (
         cause instanceof Error &&
@@ -2047,6 +2326,7 @@ const ACTION_PAINT = `(async () => {
 /** Let the action paint before the next observation, without waiting on spinners or silent frames. */
 export const waitForActionPaint = async (page: Page) => {
   const paints = page.frames().map(async (frame) => {
+    if (await awaitingDocument(page, frame)) return;
     if (frame === page.mainFrame() || (await isFrameVisible(page, frame))) {
       await frame.evaluate(ACTION_PAINT);
     }
@@ -2065,13 +2345,14 @@ const showsText = async (page: Page, text: string, anyCase = false) => {
     page
       .frames()
       .filter((frame) => frame !== page.mainFrame())
-      .map((frame) =>
-        withDeadline(
+      .map(async (frame) => {
+        if (await awaitingDocument(page, frame)) return false;
+        return withDeadline(
           frameHasText(frame, text, anyCase).then((has) => has && isFrameVisible(page, frame)),
           FRAME_TEXT_TIMEOUT_MS,
           () => new Error("The frame did not answer."),
-        ).catch(() => false),
-      ),
+        ).catch(() => false);
+      }),
   );
   return found.includes(true);
 };
@@ -2083,14 +2364,13 @@ export const waitFor = async (
 ) => {
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
-  const locator = targetLocator(page, input);
   const { text, urlIncludes } = input;
   const checks: Array<() => Promise<boolean>> = [];
   /** What each check, in the same order, says while it does not hold. */
   const missing: Array<() => string | Promise<string>> = [];
   // Like the desktop host: the selector must match an element, visible or not.
-  if (locator !== null) {
-    checks.push(async () => (await locator.count()) > 0);
+  if (input.locator !== undefined || input.selector !== undefined) {
+    checks.push(async () => (await targetLocator(page, input, "wait")) !== null);
     missing.push(() => "no element matches the locator");
   }
   if (text !== undefined) {
@@ -2102,7 +2382,7 @@ export const waitFor = async (
         WAIT_POLL_MS,
         () => new Error("The page did not answer."),
       ).then(
-        (found) => (found ? "text differs in upper/lower case" : "text not on the page"),
+        (found) => (found ? PREVIEW_WAIT_TEXT_CASE_MISMATCH : "text not on the page"),
         () => "text not on the page",
       ),
     );

@@ -21,6 +21,7 @@ import {
   parseTailscaleStatus,
   readTailscaleSshEnabled,
   readTailscaleStatus,
+  releaseLeftoverTailscaleServe,
   serveOverTailscale,
   TAILSCALE_STATUS_TIMEOUT,
   TailscaleCommandExitError,
@@ -401,6 +402,57 @@ describe("tailscale", () => {
         { command: "tailscale", args: ["serve", "--https=8443", "off"] },
       ]);
     });
+  });
+
+  describe("releaseLeftoverTailscaleServe", () => {
+    const served = (handlers: unknown, port = 3873) =>
+      JSON.stringify({
+        TCP: { [port]: { HTTPS: true } },
+        Web: { [`desk.example.ts.net:${port}`]: { Handlers: handlers } },
+      });
+    const release = (status: { stdout?: string; code?: number }, answering: number[] = []) =>
+      Effect.gen(function* () {
+        const commands: Array<string> = [];
+        const released = yield* releaseLeftoverTailscaleServe({
+          servePort: 3873,
+          answers: (port) => Effect.succeed(answering.includes(port)),
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((_command, args) => {
+              commands.push(args.join(" "));
+              return args.includes("status") ? status : {};
+            }),
+          ),
+        );
+        return { released, turnedOff: commands.includes("serve --https=3873 off") };
+      });
+
+    it.effect("turns off what a server that is gone left on its port", () =>
+      Effect.gen(function* () {
+        for (const localPort of [3873, 3874]) {
+          const stdout = served({ "/": { Proxy: `http://127.0.0.1:${localPort}` } });
+          assert.deepEqual(yield* release({ stdout }), { released: true, turnedOff: true });
+        }
+      }),
+    );
+
+    it.effect("leaves everything else alone", () =>
+      Effect.gen(function* () {
+        const own = { "/": { Proxy: "http://127.0.0.1:3874" } };
+        const kept = { released: false, turnedOff: false };
+        assert.deepEqual(yield* release({ stdout: served(own) }, [3874]), kept, "still used");
+        for (const [stdout, why] of [
+          [served(own, 8443), "another port"],
+          [served({ "/": { Proxy: "http://192.0.2.4:3873" } }), "another computer"],
+          [served({ "/": { Path: "/srv/files" } }), "a folder"],
+          [served({ ...own, "/files": { Path: "/srv/files" } }), "more than ours"],
+          ["{}", "nothing served"],
+          ["not json", "unreadable"],
+        ] as const)
+          assert.deepEqual(yield* release({ stdout }), kept, why);
+        assert.deepEqual(yield* release({ code: 1 }), kept, "Tailscale is not running");
+      }),
+    );
   });
 
   describe("serveOverTailscale", () => {

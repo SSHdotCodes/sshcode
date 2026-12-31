@@ -113,14 +113,18 @@ it.each(["assistant", "user"] as const)(
   },
 );
 
-it("searches displayed prose and file-chip labels without hidden paths", () => {
+it("searches written locations and displayed labels without hidden link destinations", () => {
   expect(
     assistantSegments("[important description](/tmp/actual.ts). `/tmp/inline-example.ts:42`"),
-  ).toEqual(["important description actual.ts. inline-example.ts · L42"]);
+  ).toEqual([
+    { filePath: "/tmp/inline-example.ts:42", label: "inline-example.ts · L42" },
+    "important description actual.ts. inline-example.ts · L42",
+  ]);
   expect(assistantSegments("[label](src/main.ts#L3C2)", "/workspace/repo")).toEqual([
     "label main.ts · L3:C2",
   ]);
   expect(assistantSegments("`/tmp/a.ts:42-50` and [it](/tmp/b.ts#L3-L9)")).toEqual([
+    { filePath: "/tmp/a.ts:42-50", label: "a.ts · L42–50" },
     "a.ts · L42–50 and it b.ts · L3–9",
   ]);
   expect(assistantSegments("[label](src/main.ts#L3C2)")).toEqual(["label"]);
@@ -138,20 +142,26 @@ it("includes the same parent suffixes for duplicate filenames as the renderer", 
       "[first](src/main.ts) and `/workspace/repo/tests/main.ts:2`",
       "/workspace/repo",
     ),
-  ).toEqual(["first main.ts · repo/src and main.ts · repo/tests · L2"]);
+  ).toEqual([
+    { filePath: "/workspace/repo/tests/main.ts:2", label: "main.ts · repo/tests · L2" },
+    "first main.ts · repo/src and main.ts · repo/tests · L2",
+  ]);
   expect(
     assistantSegments(
       "[first](src/main.ts) and `/workspace/repo/src/main.ts:2`",
       "/workspace/repo",
     ),
-  ).toEqual(["first main.ts and main.ts · L2"]);
+  ).toEqual([
+    { filePath: "/workspace/repo/src/main.ts:2", label: "main.ts · L2" },
+    "first main.ts and main.ts · L2",
+  ]);
 });
 
 it("keeps fence paths literal and indexes file-chip labels in user messages", () => {
   expect(assistantSegments("```text\n/tmp/file.ts:42\n```")).toEqual(["/tmp/file.ts:42\n"]);
   expect(
     searchableMessageSegments({ role: "user", text: "`/tmp/file.ts:42`", streaming: false }),
-  ).toEqual(["file.ts · L42"]);
+  ).toEqual([{ filePath: "/tmp/file.ts:42", label: "file.ts · L42" }, "file.ts · L42"]);
 });
 
 it("indexes nested disclosure summaries and bodies in rendered order", () => {
@@ -229,4 +239,18 @@ it("finds the words around a card written in a plain message", () => {
       "world",
     ]);
   }
+});
+
+it("indexes the earlier chips but leaves the unfinished location as written", () => {
+  const text = "Read src/ready.ts:1 and src/draft.ts:2";
+  expect(
+    searchableMessageSegments({ role: "assistant", text, streaming: true }, "/sample"),
+  ).toEqual([
+    { filePath: "src/ready.ts:1", label: "ready.ts · L1" },
+    "Read ready.ts · L1 and src/draft.ts:2",
+  ]);
+});
+
+it("searches the words in terminal output without matching colour escapes", () => {
+  expect(assistantSegments("~~~console\n\u001b[31mFA\u001b[0mIL\n~~~")).toEqual(["FAIL\n"]);
 });

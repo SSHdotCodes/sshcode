@@ -5,6 +5,7 @@ import {
   type UsageSummaryInput,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import { RegistryProvider } from "@effect/atom-react";
 import { act, type ReactNode } from "react";
@@ -333,6 +334,7 @@ describe("UsagePage named instances", () => {
 
   afterEach(async () => {
     await act(() => renderer.unmount());
+    testState.hideNames = false;
     container.remove();
     window.localStorage.removeItem("t3code:usage-page-preferences:v1");
     vi.unstubAllGlobals();
@@ -416,6 +418,23 @@ describe("UsagePage named instances", () => {
       const workRow = modelRows.find((row) => row.textContent?.includes("Work"))!;
       expect(workRow.textContent).toContain("Unpriced");
       expect(workRow.textContent).toContain("200");
+
+      await act(() => workRow.querySelector("button")!.click());
+      const dialog = () => document.querySelector('[role="dialog"]')?.textContent;
+      expect(dialog()).toContain("Work");
+      testState.hideNames = true;
+      await act(() => renderer.render(<UsagePage />));
+      expect(document.body.textContent).not.toMatch(/Personal|Work/);
+      const accounts = container.querySelector("section")!.textContent;
+      const alias = privacyLabel(true, "Account", "work", "Work");
+      expect(accounts).toContain(privacyLabel(true, "Account", "personal", "Personal"));
+      expect(accounts).toContain(alias);
+      expect(workRow.textContent).toContain(alias);
+      expect(dialog()).toContain(alias);
+      expect(dialog()).toContain("200");
+      testState.hideNames = false;
+      await act(() => renderer.render(<UsagePage />));
+      expect(dialog()).toContain("Work");
     },
   );
 
@@ -503,6 +522,46 @@ describe("UsagePage partial totals", () => {
     container.remove();
     window.localStorage.removeItem("t3code:usage-page-preferences:v1");
     vi.unstubAllGlobals();
+  });
+
+  it("never shows the previous token count as dollars or under a new period", async () => {
+    let initial: UsageSummaryInput | undefined;
+    testState.useUsage.mockImplementation((window: UsageSummaryInput) => {
+      initial ??= window;
+      const merged = {
+        ...mergeUsage([], USAGE_CONTRACT_VERSION),
+        totalTokens: window === initial ? 3_530_000 : 796_000,
+        costUsd: window === initial ? 9.38 : 2.13,
+      };
+      return {
+        merged,
+        environments,
+        selectedEnvironments: environments,
+        shown: { merged, window },
+        isPartial: false,
+        refresh: vi.fn(),
+      };
+    });
+    saveUsagePagePreferences({ metric: "tokens", windowDays: 30 });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    container = document.body.appendChild(document.createElement("div"));
+    renderer = createRoot(container);
+    await act(() => renderer.render(<UsagePage />));
+    const total = () => container.querySelector("section .text-4xl")!.textContent;
+    expect(total()).toBe("3.53M");
+    // Inspect the first frame of each choice with motion on.
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const select = (value: string) =>
+      act(() => container.querySelector<HTMLElement>(`[data-value="${value}"]`)!.click());
+    await select("cost");
+    expect(total()).toBe("$9.38");
+    await select("7");
+    expect(total()).toBe("$2.13");
+    await select("tokens");
+    expect(total()).toBe("796K");
   });
 
   it("names the disconnected computer and the old period until the new totals arrive", async () => {

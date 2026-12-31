@@ -5,8 +5,10 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { deferred } from "../../test/deferred";
 
 const state = vi.hoisted(() => ({ saves: 0, opened: 0, saveWorks: true }));
+const openedRun = vi.hoisted(() => vi.fn());
 const answered = vi.hoisted(() => ({
   connection: { phase: "connected" },
   serverConfig: { settings: { workflowsBeta: true } },
@@ -19,12 +21,16 @@ const page = vi.hoisted(() => ({
   failure: null as unknown,
   hideNames: false,
   toast: vi.fn(),
+  confirm: vi.fn(),
+  mutate: vi.fn(),
 }));
+vi.mock("../../localApi", () => ({ readLocalApi: () => ({ dialogs: { confirm: page.confirm } }) }));
 
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
-  useNavigate: () => () => {
+  useNavigate: () => (destination: unknown) => {
     state.opened += 1;
+    openedRun(destination);
   },
 }));
 vi.mock("../../state/environments", async (original) => ({
@@ -57,7 +63,8 @@ vi.mock("./useWorkflows", () => ({
     state: { workflows: page.workflows, runs: page.runs },
   }),
   useWorkflowCommands: () => ({
-    mutate: async () => {
+    mutate: async (operation: unknown) => {
+      page.mutate(operation);
       if (page.failure) return page.failure;
       state.saves += 1;
       return state.saveWorks
@@ -71,10 +78,15 @@ vi.mock("./workflowModels", () => ({
 }));
 
 import { exampleWorkflow } from "./workflowExamples";
+import { unsavedDrawings, WorkflowDrawing } from "./workflowProposals";
 import { WorkflowsPage } from "./WorkflowsPage";
 import { STATUS_DOT } from "./WorkflowStatus";
 
 afterEach(() => {
+  unsavedDrawings.clear();
+  state.saves = 0;
+  state.opened = 0;
+  state.saveWorks = true;
   page.here = answered;
   page.others = [];
   page.workflows = [];
@@ -82,6 +94,9 @@ afterEach(() => {
   page.failure = null;
   page.hideNames = false;
   page.toast.mockReset();
+  page.confirm.mockReset();
+  page.mutate.mockReset();
+  openedRun.mockReset();
   vi.unstubAllGlobals();
 });
 
@@ -117,18 +132,93 @@ const run = (extra: Partial<WorkflowRun>): WorkflowRun => ({
   ...extra,
 });
 
-async function withPage(check: () => Promise<void>) {
+async function withPage(check: (redraw: () => Promise<void>) => Promise<void>) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   try {
     await act(async () => root.render(<WorkflowsPage />));
-    await check();
+    await check(async () => {
+      await act(async () => root.render(<WorkflowsPage />));
+    });
   } finally {
     await act(async () => root.unmount());
     container.remove();
   }
 }
+
+async function chooseAction(label: string) {
+  const more = document.querySelector<HTMLElement>('button[aria-label^="More for"]')!;
+  await act(async () => more.click());
+  const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((entry) =>
+    entry.textContent!.includes(label),
+  )!;
+  await act(async () => item.click());
+}
+
+it("keeps a typed name for another try without renaming over a newer drawing", async () => {
+  page.workflows = [snapshot];
+  await withPage(async (redraw) => {
+    await chooseAction("Rename");
+    const input = () => document.querySelector<HTMLInputElement>("[aria-label='Workflow name']")!;
+    await act(async () => {
+      input().focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        input(),
+        "My title",
+      );
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const newer = { ...snapshot, name: "Newer", updatedAt: "2090-12-25T12:00:00.000Z" };
+    page.workflows = [newer];
+    await redraw();
+    await act(async () => input().blur());
+    expect(page.mutate).not.toHaveBeenCalled();
+    expect(page.toast).toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Newer");
+    await chooseAction("Rename");
+    expect(input().value).toBe("My title");
+    await act(async () => {
+      input().focus();
+      input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(page.mutate).toHaveBeenCalledOnce();
+    expect(page.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "save",
+        expectedUpdatedAt: newer.updatedAt,
+        workflow: expect.objectContaining({
+          name: "My title",
+          updatedAt: "2090-12-25T12:00:00.001Z",
+        }),
+      }),
+    );
+  });
+});
+
+it("keeps a workflow changed while its delete confirmation was open", async () => {
+  page.workflows = [snapshot];
+  const confirm = deferred<boolean>();
+  page.confirm.mockReturnValueOnce(confirm.promise).mockResolvedValueOnce(true);
+  await withPage(async (redraw) => {
+    await chooseAction("Delete");
+    expect(page.confirm).toHaveBeenCalledOnce();
+    const newer = { ...snapshot, name: "Revised", updatedAt: "2026-12-25T12:00:00.000Z" };
+    page.workflows = [newer];
+    await redraw();
+    await act(async () => confirm.resolve(true));
+    expect(page.mutate).not.toHaveBeenCalled();
+    expect(page.toast).toHaveBeenCalled();
+    await chooseAction("Delete");
+    expect(page.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "delete",
+        id: newer.id,
+        expectedUpdatedAt: newer.updatedAt,
+      }),
+    );
+  });
+});
 
 it("counts an agent once after its retry, and shows how the retry went", async () => {
   page.runs = [
@@ -141,6 +231,30 @@ it("counts an agent once after its retry, and shows how the retry went", async (
     const dots = [...row.querySelectorAll("[aria-hidden] > span")].map((dot) => dot.className);
     expect(dots).toHaveLength(1);
     expect(dots[0]).toContain(STATUS_DOT.completed);
+  });
+});
+
+it("distinguishes a question from waiting on other agents and forgets a replaced attempt", async () => {
+  const asking = { ...attempt("ask", "failed"), status: "running", needs: "input" } as const;
+  const waiting = { ...attempt("wait", "failed"), status: "waiting" } as const;
+  page.workflows = [snapshot];
+  page.runs = [
+    run({ status: "running", agents: [asking] }),
+    run({ id: WorkflowRunId.make("wait"), status: "waiting", agents: [waiting] }),
+    run({
+      id: WorkflowRunId.make("retry"),
+      status: "running",
+      agents: [asking, attempt("retry", "completed", "ask")],
+    }),
+  ];
+  await withPage(async () => {
+    expect(document.querySelector('ul[aria-label="Workflows"]')?.textContent).toContain(
+      "Needs you",
+    );
+    const rows = [...document.querySelectorAll('ul[aria-label="Runs"] li')];
+    expect(rows[0]!.textContent).toContain("Needs you");
+    expect(rows[1]!.textContent).toContain("Waiting");
+    expect(rows[2]!.textContent).not.toContain("Needs you");
   });
 });
 
@@ -239,6 +353,35 @@ it("names the picture that opens a workflow", async () => {
   });
 });
 
+it("opens the latest run of the chosen workflow, keeping its drawing a separate destination", async () => {
+  const other = exampleWorkflow(AT, false);
+  page.workflows = [snapshot, other];
+  page.runs = [
+    run({ id: WorkflowRunId.make("other"), workflowId: other.id, snapshot: other }),
+    run({ id: WorkflowRunId.make("latest"), status: "failed" }),
+    run({ id: WorkflowRunId.make("older") }),
+  ];
+  await withPage(async () => {
+    const openDrawing = [...document.querySelectorAll("button")].find(
+      (button) => button.getAttribute("aria-label") === `Open ${snapshot.name}`,
+    )!;
+    const latest = [...openDrawing.closest("li")!.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Failed"),
+    );
+    expect(latest).toBeDefined();
+    await act(async () => latest!.click());
+    expect(openedRun).toHaveBeenCalledWith({
+      to: "/workflows/$environmentId/runs/$runId",
+      params: { environmentId: "here", runId: "latest" },
+    });
+    await act(async () => openDrawing.click());
+    expect(openedRun).toHaveBeenLastCalledWith({
+      to: "/workflows/$environmentId/$workflowId",
+      params: { environmentId: "here", workflowId: snapshot.id },
+    });
+  });
+});
+
 it("goes on naming a workflow when Enter only ends a word in an input method", async () => {
   page.workflows = [exampleWorkflow(AT, true)];
   await withPage(async () => {
@@ -295,4 +438,228 @@ it("saves a name half typed on a card when a shortcut leads to another page, but
   // The page goes away with the field still open.
   await withPage(async () => void (await typeName("Release team")));
   expect(state.saves).toBe(before + 1);
+});
+
+it("uses a private task name on the card and its menu and keeps the real duplicate source", async () => {
+  page.hideNames = true;
+  const original = { ...exampleWorkflow(AT, true), name: "Marble plan" };
+  page.workflows = [original];
+  await withPage(async () => {
+    const card = document.querySelector("li")!;
+    expect(card.innerHTML).not.toContain(original.name);
+    expect(card.querySelector('[aria-label^="Open Task "]')).not.toBeNull();
+    expect(card.querySelector('[aria-label^="More for Task "]')).not.toBeNull();
+    expect(original.name).toBe("Marble plan");
+  });
+});
+
+const typeWorkflowName = (name: string) =>
+  act(async () => {
+    const input = document.querySelector<HTMLInputElement>("[aria-label='Workflow name']")!;
+    input.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, name);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const leaveWorkflowName = () =>
+  act(async () => document.querySelector<HTMLInputElement>("[aria-label='Workflow name']")!.blur());
+
+it("renames a new workflow although the computer named it meanwhile", async () => {
+  page.workflows = [{ ...snapshot, name: "Untitled workflow" }];
+  await withPage(async (redraw) => {
+    await chooseAction("Rename");
+    await typeWorkflowName("My title");
+    // The computer's own name keeps the drawing's time stamp.
+    page.workflows = [{ ...snapshot, name: "Release Check Team" }];
+    await redraw();
+    await leaveWorkflowName();
+    expect(page.toast).not.toHaveBeenCalled();
+    expect(page.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ workflow: expect.objectContaining({ name: "My title" }) }),
+    );
+  });
+});
+
+it("deletes a new workflow although the computer named it meanwhile", async () => {
+  page.workflows = [{ ...snapshot, name: "Untitled workflow" }];
+  const confirm = deferred<boolean>();
+  page.confirm.mockReturnValueOnce(confirm.promise);
+  await withPage(async (redraw) => {
+    await chooseAction("Delete");
+    page.workflows = [{ ...snapshot, name: "Release Check Team" }];
+    await redraw();
+    await act(async () => confirm.resolve(true));
+    expect(page.mutate).toHaveBeenCalledWith(expect.objectContaining({ type: "delete" }));
+  });
+});
+
+it("saves the kept name when the field it came back in is left", async () => {
+  page.workflows = [snapshot];
+  await withPage(async (redraw) => {
+    await chooseAction("Rename");
+    await typeWorkflowName("My title");
+    page.workflows = [{ ...snapshot, updatedAt: "2026-12-25T12:00:00.000Z" }];
+    await redraw();
+    await leaveWorkflowName();
+    expect(page.mutate).not.toHaveBeenCalled();
+    await chooseAction("Rename");
+    const input = document.querySelector<HTMLInputElement>("[aria-label='Workflow name']")!;
+    expect(input.value).toBe("My title");
+    await act(async () => input.focus());
+    await leaveWorkflowName();
+    expect(page.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ workflow: expect.objectContaining({ name: "My title" }) }),
+    );
+  });
+});
+
+it("keeps edits made after renaming a card while the list is still on its way", async () => {
+  page.workflows = [snapshot];
+  await withPage(async () => {
+    await chooseAction("Rename");
+    await typeWorkflowName("New name");
+    await leaveWorkflowName();
+  });
+  const rename = page.mutate.mock.calls[0]![0].workflow;
+  const key = `here:${snapshot.id}`;
+  const save = vi.fn().mockResolvedValue({ ok: true });
+  const drawing = unsavedDrawings.get(key) ?? new WorkflowDrawing(key, snapshot, save, page.toast);
+  const close = drawing.open(() => {});
+  try {
+    drawing.receive(snapshot, true);
+    drawing.edit({ ...drawing.doc, description: "New description" });
+    drawing.receive(rename, true);
+    expect(await drawing.save()).toBe(true);
+    expect(drawing.view()).toMatchObject({
+      doc: { name: "New name", description: "New description" },
+      conflict: null,
+      saveState: "saved",
+    });
+  } finally {
+    close();
+  }
+});
+
+const renameConflict =
+  "This workflow was changed somewhere else. Open it to choose which version to keep.";
+
+it.each(["before", "after"])(
+  "reports a refused rename once when the change arrives %s the reply",
+  async (when) => {
+    page.workflows = [snapshot];
+    const refusal = {
+      ok: false,
+      interrupted: false,
+      issues: [],
+      message: "This workflow changed.",
+      changed: true,
+    };
+    const reply = deferred<typeof refusal>();
+    page.failure = reply.promise;
+    await withPage(async (redraw) => {
+      await chooseAction("Rename");
+      await typeWorkflowName("My title");
+      await leaveWorkflowName();
+      expect(page.mutate).toHaveBeenCalledOnce();
+      if (when === "after") {
+        await act(async () => reply.resolve(refusal));
+        expect(page.toast).toHaveBeenCalledOnce();
+      }
+      const changed = { ...snapshot, name: "Newer", updatedAt: "2090-12-25T12:00:00.000Z" };
+      page.workflows = [changed];
+      await redraw();
+      // The tracker beside the page hands every new list to the drawings that are not saved yet.
+      await act(async () => unsavedDrawings.get(`here:${snapshot.id}`)!.receive(changed, true));
+      if (when === "before") await act(async () => reply.resolve(refusal));
+      expect(document.body.textContent).toContain("Newer");
+      expect(page.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ description: renameConflict }),
+      );
+      expect(page.toast).toHaveBeenCalledOnce();
+    });
+  },
+);
+
+it("points to the editor once when a rename already has two versions", async () => {
+  const drawing = new WorkflowDrawing(
+    `here:${snapshot.id}`,
+    snapshot,
+    vi.fn().mockResolvedValue({ ok: true }),
+    page.toast,
+  );
+  unsavedDrawings.set(drawing.key, drawing);
+  drawing.edit({ ...drawing.doc, description: "Mine" });
+  const theirs = { ...snapshot, description: "Theirs", updatedAt: "2026-12-25T12:00:00.000Z" };
+  drawing.receive(theirs, true);
+  expect(drawing.conflict).not.toBeNull();
+  page.workflows = [theirs];
+  await withPage(async () => {
+    for (let press = 0; press < 2; press++) {
+      await chooseAction("Rename");
+      if (!press) await typeWorkflowName("My title");
+      else
+        await act(async () =>
+          document.querySelector<HTMLInputElement>("[aria-label='Workflow name']")!.focus(),
+        );
+      await leaveWorkflowName();
+    }
+    // Only opening the workflow shows the question, so choosing Rename again never helps.
+    expect(page.mutate).not.toHaveBeenCalled();
+    expect(page.toast).toHaveBeenCalledOnce();
+    expect(page.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: renameConflict }),
+    );
+    expect(JSON.stringify(page.toast.mock.calls)).not.toContain("Choose Rename");
+  });
+});
+
+it("marks an unsaved drawing on its computer until the save succeeds, keeping the run link", async () => {
+  page.others = [{ environmentId: "other", label: "Other", ...answered }];
+  page.workflows = [snapshot];
+  const save = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: false, interrupted: false, message: "Could not save" })
+    .mockResolvedValue({ ok: true });
+  const drawing = new WorkflowDrawing(`here:${snapshot.id}`, snapshot, save, page.toast);
+  const close = drawing.open(() => {});
+  const row = () => document.querySelector('ul[aria-label="Workflows"] li')!;
+  const pick = (computer: string) =>
+    act(async () => {
+      const picker = document.querySelector("select")!;
+      picker.value = computer;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  try {
+    await withPage(async (redraw) => {
+      await pick("here");
+      expect(row().textContent).toContain("Never run");
+      await act(async () => drawing.edit({ ...snapshot, description: "Local edit" }));
+      expect(row().textContent).toContain("Not saved yet");
+      expect(row().textContent).not.toContain("Never run");
+      await pick("other");
+      expect(row().textContent).toContain("Never run");
+      await pick("here");
+      page.runs = [run({})];
+      await redraw();
+      await act(async () => {
+        drawing.receive(snapshot, true);
+        expect(await drawing.save()).toBe(false);
+      });
+      const latest = [...row().querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("Not saved yet"),
+      )!;
+      await act(async () => latest.click());
+      expect(openedRun).toHaveBeenCalledWith({
+        to: "/workflows/$environmentId/runs/$runId",
+        params: { environmentId: "here", runId: "run" },
+      });
+      await act(async () => {
+        expect(await drawing.save()).toBe(true);
+      });
+      expect(row().textContent).not.toContain("Not saved yet");
+      expect(row().textContent).toContain("Open latest run");
+    });
+  } finally {
+    close();
+    drawing.forget();
+  }
 });

@@ -36,6 +36,7 @@ import {
 import * as MonitorService from "./monitors/MonitorService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
+import * as McpServerCheck from "./mcp/mcpServerCheck.ts";
 import * as McpServerProblems from "./mcp/mcpServerProblems.ts";
 import { enabledMcpServers, listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -131,6 +132,7 @@ import {
   type ProjectSearchContentsInput,
   type ProjectSearchEntriesInput,
   type ProjectSaveFileInput,
+  type ProjectChangeEntryInput,
   ProjectListEntriesError,
   ProjectReadFileError,
   ProjectSearchContentsError,
@@ -181,7 +183,7 @@ import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import {
   readFinishedSubagents,
-  readRemoteFinishedIds,
+  readFinishedChatIds,
 } from "./orchestration-v2/finishedSubagents.ts";
 import { readThreadCatchUp } from "./orchestration-v2/threadCatchUp.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
@@ -217,6 +219,7 @@ import * as E2eRequireSwitch from "./e2e/E2eRequireSwitch.ts";
 import { ownerKeyForSession } from "./auth/TrustedOwnerKeys.ts";
 import { listE2eDevices, removeE2eDevice } from "./e2e/E2eDevicesRpc.ts";
 import {
+  archiveForClient,
   archivedShellStreamItemFromThreadShell,
   buildActiveShellSnapshot,
   coalesceShellApplicationEvents,
@@ -313,6 +316,7 @@ import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { readStorageUse } from "./storageUse.ts";
 import { makePrepareTerminalLaunch } from "./terminal/prepareTerminalLaunch.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { terminalFeed } from "./terminal/terminalFeed.ts";
@@ -345,6 +349,7 @@ import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import { refreshPushedPullRequests } from "./git/refreshPushedPullRequests.ts";
+import { refreshAfterGitWork } from "./git/refreshAfterGitWork.ts";
 import { linkCreatedPullRequest } from "./git/linkCreatedPullRequest.ts";
 import * as ReviewService from "./review/ReviewService.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
@@ -734,7 +739,7 @@ export const workspaceFileRpcHandlers = (deps: {
   >;
   readonly workspaceFileSystem: Pick<
     WorkspaceFileSystem.WorkspaceFileSystem["Service"],
-    "readFile" | "writeFile" | "getMetadata"
+    "readFile" | "writeFile" | "changeEntry" | "getMetadata"
   >;
   readonly projectStore: Pick<ProjectStore.ProjectStoreV2["Service"], "findActiveByWorkspaceRoot">;
   readonly projectCloneTracker: Pick<ProjectCloneTracker.ProjectCloneTracker["Service"], "get">;
@@ -904,6 +909,15 @@ export const workspaceFileRpcHandlers = (deps: {
               ),
               Effect.andThen(write),
             );
+      }),
+    [WS_METHODS.projectsChangeEntry]: (input: ProjectChangeEntryInput) =>
+      Effect.gen(function* () {
+        // Offered to the owner's own connection only, like adding files.
+        if (!deps.isOwner || !canAccessOutsideWorkspace)
+          return yield* RpcAuthorization.rpcAuthorizationError(AuthFilesystemWriteScope);
+        return yield* deps.workspaceFileSystem
+          .changeEntry(input)
+          .pipe(Effect.tap(() => refreshAfterFileSave(input.cwd)));
       }),
     [WS_METHODS.filesystemGetMetadata]: (input: FilesystemGetMetadataInput) =>
       canAccessOutsideWorkspace
@@ -1400,6 +1414,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptDedupedBodies?: boolean;
     readonly acceptCompactIds?: boolean;
     readonly acceptTextAppends?: boolean;
+    readonly acceptTurnItemTextAppends?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const dedupeBodies = input.acceptDedupedBodies === true;
@@ -1409,7 +1424,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ? Stream.suspend(() =>
             Stream.map(
               stream,
-              makeLiveBodyDeduper({ textAppends: input.acceptTextAppends === true }),
+              makeLiveBodyDeduper({
+                textAppends: input.acceptTextAppends === true,
+                turnItemTextAppends: input.acceptTurnItemTextAppends === true,
+              }),
             ),
           )
         : stream;
@@ -2823,6 +2841,7 @@ export const layerWsRpc = (
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
       const secretRequests = yield* SecretRequests.SecretRequests;
       const mcpServerProblems = yield* McpServerProblems.make;
+      const mcpServerCheck = yield* McpServerCheck.make;
       const pullRequests = yield* PullRequestService.PullRequestService;
       const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
       const pullRequestSync = yield* PullRequestSyncReactor.PullRequestSyncReactor;
@@ -3198,7 +3217,7 @@ export const layerWsRpc = (
               ? {
                   saveFiles: true,
                   ...(currentSession.scopes.includes(AuthFilesystemWriteScope)
-                    ? { projectFileUploads: true }
+                    ? { projectFileUploads: true, projectFileChanges: true }
                     : {}),
                 }
               : {}),
@@ -3233,9 +3252,11 @@ export const layerWsRpc = (
           .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach, Effect.asVoid);
       // Clients show the picked branch until the reply, so the new status has to be out first.
       const showSwitchedRef = (cwd: string) =>
-        vcsStatusBroadcaster
-          .publishSwitchedRef(cwd)
-          .pipe(Effect.ignoreCause({ log: true }), Effect.andThen(refreshGitStatus(cwd)));
+        vcsStatusBroadcaster.publishSwitchedRef(cwd).pipe(Effect.ignoreCause({ log: true }));
+      const refreshAfter = <A, E, R>(cwd: string, work: Effect.Effect<A, E, R>) =>
+        refreshAfterGitWork(cwd, work).pipe(
+          Effect.provideService(VcsStatusBroadcaster.VcsStatusBroadcaster, vcsStatusBroadcaster),
+        );
 
       const getOrchestrationV2ArchivedShellSnapshot = Effect.gen(function* () {
         const { threads, projects, snapshotSequence } = yield* loadShellSnapshotParts({
@@ -3324,6 +3345,26 @@ export const layerWsRpc = (
           );
           yield* ThreadAppearance.scheduleShellPictures(threads.threads);
           return { snapshotSequence, threads: [...threads.threads, ...threads.archivedThreads] };
+        },
+      );
+
+      // The sidebar's last day, at every app start: read just the chats that ran, not all of them.
+      const readSubagentRunsSince = Effect.fn("ws.orchestrationV2.readSubagentRunsSince")(
+        function* (since: DateTime.Utc) {
+          const { threads, snapshotSequence } = yield* loadShellSnapshotParts({
+            sql,
+            readThreads: threadManagement.readShellSnapshot({
+              location: "active",
+              leaveOutUnreadable: true,
+              allSubagentThreads: true,
+              ranSince: DateTime.formatIso(since),
+              skipItemCounts: true,
+              skipSessionBoxReads: true,
+            }),
+            listProjects: Effect.succeed([]),
+            latestSequence: applicationEvents.latestApplicationSequence,
+          });
+          return { snapshotSequence, threads: [], runs: subagentRunsSince(threads.threads, since) };
         },
       );
 
@@ -3491,15 +3532,19 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getTurnDiff]: (input) =>
-          checkpointDiffQuery.getTurnDiff(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestrationGetTurnDiffError({
-                  message: "Could not load the changes.",
-                  cause,
-                }),
+          checkpointDiffQuery
+            .getTurnDiff(input, {
+              canReadFiles: currentSession.scopes.includes(AuthFilesystemReadScope),
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationGetTurnDiffError({
+                    message: "Could not load the changes.",
+                    cause,
+                  }),
+              ),
             ),
-          ),
         [ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff]: (input) =>
           checkpointDiffQuery.getFullThreadDiff(input).pipe(
             Effect.mapError(
@@ -3558,8 +3603,10 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (_input) =>
-          getOrchestrationV2ArchivedShellSnapshot,
+        [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (input) =>
+          getOrchestrationV2ArchivedShellSnapshot.pipe(
+            Effect.flatMap((snapshot) => archiveForClient(snapshot, input.knownThreadsDigest)),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadCatchUp]: (input) => readThreadCatchUp(sql, input),
         [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: (input) =>
           threadManagement.getThreadShell(input.threadId).pipe(
@@ -3583,6 +3630,9 @@ export const layerWsRpc = (
               const finishedSubagents = yield* readFinishedSubagents(sql, input.threadId);
               return { snapshotSequence, threads: [], finishedSubagents };
             }
+            if (!("threadId" in input) && input.ranSince !== undefined) {
+              return yield* readSubagentRunsSince(DateTime.makeUnsafe(input.ranSince));
+            }
             const family = yield* readOmittableShellRows(
               "threadId" in input
                 ? { subagentFamilyOf: input.threadId }
@@ -3591,16 +3641,16 @@ export const layerWsRpc = (
             );
             if ("threadId" in input) {
               if (input.newest !== true) return family;
-              const remoteFinishedIds = yield* readRemoteFinishedIds(sql, input.threadId);
+              const { remoteFinishedIds, deletedFinishedIds } = yield* readFinishedChatIds(
+                sql,
+                input.threadId,
+              );
               return {
                 ...family,
                 ...newestOfThreadFamily(family.threads, input.threadId),
                 ...(remoteFinishedIds.length === 0 ? {} : { remoteFinishedIds }),
+                ...(deletedFinishedIds.length === 0 ? {} : { deletedFinishedIds }),
               };
-            }
-            if (input.ranSince !== undefined) {
-              const since = DateTime.makeUnsafe(input.ranSince);
-              return { ...family, threads: [], runs: subagentRunsSince(family.threads, since) };
             }
             return input.newestOfProjects === true
               ? { ...family, threads: newestOfProjects(family.threads) }
@@ -4203,8 +4253,8 @@ export const layerWsRpc = (
                 ),
               )
             : drafts.write(input),
-        [WS_METHODS.composerPersonalWords]: () =>
-          personalWords.pipe(
+        [WS_METHODS.composerPersonalWords]: ({ preview }) =>
+          (preview ? personalWords.preview : personalWords.full).pipe(
             Effect.mapError(() => new DraftSyncError({ message: "Could not read your words." })),
           ),
         [WS_METHODS.notesSubscribe]: () => notes.subscribe(),
@@ -4431,6 +4481,8 @@ export const layerWsRpc = (
         [WS_METHODS.serverRunStorageCleanup]: (input) =>
           input.action === undefined ? storageCleanup.runNow : storageCleanup.maintain(input),
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
+        [WS_METHODS.serverGetStorageUse]: ({ measure }) =>
+          readStorageUse({ measure: measure === true }),
         [WS_METHODS.serverReplaceProviderCredential]: (input) => providerCredentials.replace(input),
         [WS_METHODS.serverGetXPostPreview]: (input) => getXPostPreview(input.url),
         [WS_METHODS.serverGetBenchmarkFeed]: () => getBenchmarkFeed,
@@ -4440,14 +4492,20 @@ export const layerWsRpc = (
         [WS_METHODS.serverDecideAutoModelTask]: () => Effect.succeed(null),
         [WS_METHODS.serverPrepareAutoModel]: () =>
           Option.isSome(autoModel) ? autoModel.value.prepare : Effect.void,
-        [WS_METHODS.serverGetAutoModelReport]: ({ since }) =>
+        [WS_METHODS.serverGetAutoModelReport]: ({ since, forPicks }) =>
           Option.isSome(autoModelReport)
-            ? autoModelReport.value.since(since)
+            ? autoModelReport.value.since(since, forPicks)
             : Effect.succeed(null),
         [WS_METHODS.toolsAgentMcpServers]: () =>
           AgentMcpServers.AgentMcpServers.use((service) => service.list).pipe(
             Effect.provide(AgentMcpServers.layer),
           ),
+        [WS_METHODS.toolsCheckMcpServer]: Effect.fnUntraced(function* ({ name }) {
+          const server = (yield* serverSettings.getSettings).mcpServers[name];
+          if (server === undefined)
+            return yield* new AgentToolsListError({ message: `There is no MCP server ${name}.` });
+          return yield* mcpServerCheck({ name, ...server });
+        }),
         [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
           const thread =
             input.threadId === undefined
@@ -4791,57 +4849,64 @@ export const layerWsRpc = (
             .pipe(Effect.map((cancelled) => ({ cancelled }))),
         [WS_METHODS.vcsRefreshStatus]: (input) => vcsStatusBroadcaster.refreshStatus(input.cwd),
         [WS_METHODS.vcsPull]: (input) =>
-          gitWorkflow.pullCurrentBranch(input.cwd).pipe(
-            Effect.matchCauseEffect({
-              onFailure: (cause) => Effect.failCause(cause),
-              onSuccess: (result) =>
-                refreshGitStatus(input.cwd).pipe(Effect.ignore({ log: true }), Effect.as(result)),
+          refreshAfter(
+            input.cwd,
+            gitWorkflow.pullCurrentBranch(input.cwd, undefined, {
+              joinDiverged: input.joinDiverged,
             }),
           ),
         [WS_METHODS.gitRunStackedAction]: (input) =>
           gitWorkflow.followStackedAction(input, (publish) =>
-            gitWorkflow
-              .runStackedAction(input, {
-                actionId: input.actionId,
-                progressReporter: { publish },
-              })
-              .pipe(
-                Effect.tap((result) =>
-                  input.threadId === undefined
-                    ? Effect.void
-                    : linkCreatedPullRequest({
-                        threadId: input.threadId,
-                        result,
-                        commandId: serverCommandId("pr-created-link"),
-                      }).pipe(
-                        Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                        Effect.provideService(ProjectService.ProjectService, projectService),
-                      ),
-                ),
-                Effect.tap((result) =>
-                  refreshPushedPullRequests(input, result).pipe(
-                    Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
-                    Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
-                    Effect.provideService(PullRequestService.PullRequestService, pullRequests),
+            refreshAfter(
+              input.cwd,
+              gitWorkflow
+                .runStackedAction(input, {
+                  actionId: input.actionId,
+                  progressReporter: { publish },
+                })
+                .pipe(
+                  Effect.tap((result) =>
+                    input.threadId === undefined
+                      ? Effect.void
+                      : linkCreatedPullRequest({
+                          threadId: input.threadId,
+                          result,
+                          commandId: serverCommandId("pr-created-link"),
+                        }).pipe(
+                          Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                          Effect.provideService(ProjectService.ProjectService, projectService),
+                        ),
+                  ),
+                  Effect.tap((result) =>
+                    refreshPushedPullRequests(input, result).pipe(
+                      Effect.provideService(Orchestrator.OrchestratorV2, orchestrationEngine),
+                      Effect.provideService(ProjectStore.ProjectStoreV2, projectStore),
+                      Effect.provideService(PullRequestService.PullRequestService, pullRequests),
+                    ),
                   ),
                 ),
-                Effect.tap(() => refreshGitStatus(input.cwd)),
-              ),
+            ),
           ),
         [WS_METHODS.gitResolvePullRequest]: (input) => gitWorkflow.resolvePullRequest(input),
         [WS_METHODS.gitPreparePullRequestThread]: (input) =>
-          gitWorkflow
-            .preparePullRequestThread(input)
-            .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+          refreshAfter(input.cwd, gitWorkflow.preparePullRequestThread(input)),
         [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
         [WS_METHODS.vcsCreateWorktree]: (input) =>
-          gitWorkflow.createWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+          refreshAfter(input.cwd, gitWorkflow.createWorktree(input)),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
-          gitWorkflow.removeWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
+          refreshAfter(input.cwd, gitWorkflow.removeWorktree(input)),
         [WS_METHODS.vcsCreateRef]: (input) =>
-          gitWorkflow.createRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
+          refreshAfter(
+            input.cwd,
+            gitWorkflow.createRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
+          ),
         [WS_METHODS.vcsSwitchRef]: (input) =>
-          gitWorkflow.switchRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
+          refreshAfter(
+            input.cwd,
+            gitWorkflow.switchRef(input).pipe(Effect.tap(() => showSwitchedRef(input.cwd))),
+          ),
+        [WS_METHODS.vcsUndoCommit]: (input) =>
+          refreshAfter(input.cwd, gitWorkflow.undoCommit(input)),
         [WS_METHODS.vcsInit]: (input) =>
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
@@ -5347,7 +5412,12 @@ export const layer = Layer.unwrap(
             ).pipe(
               Layer.provide(Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage)),
               Layer.provide(Layer.succeed(AgentTokenCost.AgentTokenCost, agentTokenCost)),
-              Layer.provideMerge(ownerRpcSerializationLayerFor(requestUrl.value)),
+              Layer.provideMerge(
+                ownerRpcSerializationLayerFor(
+                  requestUrl.value,
+                  request.headers["sec-websocket-extensions"],
+                ),
+              ),
               // Request fibers run in the handlers' context, so this reporter sees
               // their defects, not the rest of the server's.
               Layer.provide(DefectReporter.layer),

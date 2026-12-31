@@ -502,6 +502,13 @@ export function createVcsEnvironmentAtoms<R, E>(
       concurrency: vcsCommandConcurrency,
       onSettled: invalidateRefsAndFiles,
     }),
+    undoCommit: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:undo-commit",
+      tag: WS_METHODS.vcsUndoCommit,
+      scheduler: vcsCommandScheduler,
+      concurrency: vcsCommandConcurrency,
+      onSettled: invalidateRefsAndFiles,
+    }),
     init: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:init",
       tag: WS_METHODS.vcsInit,

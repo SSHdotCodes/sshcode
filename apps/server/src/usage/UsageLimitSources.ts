@@ -131,7 +131,7 @@ export const make = Effect.gen(function* () {
   const refreshStale = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     // A changed setting is read at once, so without sources there is nothing to read.
-    if (readingStale || now - readAt <= USAGE_LIMIT_STALE_AFTER_MS) return;
+    if (readingStale || (now >= readAt && now - readAt <= USAGE_LIMIT_STALE_AFTER_MS)) return;
     if ((yield* Ref.get(stateRef)).length === 0) return;
     readingStale = true;
     const reading = yield* refresh.pipe(

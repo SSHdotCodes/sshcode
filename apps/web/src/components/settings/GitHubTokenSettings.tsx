@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
@@ -32,6 +33,7 @@ export function GitHubTokenSettings({
   readonly environmentId: EnvironmentId;
   readonly onSaved: () => void;
 }) {
+  const label = usePrivacyLabel();
   const { tokens } = useEnvironmentSettings(environmentId, readGitHubSettings);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: "save GitHub token",
@@ -43,7 +45,7 @@ export function GitHubTokenSettings({
   const isSaved = (tokens[normalizedHost] ?? "").length > 0;
   const savedHosts = Object.entries(tokens)
     .filter(([, value]) => value.length > 0)
-    .map(([saved]) => saved);
+    .map(([saved]) => label("Site", saved, saved));
 
   const save = async (target: string, token: string) => {
     setSaving(true);
@@ -67,7 +69,7 @@ export function GitHubTokenSettings({
 
   /** Nothing brings a saved token back, here or on GitHub. */
   const remove = async (target: string) => {
-    const message = `Remove the saved token for ${target}?\nIt can't be shown or brought back.`;
+    const message = `Remove the saved token for ${label("Site", target, target)}?\nIt can't be shown or brought back.`;
     const confirmed =
       (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
     if (confirmed) await save(target, "");

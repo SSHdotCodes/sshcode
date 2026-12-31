@@ -6,8 +6,10 @@ import {
   apiKeyExpiryLabel,
 } from "@t3tools/client-runtime/secret-request";
 import { useState } from "react";
-import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
+
+const CUSTOM = "Custom date";
 
 export function ApiKeyExpiryPicker(props: {
   readonly value: number | null;
@@ -35,36 +37,28 @@ export function ApiKeyExpiryPicker(props: {
   return (
     <div className="flex flex-col gap-2">
       <span className="text-xs text-muted-foreground">{apiKeyExpiryLabel(props.value)}</span>
-      <div className="flex flex-wrap gap-1.5">
-        {API_KEY_EXPIRY_PRESETS.map(({ label, days }) => (
-          <Button
-            key={label}
-            type="button"
-            size="sm"
-            variant={!showCustom && selectedPreset === label ? "secondary" : "outline"}
-            aria-pressed={!showCustom && selectedPreset === label}
-            disabled={props.disabled}
-            onClick={() => {
-              const value = apiKeyExpiryFromDays(days, Date.now());
-              setPreset({ label, value });
-              setCustom(false);
-              props.onChange(value);
-            }}
-          >
+      <ToggleGroup
+        aria-label="Delete the key"
+        className="max-w-full flex-wrap"
+        value={[custom ? CUSTOM : (selectedPreset ?? CUSTOM)]}
+        disabled={props.disabled}
+        onValueChange={([choice]) => {
+          if (choice === undefined) return;
+          setCustom(choice === CUSTOM);
+          if (choice === CUSTOM) return;
+          const { label, days } = API_KEY_EXPIRY_PRESETS.find((item) => item.label === choice)!;
+          const value = apiKeyExpiryFromDays(days, Date.now());
+          setPreset({ label, value });
+          props.onChange(value);
+        }}
+      >
+        {API_KEY_EXPIRY_PRESETS.map(({ label }) => (
+          <Toggle key={label} value={label}>
             {label}
-          </Button>
+          </Toggle>
         ))}
-        <Button
-          type="button"
-          size="sm"
-          variant={showCustom ? "secondary" : "outline"}
-          disabled={props.disabled}
-          aria-pressed={showCustom}
-          onClick={() => setCustom(true)}
-        >
-          Custom date
-        </Button>
-      </div>
+        <Toggle value={CUSTOM}>{CUSTOM}</Toggle>
+      </ToggleGroup>
       {showCustom ? (
         <Input
           type="date"

@@ -44,7 +44,12 @@ vi.mock("electron", () => ({
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as DesktopLifecycle from "../app/DesktopLifecycle.ts";
+import * as DesktopShutdown from "../app/DesktopShutdown.ts";
+import { addChatWindow, removeChatWindow } from "../electron/chatWindows.ts";
+import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
@@ -269,6 +274,9 @@ function layerTest(input: {
   readonly platform?: NodeJS.Platform;
   /** The app is still starting: its page's address does not exist yet. */
   readonly starting?: boolean;
+  readonly answer?: () => number;
+  readonly beforeAnswer?: Effect.Effect<void>;
+  readonly app?: Layer.Layer<ElectronApp.ElectronApp>;
 }) {
   let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
@@ -335,7 +343,7 @@ function layerTest(input: {
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
   return DesktopWindow.layer.pipe(
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mergeAll(
         layerDesktopAssets,
         Layer.succeed(DesktopRendererHistory.DesktopRendererHistory, {
@@ -349,7 +357,14 @@ function layerTest(input: {
         layerDesktopAppSettings,
         layerDesktopClientSettings,
         layerDesktopServerExposure,
-        layerElectronApp,
+        input.app ?? layerElectronApp,
+        Layer.mock(ElectronDialog.ElectronDialog)({
+          showMessageBox: () =>
+            Effect.map(input.beforeAnswer ?? Effect.void, () => ({
+              response: input.answer?.() ?? 0,
+              checkboxChecked: false,
+            })),
+        }),
         Layer.succeed(ElectronMenu.ElectronMenu, {
           setApplicationMenu: () => Effect.void,
           showContextMenu: () => Effect.succeedNone,
@@ -484,6 +499,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           layerDesktopServerExposure,
           layerStartedDesktopState,
           layerElectronApp,
+          Layer.mock(ElectronDialog.ElectronDialog)({}),
           layerElectronMenu,
           Layer.succeed(ElectronShell.ElectronShell, {
             openExternal: () => Effect.succeed(true),
@@ -699,6 +715,141 @@ describe("DesktopWindow", () => {
     DesktopWindow.concealPendingQuitWindow(fakeWindow.window);
     assert.equal(fakeWindow.setOpacity.mock.calls.length, 0);
   });
+
+  it.effect.each(["main", "chat"])(
+    "a held quit from the %s window restores both windows and needs one answer on the next try",
+    (from) =>
+      Effect.gen(function* () {
+        const main = makeFakeBrowserWindow();
+        const chat = makeFakeBrowserWindow();
+        const opacity = [1, 1];
+        main.setOpacity.mockImplementation((value: number) => {
+          opacity[0] = value;
+        });
+        chat.setOpacity.mockImplementation((value: number) => {
+          opacity[1] = value;
+        });
+        chat.isFullScreen.mockReturnValue(true);
+        Object.assign(main.window.webContents, {
+          executeJavaScript: async () => true,
+          session: { flushStorageData: () => {} },
+        });
+        let beforeQuit: ((event: Electron.Event) => void) | undefined;
+        const questions: number[][] = [];
+        const firstAnswer = yield* Deferred.make<void>();
+        let quits = 0;
+        let veto = true;
+        let failed = false;
+        const app = Layer.mock(ElectronApp.ElectronApp)({
+          on: (name, listener) =>
+            Effect.sync(() => {
+              if (name === "before-quit")
+                beforeQuit = listener as unknown as (event: Electron.Event) => void;
+            }),
+          onBeforeQuitForUpdate: () => Effect.void,
+          quit: Effect.sync(() => {
+            if (failed) throw new Error("quit refused");
+            if (veto) return;
+            let stopped = false;
+            beforeQuit!({
+              preventDefault: () => {
+                stopped = true;
+              },
+            } as Electron.Event);
+            if (!stopped) quits++;
+          }),
+        });
+        const focused = from === "main" ? main : chat;
+        const layer = layerTest({
+          window: focused.window,
+          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(
+            from === "main" ? Option.none() : Option.some(main.window),
+          ),
+          createCount: yield* Ref.make(0),
+          app,
+          beforeAnswer: Deferred.await(firstAnswer),
+          answer: () => {
+            questions.push([...opacity]);
+            return questions.length === 1 ? 0 : 1;
+          },
+        });
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const windows = yield* DesktopWindow.DesktopWindow;
+            yield* (yield* DesktopLifecycle.DesktopLifecycle).register;
+            if (from === "chat")
+              yield* windows.chatWindows.open({ environmentId: "here", threadId: "chat" });
+            else yield* windows.handleBackendReady(new URL("http://127.0.0.1:4173"));
+            const beforeInput = focused.webContentsListeners.get("before-input-event")!;
+            let time = 10000;
+            const now = vi.spyOn(Date, "now").mockImplementation(() => time);
+            const q = { key: "q", type: "keyDown", meta: true, isAutoRepeat: false };
+            const event = { preventDefault: () => {} };
+            const press = Effect.gen(function* () {
+              beforeInput(event, q);
+              yield* Effect.yieldNow;
+              time += QUIT_HOLD_DURATION_MS;
+              beforeInput(event, { ...q, isAutoRepeat: true });
+            });
+            const release = Effect.gen(function* () {
+              beforeInput(event, { ...q, type: "keyUp" });
+              yield* TestClock.adjust("1 second");
+            });
+            const hold = Effect.gen(function* () {
+              yield* press;
+              assert.deepEqual(opacity, [0, 0]);
+              yield* release;
+            });
+            addChatWindow(chat.window);
+            try {
+              yield* hold;
+              assert.deepEqual(opacity, [1, 1], "quit was vetoed");
+              veto = false;
+              failed = true;
+              yield* hold;
+              assert.deepEqual(opacity, [1, 1], "quit failed");
+              failed = false;
+              yield* hold;
+              // Another window's full screen would take the screen away from the question.
+              assert.deepEqual(chat.setFullScreen.mock.lastCall, [false], "before the answer");
+              // A second hold that started over the sheet can end after Keep working.
+              yield* press;
+              assert.deepEqual(opacity, [1, 1]);
+              yield* Deferred.succeed(firstAnswer, undefined);
+              yield* Effect.yieldNow;
+              yield* release;
+              assert.deepEqual(opacity, [1, 1], "Keep working");
+              assert.equal(quits, 0);
+              assert.lengthOf(questions, 1);
+              yield* hold;
+              assert.equal(quits, 1);
+              assert.lengthOf(questions, 2);
+              assert.deepEqual(questions, [
+                [1, 1],
+                [1, 1],
+              ]);
+
+              assert.deepEqual(chat.setFullScreen.mock.lastCall, [true]);
+            } finally {
+              now.mockRestore();
+              if (from === "chat") chat.windowListeners.get("closed")!();
+              removeChatWindow(chat.window);
+            }
+          }),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              layer,
+              DesktopLifecycle.layer,
+              Layer.mock(DesktopShutdown.DesktopShutdown)({
+                request: Effect.void,
+                awaitComplete: Effect.void,
+              }),
+            ),
+          ),
+        );
+      }),
+  );
 
   it("restores bounds only when the window fits within a connected display", () => {
     const persistedBounds = { x: 2040, y: 80, width: 1320, height: 880 };
@@ -1093,6 +1244,39 @@ describe("DesktopWindow", () => {
         assert.deepEqual(previewZoomReapplies, [-0.5, -1, -0.5, 0]);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect.each(["reload", "forceReload"] as const)(
+    "asks before %s discards a workflow, but a stuck page can still reload",
+    (command) =>
+      Effect.gen(function* () {
+        const main = makeFakeBrowserWindow();
+        let questions = 0;
+        let hanging = false;
+        Object.assign(main.window.webContents, {
+          executeJavaScript: () => (hanging ? new Promise(() => {}) : Promise.resolve(true)),
+        });
+        const layer = layerTest({
+          window: main.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make(Option.some(main.window)),
+          answer: () => questions++,
+        });
+        yield* Effect.gen(function* () {
+          const desktop = yield* DesktopWindow.DesktopWindow;
+          const reload = command === "reload" ? main.reload : main.reloadIgnoringCache;
+          yield* desktop.runMainContentsCommand(command);
+          assert.equal(reload.mock.calls.length, 0);
+          yield* desktop.runMainContentsCommand(command);
+          assert.equal(reload.mock.calls.length, 1);
+          hanging = true;
+          const next = yield* desktop.runMainContentsCommand(command).pipe(Effect.forkChild);
+          yield* TestClock.adjust("750 millis");
+          yield* Fiber.join(next);
+          assert.equal(reload.mock.calls.length, 2);
+          assert.equal(questions, 2);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect("reloads and inspects the main window even when a popup has focus", () =>

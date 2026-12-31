@@ -1,3 +1,5 @@
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useRouter } from "@tanstack/react-router";
 import { checkoutFailure } from "./checkoutFailure";
 import {
@@ -17,6 +19,7 @@ import {
   usePreparePullRequestThreadAction,
   usePullRequestResolution,
 } from "~/lib/sourceControlActions";
+import { beforeBranchChange } from "~/lib/branchChangeQuestion";
 import { cn } from "~/lib/utils";
 import { gitFailureDescription } from "@t3tools/client-runtime/state/vcs";
 import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-reference";
@@ -124,6 +127,9 @@ export function PullRequestThreadDialog({
       ? (pullRequestResolution.data?.pullRequest ?? null)
       : null;
   const resolvedPullRequest = liveResolvedPullRequest ?? cachedPullRequest;
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const hideReference = hidden && !!initialReference && !!reference && !/^#?\d+$/.test(reference);
   const isResolving =
     open &&
     parsedReference !== null &&
@@ -245,7 +251,9 @@ export function PullRequestThreadDialog({
             <Input
               ref={referenceInputRef}
               placeholder={`${terminology.shortLabel} URL, checkout command, or #42`}
-              value={reference}
+              readOnly={hideReference}
+              onCopy={copyHiddenField(hideReference, reference)}
+              value={hideReference ? label("PR", reference, reference) : reference}
               onChange={(event) => {
                 setReferenceDirty(true);
                 setReference(event.target.value);
@@ -271,10 +279,22 @@ export function PullRequestThreadDialog({
             <div className="rounded-xl border border-border/70 bg-muted/24 p-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="truncate font-medium text-sm">{resolvedPullRequest.title}</p>
+                  <p className="truncate font-medium text-sm">
+                    {label("PR", resolvedPullRequest.url, resolvedPullRequest.title)}
+                  </p>
                   <p className="truncate text-muted-foreground text-xs">
-                    #{resolvedPullRequest.number} · {resolvedPullRequest.headBranch} to{" "}
-                    {resolvedPullRequest.baseBranch}
+                    #{resolvedPullRequest.number} ·{" "}
+                    {label(
+                      "Branch",
+                      resolvedPullRequest.headBranch,
+                      resolvedPullRequest.headBranch,
+                    )}{" "}
+                    to{" "}
+                    {label(
+                      "Branch",
+                      resolvedPullRequest.baseBranch,
+                      resolvedPullRequest.baseBranch,
+                    )}
                   </p>
                 </div>
                 <span className={cn("shrink-0 text-xs capitalize", statusTone)}>
@@ -293,7 +313,9 @@ export function PullRequestThreadDialog({
 
           {errorMessage ? (
             <p role="alert" className="text-destructive text-xs">
-              {errorMessage}
+              {hidden && !validationMessage
+                ? "Could not check out this pull request."
+                : errorMessage}
               {prepareError?.actionProps && !validationMessage ? (
                 <Button
                   variant="link"
@@ -323,7 +345,13 @@ export function PullRequestThreadDialog({
             type="button"
             size="sm"
             variant="outline"
-            onClick={() => handleConfirm("local")}
+            onClick={() => {
+              if (cwd === null) return;
+              return beforeBranchChange(
+                { environmentId, folder: cwd, title: "Check out the pull request here?" },
+                () => handleConfirm("local"),
+              );
+            }}
             disabled={
               !preparePullRequestThreadAction.isAllowed ||
               !cwd ||

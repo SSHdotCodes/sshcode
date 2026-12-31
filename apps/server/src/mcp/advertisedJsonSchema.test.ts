@@ -416,3 +416,27 @@ it("strips optional nulls and prose annotations from tool output schemas while k
   expect(validate({ title: "ok", description: "fine", clearedAt: "2026-12-19" }).valid).toBe(true);
   expect(validate({ title: "ok", description: null, clearedAt: null }).valid).toBe(false);
 });
+
+it("keeps one-value output flags exact without advertising their type twice", () => {
+  const tool = Tool.make("task-delivery", {
+    parameters: Tool.EmptyParams,
+    success: Schema.Struct({
+      heldByBot: Schema.optionalKey(Schema.Literal(true)),
+      sent: Schema.Literal(false),
+      enabled: Schema.Boolean,
+    }),
+  });
+  const schema = advertisedToolOutputSchema(tool);
+  expect(schema.properties).toEqual({
+    heldByBot: { enum: [true] },
+    sent: { enum: [false] },
+    enabled: { type: "boolean" },
+  });
+  const validate = new AjvJsonSchemaValidator().getValidator(schema as JsonSchemaType);
+  for (const heldByBot of [true, false, 1, "true", null, undefined]) {
+    expect(validate({ heldByBot, sent: false, enabled: true }).valid).toBe(
+      heldByBot === true || heldByBot === undefined,
+    );
+  }
+  expect(validate({ sent: true, enabled: false }).valid).toBe(false);
+});

@@ -1,4 +1,4 @@
-import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useState, useSyncExternalStore } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -145,8 +145,11 @@ function RemoteLinkInviteDialog({
         <DialogHeader>
           <DialogTitle>Link with another computer</DialogTitle>
           <DialogDescription>
-            Invite from <span className="font-medium text-foreground">{invite.host}</span>.{" "}
-            {remoteLinkInviteNote(writing)}
+            Invite from{" "}
+            <span className="font-medium text-foreground">
+              {privateLabel("Site", invite.host, invite.host)}
+            </span>
+            . {remoteLinkInviteNote(writing)}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
@@ -240,7 +243,8 @@ function RemoteLinkWaitingDialog({
   const shell = useLinkedThreadShell(ref);
   // Older hosts send the code a moment later, on the link itself.
   const matchCode = pendingRemoteLinkMatchCode(shell, linked.linkId, linked.matchCode);
-  const outcome = remoteLinkOutcomeText(shell, linked.linkId);
+  const privateLabel = usePrivacyLabel();
+  const outcome = remoteLinkOutcomeText(shell, linked.linkId, usePrivacyMode());
   return (
     <Dialog
       open
@@ -253,8 +257,8 @@ function RemoteLinkWaitingDialog({
           <DialogTitle>{outcome ?? "Waiting for approval"}</DialogTitle>
           {outcome === null ? (
             <DialogDescription>
-              {linked.host} sees the same code and presses Approve. Tell them the code if you're not
-              sure it's them.
+              {privateLabel("Site", linked.host, linked.host)} sees the same code and presses
+              Approve. Tell them the code if you're not sure it's them.
             </DialogDescription>
           ) : null}
         </DialogHeader>

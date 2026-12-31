@@ -2,10 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   areAllDiffFilesCollapsed,
-  shouldDefaultCollapseDiffFiles,
-  SMALL_DIFF_AUTO_EXPAND_MAX_FILES,
-  SMALL_DIFF_AUTO_EXPAND_MAX_LINES,
+  opensDiffFileFolded,
+  UNFOLDED_DIFF_MAX_FILES,
+  UNFOLDED_FILE_MAX_LINES,
   toggleAllDiffFiles,
+  withDiffFileFolded,
 } from "./diffCollapse";
 
 const FILE_KEYS = ["src/app.ts", "src/index.ts"];
@@ -26,40 +27,47 @@ describe("diff collapse controls", () => {
     expect(toggleAllDiffFiles(FILE_KEYS, new Set(FILE_KEYS))).toEqual(new Set());
   });
 
-  it("expands small diffs by default even when diffFilesCollapsed is enabled", () => {
+  it("folds or unfolds one file, and keeps the set when it is that way already", () => {
+    const folded = new Set([FIRST_FILE_KEY]);
+    expect(withDiffFileFolded(folded, "src/index.ts", true)).toEqual(new Set(FILE_KEYS));
+    expect(withDiffFileFolded(folded, FIRST_FILE_KEY, false)).toEqual(new Set());
+    expect(withDiffFileFolded(folded, FIRST_FILE_KEY, true)).toBe(folded);
+  });
+
+  it("opens small files unfolded even when diffFilesCollapsed is enabled", () => {
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: true,
         fileCount: 2,
         changedLineCount: 11,
       }),
     ).toBe(false);
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: true,
-        fileCount: SMALL_DIFF_AUTO_EXPAND_MAX_FILES,
-        changedLineCount: SMALL_DIFF_AUTO_EXPAND_MAX_LINES,
+        fileCount: UNFOLDED_DIFF_MAX_FILES,
+        changedLineCount: UNFOLDED_FILE_MAX_LINES,
       }),
     ).toBe(false);
   });
 
-  it("keeps larger or truncated diffs collapsed when diffFilesCollapsed is enabled", () => {
+  it("keeps big files and files of larger or truncated diffs folded when diffFilesCollapsed is enabled", () => {
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: true,
-        fileCount: SMALL_DIFF_AUTO_EXPAND_MAX_FILES + 1,
+        fileCount: UNFOLDED_DIFF_MAX_FILES + 1,
         changedLineCount: 50,
       }),
     ).toBe(true);
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: true,
         fileCount: 3,
-        changedLineCount: SMALL_DIFF_AUTO_EXPAND_MAX_LINES + 1,
+        changedLineCount: UNFOLDED_FILE_MAX_LINES + 1,
       }),
     ).toBe(true);
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: true,
         fileCount: 2,
         changedLineCount: 20,
@@ -68,9 +76,9 @@ describe("diff collapse controls", () => {
     ).toBe(true);
   });
 
-  it("never collapses by default when diffFilesCollapsed is disabled", () => {
+  it("never opens a file folded when diffFilesCollapsed is disabled", () => {
     expect(
-      shouldDefaultCollapseDiffFiles({
+      opensDiffFileFolded({
         diffFilesCollapsed: false,
         fileCount: 50,
         changedLineCount: 5000,

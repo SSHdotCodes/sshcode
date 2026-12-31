@@ -1,7 +1,7 @@
 import type { Ref } from "react";
 
 import { Button } from "./ui/button";
-import { Input } from "./ui/input";
+import { Textarea } from "./ui/textarea";
 
 /**
  * Notes' add field. Enter or Add adds the idea; leaving the field keeps the text as a draft,
@@ -19,7 +19,7 @@ export function NoteAddField({
   readonly disabled: boolean;
   /** False while an idea can be typed but not saved, such as without a connection. */
   readonly canAdd: boolean;
-  readonly inputRef?: Ref<HTMLInputElement>;
+  readonly inputRef?: Ref<HTMLTextAreaElement>;
   readonly onChange: (value: string) => void;
   readonly onAdd: () => void;
 }) {
@@ -32,14 +32,22 @@ export function NoteAddField({
       }}
     >
       <div className="min-w-0 flex-1">
-        <Input
+        <Textarea
           ref={inputRef}
+          size="compact"
+          rows={1}
           aria-label="Add an idea"
           placeholder="Add an idea…"
           maxLength={10_000}
           value={value}
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
+              return;
+            event.preventDefault();
+            if (canAdd && value.trim()) event.currentTarget.form?.requestSubmit();
+          }}
         />
       </div>
       {value.trim() ? (

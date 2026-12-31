@@ -21,6 +21,13 @@ describe("formatStorageBytes", () => {
   it("rounds up into the next unit instead of printing 1024", () => {
     expect(formatStorageBytes(1023.8 * GiB)).toBe("1 TB");
   });
+
+  it("counts like the Finder for a disk of a Mac", () => {
+    expect(formatStorageBytes(494_384_795_648, "darwin")).toBe("494 GB");
+    expect(formatStorageBytes(999_800_000_000, "darwin")).toBe("1 TB");
+    expect(formatStorageBytes(22_992_600, "darwin")).toBe("23 MB");
+    expect(formatStorageBytes(494_384_795_648, "linux")).toBe("460 GB");
+  });
 });
 
 const drive = (overrides: Partial<StorageUsageSnapshot> = {}): StorageUsageSnapshot => ({

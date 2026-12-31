@@ -1,3 +1,5 @@
+import { usePrivacyMode, usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import { useEffect, useState } from "react";
 import { CommandId, type ThreadLinkError, type ThreadLinkRemoteAudience } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
@@ -80,13 +82,15 @@ export function AudienceChoice({
 
 /** The `Another computer` pane: create an invite here, or paste one from the other computer. */
 export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadShell }) {
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
   const [audience, setAudience] = useState<ThreadLinkRemoteAudience>("own");
   const [invite, setInvite] = useState<{
     readonly linkId: CommandId;
     readonly url: string;
     readonly expiresAt: string | null;
   } | null>(null);
-  const inviteOutcome = remoteLinkOutcomeText(source, invite?.linkId);
+  const inviteOutcome = remoteLinkOutcomeText(source, invite?.linkId, hidden);
   const [showQr, setShowQr] = useState(false);
   const [copied, setCopied] = useState(false);
   const [inviteUrl, setInviteUrl] = useState("");
@@ -97,7 +101,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   // Older hosts send the code a moment later, on the link itself.
   const matchCode =
     pasted === null ? null : pendingRemoteLinkMatchCode(source, pasted.linkId, pasted.matchCode);
-  const pastedOutcome = remoteLinkOutcomeText(source, pasted?.linkId);
+  const pastedOutcome = remoteLinkOutcomeText(source, pasted?.linkId, hidden);
   const [busy, setBusy] = useState<"create" | "revoke" | "paste" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
@@ -215,7 +219,13 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
           </p>
         ) : (
           <div className="grid gap-2">
-            <Input readOnly value={invite.url} font="mono" aria-label="Invite link" />
+            <Input
+              readOnly
+              value={label("Site", invite.linkId, invite.url)}
+              onCopy={copyHiddenField(hidden, invite.url)}
+              font="mono"
+              aria-label="Invite link"
+            />
             <div className="flex flex-wrap gap-2">
               <Button type="button" size="sm" variant="outline" onClick={copyInvite}>
                 {copied ? "Copied" : "Copy"}
@@ -224,10 +234,11 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
                 type="button"
                 size="sm"
                 variant="outline"
-                aria-expanded={showQr}
+                disabled={hidden}
+                aria-expanded={!hidden && showQr}
                 onClick={() => setShowQr((current) => !current)}
               >
-                {showQr ? "Hide QR" : "Show QR"}
+                {!hidden && showQr ? "Hide QR" : "Show QR"}
               </Button>
               <Button
                 type="button"
@@ -241,7 +252,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">Expires in 24 hours. Works once.</p>
-            {showQr ? (
+            {!hidden && showQr ? (
               <div className="w-fit rounded-xl bg-white p-3 text-black shadow-xs">
                 <QRCodeSvg value={invite.url} size={160} />
               </div>
@@ -255,7 +266,9 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
         {pasted === null ? (
           <div className="grid gap-2">
             <Input
+              type={hidden ? "password" : undefined}
               value={inviteUrl}
+              onCopy={copyHiddenField(hidden, inviteUrl)}
               onChange={(event) => setInviteUrl(event.currentTarget.value)}
               placeholder="Invite link"
               aria-label="Invite link"

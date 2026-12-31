@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { Atom } from "effect/reactivity";
 import { useEffect, useRef, useState } from "react";
 
@@ -15,6 +15,8 @@ import {
   LookingForChat,
   UnknownComputerScreen,
 } from "./chat/EnvironmentRecovery";
+import { useSubagentResults } from "../subagentResults";
+import { SubagentStepper } from "./chat/SubagentStepper";
 import { SubagentStartView } from "./chat/SubagentStartView";
 import { SidebarInset } from "./ui/sidebar";
 import { toastManager } from "./ui/toast";
@@ -81,6 +83,7 @@ export function ThreadRouteView({
   redirectMissing?: boolean;
 }) {
   const navigate = useNavigate();
+  const router = useRouter();
   const draftId = target.kind === "draft" ? target.draftId : null;
   const draftSession = useComposerDraftStore((store) =>
     draftId === null ? null : store.getDraftSession(draftId),
@@ -165,6 +168,11 @@ export function ThreadRouteView({
     serverThreadDeleted: serverThreadShell?.deletedAt != null,
     draftThreadExists: draftThread !== null,
   });
+  const resultWithoutChat = useSubagentResults(
+    target.kind === "server" && (renderState === "missing" || !serverThreadShell)
+      ? serverThreadRef
+      : null,
+  );
   // Its chat opens the moment it exists and has its messages. Until then the lead's record of it
   // stands in, unless the subagent already ran and only its computer is out of reach.
   const startingSubagent = useHeldSubagentStart(
@@ -230,6 +238,16 @@ export function ThreadRouteView({
     if (renderState === "missing" && redirectMissing && startingSubagent === null) {
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
+      if (resultWithoutChat) {
+        if (shownThreadKey.current === serverThreadKey) {
+          handBackWordsOfVanishedChat(target.threadRef);
+          shownThreadKey.current = null;
+        }
+        return;
+      }
+      // A step or Back can already have changed the route while this pane is still mounted.
+      const { location, resolvedLocation } = router.state;
+      if (resolvedLocation && location.pathname !== resolvedLocation.pathname) return;
       // Its own window has nothing else to show and closes, however few chats are left.
       if (environmentHasAnyThreads || isChatWindow()) {
         if (shownThreadKey.current === serverThreadKey) {
@@ -249,6 +267,8 @@ export function ThreadRouteView({
   }, [
     bootstrapComplete,
     environmentHasAnyThreads,
+    resultWithoutChat,
+    router,
     redirectMissing,
     navigate,
     renderState,
@@ -278,6 +298,15 @@ export function ThreadRouteView({
         />
       );
     }
+  } else if (resultWithoutChat && renderState === "missing") {
+    view = (
+      <div
+        role="status"
+        className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 text-sm text-muted-foreground"
+      >
+        This chat was deleted.
+      </div>
+    );
   } else if (startingSubagent !== null) {
     view = <SubagentStartView child={target.threadRef} start={startingSubagent} />;
   } else if (
@@ -302,6 +331,7 @@ export function ThreadRouteView({
         local={isElectron && unloadedEnvironment.entry.target._tag === "PrimaryConnectionTarget"}
         onOpenConnections={() => void navigate({ to: "/settings/connections" })}
         connection={unloadedEnvironment.connection}
+        serverUpdateRequired={unloadedEnvironment.entry.serverUpdateRequired === true}
         onRetry={() =>
           unloadedEnvironment.entry.enabled
             ? void retryEnvironment(environmentId)
@@ -326,6 +356,24 @@ export function ThreadRouteView({
     );
   } else if (renderState === "loading") {
     view = <LookingForChat />;
+  }
+
+  if (resultWithoutChat && target.kind === "server") {
+    view = (
+      <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex justify-center py-2">
+          <SubagentStepper
+            {...target.threadRef}
+            resultsOnly
+            deleted={
+              renderState === "missing" &&
+              (missingThreadStatus === "deleted" || serverThreadShell?.deletedAt != null)
+            }
+          />
+        </div>
+        {view}
+      </div>
+    );
   }
 
   if (embedded) return view;

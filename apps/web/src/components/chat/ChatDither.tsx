@@ -181,6 +181,39 @@ const MAX_FRAME_MS = 34;
 const settleCurve = (t: number) => 1 - (1 - t) ** 2;
 
 /**
+ * The grid over a live canvas needs its own full-resolution layer (45 MiB of
+ * tiles on a Retina window). Over an image it paints with the background. Take
+ * a lossless copy of the small tile bitmap only after opening and resizing
+ * have settled. The canvas stays in place until the copy is ready.
+ */
+function showStill(canvas: HTMLCanvasElement, image: HTMLImageElement) {
+  let cancelled = false;
+  let url: string | undefined;
+  const show = () => {
+    image.hidden = false;
+    canvas.hidden = true;
+  };
+  const timer = window.setTimeout(() => {
+    canvas.toBlob((blob) => {
+      if (!blob || cancelled) return;
+      url = URL.createObjectURL(blob);
+      image.addEventListener("load", show, { once: true });
+      image.src = url;
+    });
+  }, 1000);
+  return () => {
+    cancelled = true;
+    window.clearTimeout(timer);
+    if (url === undefined) return;
+    image.removeEventListener("load", show);
+    image.hidden = true;
+    canvas.hidden = false;
+    image.removeAttribute("src");
+    URL.revokeObjectURL(url);
+  };
+}
+
+/**
  * A chat's dithered backdrop, one canvas from the new chat into the conversation. The new
  * chat shows a cloud of the harness's light rising from the lower right; once a chat is
  * open only its embers stay, settled in the lower-right corner away from the text.
@@ -200,6 +233,7 @@ export function ChatDither(props: {
 }) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stillRef = useRef<HTMLImageElement | null>(null);
   const gapsRef = useRef<HTMLDivElement | null>(null);
   const propsRef = useRef(props);
   const changeRef = useRef<(from: ChatDitherMode) => void>(() => {});
@@ -211,10 +245,12 @@ export function ChatDither(props: {
   useLayoutEffect(() => {
     const frame = frameRef.current;
     const canvas = canvasRef.current;
+    const still = stillRef.current;
     const gaps = gapsRef.current;
     if (
       frame === null ||
       canvas === null ||
+      still === null ||
       gaps === null ||
       typeof CanvasRenderingContext2D === "undefined"
     )
@@ -222,6 +258,7 @@ export function ChatDither(props: {
     const context = canvas.getContext("2d");
     if (context === null) return;
     let painted = "";
+    let clearStill: (() => void) | undefined;
     let gapsPainted = "";
     let animation = 0;
     // The working wave: its timer and frame request, how far it swings, when a flare began.
@@ -254,8 +291,7 @@ export function ChatDither(props: {
     const held = () =>
       document.hidden ||
       (propsRef.current.activity === "working" && flareAt === null && !appHasAttention());
-    const reduceMotion = () =>
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+    const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 
     const measure = (): Scene | null => {
       const area = size ?? frame.getBoundingClientRect();
@@ -291,7 +327,7 @@ export function ChatDither(props: {
       const deviceHeight = scene.rows * pitch;
       const width = `${deviceWidth / scene.ratio}px`;
       const height = `${deviceHeight / scene.ratio}px`;
-      for (const layer of [canvas, gaps]) {
+      for (const layer of [canvas, still, gaps]) {
         if (layer.style.width !== width) layer.style.width = width;
         if (layer.style.height !== height) layer.style.height = height;
       }
@@ -313,6 +349,8 @@ export function ChatDither(props: {
       pixels: Uint8ClampedArray | null,
       region?: { x: number; y: number; w: number; h: number },
     ) => {
+      clearStill?.();
+      clearStill = undefined;
       if (image === null || canvas.width !== scene.columns || canvas.height !== scene.rows) {
         canvas.width = scene.columns;
         canvas.height = scene.rows;
@@ -377,22 +415,25 @@ export function ChatDither(props: {
       settle();
     };
 
-    /** Starts the wave if the agent works or a flare is due, unless motion is reduced. */
+    /** A chat can finish without a single wave frame, e.g. with reduced motion. */
     const kick = () => {
       if (
         pulse !== 0 ||
         pulseTimer !== 0 ||
         animation !== 0 ||
         shownRef.current !== "embers" ||
-        held()
+        lastScene === null
       )
         return;
-      if (propsRef.current.activity !== "working" && swell === 0 && flareAt === null) return;
-      if (reduceMotion()) {
+      if (motion?.matches) {
         swell = 0;
         flareAt = null;
+      }
+      if (propsRef.current.activity !== "working" && swell === 0 && flareAt === null) {
+        clearStill ??= showStill(canvas, still);
         return;
       }
+      if (motion?.matches || held()) return;
       pulseAt = 0;
       pulse = requestAnimationFrame(pulseTick);
     };
@@ -419,9 +460,8 @@ export function ChatDither(props: {
       if (animation !== 0) cancelAnimationFrame(animation);
       animation = 0;
       const scene = measure();
-      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
       // Only a canvas redraws, never layout, so it runs unless motion is reduced.
-      if (scene === null || from === to || reduce) {
+      if (scene === null || from === to || motion?.matches) {
         running = null;
         painted = "";
         settle();
@@ -535,13 +575,30 @@ export function ChatDither(props: {
       }
     };
     const stopAttention = subscribeAppAttention(onAttentionChange);
+    // A running wave schedules its own frames without going through kick again.
+    const onMotionChange = () => {
+      if (!motion?.matches) return kick();
+      stopPulse();
+      swell = 0;
+      flareAt = null;
+      if (animation !== 0) {
+        cancelAnimationFrame(animation);
+        animation = 0;
+        running = null;
+      }
+      painted = "";
+      settle();
+    };
+    motion?.addEventListener("change", onMotionChange);
     return () => {
       stopResize();
       themeObserver.disconnect();
       stopAttention();
+      motion?.removeEventListener("change", onMotionChange);
       if (queued !== 0) cancelAnimationFrame(queued);
       if (animation !== 0) cancelAnimationFrame(animation);
       stopPulse();
+      clearStill?.();
       // Release the backing store immediately so Chromium drops the GPU surface on unmount.
       canvas.width = 0;
       canvas.height = 0;
@@ -576,6 +633,13 @@ export function ChatDither(props: {
       aria-hidden
       className="pointer-events-none absolute inset-0 z-0 overflow-hidden bg-background"
     >
+      <img
+        ref={stillRef}
+        hidden
+        alt=""
+        className="absolute top-0 left-0 max-w-none"
+        style={{ imageRendering: "pixelated" }}
+      />
       <canvas
         ref={canvasRef}
         className="absolute top-0 left-0"

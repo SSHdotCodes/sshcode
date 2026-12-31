@@ -446,25 +446,28 @@ const make = Effect.gen(function* () {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return { ...loaded, runs };
   });
-  const loaded = yield* loadStored.pipe(Effect.result);
   // Adopt external edits to definitions before reading or saving. Runs and admissions
   // belong to this server.
-  const fileStamp = fs.stat(filePath).pipe(
-    Effect.map(
-      (info) =>
-        `${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}:${info.size}`,
-    ),
-    Effect.catchIf(
-      (error) => error.reason._tag === "NotFound",
-      () => Effect.succeed(null),
-    ),
-    Effect.mapError(
-      () => new WorkflowsError({ reason: "read", message: "Could not check workflows." }),
-    ),
-  );
-  // After a successful read or write, a missing stamp only costs another read.
-  const stampOrUnknown = fileStamp.pipe(Effect.orElseSucceed(() => null));
-  let seen = yield* stampOrUnknown;
+  const stampOf = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.map(
+        (info) =>
+          `${Option.getOrUndefined(info.ino)}:${Option.getOrUndefined(info.mtime)?.getTime()}:${info.size}`,
+      ),
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+      Effect.mapError(
+        () => new WorkflowsError({ reason: "read", message: "Could not check workflows." }),
+      ),
+    );
+  const fileStamp = stampOf(filePath);
+  // A replacement after we read or publish the file must be noticed on the next
+  // pass. Take the stamp before reading, or from the staged file before renaming.
+  const stampOrUnknown = (file: string) => stampOf(file).pipe(Effect.orElseSucceed(() => null));
+  let seen = yield* stampOrUnknown(filePath);
+  const loaded = yield* loadStored.pipe(Effect.result);
   /** Only advance the stamp once the definitions are in the published state. */
   const changedDefinitions = Effect.gen(function* () {
     const current = yield* fileStamp;
@@ -548,11 +551,22 @@ const make = Effect.gen(function* () {
     reason: "write",
     message: "Workflows changed while saving. Try again.",
   });
-  const save = (edited: WorkflowsState) =>
+  type ExpectedWorkflow = Pick<WorkflowDefinition, "id" | "updatedAt">;
+  const save = (edited: WorkflowsState, expected?: ExpectedWorkflow) =>
     Effect.gen(function* () {
       const before = yield* SubscriptionRef.get(state);
       const unchanged = new Set(before.runs);
       const adopted = yield* changedDefinitions;
+      // Check inside the write lock and again on a retry that adopts a replacement file.
+      if (expected) {
+        const current = (adopted.workflows ?? before.workflows).find((w) => w.id === expected.id);
+        if (current?.updatedAt !== expected.updatedAt)
+          return yield* new WorkflowsError({
+            reason: "invalid",
+            changed: true,
+            message: "This workflow changed. Check it and try again.",
+          });
+      }
       const next =
         adopted.workflows === undefined
           ? edited
@@ -598,9 +612,12 @@ const make = Effect.gen(function* () {
         contents: `${contents}\n`,
         // A copy can arrive while the new file is being written. Rebase the
         // same edits on that copy before replacing it.
-        beforeRename: Effect.gen(function* () {
-          if ((yield* fileStamp) !== adopted.stamp) return yield* changedDuringSave;
-        }),
+        beforeRename: (tempPath) =>
+          Effect.gen(function* () {
+            const stamp = yield* stampOrUnknown(tempPath);
+            if ((yield* fileStamp) !== adopted.stamp) return yield* changedDuringSave;
+            return stamp;
+          }),
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
@@ -609,25 +626,17 @@ const make = Effect.gen(function* () {
             ? error
             : new WorkflowsError({ reason: "write", message: "Could not save workflows." }),
         ),
-        Effect.andThen(
-          Effect.sync(() => {
-            indexMembership(bounded.runs);
-            for (const [key, id] of receipts) if (!ids.has(id)) receipts.delete(key);
-            for (const [key, admission] of admissions)
-              if (!ids.has(admission.threadId)) admissions.delete(key);
-            const kept = new Set(bounded.runs.map((run) => run.id));
-            for (const [taskId, id] of taskMembership)
-              if (!kept.has(id)) taskMembership.delete(taskId);
-            for (const [key, id] of starts) if (!kept.has(id)) starts.delete(key);
-          }),
-        ),
-        Effect.andThen(
-          stampOrUnknown.pipe(
-            Effect.map((stamp) => {
-              seen = stamp;
-            }),
-          ),
-        ),
+        Effect.map((stamp) => {
+          seen = stamp ?? null;
+          indexMembership(bounded.runs);
+          for (const [key, id] of receipts) if (!ids.has(id)) receipts.delete(key);
+          for (const [key, admission] of admissions)
+            if (!ids.has(admission.threadId)) admissions.delete(key);
+          const kept = new Set(bounded.runs.map((run) => run.id));
+          for (const [taskId, id] of taskMembership)
+            if (!kept.has(id)) taskMembership.delete(taskId);
+          for (const [key, id] of starts) if (!kept.has(id)) starts.delete(key);
+        }),
         Effect.andThen(SubscriptionRef.set(state, bounded)),
         Effect.uninterruptible,
       );
@@ -643,6 +652,7 @@ const make = Effect.gen(function* () {
         }
         return;
       }
+      const stamp = yield* stampOrUnknown(filePath);
       const restored = yield* loadStored.pipe(
         Effect.tapError((error) =>
           Effect.sync(() => {
@@ -665,7 +675,7 @@ const make = Effect.gen(function* () {
       }));
       indexMembership(runs);
       yield* SubscriptionRef.set(state, { version: 1, workflows: restored.workflows, runs });
-      seen = yield* stampOrUnknown;
+      seen = stamp;
       storageError = undefined;
       // The starts and stops a restart cut short, which this start could not know of until now.
       yield* onStorageRestored;
@@ -687,12 +697,12 @@ const make = Effect.gen(function* () {
       });
     return settings;
   });
-  const update = (f: (s: WorkflowsState) => WorkflowsState) =>
+  const update = (f: (s: WorkflowsState) => WorkflowsState, expected?: ExpectedWorkflow) =>
     lock.withPermits(1)(
       SubscriptionRef.get(state).pipe(
         Effect.flatMap((s) => {
           const next = f(s);
-          return next === s ? Effect.void : save(next);
+          return next === s ? Effect.void : save(next, expected);
         }),
       ),
     );
@@ -1461,9 +1471,8 @@ const make = Effect.gen(function* () {
     const startedBefore = (runs: ReadonlyArray<WorkflowRun>) => {
       const id = startKey === undefined ? undefined : starts.get(startKey);
       const run = id === undefined ? undefined : runs.find((r) => r.id === id);
-      return run && run.status !== "cancelled"
-        ? { runId: run.id, leadThreadId: run.leadThreadId }
-        : undefined;
+      // Stop can arrive before the first window gets its reply. Only a new key starts again.
+      return run ? { runId: run.id, leadThreadId: run.leadThreadId } : undefined;
     };
     const before = startedBefore(current.runs);
     if (before) return before;
@@ -1472,6 +1481,12 @@ const make = Effect.gen(function* () {
       return yield* new WorkflowsError({
         reason: "notFound",
         message: "This workflow is gone. It may have been deleted.",
+      });
+    if (input.expectedUpdatedAt !== undefined && workflow.updatedAt !== input.expectedUpdatedAt)
+      return yield* new WorkflowsError({
+        reason: "invalid",
+        changed: true,
+        message: "This workflow changed. Check it and choose it again.",
       });
     const issues = validateWorkflow(workflow);
     if (issues.length)
@@ -1592,7 +1607,8 @@ const make = Effect.gen(function* () {
         };
         admissions.set(admission.key, admission);
         if (startKey !== undefined) starts.set(startKey, runId);
-        yield* save({ ...latest, runs: [run, ...latest.runs] }).pipe(
+        // The drawing can change while we check the chat and its folder.
+        yield* save({ ...latest, runs: [run, ...latest.runs] }, workflow).pipe(
           Effect.onError(() =>
             Effect.sync(() => {
               admissions.delete(admission.key);
@@ -2568,6 +2584,13 @@ const make = Effect.gen(function* () {
             : new WorkflowsError({ reason: "start", message: "Could not cancel run." }),
         ),
       );
+    const expected =
+      operation.type !== "deleteRun" && operation.expectedUpdatedAt !== undefined
+        ? {
+            id: operation.type === "save" ? operation.workflow.id : operation.id,
+            updatedAt: operation.expectedUpdatedAt,
+          }
+        : undefined;
     yield* update((s) => {
       switch (operation.type) {
         case "save":
@@ -2591,7 +2614,7 @@ const make = Effect.gen(function* () {
             ),
           };
       }
-    });
+    }, expected);
     if (operation.type === "save") yield* scheduleNaming(operation.workflow.id);
   });
 

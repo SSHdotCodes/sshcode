@@ -17,6 +17,7 @@ import { expect, it } from "vite-plus/test";
  */
 const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArray<string>]> = [
   ["panelAnimations.ts", ["usePanelPresence"]],
+  ["components/workflows/WorkflowEditor.tsx", ["WorkflowEditor"]],
   ["components/AppSidebarLayout.tsx", ["AppSidebarLayout"]],
   ["routes/__root.tsx", ["RootRouteView"]],
   ["components/ComposerPromptEditorTiptap.tsx", ["ComposerPromptEditorTiptapInner"]],

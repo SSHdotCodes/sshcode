@@ -201,15 +201,12 @@ function sameSubagentLineage(
   );
 }
 
-/** Banner title for the subagents `childThreadInputsAtom` lists. */
+/** Banner title for the subagents `childThreadInputsAtom` lists, short enough for a phone. */
 export function childThreadInputsTitle(
   children: ReadonlyArray<Pick<EnvironmentThreadShell, "hasPendingApprovals">>,
 ): string {
-  const approvals = children.filter((child) => child.hasPendingApprovals).length;
-  const need = approvals === 0 ? "input" : approvals === children.length ? "approval" : "you";
-  return children.length === 1
-    ? `Subagent needs ${need}`
-    : `${children.length} subagents need ${need}`;
+  if (children.length !== 1) return `${children.length} subagents need you`;
+  return children[0]!.hasPendingApprovals ? "Subagent needs approval" : "Subagent needs input";
 }
 
 const NO_PROJECT_IDS: ReadonlySet<string> = new Set();

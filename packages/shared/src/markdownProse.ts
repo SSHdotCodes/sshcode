@@ -11,8 +11,10 @@ const fencedCode = (char: "`" | "~", name: string) => {
   return String.raw`^[ \t]*${LIST_MARKERS}(?<${bq}>(?:>(?:[ \t]*>)*)?)(?:(?<=>)[ \t]*${LIST_MARKERS})?(?<${name}>${char}{3,}(?!${char}))${info}(?=\r?$)(?:(?:\r\n?|\n)(?!${closer})[ \t]*\k<${bq}>[^\r\n]*)*(?:(?:\r\n?|\n)${closer})?`;
 };
 // A code span may wrap lines until its paragraph ends: a blank line, heading, list item, fence, or deeper blockquote.
+// Consume the whole prefix once. No shorter prefix can start a break.
+const SPAN_PREFIX = /[ \t>]*/y;
 const SPAN_BREAK_LINE =
-  /[ \t>]*(?:\r?$|#{1,6}(?:[ \t]|\r?$)|(?:[-*+]|\d{1,9}[.)])[ \t]|`{3,}[^`\r\n]*\r?$|~{3,})/my;
+  /(?:\r?$|#{1,6}(?:[ \t]|\r?$)|(?:[-*+]|\d{1,9}[.)])[ \t]|`{3,}[^`\r\n]*\r?$|~{3,})/my;
 const LINE_PREFIX = /([ \t]*)(>|(?:[-*+]|\d{1,9}[.)])[ \t]+)?/y;
 function codeSpanLines(markdown: string) {
   const lines: Array<{ start: number; depth: number; indented: boolean }> = [];
@@ -84,7 +86,9 @@ function findCodeSpanEnd(
       i = runEnd - 1;
     } else if (markdown[i] === "\n" || (markdown[i] === "\r" && markdown[i + 1] !== "\n")) {
       lineIndex++;
-      SPAN_BREAK_LINE.lastIndex = i + 1;
+      SPAN_PREFIX.lastIndex = i + 1;
+      SPAN_PREFIX.test(markdown);
+      SPAN_BREAK_LINE.lastIndex = SPAN_PREFIX.lastIndex;
       if (SPAN_BREAK_LINE.test(markdown) || lines[lineIndex]!.depth > openDepth) return -1;
     }
   }

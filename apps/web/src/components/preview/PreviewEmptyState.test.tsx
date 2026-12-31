@@ -22,6 +22,8 @@ vi.mock("./PreviewFaviconIcon", () => ({
   PreviewFaviconIcon: () => <span data-favicon-icon />,
 }));
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+
 import { PreviewEmptyState } from "./PreviewEmptyState";
 
 const environmentId = EnvironmentId.make("env-1");

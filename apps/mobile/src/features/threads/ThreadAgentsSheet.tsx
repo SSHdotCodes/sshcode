@@ -1,7 +1,7 @@
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { useUiMode } from "../discord/useUiMode";
 import { DiscordMainMembers, DiscordMember } from "../discord/DiscordMembers";
-import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import { agentsSheetOrder, resolveSubagentRowPresentation } from "./threadAgentsPresentation";
 import { useAtomValue } from "@effect/atom-react";
 import type { ThreadTurnSubagents } from "@t3tools/client-runtime/state/thread-subagents";
 import {
@@ -37,6 +37,7 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { SubagentRow } from "./SubagentRow";
 import { SubagentInlinePanel } from "./SubagentInlinePanel";
 import { subagentInlineDetails } from "./subagent-card-presentation";
+import { subagentChatsNeedingYou } from "@t3tools/client-runtime/state/subagent-display";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -87,7 +88,15 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
       (item) => item.held !== undefined,
     ) ?? [];
   const heldTaskIds = new Set(heldItems.map((item) => item.taskId.replace(/^turn-item:/, "node:")));
-  const subagents = (turn?.subagents ?? []).filter((subagent) => !heldTaskIds.has(subagent.id));
+  const askingChats = subagentChatsNeedingYou(
+    useAtomValue(environmentThreadShells.childThreadInputsAtom(target)),
+  );
+  const asks = (subagent: OrchestrationV2Subagent) =>
+    subagent.childThreadId !== null && askingChats.has(subagent.childThreadId);
+  const subagents = agentsSheetOrder(
+    (turn?.subagents ?? []).filter((subagent) => !heldTaskIds.has(subagent.id)),
+    asks,
+  );
   const hasLiveAgent = subagents.some((subagent) => isOrchestrationV2WorkActive(subagent.status));
   const hasMonitors = useThreadMonitors(target.environmentId, target.threadId).length > 0;
   // Starting a subagent takes the sheet over, so the list and the form never crowd each other.
@@ -180,6 +189,7 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
                 <AgentRow
                   key={subagent.id}
                   subagent={subagent}
+                  needsYou={asks(subagent)}
                   environmentId={target.environmentId}
                   connectionState={connectionPhase}
                   tickSeconds={hasLiveAgent && connectionStatus === null}
@@ -200,6 +210,7 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
           <AgentRow
             key={subagent.id}
             subagent={subagent}
+            needsYou={asks(subagent)}
             environmentId={target.environmentId}
             connectionState={connectionPhase}
             tickSeconds={hasLiveAgent && connectionStatus === null}
@@ -293,6 +304,8 @@ function AgentsSheetContent({ target }: { readonly target: AgentsTarget }) {
 function AgentRow(props: {
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent;
+  /** It, or a subagent of its own, waits for the user's answer. */
+  readonly needsYou: boolean;
   readonly tickSeconds: boolean;
   readonly connectionState?:
     | import("@t3tools/client-runtime/connection").EnvironmentConnectionPhase
@@ -305,7 +318,11 @@ function AgentRow(props: {
   const [expanded, setExpanded] = useState(false);
   const inline = subagentInlineDetails(subagent);
 
-  const presentation = resolveSubagentRowPresentation(subagent, props.connectionState);
+  const presentation = resolveSubagentRowPresentation(
+    subagent,
+    props.connectionState,
+    props.needsYou,
+  );
   const paused = resolveSubagentRowPresentation(subagent).live && !presentation.live;
   const grade = (
     <>
@@ -322,9 +339,17 @@ function AgentRow(props: {
       <DiscordMember
         name={presentation.title}
         driver={subagent.driver}
-        status={presentation.detail ?? presentation.statusLabel}
+        status={
+          presentation.tone === "needs-you"
+            ? presentation.statusLabel
+            : (presentation.detail ?? presentation.statusLabel)
+        }
         color={
-          presentation.live ? "#23A55A" : presentation.tone === "failed" ? "#F23F43" : "#949BA4"
+          presentation.tone === "failed" || presentation.tone === "needs-you"
+            ? "#F23F43"
+            : presentation.live
+              ? "#23A55A"
+              : "#949BA4"
         }
       >
         {paused ? null : <AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />}
@@ -333,6 +358,7 @@ function AgentRow(props: {
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
+        needsYou={props.needsYou}
         inlineExpanded={inline ? expanded : undefined}
         elapsed={
           paused ? null : <AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />

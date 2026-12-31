@@ -105,6 +105,8 @@ it.effect.each([
           holdThread: () => Effect.void,
         }),
         Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          streamStoredEventsFrom: () => Stream.never,
           getThreadRecords: () =>
             Effect.sync(
               () =>

@@ -258,8 +258,17 @@ export const WorkflowsState = Schema.Struct({
 export type WorkflowsState = typeof WorkflowsState.Type;
 
 export const WorkflowOperation = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("save"), workflow: WorkflowDefinition }),
-  Schema.Struct({ type: Schema.Literal("delete"), id: WorkflowId }),
+  Schema.Struct({
+    type: Schema.Literal("save"),
+    workflow: WorkflowDefinition,
+    /** Edits name the copy they replace. New drawings have no previous copy. */
+    expectedUpdatedAt: Schema.optionalKey(IsoDateTime),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delete"),
+    id: WorkflowId,
+    expectedUpdatedAt: Schema.optionalKey(IsoDateTime),
+  }),
   Schema.Struct({ type: Schema.Literal("cancelRun"), runId: WorkflowRunId }),
   Schema.Struct({ type: Schema.Literal("deleteRun"), runId: WorkflowRunId }),
   /** Stops one agent and the agents it started; the rest of the run continues. */
@@ -303,6 +312,7 @@ export type WorkflowCompileResult = typeof WorkflowCompileResult.Type;
 
 export const WorkflowStartRequest = Schema.Struct({
   workflowId: WorkflowId,
+  expectedUpdatedAt: Schema.optionalKey(IsoDateTime),
   task: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
   /** Set when a normal chat uses the workflow: that chat becomes the lead. */
   chatThreadId: Schema.optionalKey(ThreadId),
@@ -322,5 +332,7 @@ export type WorkflowStartResult = typeof WorkflowStartResult.Type;
 export class WorkflowsError extends Schema.TaggedError<WorkflowsError>()("WorkflowsError", {
   reason: Schema.Literals(["read", "decode", "write", "invalid", "notFound", "compile", "start"]),
   message: Schema.String,
+  /** The computer holds another copy than the one the request named. Nothing was stored. */
+  changed: Schema.optionalKey(Schema.Literal(true)),
   issues: Schema.optionalKey(Schema.Array(WorkflowIssue)),
 }) {}

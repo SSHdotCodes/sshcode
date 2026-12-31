@@ -26,14 +26,28 @@ export type EnvironmentConnectionPhase =
 /** Show connection state in place of cached active work until the session returns. */
 export function connectionWorkStatus(
   phase: EnvironmentConnectionPhase | undefined,
-): "connecting" | "reconnecting" | "offline" | null {
+  checking: boolean,
+): "checking" | "connecting" | "reconnecting" | "offline" | null;
+export function connectionWorkStatus(
+  phase: EnvironmentConnectionPhase | undefined,
+): "connecting" | "reconnecting" | "offline" | null;
+export function connectionWorkStatus(
+  phase: EnvironmentConnectionPhase | undefined,
+  checking = false,
+): "checking" | "connecting" | "reconnecting" | "offline" | null {
+  if (phase === "connected" && checking) return "checking";
   if (phase === "connecting" || phase === "reconnecting") return phase;
   if (phase === "offline" || phase === "available" || phase === "error" || phase === "unsupported")
     return "offline";
   return null;
 }
 
-export function connectionWorkLabel(status: "connecting" | "reconnecting" | "offline"): string {
+export const CHECKING_CONNECTION = "Checking connection…";
+
+export function connectionWorkLabel(
+  status: "checking" | "connecting" | "reconnecting" | "offline",
+): string {
+  if (status === "checking") return CHECKING_CONNECTION;
   return status === "connecting"
     ? "Connecting"
     : status === "reconnecting"
@@ -131,6 +145,7 @@ export function connectionRecovery(
 
 export interface EnvironmentConnectionPresentation {
   readonly phase: EnvironmentConnectionPhase;
+  readonly checking?: true;
   readonly error: string | null;
   readonly traceId: string | null;
   /**
@@ -161,6 +176,16 @@ export interface EnvironmentPresentation {
   /** True once this environment has connected at least once in this runtime. */
   readonly hasConnected?: true;
   readonly serverConfig: ServerConfig | null;
+}
+
+/**
+ * A computer that did not answer, retried or not. It can stay that way for hours, so what is
+ * gathered from every computer goes on without it.
+ */
+export function isOutOfReach(
+  connection: Pick<EnvironmentConnectionPresentation, "phase" | "error">,
+): boolean {
+  return connection.phase !== "connected" && connection.error !== null;
 }
 
 export function presentConnectionState(
@@ -198,6 +223,7 @@ export function presentConnectionState(
       const refusal = [...state.routeFailures.values()].find(isIdentityRefusal);
       return {
         phase: "connected",
+        ...(state.checking ? { checking: true } : {}),
         error: null,
         traceId: null,
         ...(state.encryption === undefined ? {} : { encryption: state.encryption }),
@@ -271,7 +297,7 @@ export function connectionStatusText(connection: EnvironmentConnectionPresentati
         ? `Failed to connect. Reconnecting... Reason: ${connection.error}`
         : "Reconnecting...";
     case "connected":
-      return "Connected";
+      return connection.checking ? CHECKING_CONNECTION : "Connected";
     case "unsupported":
       return "Client not supported";
     case "error":

@@ -1,4 +1,5 @@
-import { usePrivateComputers } from "../hooks/usePrivacyMode";
+import { displayBot } from "./bots/botName";
+import { usePrivacyLabel, usePrivacyMode, usePrivateComputers } from "../hooks/usePrivacyMode";
 import {
   RESTART_AGENT_DONE,
   RESTART_AGENT_LABEL,
@@ -115,6 +116,7 @@ import {
   NewspaperIcon,
 } from "lucide-react";
 import { requestThreadFindOpen } from "./chat/threadFindActionBus";
+import { requestThreadLinksOpen } from "./chat/threadLinksActionBus";
 import {
   createContext,
   Fragment,
@@ -231,8 +233,10 @@ import {
   filterPinnedBrowseEntries,
   getCommandPaletteInputPlaceholder,
   getCommandPaletteMode,
+  holdChatRows,
   ITEM_ICON_CLASS,
   paletteChatStatus,
+  paletteItemKey,
   parsePaletteChatFilter,
   RECENT_THREAD_LIMIT,
   threadsForSecondPane,
@@ -566,8 +570,10 @@ function OpenCommandPaletteDialog(props: {
   // The row the person went to. Base UI highlights a position, so when chats with new activity or
   // late search answers move the rows, it would go on to whichever row is there now.
   const chosenItemValueRef = useRef<string | null>(null);
+  const [heldChatKeys, setHeldChatKeys] = useState<readonly string[]>();
   const baseHighlightIndexRef = useRef(-1);
   const clearTypedHighlight = useStableCallback(() => {
+    setHeldChatKeys(undefined);
     highlightClearedRef.current = true;
     chosenItemValueRef.current = null;
     setHighlightedItemValue(null);
@@ -616,6 +622,8 @@ function OpenCommandPaletteDialog(props: {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
+  const privateLabel = usePrivacyLabel();
+  const privacy = usePrivacyMode();
   const environments = usePrivateComputers(useEnvironments().environments);
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -690,13 +698,17 @@ function OpenCommandPaletteDialog(props: {
   const copyActiveThreadReference = useCallback(async () => {
     const target = activeThreadReferenceCopyTarget;
     if (target === null) return;
+    const value =
+      target.kind === "pull-request"
+        ? privateLabel("PR", target.value, target.value)
+        : target.value;
     try {
       const didCopy = await writeTextToClipboard(target.value, target.clipboardTarget);
       if (!didCopy) return;
       toastManager.add({
         type: "success",
         title: target.successTitle,
-        description: target.value,
+        description: value,
       });
     } catch (error) {
       console.error(error);
@@ -708,7 +720,7 @@ function OpenCommandPaletteDialog(props: {
         }),
       );
     }
-  }, [activeThreadReferenceCopyTarget]);
+  }, [activeThreadReferenceCopyTarget, privateLabel]);
   const projectOrder = useUiStateStore((store) => store.projectOrder);
   const threads = useCommandPaletteThreadShells();
   // Subagent chats (most of the list) are opened from their lead's card, not from here.
@@ -716,7 +728,6 @@ function OpenCommandPaletteDialog(props: {
     () => threads.filter((thread) => thread.lineage.relationshipToParent !== "subagent"),
     [threads],
   );
-  const secondPaneThreads = useMemo(() => threadsForSecondPane(threads), [threads]);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const wrappedYear = useWrappedOffer();
   const [overviewEnabled] = useOverviewEnabled();
@@ -1511,8 +1522,12 @@ function OpenCommandPaletteDialog(props: {
       prFilter,
     ],
   );
-  const recentThreadItems = allThreadItems.slice(0, RECENT_THREAD_LIMIT);
+  const recentThreadItems = holdChatRows(
+    allThreadItems,
+    deferredQuery.trim() ? undefined : heldChatKeys,
+  ).slice(0, RECENT_THREAD_LIMIT);
   const threadSearchItems = useMemo(() => {
+    if (threadContentMatchByKey.size === 0) return allThreadItems;
     const items = withThreadContentSearchMatches(allThreadItems, threadContentMatchByKey);
     const loaded = new Set(items.map((item) => item.threadSearchKey));
     return [
@@ -1563,7 +1578,7 @@ function OpenCommandPaletteDialog(props: {
   function pushView(item: CommandPaletteSubmenuItem): void {
     pushPaletteView({
       addonIcon: item.addonIcon,
-      groups: item.groups,
+      groups: "buildGroups" in item ? item.buildGroups() : item.groups,
       ...(item.initialQuery ? { initialQuery: item.initialQuery } : {}),
     });
   }
@@ -2096,6 +2111,19 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  if (activeThreadId) {
+    actionItems.push({
+      kind: "action",
+      value: "links-current-thread",
+      title: "Links in current chat",
+      searchTerms: ["links", "urls", "addresses", "web pages"],
+      icon: <LinkIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        requestThreadLinksOpen();
+      },
+    });
+  }
+
   if (paletteRouteTarget !== null) {
     actionItems.push({
       kind: "action",
@@ -2164,7 +2192,14 @@ function OpenCommandPaletteDialog(props: {
       searchTerms: ["copy", "pull request", "pr link", "thread id", "chat id", "reference"],
       title:
         activeThreadReferenceCopyTarget.kind === "pull-request" ? "Copy PR link" : "Copy chat ID",
-      description: activeThreadReferenceCopyTarget.value,
+      description:
+        activeThreadReferenceCopyTarget.kind === "pull-request"
+          ? privateLabel(
+              "PR",
+              activeThreadReferenceCopyTarget.value,
+              activeThreadReferenceCopyTarget.value,
+            )
+          : activeThreadReferenceCopyTarget.value,
       icon: <LinkIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.copyReference",
       run: copyActiveThreadReference,
@@ -2209,7 +2244,8 @@ function OpenCommandPaletteDialog(props: {
     activeThreadBots.active &&
     botForThread(activeThreadBots, activeThread.id) === undefined
   ) {
-    for (const bot of activeThreadBots.list) {
+    for (const savedBot of activeThreadBots.list) {
+      const bot = displayBot(savedBot, privateLabel);
       const { environmentId, id: threadId } = activeThread;
       actionItems.push({
         kind: "action",
@@ -2283,11 +2319,11 @@ function OpenCommandPaletteDialog(props: {
       shortcutCommand: "chat.openBeside",
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
       addonIcon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-      groups: [
+      buildGroups: () => [
         {
           value: "open-beside",
           label: "Chats",
-          items: secondPaneThreads
+          items: threadsForSecondPane(threads)
             .filter(
               (thread) =>
                 !sameSplitThread(activeRef, scopeThreadRef(thread.environmentId, thread.id)),
@@ -2852,8 +2888,10 @@ function OpenCommandPaletteDialog(props: {
 
   const filteredGroups = filterCommandPaletteGroups({
     activeGroups,
+    privacy,
     query: chatFilter?.query ?? deferredQuery,
     onlyChats: chatFilter !== null,
+    heldChatKeys,
     isInSubmenu: currentView !== null,
     projectSearchItems: projectSearchItems,
     settingsSearchItems,
@@ -3574,6 +3612,20 @@ function OpenCommandPaletteDialog(props: {
   } else if (isBrowsing) {
     displayedGroups = relativePathNeedsActiveProject ? [] : browseGroups;
   }
+  // Keep the rows through the pointer in place even when a computer supplies a
+  // later page. Keyboard navigation already follows the chosen chat by ID.
+  const pointAtChat = useStableCallback((key: string | null) => {
+    if (key === null) {
+      if (heldChatKeys) setHeldChatKeys(undefined);
+      return;
+    }
+    if (query !== deferredQuery || heldChatKeys?.includes(key)) return;
+    const chats = displayedGroups.find(
+      (group) => group.value === "threads-search" || group.value === "recent-threads",
+    );
+    const index = chats?.items.findIndex((item) => paletteItemKey(item) === key) ?? -1;
+    if (chats && index >= 0) setHeldChatKeys(chats.items.slice(0, index + 1).map(paletteItemKey));
+  });
   const resultRows = buildCommandPaletteRows(displayedGroups);
   const autoHighlightsFirstRow =
     !isBrowsing && !isRemoteProjectCloneFlow && newProjectFlow === null;
@@ -3789,12 +3841,13 @@ function OpenCommandPaletteDialog(props: {
     ) {
       const { itemValues } = resultRows;
       const index = itemValues.indexOf(chosenItemValueRef.current);
-      // Its row moved, so Base UI would go on from where it was.
-      if (index !== -1 && index !== baseHighlightIndexRef.current) {
+      // A moved choice follows its chat. If it left the list, start afresh.
+      if (itemValues.length && (index === -1 || index !== baseHighlightIndexRef.current)) {
         (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        goToItem((index + step + itemValues.length) % itemValues.length);
+        const from = index === -1 && step === -1 ? 0 : index;
+        goToItem((from + step + itemValues.length) % itemValues.length);
         return;
       }
     }
@@ -3815,13 +3868,13 @@ function OpenCommandPaletteDialog(props: {
       }
       const highlightedItem = findHighlightedCommandPaletteItem(
         displayedGroups,
-        registry.get(highlight) ?? firstItemValue ?? null,
+        chosenItemValueRef.current ?? registry.get(highlight) ?? firstItemValue ?? null,
       );
-      if (highlightedItem) {
+      if (highlightedItem || chosenItemValueRef.current !== null) {
         (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
         event.preventDefault();
         event.stopPropagation();
-        executeItem(highlightedItem);
+        if (highlightedItem) executeItem(highlightedItem);
       }
     }
   }
@@ -4186,7 +4239,10 @@ function OpenCommandPaletteDialog(props: {
         const chosen = chosenItemValueRef.current;
         if (eventDetails.reason === "none") {
           if (highlightClearedRef.current) return;
-          if (chosen !== null && resultRows.itemValues.includes(chosen)) return;
+          // A chat can stop matching just before Enter. A replacement at the
+          // same index is not a choice until the person moves or types again.
+          if (chosen !== null && (autoHighlightsFirstRow || resultRows.itemValues.includes(chosen)))
+            return;
         }
         const itemValue = typeof value === "string" ? value : null;
         highlightClearedRef.current = false;
@@ -4247,6 +4303,7 @@ function OpenCommandPaletteDialog(props: {
       >
         <CommandPaletteVirtualizedResults
           rows={resultRows.rows}
+          onPointAtChat={pointAtChat}
           listRef={resultListRef}
           highlight={highlight}
           isActionsOnly={isActionsOnly}

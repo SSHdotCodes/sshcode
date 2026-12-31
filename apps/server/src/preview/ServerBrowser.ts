@@ -201,14 +201,35 @@ const isHostSetupError = Schema.is(
   ]),
 );
 
+/** Failures whose message names the reason and the way out, for a person and an agent alike. */
+const isExplainedLaunchFailure = Schema.is(
+  Schema.Union([
+    PreviewBrowser.PreviewBrowserInstallError,
+    PreviewBrowser.PreviewBrowserInstallingError,
+    PreviewBrowser.PreviewBrowserUnsupportedError,
+    PreviewBrowserHost.PreviewBrowserSandboxError,
+    PreviewBrowserHost.PreviewBrowserLibrariesError,
+    PreviewBrowserHost.PreviewBrowserStartError,
+  ]),
+);
+
 export class ServerBrowserLaunchError extends Schema.TaggedError<ServerBrowserLaunchError>()(
   "ServerBrowserLaunchError",
   { cause: Schema.Defect() },
 ) {
+  /** False when this one attempt failed, such as on a page that closed meanwhile. */
+  get explained(): boolean {
+    return isExplainedLaunchFailure(this.cause);
+  }
   override get message(): string {
-    return "The server preview browser could not start.";
+    return isExplainedLaunchFailure(this.cause)
+      ? this.cause.message
+      : "This browser tab could not open. Try again.";
   }
 }
+
+const isLaunchError = Schema.is(ServerBrowserLaunchError);
+const isInstallingError = Schema.is(PreviewBrowser.PreviewBrowserInstallingError);
 
 export type ServerBrowserViewerOutput =
   | {
@@ -223,6 +244,7 @@ export type ServerBrowserViewerOutput =
       readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
       readonly generation: number;
       readonly dialog: {
+        readonly dialogId: string;
         readonly type: string;
         readonly message: string;
         readonly defaultValue: string;
@@ -395,7 +417,7 @@ interface ServerTab {
     readonly accept: string;
     readonly offeredTo: string | null;
   } | null;
-  dialog: Dialog | null;
+  dialog: { readonly id: string; readonly handle: Dialog } | null;
   setting: PreviewViewportSetting;
   colorScheme: PreviewAppearancePreference;
   zoomFactor: number;
@@ -715,8 +737,8 @@ const make = Effect.gen(function* () {
     profilesDir,
     executable: () => Effect.runPromise(previewBrowser.executable),
     // Playwright's launch error drops Chrome's own output; its sandbox note survives.
-    diagnose: (executable, cause) =>
-      Effect.runPromiseWith(launchServices)(
+    diagnose: async (executable, cause) =>
+      (await Effect.runPromiseWith(launchServices)(
         PreviewBrowserHost.diagnoseLaunchFailure({
           executable,
           setupCommand,
@@ -724,7 +746,7 @@ const make = Effect.gen(function* () {
             ? PreviewBrowserHost.NO_SANDBOX_SIGNATURE
             : "",
         }),
-      ),
+      )) ?? PreviewBrowserHost.startFailure(cause),
     onContextClose: (context) => {
       for (const tab of tabs.values()) {
         if (tab.page.context() === context) pageClosed(tab);
@@ -735,9 +757,10 @@ const make = Effect.gen(function* () {
   const dialogStatus = (tab: ServerTab) =>
     tab.dialog
       ? {
-          type: tab.dialog.type(),
-          message: tab.dialog.message().slice(0, 4000),
-          defaultValue: tab.dialog.defaultValue().slice(0, 4000),
+          dialogId: tab.dialog.id,
+          type: tab.dialog.handle.type(),
+          message: tab.dialog.handle.message().slice(0, 4000),
+          defaultValue: tab.dialog.handle.defaultValue().slice(0, 4000),
         }
       : null;
 
@@ -762,9 +785,16 @@ const make = Effect.gen(function* () {
   const resolveDialog = async (tab: ServerTab, input: PreviewAutomationDialogInput) => {
     const dialog = tab.dialog;
     if (!dialog) throw new Error("No dialog is pending.");
+    // Older clients omit the id. A delayed answer must never apply to a replacement dialog.
+    if (input.dialogId !== undefined && dialog.id !== input.dialogId) {
+      throw new BrowserControlInterrupted(
+        "The browser dialog changed. Read preview_status again.",
+        "dialogPending",
+      );
+    }
     try {
-      if (input.accept) await dialog.accept(input.promptText);
-      else await dialog.dismiss();
+      if (input.accept) await dialog.handle.accept(input.promptText);
+      else await dialog.handle.dismiss();
     } finally {
       // Playwright answers a dialog once, so one that failed cannot be asked again.
       if (tab.dialog === dialog) tab.dialog = null;
@@ -779,7 +809,7 @@ const make = Effect.gen(function* () {
     if (!dialog) return;
     tab.dialog = null;
     // Until it is answered here too, Playwright takes the page for held.
-    void dialog.dismiss().catch(constVoid);
+    void dialog.handle.dismiss().catch(constVoid);
     broadcastControl(tab);
   };
 
@@ -1300,7 +1330,7 @@ const make = Effect.gen(function* () {
       });
     });
     page.on("dialog", (dialog) => {
-      tab.dialog = dialog;
+      tab.dialog = { id: NodeCrypto.randomUUID(), handle: dialog };
       broadcastControl(tab);
     });
     cdp.on("Page.javascriptDialogClosed", () => dialogClosed(tab));
@@ -1828,6 +1858,9 @@ const make = Effect.gen(function* () {
             { cause },
           ),
         );
+        // Creating the profile or page can run out of space outside the installer and launcher.
+        if (!isExplainedLaunchFailure(cause) && PreviewBrowserHost.isDiskFull(cause))
+          throw PreviewBrowserHost.startFailure(cause);
         throw cause;
       })
       .finally(() => {
@@ -1897,7 +1930,7 @@ const make = Effect.gen(function* () {
   const assertTabCapacity = (agentSessionId: string) => {
     if (atTabLimit(agentSessionId))
       throw new BrowserControlInterrupted(
-        `Too many server browser tabs are open (${AGENT_TAB_LIMIT} per agent session, ${SERVER_TAB_LIMIT} per server). Close one with t3_preview_close or reuse one from preview_status tabs.`,
+        `Too many server browser tabs are open (${AGENT_TAB_LIMIT} per agent session, ${SERVER_TAB_LIMIT} per server). Close one with t3_preview_close or reuse a tabId from preview_status.`,
         "tabLimit",
       );
   };
@@ -2552,7 +2585,7 @@ const make = Effect.gen(function* () {
     const owned = ownedTabs(request);
     if (!request.tabIdExplicit && owned.length > 1)
       throw new BrowserControlInterrupted(
-        "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs.",
+        "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status.",
         "tabRequired",
       );
     const target = request.tabId ?? latestThreadTab(request)?.tabId;
@@ -2571,7 +2604,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : await Effect.runPromise(
             findTab(request.threadId, target, request.operation === "navigate").pipe(
-              Effect.orElseSucceed(constVoid),
+              Effect.catchTags({ ServerBrowserTabNotFoundError: () => Effect.succeed(undefined) }),
             ),
           );
     if (!tab) {
@@ -2630,17 +2663,19 @@ const make = Effect.gen(function* () {
       case "status": {
         const key = request.tabId && tabKey(request.threadId, request.tabId);
         // A tab that loads again after a crash would read as gone, so wait until it is back.
-        const candidate = key
+        const requested = key
           ? (tabs.get(key) ??
             restored.get(key) ??
             (await pendingTabs.get(key)?.opening?.catch(() => undefined)))
-          : latestThreadTab(request);
+          : undefined;
         // Without this the reply reads as if the browser itself were unavailable.
-        if (request.tabIdExplicit && candidate === undefined)
+        if (request.tabIdExplicit && requested === undefined)
           throw new ServerBrowserPage.ServerBrowserOperationError(
             "PreviewAutomationTabNotFoundError",
             "No preview tab has this id.",
           );
+        // The broker's last pick may since have closed outside the agent's control.
+        const candidate = requested ?? latestThreadTab(request);
         return statusWithTitle(
           candidate !== undefined && allowed(candidate, request) ? candidate : undefined,
           request.agentSessionId,
@@ -2783,7 +2818,7 @@ const make = Effect.gen(function* () {
                 .close({ threadId: request.threadId, tabId: opened!.tabId })
                 .pipe(Effect.ignore),
             );
-            throw cause;
+            throw request.restrictedCaller ? new ServerBrowserLaunchError({ cause }) : cause;
           }));
         line.tab = tab;
         if (existing?.manualReloadUrl) throw reloadRequired();
@@ -2829,7 +2864,7 @@ const make = Effect.gen(function* () {
       case "recordingStop": {
         if (!request.tabIdExplicit && ownedTabs(request).length > 1)
           throw new BrowserControlInterrupted(
-            "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs.",
+            "Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status.",
             "tabRequired",
           );
         // A start that came first joins its tab's queue before this stop looks for it.
@@ -3058,6 +3093,7 @@ const make = Effect.gen(function* () {
           tab.cdp,
           input as PreviewAutomationEvaluateInput,
           request.timeoutMs,
+          tab.loading ? { page: tab.page, signal } : undefined,
         );
       case "waitFor": {
         // A queued wait must let the new controller type or click to make the very change
@@ -3113,7 +3149,15 @@ const make = Effect.gen(function* () {
         );
         return answer;
       },
-      catch: ServerBrowserPage.toOperationError,
+      catch: (cause) => {
+        // Chrome output and setup commands can name files or hosts on the owner's computer.
+        if (request.restrictedCaller && isLaunchError(cause) && !isInstallingError(cause.cause))
+          return new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationExecutionError",
+            "The browser could not start. Ask the owner to check browser setup.",
+          );
+        return ServerBrowserPage.toOperationError(cause);
+      },
     });
     const outcome =
       request.operation === "recordingStart"
@@ -3665,10 +3709,12 @@ const make = Effect.gen(function* () {
               } else if (
                 message.type === "dialog" &&
                 tab.control.controller === viewer.id &&
+                (message.dialogId === undefined || typeof message.dialogId === "string") &&
                 typeof message.accept === "boolean"
               ) {
                 await resolveDialog(tab, {
                   accept: message.accept,
+                  dialogId: message.dialogId,
                   ...(typeof message.promptText === "string"
                     ? { promptText: message.promptText }
                     : {}),

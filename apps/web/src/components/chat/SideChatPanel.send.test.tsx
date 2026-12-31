@@ -3,7 +3,7 @@ import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, SideChatId, ThreadId, type SideChatState } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { act, type ComponentProps } from "react";
+import { act, type ComponentProps, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -155,6 +155,16 @@ it("clears a whitespace-padded draft when the live snapshot acknowledges it", ()
   expect(input().value).toBe("");
 });
 
+it("leaves a retyped follow-up alone when the first attempt is confirmed late", async () => {
+  draft("Why?");
+  act(enter);
+  await act(async () => harness.resolve[0]!(AsyncResult.failure(Cause.interrupt())));
+  draft("");
+  draft("Why?");
+  acknowledge(0);
+  expect(input().value).toBe("Why?");
+});
+
 it("sends only once for two enter events before React renders", () => {
   draft("follow up");
   act(() => {
@@ -263,6 +273,48 @@ it("sends a question about selected text with its quote, then drops the quote", 
   expect(clearQuote).toHaveBeenCalledTimes(1);
 });
 
+it("takes a keyboard follow-up in the side chat after a slash command", async () => {
+  Element.prototype.getAnimations ??= () => [];
+  function Control() {
+    const sideChat = useSideChat(session.threadRef);
+    return (
+      <>
+        <textarea
+          onKeyDown={(event) => {
+            if (event.key === "Enter")
+              void sideChat.open({
+                threadRef: session.threadRef,
+                environmentId: session.environmentId,
+                kind: "btw",
+                prompt: "Why?",
+              });
+          }}
+        />
+        <SideChatControl sideChat={sideChat} kind="btw" cwd="/repo" onStart={() => {}} />
+      </>
+    );
+  }
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={registry}>
+        <TooltipProvider>
+          <Control />
+        </TooltipProvider>
+      </RegistryContext.Provider>,
+    ),
+  );
+  const main = container.querySelector("textarea")!;
+  main.focus();
+  await act(async () => {
+    main.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  const box = () => document.querySelector<HTMLInputElement>('input[aria-label="Message /btw"]')!;
+  expect(box().disabled).toBe(true);
+  acknowledge(0);
+  expect(box().disabled).toBe(false);
+  expect(document.activeElement).toBe(box());
+});
+
 it("takes the keyboard back for the next question once the answer arrives", async () => {
   draft("follow up");
   act(enter);
@@ -292,8 +344,12 @@ it("leaves the keyboard where the person moved it while the answer ran", async (
 async function dismissPendingFollowUp() {
   Element.prototype.getAnimations ??= () => [];
   act(() => registry.set(stateAtom, AsyncResult.success(complete)));
+  let askAbout!: (text: string) => void;
   function Control() {
     const sideChat = useSideChat(session.threadRef);
+    useEffect(() => {
+      askAbout = sideChat.askAbout;
+    }, [sideChat.askAbout]);
     return <SideChatControl sideChat={sideChat} kind="btw" cwd="/repo" onStart={() => {}} />;
   }
   await act(async () =>
@@ -322,8 +378,31 @@ async function dismissPendingFollowUp() {
   submit();
   await toggle();
   await act(() => vi.waitFor(() => expect(box()).toBeNull()));
-  return { toggle, box, submit };
+  return { toggle, box, submit, askAbout };
 }
+
+it.each(["answer", "reply"])(
+  "keeps the next question's selection when a previous follow-up gets its %s",
+  async (settledBy) => {
+    const { askAbout, box, submit } = await dismissPendingFollowUp();
+    await act(async () => askAbout("the new passage"));
+    expect(box().disabled).toBe(true);
+    if (settledBy === "answer")
+      await act(async () => harness.resolve[0]!(AsyncResult.success(undefined)));
+    else acknowledge(0);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        box(),
+        "Why?",
+      );
+      box().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    submit();
+    expect(harness.calls[1]?.input.prompt).toBe(
+      "About this part of your answer:\n> the new passage\n\nWhy?",
+    );
+  },
+);
 
 it.each(["answer", "reply"])(
   "keeps a pending follow-up on its way across closing and reopening, until its %s",

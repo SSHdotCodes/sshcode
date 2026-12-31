@@ -3,6 +3,7 @@ import { CommandId, MessageId, NodeId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
+import { RESTART_LOST_REQUEST_NOTE } from "./RestartBackgroundNote.ts";
 import { sweepClients } from "./testkit/faultClients.ts";
 import {
   ask,
@@ -106,6 +107,33 @@ it.effect.each([{ name: "retry" }, { name: "child-retry" }])(
     ),
 );
 
+it.effect("keeps the lost approval notice through a crash as the continuation starts", () =>
+  Effect.gen(function* () {
+    const { crashed, found } = yield* sweepCrashes(
+      {
+        ...scenario("approval"),
+        check: ({ world }) => {
+          return Effect.succeed(
+            world.boot > 0 && !world.state.prompts.at(-1)?.text.includes(RESTART_LOST_REQUEST_NOTE)
+              ? ["the agent never heard its approval had closed"]
+              : [],
+          );
+        },
+      },
+      {
+        pick: firstCommitWhere(
+          "EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending')",
+        ),
+        again: firstCommitWhere(
+          `EXISTS (SELECT 1 FROM ${RUNS} WHERE ordinal = 2 AND status = 'starting')`,
+        ),
+      },
+    );
+    assert.equal(crashed, 2);
+    assert.deepEqual(found, []);
+  }),
+);
+
 it.effect("a subagent's result waiting at a restart does not replace the turn that was cut", () =>
   crashWhere(
     "child-first",
@@ -152,9 +180,44 @@ it.effect("what waited behind a compaction goes on after a restart cut it", () =
   ),
 );
 
+/** A run that tells the lead of a subagent's question. */
+const asking = (status: string) =>
+  `EXISTS (
+    SELECT 1 FROM ${RUNS} WHERE status = '${status}' AND thread_id = 'thread:chat'
+      AND json_extract(payload_json, '$.userMessageId') LIKE 'message:delegated-task-question:%'
+  )`;
+
+it.effect.each([
+  { when: "queued", name: "child-asks", where: asking("queued") },
+  {
+    when: "on its way into a turn",
+    name: "child-asks",
+    where: `EXISTS (
+      SELECT 1 FROM ${EFFECTS}
+      WHERE effect_type = 'provider-turn.steer' AND status IN ('pending', 'running')
+    )`,
+  },
+  {
+    when: "about to start, with a message behind it",
+    name: "child-asks-resting-lead",
+    where: `${asking("starting")} AND EXISTS (SELECT 1 FROM ${RUNS} WHERE status = 'queued')`,
+  },
+])("a restart ends a subagent's question, so its lead does not hear of it ($when)", (row) =>
+  crashWhere(row.name, row.where),
+);
+
 // `testkit/runFaultSweep.ts` crashes every scenario at every commit; here one moment each.
 it.effect.each(
-  ["child-first", "wait-for-child", "approval", "card", "steer", "stop"].map((name) => ({ name })),
+  [
+    "child-first",
+    "wait-for-child",
+    "approval",
+    "card",
+    "steer",
+    "stop",
+    "busy-team",
+    "stopped-team",
+  ].map((name) => ({ name })),
 )("loses, repeats and sticks nothing when killed during $name", ({ name }) =>
   Effect.gen(function* () {
     const { found } = yield* sweepCrashes(scenario(name), {
@@ -175,6 +238,24 @@ const race = Effect.fnUntraced(function* (chat: string, action: string, every = 
 });
 
 it.effect("a Stop at any moment of a turn reaches the model", () => race("turn", "stop"));
+
+it.effect("changing accounts as a report finishes after compaction delivers it once", () =>
+  race("compacting", "move"),
+);
+
+it.effect("a moved conversation resumes the unfinished job after an interruption", () =>
+  Effect.gen(function* () {
+    const { crashed, found } = yield* sweepPowerCuts(scenario("acted-move"), 10, {
+      pick: (point) => point.index % 6 === 3,
+    });
+    assert.isAbove(crashed, 4);
+    assert.deepEqual(found, []);
+  }),
+);
+
+it.effect("an edit racing the queue sends the version the server accepted, once", () =>
+  race("turn", "edit-queued"),
+);
 
 it.effect("a message right after a Stop runs once, and alone", () =>
   race("turn", "queue-and-stop"),
@@ -337,6 +418,40 @@ it.effect("a message steered in while the database is locked is not steered in a
 
 it.effect("a subagent's result steered in while the database is locked comes once", () =>
   outageWhere("child-first", "busy", STEERING, 1),
+);
+
+it.effect("Stop reaches a provider whose first turn report is waiting for disk space", () =>
+  outageWhere(
+    "acted-rewind",
+    "full-at-commit",
+    `EXISTS (SELECT 1 FROM ${RUNS} WHERE status = 'running') AND NOT EXISTS (SELECT 1 FROM ${TURNS})`,
+    8,
+  ),
+);
+
+it.effect("a lock after a subagent asks does not hide the question from the lead", () =>
+  outageWhere(
+    "send-now-over-question",
+    "busy",
+    `EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests
+      WHERE thread_id <> 'thread:chat' AND status = 'pending')`,
+  ),
+);
+
+it.effect("Send now over a question still runs after storage delays the lead's start", () =>
+  outageWhere(
+    "send-now-over-question",
+    "full-at-commit",
+    `EXISTS (SELECT 1 FROM ${RUNS} WHERE status = 'starting')`,
+  ),
+);
+
+it.effect("Send now over a question picks the user's queued message after a lock", () =>
+  outageWhere(
+    "send-now-over-question",
+    "busy",
+    `EXISTS (SELECT 1 FROM ${RUNS} WHERE status = 'running') AND NOT EXISTS (SELECT 1 FROM ${TURNS})`,
+  ),
 );
 
 it.effect("a retried or interrupted lead does not get a subagent's result again", () =>

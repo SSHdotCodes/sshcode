@@ -271,7 +271,47 @@ it("warns about a competing answer after the question disappears from Overview",
   }
 });
 
-it("keeps an answer under the pointer as new requests arrive, while dropping resolved ones", async () => {
+it.each(["touch", "mouse"])(
+  "retires a request answered elsewhere under a %s pointer",
+  async (pointerType) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    Object.assign(state, twoQuestions());
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const show = () =>
+      act(async () => root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />));
+    try {
+      await show();
+      const row = container.querySelector("li")!;
+      row.getBoundingClientRect = () => new DOMRect(0, 0, 360, 103);
+      await act(async () => {
+        row.dispatchEvent(
+          Object.assign(
+            new MouseEvent("pointerover", { bubbles: true, relatedTarget: document.body }),
+            { pointerType },
+          ),
+        );
+      });
+      state.items = [];
+      await show();
+      if (pointerType === "touch") {
+        // A finger that has left the screen has no hover to hold.
+        expect(container.querySelector("ul")).toBeNull();
+      } else {
+        // Preserve the space without mounting the old buttons again.
+        expect(container.querySelector("ul button")).toBeNull();
+        expect(container.querySelector("li")?.style.height).toBe("103px");
+        await act(async () => window.dispatchEvent(new Event("blur")));
+        expect(container.querySelector("ul")).toBeNull();
+      }
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  },
+);
+
+it("keeps an answer under the pointer as requests arrive and others are answered", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const base = twoQuestions();
   const ids = ["one", "two", "three", "four"];
@@ -291,15 +331,16 @@ it("keeps an answer under the pointer as new requests arrive, while dropping res
       root.render(<NeedsYouList onRowsChange={() => undefined} stuckRows={[]} />),
     );
   };
-  const hover = (type: string) =>
+  const hover = (type: string, relatedTarget: Element = document.body) =>
     act(async () => {
       container
         .querySelector("ul")!
-        .dispatchEvent(new MouseEvent(type, { bubbles: true, relatedTarget: document.body }));
+        .dispatchEvent(new MouseEvent(type, { bubbles: true, relatedTarget }));
     });
+  // A row that is gone but still holds its place has nothing to press or read out.
   const order = () =>
-    [...container.querySelectorAll("li")].map((el) =>
-      ids.find((id) => el.textContent?.startsWith(id)),
+    [...container.querySelectorAll("section > div > ul > li")].map((el) =>
+      el.querySelector("[inert]") ? "gone" : ids.find((id) => el.textContent?.startsWith(id)),
     );
   try {
     await show(questions.slice(0, 2));
@@ -314,9 +355,22 @@ it("keeps an answer under the pointer as new requests arrive, while dropping res
         .click(),
     );
     expect(state.sent).toEqual(["two"]);
-    expect(order()).toEqual(["one", "three", "four"]);
+    // Chrome: the row under the pointer is gone, so the pointer comes in once more.
+    await hover("pointerover", document.createElement("div"));
+    // The next answer must not slide under the pointer that gave this one.
+    expect(order()).toEqual(["gone", "one", "three", "four"]);
+    expect(container.textContent).toContain("Done");
+    // Answered on the phone meanwhile.
+    await show(questions.slice(0, 3));
+    expect(order()).toEqual(["gone", "one", "three", "gone"]);
+    await show(questions);
     await hover("pointerout");
     expect(order()).toEqual(["four", "three", "one"]);
+    await hover("pointerover");
+    await show([]);
+    expect(order()).toEqual(["gone", "gone", "gone"]);
+    await hover("pointerout");
+    expect(container.textContent).not.toContain("Needs you");
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -393,6 +447,46 @@ it("keeps what a computer asked while its connection is away, and drops it once 
   }
 });
 
+it("lists what a computer asked before it went away, also when Overview opens after that", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { shells } = twoQuestions();
+  const asked = {
+    ...shells[0]!,
+    environmentId: EnvironmentId.make("away"),
+    title: "Disk report",
+    source: {
+      ...shells[0]!.source,
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("which"),
+        kind: "user_input",
+        createdAt: DateTime.nowUnsafe(),
+      },
+    } as never,
+  };
+  Object.assign(state, { connected: [EnvironmentId.make("here")], items: [], answered: true });
+  Object.assign(state, { shells: [asked], shellsLoaded: true, configs: new Map() });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  let ready = false;
+  try {
+    await act(async () =>
+      root.render(
+        <NeedsYouList
+          onRowsChange={(_, next) => {
+            ready = next;
+          }}
+          stuckRows={[]}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("Disk report");
+    // An answer from the computer that is away must not hold the page back.
+    expect(ready).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("opens the real lead of a delegated question across computers with matching chat ids", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const base = twoQuestions();
@@ -407,7 +501,8 @@ it("opens the real lead of a delegated question across computers with matching c
   };
   Object.assign(state, base, {
     connected: ["here", away],
-    items: [question("one")],
+    // The lead had it for a while and rests.
+    items: [{ ...question("one"), at: DateTime.makeUnsafe(Date.now() - 5 * 60_000) }],
     shells: [
       { ...child, lineage, source: { ...child.source, lineage, creationSource: "mcp" } },
       { ...lead, title: "Unrelated chat" },

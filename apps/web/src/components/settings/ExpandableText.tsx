@@ -1,3 +1,5 @@
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import { InlineButton } from "../ui/button";
 import { useId, useState } from "react";
 
@@ -20,18 +22,20 @@ export function ExpandableText({
 }) {
   const textId = useId();
   const [expanded, setExpanded] = useState(false);
-  const canExpand = text.length > 180 || text.includes("\n");
+  const hidden = usePrivacyMode() && text.length > 0;
+  const canExpand = !hidden && (text.length > 180 || text.includes("\n"));
 
   return (
     <div className={cn("min-w-0", className)}>
       <div
         id={textId}
+        onCopy={copyHiddenField(hidden, text)}
         className={cn(
           "whitespace-pre-wrap break-words",
           !expanded && canExpand ? collapsedClassName : null,
         )}
       >
-        {text}
+        {hidden ? "Details hidden." : text}
       </div>
       {canExpand ? (
         <InlineButton

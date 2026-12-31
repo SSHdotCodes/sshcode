@@ -14,6 +14,7 @@ import {
   isUsageWindowAlmostOut,
   isUsageWindowLimited,
   type LimitPoolWindow,
+  untilAnnouncedReset,
 } from "./usageLimits.ts";
 
 const MINUTE = 60_000;
@@ -111,7 +112,8 @@ export function limitForecast(
   },
   now: number,
 ): LimitForecast | null {
-  const timed = window.members.flatMap(({ window: member }): ReadonlyArray<TimedMember> => {
+  const timed = window.members.flatMap(({ window: reported }): ReadonlyArray<TimedMember> => {
+    const member = untilAnnouncedReset(reported, now);
     const resetsAt = resetMillis(member);
     if (resetsAt === null || resetsAt <= now) return [];
     const span = windowSpan(member, resetsAt);
@@ -177,7 +179,7 @@ function validRecentPace(window: ServerProviderUsageWindow): number | null {
 /** An active window's empty time at its measured recent pace, before its reset. */
 export function recentUsageRunOut(window: ServerProviderUsageWindow, now: number): number | null {
   const rate = validRecentPace(window);
-  const reset = resetMillis(window);
+  const reset = resetMillis(untilAnnouncedReset(window, now));
   if (
     rate === null ||
     reset === null ||
@@ -210,6 +212,36 @@ export function limitPaceWarning(
 
 /** Below this share of a window used, a pace warning is neither raised nor kept. */
 export const LIMIT_WARNING_MIN_USED_PERCENT = 70;
+
+/**
+ * When an announced reset is due, in words: "later today", "tomorrow", "by 7:00 PM", "any minute".
+ * A post without a time of day is saved as the last minute of its day, which can be the small
+ * hours of the next one here.
+ */
+export function announcedResetWhen(
+  by: string,
+  now: number,
+  clock: (ms: number) => string = defaultClock,
+): string {
+  const at = Date.parse(by);
+  if (at <= now) return "any minute";
+  const wholeDay = new Date(at).getUTCMinutes() === 59;
+  const day = wholeDay ? Math.max(now, at - 4 * HOUR) : at;
+  const days = daysAhead(day, now);
+  const name = days === 0 ? "" : days === 1 ? "tomorrow" : WEEKDAYS[new Date(day).getDay()]!;
+  if (wholeDay) return days === 0 ? "later today" : name;
+  return `by ${clock(at)}${name && ` ${name}`}`;
+}
+
+/** The last minute of a day here, as an announced reset with no time of day is saved. */
+export function endOfDayIn(days: number, now: number): string {
+  const at = new Date(now);
+  return DateTime.formatIso(
+    DateTime.makeUnsafe(
+      new Date(at.getFullYear(), at.getMonth(), at.getDate() + days, 23, 59).getTime(),
+    ),
+  );
+}
 
 /**
  * Names a window's current period: its id and the hour it resets. Reported resets wobble by
@@ -490,4 +522,129 @@ export function bankedResetMomentText(tip: BankedResetTip | null): string | null
   if (tip?.kind === "atRunOut")
     return "Use your banked reset when it runs out to keep work running.";
   return null;
+}
+
+/** A long limit's leftover is mentioned this close to its reset: enough time to start work on it. */
+const LEFTOVER_NOTICE_MS = 12 * HOUR;
+/** A banked reset is one click, but needs a limit that is nearly out first. */
+const BANKED_RESET_NOTICE_MS = DAY;
+/** Less than this left over is a week well used. */
+const LEFTOVER_MIN_PERCENT = 25;
+
+/** Something paid for that is gone unused soon. */
+export interface ExpiringAllowance {
+  /** Names it and its period, so it is mentioned once. */
+  readonly key: string;
+  readonly at: number;
+  readonly what:
+    | { readonly kind: "limit"; readonly label: string; readonly leftPercent: number }
+    | { readonly kind: "bankedReset"; readonly tip: BankedResetTip };
+}
+
+/** What is left of a window at its reset, in percent, when work goes on at its faster pace. */
+function leftAtReset(window: ServerProviderUsageWindow, resetsAt: number, now: number): number {
+  const used = Math.max(0, Math.min(100, window.usedPercent));
+  const span = windowSpan(window, resetsAt);
+  const elapsed = span === null ? 0 : now - span.start;
+  const average =
+    span !== null && elapsed >= span.length * MIN_FORECAST_ELAPSED_SHARE ? used / elapsed : 0;
+  const rate = window.recentUsageFlat
+    ? 0
+    : Math.max(average, (validRecentPace(window) ?? 0) / HOUR);
+  return 100 - used - rate * (resetsAt - now);
+}
+
+/**
+ * The weekly or monthly allowance of an account that resets soon with much of it left, and a
+ * banked reset that expires soon. A session limit comes back every few hours, so its leftover is
+ * no loss.
+ */
+export function expiringAllowances(
+  driver: string,
+  limits: {
+    readonly windows: readonly ServerProviderUsageWindow[];
+    readonly resetCredits?: ServerProviderResetCredits | undefined;
+  },
+  now: number,
+): ReadonlyArray<ExpiringAllowance> {
+  const found: ExpiringAllowance[] = [];
+  const long = headlineWindows(driver, limits.windows)
+    .filter(
+      (window) =>
+        (window.kind === "weekly" || window.kind === "monthly") &&
+        window.informational !== true &&
+        window.payAsYouGo !== true,
+    )
+    // One that is late moves on with the clock, and would be told again and again.
+    .map((window) =>
+      Date.parse(window.announcedResetAt ?? "") > now ? untilAnnouncedReset(window, now) : window,
+    );
+  const wholeAccount = long.filter(
+    (window) => window.modelIds === undefined && window.providerIds === undefined,
+  );
+  const usable = wholeAccount.length > 0 ? wholeAccount : long;
+  // A week with room is no use while the month is spent.
+  const blocked = wholeAccount.some((window) => isUsageWindowLimited(window));
+  const leftover = blocked
+    ? undefined
+    : usable.find((window) => {
+        const resetsAt = resetMillis(window);
+        return (
+          resetsAt !== null &&
+          resetsAt > now &&
+          resetsAt - now <= LEFTOVER_NOTICE_MS &&
+          !isUsageWindowLimited(window) &&
+          leftAtReset(window, resetsAt, now) >= LEFTOVER_MIN_PERCENT
+        );
+      });
+  if (leftover)
+    found.push({
+      key: limitPeriodKey(leftover)!,
+      at: resetMillis(leftover)!,
+      what: {
+        kind: "limit",
+        label: leftover.label,
+        leftPercent: Math.floor(100 - leftover.usedPercent),
+      },
+    });
+  const tip = bankedResetTip(limits, now);
+  if (tip?.kind === "beforeExpiry" && tip.expiresAt - now <= BANKED_RESET_NOTICE_MS)
+    found.push({
+      key: `banked:${Math.round((tip.expiresAt - 7.5 * MINUTE) / HOUR)}`,
+      at: tip.expiresAt,
+      what: { kind: "bankedReset", tip },
+    });
+  return found;
+}
+
+/** The words of a notice about what several accounts are about to lose. */
+export function describeExpiringAllowances(
+  expiring: ReadonlyArray<{ readonly account: string; readonly allowance: ExpiringAllowance }>,
+  now: number,
+  clock: (ms: number) => string = defaultClock,
+): { readonly title: string; readonly description: string } | null {
+  const first = expiring[0];
+  if (first === undefined) return null;
+  if (expiring.length === 1) {
+    const { account, allowance } = first;
+    return allowance.what.kind === "limit"
+      ? {
+          title: `${account} \u00b7 ${allowance.what.label}: ${allowance.what.leftPercent}% left`,
+          description: `It resets ${whenPhrase(allowance.at, now, clock)}. What is left then is lost.`,
+        }
+      : {
+          title: `${account}: banked reset expires soon`,
+          description: describeBankedResetTip(allowance.what.tip, account, now, clock),
+        };
+  }
+  return {
+    title: `${expiring.length} allowances expire soon`,
+    description: [...expiring]
+      .sort((left, right) => left.allowance.at - right.allowance.at)
+      .map(({ account, allowance: { at, what } }) => {
+        const until = daysAhead(at, now) === 0 || at - now < SOON ? "" : "tomorrow ";
+        return `${account}: ${what.kind === "limit" ? `${what.leftPercent}% left` : "banked reset"} until ${until}${clock(at)}`;
+      })
+      .join("\n"),
+  };
 }

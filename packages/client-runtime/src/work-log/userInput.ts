@@ -21,6 +21,12 @@ export function getQuestionTextPreview(answer: UserInputAttachmentAnswerPayload)
     .join(" · ");
 }
 
+/** One line of plain words: links by their names, no marks for bold or code. */
+const plainWords = (part: string) =>
+  (part.includes("](") ? linksAsWords(part) || part : part)
+    .replace(/\*\*(?=\S)(.+?)\*\*/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1");
+
 /** Until the card loads, the message holds "question\nanswer" blocks. */
 export function getQuestionAnswerPreview(
   answer: UserInputAttachmentAnswerPayload | string,
@@ -29,10 +35,7 @@ export function getQuestionAnswerPreview(
     typeof answer === "string"
       ? answer.split(/\n{2,}/).map((block) => block.split("\n").slice(1).join(" ").trim())
       : Object.values(answer.answers).map(getQuestionAnswerText);
-  const text = answers
-    .filter(Boolean)
-    .map((part) => (part.includes("](") ? linksAsWords(part) || part : part))
-    .join(" · ");
+  const text = answers.filter(Boolean).map(plainWords).join(" · ");
   if (text || typeof answer === "string") {
     return text.replace(/\s+/g, " ").trim();
   }

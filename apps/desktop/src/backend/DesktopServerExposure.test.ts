@@ -182,6 +182,31 @@ describe("DesktopServerExposure", () => {
     ),
   );
 
+  it.effect.each(["local-only", "network-accessible"] as const)(
+    "keeps the running mode %s while deciding and restores it when a restart is cancelled",
+    (running) =>
+      withHarness(
+        lanNetworkInterfaces,
+        Effect.gen(function* () {
+          const exposure = yield* DesktopServerExposure.DesktopServerExposure;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* settings.setServerExposureMode(running);
+          const original = yield* exposure.configureFromSettings({ port: 4173 });
+          const requested = running === "local-only" ? "network-accessible" : "local-only";
+          const change = yield* exposure.setMode(requested, (restore) =>
+            Effect.gen(function* () {
+              assert.deepEqual(yield* exposure.getState, original);
+              yield* restore.pipe(Effect.orDie);
+            }),
+          );
+          assert.equal((yield* settings.get).serverExposureMode, running);
+          assert.deepEqual(change.state, original);
+          assert.deepEqual(yield* exposure.getState, original);
+          assert.equal((yield* settings.load).serverExposureMode, running);
+        }),
+      ),
+  );
+
   it.effect("persists network-accessible mode and updates backend binding state", () =>
     withHarness(
       lanNetworkInterfaces,

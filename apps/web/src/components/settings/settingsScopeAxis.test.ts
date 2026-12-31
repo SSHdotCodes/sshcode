@@ -3,6 +3,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  awayScopeEnvironments,
   environmentAxisValue,
   formatScopeMachineList,
   projectAxisValue,
@@ -51,6 +52,26 @@ it("distinguishes projects by folder and computer without exposing them in priva
   expect(labels(true)).toEqual(
     ["one", "two", "three", "group"].map((id) => privacyLabel(true, "Project", id, "")),
   );
+});
+
+it("names a computer that is away, not one switched off or still opening", () => {
+  const computer = (
+    label: string,
+    phase: "connected" | "connecting" | "reconnecting" | "error",
+  ) => ({
+    label,
+    entry: { enabled: true },
+    connection: { phase },
+  });
+  expect(
+    awayScopeEnvironments([
+      computer("Mac", "connected"),
+      computer("New", "connecting"),
+      computer("Cellar", "reconnecting"),
+      computer("Signed out", "error"),
+      { ...computer("Off", "error"), entry: { enabled: false } },
+    ]).map(({ label }) => label),
+  ).toEqual(["Cellar", "Signed out"]);
 });
 
 describe("settings scope environment labels", () => {

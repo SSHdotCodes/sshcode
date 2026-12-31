@@ -9,5 +9,12 @@ export default defineConfig({
     ...persistentTestCaches,
     ...agentWorkerLimit(),
     projects: ["./vite.config.ts"],
+    // A line a finished test file still logs as its worker closes fails the whole run,
+    // though every test passed. All other unhandled errors still count.
+    onUnhandledError: (error) =>
+      !(
+        error.name === "EnvironmentTeardownError" &&
+        error.message.includes('Closing rpc while "onUserConsoleLog" was pending')
+      ),
   },
 });

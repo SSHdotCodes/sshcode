@@ -60,6 +60,12 @@ describe("findPromptLinkPullRequestThread", () => {
         updatedAt: "2026-04-01T00:00:00.000Z",
         pullRequests: [link(7, "stack-dismissed")],
       },
+      {
+        id: "archived",
+        updatedAt: "2026-05-01T00:00:00.000Z",
+        archivedAt: "2026-05-01T00:00:00.000Z",
+        pullRequests: [link(7), link(9)],
+      },
     ];
     const pullRequest = { owner: "PingDotGG", name: "t3code", number: 7 };
     expect(findPromptLinkPullRequestThread(threads, pullRequest)?.id).toBe("new");

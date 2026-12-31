@@ -17,21 +17,20 @@ const BASELINE_TTL_MS = 15 * 60_000;
 // An action's page change rides along only while it stays smaller than this.
 const MAX_ACTION_CHANGE_CHARS = 3_000;
 
+/**
+ * What an agent reads of a page. It keeps every answer in its chat and pays for it on each later
+ * request, so a repeated look says only what is new: the address and title when they changed,
+ * and no `snapshotId` while the one it has still stands.
+ */
 interface Observation {
-  readonly url: string;
-  readonly title: string;
-  readonly loading: boolean;
-  readonly tabId?: string;
-  readonly snapshotId: string;
-  readonly mode: "compact" | "interactive" | "full";
+  readonly url?: string;
+  readonly title?: string;
+  readonly loading?: boolean;
+  readonly snapshotId?: string;
   readonly tree?: string;
-  readonly baseSnapshotId?: string;
-  readonly unchanged?: boolean;
-  readonly changes?: readonly {
-    readonly fromLine: number;
-    readonly deleteCount: number;
-    readonly lines: readonly string[];
-  }[];
+  readonly unchanged?: true;
+  /** `@line -removed` (zero-based, counted in the earlier tree), then the lines now there. */
+  readonly changes?: string;
   readonly omitted?: readonly string[];
   readonly diagnostics?: {
     readonly console: readonly { readonly level: string; readonly text: string }[];
@@ -53,7 +52,15 @@ interface Baseline {
   readonly options: string;
   readonly input: PreviewObservationOptions;
   readonly tree: string;
-  readonly metadata: string;
+  readonly loading: boolean;
+  readonly expiresAt: number;
+}
+
+interface Place {
+  readonly url: string;
+  readonly title?: string;
+}
+interface ToldPlace extends Place {
   readonly expiresAt: number;
 }
 
@@ -67,6 +74,7 @@ const boundedTree = (tree: string, limit: number) => {
     : `${tree.slice(0, Math.max(0, limit - 1)).replace(/\s*\[ref=[^\]]*$/, "")}…`;
 };
 
+const boundedUrl = (url: string) => boundedIdentity(url, 2048, 4000);
 const boundedIdentity = (text: string, chars: number, bytes: number) => {
   let value = text.slice(0, chars);
   while (Buffer.byteLength(encode(value), "utf8") > bytes)
@@ -131,7 +139,14 @@ const ACTIONABLE_ROLE =
 // Wrappers that only group their content; their children take their place.
 const WRAPPER_ROLE = /^(?:generic|group|rowgroup|none|presentation)$/;
 // Layout containers that say nothing when unnamed and holding at most one child.
-const LAYOUT_ROLE = /^(?:table|row|cell|gridcell|list|listitem)$/;
+const LAYOUT_ROLE = /^(?:table|row|list|listitem)$/;
+const CELL_ROLE = /^(?:cell|gridcell|columnheader|rowheader)$/;
+// Without a name, a state or content there is nothing to read in these. An empty dialog or
+// progress bar still says that one is there.
+const EMPTY_ROLE =
+  /^(?:status|alert|log|paragraph|region|listitem|list|separator|img|code|strong|emphasis|figure|blockquote)$/;
+// What stands between two links or labels; other signs, like `*` or `-`, can be a value.
+const SEPARATOR = /^[\s·•|/]+$/u;
 
 const unquote = (text: string) => {
   if (!text.startsWith('"')) return text;
@@ -194,12 +209,29 @@ const keepsUrl = (url: string, pageSite: string | undefined) => {
 // children already say. Full mode exposes static-node refs too, for sites with
 // unusual non-semantic click targets.
 const compactNodes = (nodes: readonly TreeNode[], pageSite: string | undefined): TreeNode[] => {
+  // The form field a drawn switch keeps for its value: right after it, unnamed, in the same state.
+  const repeatsSwitch = (index: number) => {
+    if (nodes[index]!.children.length > 0) return false;
+    const [before, field] = [nodes[index - 1], nodes[index]].map(
+      (node) => node && ITEM_KEY.exec(splitItem(node.line).key),
+    );
+    const state = (attributes: string) =>
+      attributes.replace(/ \[(?:active|(?:ref|cursor|box)=[^\]]*)\]/g, "");
+    return (
+      field?.[1] === "checkbox" &&
+      field[2] === undefined &&
+      before?.[1] === "switch" &&
+      before[2] !== undefined &&
+      state(before[3]!) === state(field[3]!)
+    );
+  };
   const linksByUrl = new Map<string, number>();
   for (const node of nodes) {
     const url = linkUrl(node);
     if (url !== undefined) linksByUrl.set(url, (linksByUrl.get(url) ?? 0) + 1);
   }
-  return nodes.flatMap((node): TreeNode[] => {
+  return nodes.flatMap((node, index): TreeNode[] => {
+    if (repeatsSwitch(index)) return [];
     const { key, value } = splitItem(node.line);
     const item = ITEM_KEY.exec(key);
     if (key === "/url") {
@@ -220,7 +252,9 @@ const compactNodes = (nodes: readonly TreeNode[], pageSite: string | undefined):
     const actionable =
       semantic || /\[(?:cursor=pointer|checked|selected|expanded|pressed)/.test(attributes);
     if (!actionable) attributes = attributes.replace(/ \[ref=[^\]]+\]/g, "");
-    if (semantic) attributes = attributes.replace(" [cursor=pointer]", "");
+    // Only what can be acted on keeps a ref, so the ref already says it is clickable.
+    if (semantic || attributes.includes(" [ref="))
+      attributes = attributes.replace(" [cursor=pointer]", "");
     // Icons, titles and labels inside a control that its name already says.
     // Controls always keep their names, so nothing is lost.
     if (actionable && name !== undefined) {
@@ -239,6 +273,15 @@ const compactNodes = (nodes: readonly TreeNode[], pageSite: string | undefined):
     }
     // `|`, `(` and `)` between links.
     if (role === "text" && value !== undefined && comparable(unquote(value)) === "") return [];
+    if (
+      !actionable &&
+      name === undefined &&
+      children.length === 0 &&
+      value !== undefined &&
+      /^(?:generic|listitem)$/.test(role) &&
+      SEPARATOR.test(unquote(value))
+    )
+      return [];
     // A computed name repeats its content. Unique ARIA labels stay.
     if (
       name !== undefined &&
@@ -250,13 +293,66 @@ const compactNodes = (nodes: readonly TreeNode[], pageSite: string | undefined):
     }
     const bare = name === undefined && value === undefined && /^(?: \[active\])?$/.test(attributes);
     if (bare && WRAPPER_ROLE.test(role)) return children;
-    if (bare && LAYOUT_ROLE.test(role) && children.length <= 1) return children;
-    if (bare && role === "img" && children.length === 0) return [];
+    // An empty cell only keeps its place in a row that is all text.
+    if (role === "row" && !children.every((child) => cellText(child) !== undefined))
+      children = children.filter((child) => cellText(child) !== "");
+    if (bare && LAYOUT_ROLE.test(role) && children.filter(saysSomething).length <= 1)
+      return children.filter(saysSomething);
+    if (bare && EMPTY_ROLE.test(role) && children.length === 0) return [];
+    if (bare && CELL_ROLE.test(role) && children.length === 1) {
+      const text = plainText(children[0]!);
+      return text === undefined ? children : [{ line: `- ${role}: ${text}`, children: [] }];
+    }
     const itemKey = `${role}${name === undefined ? "" : ` ${name}`}${attributes}`;
     const tail = value !== undefined ? `: ${value}` : children.length > 0 ? ":" : "";
     return [{ line: `- ${renderKey(itemKey)}${tail}`, children }];
   });
 };
+
+/** The text of a node that is nothing but text: no name, state or ref. */
+const plainText = (node: TreeNode) => {
+  const { key, value } = splitItem(node.line);
+  return node.children.length === 0 && /^(?:generic|text|paragraph)$/.test(key) ? value : undefined;
+};
+
+/** A cell that is nothing but text: that text, or `""` when it is empty. */
+const cellText = (node: TreeNode) => {
+  const { key, value } = splitItem(node.line);
+  const item = ITEM_KEY.exec(key);
+  if (item === null || !CELL_ROLE.test(item[1]!) || item[3] !== "" || node.children.length > 0)
+    return undefined;
+  if (item[2] !== undefined && value !== undefined) return undefined;
+  const text = unquote(item[2] ?? value ?? "");
+  return /\n|(?:^|\s)\||\|(?:\s|$)/.test(text) ? undefined : text;
+};
+
+const saysSomething = (node: TreeNode) => cellText(node) !== "";
+
+/**
+ * Puts what a line says on that line: a table row of plain cells reads `- row: Mac | 12 | Online`,
+ * and an element that holds one text carries it as its value.
+ */
+const foldNodes = (nodes: readonly TreeNode[]): TreeNode[] =>
+  nodes.map((node) => {
+    const { key, value } = splitItem(node.line);
+    if (value !== undefined || node.children.length === 0) return node;
+    const role = ITEM_KEY.exec(key)?.[1];
+    if (role === "row" && node.children.length > 1) {
+      const cells = node.children.map(cellText);
+      if (cells.every((cell) => cell !== undefined)) {
+        const heads = node.children.every(({ line }) =>
+          splitItem(line).key.startsWith("columnheader"),
+        );
+        const name = heads && key === "row" ? "columnheaders" : renderKey(key);
+        return { line: `- ${name}: ${cells.join(" | ")}`, children: [] };
+      }
+    }
+    const children = foldNodes(node.children);
+    const text = children.length === 1 ? plainText(children[0]!) : undefined;
+    return text === undefined
+      ? { line: node.line, children }
+      : { line: `- ${renderKey(key)}: ${text}`, children: [] };
+  });
 
 // Kept in interactive mode for orientation even without controls inside.
 const CONTEXT_ROLE =
@@ -321,13 +417,21 @@ const semanticTree = (
     pageSite = undefined;
   }
   const compact = compactNodes(parseTree(raw), pageSite);
-  return renderTree(mode === "interactive" ? interactiveNodes(compact) : compact).join("\n");
+  return renderTree(foldNodes(mode === "interactive" ? interactiveNodes(compact) : compact)).join(
+    "\n",
+  );
 };
 
-const patch = (before: string, after: string) => {
+const HUNK = /^@\d+ -\d+$/;
+
+/** The lines of `after` that differ, or undefined when one of them reads like a hunk's own line. */
+const patch = (before: string, after: string): string | undefined => {
   const a = before.split("\n");
   const b = after.split("\n");
-  const changes: Array<{ fromLine: number; deleteCount: number; lines: string[] }> = [];
+  if (b.some((line) => HUNK.test(line))) return undefined;
+  const changes: string[] = [];
+  const change = (fromLine: number, deleteCount: number, lines: readonly string[]) =>
+    changes.push(`@${fromLine} -${deleteCount}`, ...lines);
   let i = 0;
   let j = 0;
   while (i < a.length || j < b.length) {
@@ -349,28 +453,21 @@ const patch = (before: string, after: string) => {
       }
     }
     if (anchor === undefined) {
-      changes.push({ fromLine: i, deleteCount: a.length - i, lines: b.slice(j) });
+      change(i, a.length - i, b.slice(j));
       break;
     }
-    changes.push({ fromLine: i, deleteCount: anchor.x, lines: b.slice(j, j + anchor.y) });
+    change(i, anchor.x, b.slice(j, j + anchor.y));
     i += anchor.x;
     j += anchor.y;
   }
-  return changes;
+  return changes.join("\n");
 };
 
 /** What an action changed, measured against the caller's latest look at the tab. */
-export type ActionPageChange = {
-  readonly url: string;
-  readonly title: string;
-  readonly loading: boolean;
-  readonly snapshotId?: string;
-  readonly baseSnapshotId?: string;
-  readonly unchanged?: boolean;
-  readonly changes?: Observation["changes"];
-  readonly tree?: string;
-  readonly note?: string;
-};
+export type ActionPageChange = Pick<
+  Observation,
+  "url" | "title" | "loading" | "snapshotId" | "unchanged" | "changes" | "tree"
+> & { readonly note?: string };
 
 export class BrowserObservations extends Context.Service<
   BrowserObservations,
@@ -395,6 +492,13 @@ export class BrowserObservations extends Context.Service<
       namespace: string,
       snapshot: PreviewAutomationSnapshot,
     ) => Effect.Effect<ActionPageChange | undefined>;
+    /** The tab's address, unless this caller was already told it is there. */
+    readonly newUrl: (
+      namespace: string,
+      tabId: string | undefined,
+      url: string | undefined,
+      title?: string | undefined,
+    ) => Effect.Effect<string | undefined>;
   }
 >()("t3/preview/BrowserObservations") {}
 
@@ -407,6 +511,32 @@ const make = Effect.gen(function* () {
   const baselines = new Map<string, Baseline>();
   // The newest observation per session and tab, which an action diffs against.
   const latestByScope = new Map<string, string>();
+  // Where each caller last heard its tab is. It is told again after a while, since a long chat
+  // may have been compacted in between.
+  const toldPlaces = new Map<string, ToldPlace>();
+  const scopeOf = (namespace: string, tabId: string | undefined) => encode([namespace, tabId]);
+  const activeTold = (scope: string, now: number): ToldPlace | undefined => {
+    const last = toldPlaces.get(scope);
+    return last !== undefined && last.expiresAt > now ? last : undefined;
+  };
+  /** What of a tab's address and title the caller has not been told, which it now is. */
+  const newPlace = (scope: string, place: Place, now: number): Partial<Place> => {
+    const told = activeTold(scope, now);
+    const sameUrl = told?.url === place.url;
+    toldPlaces.delete(scope);
+    toldPlaces.set(scope, {
+      ...(sameUrl ? told : undefined),
+      ...place,
+      expiresAt: sameUrl ? told.expiresAt : now + BASELINE_TTL_MS,
+    });
+    while (toldPlaces.size > MAX_BASELINES) toldPlaces.delete(toldPlaces.keys().next().value!);
+    return {
+      ...(sameUrl ? {} : { url: place.url }),
+      ...(place.title === undefined || (sameUrl && told.title === place.title)
+        ? {}
+        : { title: place.title }),
+    };
+  };
   const current = Effect.fnUntraced(function* (scope: string) {
     const since = latestByScope.get(scope);
     const baseline = since === undefined ? undefined : baselines.get(since);
@@ -420,7 +550,20 @@ const make = Effect.gen(function* () {
   });
   const service = BrowserObservations.of({
     actionMode: (namespace, tabId) =>
-      current(encode([namespace, tabId])).pipe(Effect.map((latest) => latest?.baseline.input.mode)),
+      current(scopeOf(namespace, tabId)).pipe(Effect.map((latest) => latest?.baseline.input.mode)),
+    newUrl: (namespace, tabId, url, title) =>
+      Effect.map(Clock.currentTimeMillis, (now) =>
+        url === undefined
+          ? undefined
+          : newPlace(
+              scopeOf(namespace, tabId),
+              {
+                url: boundedUrl(url),
+                ...(title === undefined ? {} : { title: boundedIdentity(title, 500, 1500) }),
+              },
+              now,
+            ).url,
+      ),
     observe: Effect.fn("BrowserObservations.observe")(function* (namespace, snapshot, input) {
       const now = yield* Clock.currentTimeMillis;
       for (const [id, baseline] of baselines) {
@@ -435,7 +578,7 @@ const make = Effect.gen(function* () {
       const maxChars = clampedMaxChars ?? DEFAULT_MAX_CHARS;
       const maxCharsClamped =
         clampedMaxChars !== undefined && clampedMaxChars !== requestedMaxChars;
-      const scope = encode([namespace, snapshot.tabId]);
+      const scope = scopeOf(namespace, snapshot.tabId);
       const options = encode([mode, maxChars, input.includeDiagnostics === true]);
       const raw = semanticTree(snapshot, mode);
       let tree = boundedTree(raw, maxChars);
@@ -465,17 +608,26 @@ const make = Effect.gen(function* () {
           largest.splice(0, Math.max(1, Math.floor(largest.length / 2)));
         }
       }
-      const metadata = {
-        url: boundedIdentity(snapshot.url, 2048, 4000),
+      const baseline =
+        input.since === undefined || snapshot.tabId === undefined
+          ? undefined
+          : baselines.get(input.since);
+      const comparable = baseline?.scope === scope && baseline.options === options;
+      const place = {
+        url: boundedUrl(snapshot.url),
         title: boundedIdentity(snapshot.title, 500, 1500),
-        loading: snapshot.loading,
-        ...(snapshot.tabId === undefined ? {} : { tabId: snapshot.tabId }),
-        mode,
+      };
+      const state = {
+        ...(snapshot.loading
+          ? { loading: true as const }
+          : comparable && baseline.loading
+            ? { loading: false as const }
+            : {}),
         ...(diagnostics === undefined ? {} : { diagnostics }),
       };
       while (
         tree.length > 0 &&
-        Buffer.byteLength(encode({ ...metadata, tree }), "utf8") > MAX_BYTES - 1500
+        Buffer.byteLength(encode({ ...place, ...state, tree }), "utf8") > MAX_BYTES - 1500
       ) {
         tree = boundedTree(tree, Math.floor(tree.length * 0.75));
       }
@@ -493,29 +645,19 @@ const make = Effect.gen(function* () {
           ? ["page identity truncated"]
           : []),
       ];
-      const snapshotId = `${epoch.slice(0, 8)}-${(++sequence).toString(36)}`;
-      const baseline =
-        input.since === undefined || snapshot.tabId === undefined
-          ? undefined
-          : baselines.get(input.since);
-      let observation: Observation = {
-        ...metadata,
-        snapshotId,
-        tree,
-        ...(omitted.length === 0 ? {} : { omitted }),
-      };
-      if (baseline?.scope === scope && baseline.options === options) {
-        if (baseline.tree === tree && baseline.metadata === encode(metadata)) {
-          const { tree: _tree, ...rest } = observation;
-          observation = { ...rest, baseSnapshotId: input.since!, unchanged: true };
-        } else {
-          const changes = patch(baseline.tree, tree);
-          if (encode(changes).length + 70 < encode(tree).length) {
-            const { tree: _tree, ...rest } = observation;
-            observation = { ...rest, baseSnapshotId: input.since!, changes };
-          }
-        }
-      }
+      const unchanged = comparable && baseline.tree === tree;
+      const changes = comparable && !unchanged ? patch(baseline.tree, tree) : undefined;
+      // An unchanged page goes on under the id the caller has.
+      const snapshotId = unchanged
+        ? input.since!
+        : `${epoch.slice(0, 8)}-${(++sequence).toString(36)}`;
+      const told = newPlace(scope, place, now);
+      const notes = { ...state, ...(omitted.length === 0 ? {} : { omitted }) };
+      const observation: Observation = unchanged
+        ? { ...told, ...notes, unchanged }
+        : changes !== undefined && encode(changes).length < encode(tree).length
+          ? { ...told, ...notes, snapshotId, changes }
+          : { ...place, ...notes, snapshotId, tree };
       if (snapshot.tabId !== undefined) {
         baselines.delete(snapshotId);
         baselines.set(snapshotId, {
@@ -529,7 +671,7 @@ const make = Effect.gen(function* () {
               : { includeDiagnostics: input.includeDiagnostics }),
           },
           tree,
-          metadata: encode(metadata),
+          loading: snapshot.loading,
           expiresAt: now + BASELINE_TTL_MS,
         });
         latestByScope.set(scope, snapshotId);
@@ -543,47 +685,28 @@ const make = Effect.gen(function* () {
     observeActionChange: Effect.fn("BrowserObservations.observeActionChange")(
       function* (namespace, snapshot) {
         if (snapshot.tabId === undefined) return undefined;
-        const scope = encode([namespace, snapshot.tabId]);
+        const scope = scopeOf(namespace, snapshot.tabId);
         const latest = yield* current(scope);
         if (!latest) return undefined;
         const { since, baseline } = latest;
+        const told = activeTold(scope, yield* Clock.currentTimeMillis);
         const observation = yield* service.observe(namespace, snapshot, {
           ...baseline.input,
           since,
         });
-        const page = {
-          url: observation.url,
-          title: observation.title,
-          loading: observation.loading,
+        const { diagnostics: _diagnostics, omitted: _omitted, url, title, ...seen } = observation;
+        const sameUrl = url !== undefined && url === told?.url;
+        const change = {
+          ...(url === undefined || sameUrl ? {} : { url }),
+          ...(title === undefined || (sameUrl && title === told?.title) ? {} : { title }),
+          ...seen,
         };
-        if (observation.unchanged === true) {
-          return {
-            ...page,
-            snapshotId: observation.snapshotId,
-            baseSnapshotId: since,
-            unchanged: true,
-          };
-        }
-        if (
-          observation.changes !== undefined &&
-          encode(observation.changes).length <= MAX_ACTION_CHANGE_CHARS
-        ) {
-          return {
-            ...page,
-            snapshotId: observation.snapshotId,
-            baseSnapshotId: since,
-            changes: observation.changes,
-          };
-        }
-        // observe returns the new tree when sending a patch would cost more.
-        if (
-          observation.tree !== undefined &&
-          encode(observation.tree).length <= MAX_ACTION_CHANGE_CHARS
-        ) {
-          return { ...page, snapshotId: observation.snapshotId, tree: observation.tree };
-        }
+        const text = change.changes ?? change.tree;
+        // Unchanged, or short enough: a patch, or the tree where a patch would be longer.
+        if (text === undefined || encode(text).length <= MAX_ACTION_CHANGE_CHARS) return change;
         // The caller never sees this tree, so nothing may be diffed against it.
-        baselines.delete(observation.snapshotId);
+        const { snapshotId, tree: _tree, changes: _changes, ...page } = change;
+        if (snapshotId !== undefined) baselines.delete(snapshotId);
         latestByScope.set(scope, since);
         return { ...page, note: "The page changed a lot; take a snapshot to see it." };
       },

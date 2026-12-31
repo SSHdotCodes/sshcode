@@ -28,6 +28,12 @@ export const NOTE_BOX = { width: 200, height: 96 } as const;
 
 const shortId = () => randomUUID().replaceAll("-", "").slice(0, 12);
 
+/** Now, but always later than `stamps`: this device's clock may be behind the one that made them. */
+export function stampAfter(...stamps: ReadonlyArray<string | undefined>): string {
+  const latest = Math.max(...stamps.map((stamp) => Date.parse(stamp ?? "") || 0));
+  return new Date(Math.max(Date.now(), latest + 1)).toISOString();
+}
+
 export function newWorkflowDefinition(name: string, now: string): WorkflowDefinition {
   return {
     version: 1,

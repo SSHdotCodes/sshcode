@@ -8,13 +8,19 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
 import {
   formatSubagentDisplayTitle,
   subagentOutcome,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { getQuestionAnswerText } from "@t3tools/client-runtime/work-log/user-input";
+import { ANSWER_CHANGE_CONTEXT_KIND, readAnswerChange } from "@t3tools/shared/answerChange";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
-import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import {
+  countThreadSearchOccurrences,
+  type ThreadSearchSegment,
+} from "@t3tools/shared/threadSearch";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
@@ -24,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type * as SqlError from "effect/sql/SqlError";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 import {
   ProjectionStoreReadError,
   ProjectionStoreThreadNotFoundError,
@@ -42,10 +49,32 @@ export const SEARCHED_ITEM_TYPES = [
   "subagent",
 ] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
 
-interface FindRow {
+interface FindKey {
   readonly sourceThreadId: ThreadId;
   readonly sourceItemId: TurnItemId;
 }
+
+interface StoredFindItem extends FindKey {
+  readonly run_id: string | null;
+  readonly payload_json: string | null;
+  readonly plain_text?: string | null;
+  readonly entry_id: string;
+  readonly item_type: OrchestrationV2TurnItem["type"];
+}
+
+export type FindRow = FindKey | StoredFindItem;
+
+function readItem(row: StoredFindItem): FindItem {
+  return {
+    type: row.item_type,
+    entryId: row.entry_id,
+    runId: row.run_id === null ? null : RunId.make(row.run_id),
+    payload: row.payload_json ?? undefined,
+    text: row.plain_text ?? undefined,
+    segments: undefined,
+  };
+}
+
 /**
  * One message or subagent's card of a searched chat, kept between searches. Its text is worked
  * out when needed.
@@ -56,18 +85,26 @@ interface FindItem {
   readonly runId: OrchestrationV2TurnItem["runId"];
   /** The stored item, until its text was worked out. */
   payload: string | undefined;
+  /** A finished message with only its text needed for display. */
+  text: string | undefined;
+  /** A simple message not rendered yet. Replaces its larger stored item. */
+  candidate?: { readonly key: TextKey; readonly letters: string } | undefined;
+  /** The displayed fields of a question card, before Markdown is parsed. */
+  answer?: { readonly messageId: string; texts: readonly string[] };
   /** What the message shows. */
-  segments: readonly string[] | undefined;
+  segments: readonly ThreadSearchSegment[] | undefined;
 }
-/** What a search needs of one chat, as of one event. */
-interface ChatTexts {
+/** The counts of recent queries as of one event, enough to step through matches. */
+interface ChatCounts {
   readonly sequence: number;
   readonly sourceThreadIds: readonly ThreadId[];
+  readonly counts: Map<string, readonly FindDocument[]>;
+}
+interface ChatTexts extends ChatCounts {
   readonly items: ReadonlyMap<string, FindItem>;
+  readonly answers: ReadonlyMap<string, FindItem>;
   /** The messages the chat shows, in order. */
   readonly messages: readonly FindItem[];
-  /** The counts of the last queries, so stepping through matches counts nothing again. */
-  readonly counts: Map<string, readonly FindDocument[]>;
 }
 interface FindDocument {
   readonly entryId: string;
@@ -124,7 +161,7 @@ function textKey(
   });
 }
 
-function parseText(key: TextKey): readonly string[] {
+function parseText(key: TextKey): readonly ThreadSearchSegment[] {
   return key.role === "plan"
     ? searchablePlanSegments(key.text, key.cwd)
     : (searchableMessageSegments(
@@ -144,26 +181,49 @@ type FoundItem = Extract<
   { readonly type: "user_message" | "assistant_message" | "proposed_plan" | "subagent" }
 >;
 
-function searchableItems(items: readonly OrchestrationV2ProjectedTurnItem[], subagents: boolean) {
-  const foldedAnswers = new Set(
-    items.flatMap(({ item }) =>
-      item.type === "user_input_request" && item.questionAnswer
-        ? [`async-answer:${item.questionAnswer.requestId}`]
-        : [],
-    ),
-  );
-  return items
-    .map(({ item }) => item)
-    .filter(
-      (item): item is FoundItem =>
-        item.type === "assistant_message" ||
-        item.type === "proposed_plan" ||
-        (item.type === "subagent" && subagents) ||
-        (item.type === "user_message" && !foldedAnswers.has(item.messageId)),
-    );
+/** QuestionAnswerHistory shows each question and its answer as separate Markdown blocks. */
+function cardText(answer: UserInputAttachmentAnswerPayload) {
+  const questions = answer.questionTextById ?? {};
+  const ids = new Set([...Object.keys(questions), ...Object.keys(answer.answers)]);
+  return {
+    messageId: `async-answer:${answer.requestId}`,
+    texts: [...ids]
+      .flatMap((id) => [questions[id] ?? "", getQuestionAnswerText(answer.answers[id])])
+      .filter(Boolean),
+  };
 }
 
-function countSegments(segments: readonly string[], query: string) {
+/** A message that changed an answer shows the same kind of card, not its own words. */
+function changedCardText(item: OrchestrationV2TurnItem) {
+  if (item.type !== "user_message" || item.createdBy !== "user" || item.linkedPeer) return;
+  const change = readAnswerChange(item);
+  return change ? cardText(change).texts : undefined;
+}
+
+function cardSegments(
+  texts: readonly string[],
+  cwd: string | undefined,
+  skills: TextKey["skills"],
+) {
+  return texts.flatMap((text) => parseText(textKey("user_message", { text }, cwd, skills)));
+}
+
+/** For simple messages, Markdown can discard punctuation or join letters, but
+ * cannot invent a word. Allow one whitespace-delimited code span (its file
+ * chip shows the basename) and standalone images. A matching image name
+ * can add parent folders from the working directory to the file chip. */
+function possibleLetters(text: string, cwd: string | undefined): string | undefined {
+  if (!text || text.includes("::")) return undefined;
+  const prose = text
+    .replace(/^!\[[\w .-]*\]\([\w./-]+\)$/gm, "")
+    .replace(/^```\w*$/gm, "")
+    .replace(/(?:^|\s)`\w+(?:[./]\w+)*`(?=\s|$)/, "");
+  if (/[^a-zA-Z0-9 \r\n.,!?:;'"()*_#={}-]/.test(prose)) return undefined;
+  const letters = text.replace(/[^a-zA-Z]/g, "").toLowerCase();
+  return text.includes("![") && cwd ? letters + " " + cwd.toLowerCase() : letters;
+}
+
+function countSegments(segments: readonly ThreadSearchSegment[], query: string) {
   return segments.reduce((sum, text) => sum + countThreadSearchOccurrences(text, query), 0);
 }
 
@@ -201,16 +261,40 @@ export function findProjectedThreadItems(
   snapshotSequence: number,
   cwd?: string,
 ): OrchestrationV2SearchThreadResult {
-  const docs = searchableItems(items, input.subagents === true).map((item): FindDocument => ({
-    entryId: item.type === "proposed_plan" || item.type === "subagent" ? item.id : item.messageId,
-    runId: item.runId,
-    count: countSegments(
+  const answers = new Map<string, readonly string[]>();
+  for (const { item } of items) {
+    if (item.type === "user_input_request" && item.questionAnswer) {
+      const { messageId, texts } = cardText(item.questionAnswer);
+      answers.set(messageId, texts);
+    }
+  }
+  const skills = input.skills ?? [];
+  const searchable = items
+    .map(({ item }) => item)
+    .filter(
+      (item): item is FoundItem =>
+        item.type === "assistant_message" ||
+        item.type === "proposed_plan" ||
+        (item.type === "subagent" && input.subagents === true) ||
+        item.type === "user_message",
+    );
+  const docs = searchable.map((item): FindDocument => {
+    const answer =
+      item.type === "user_message"
+        ? (answers.get(item.messageId) ?? changedCardText(item))
+        : undefined;
+    const segments =
       item.type === "subagent"
         ? subagentSegments(item)
-        : parseText(textKey(item.type, item, cwd, input.skills ?? [])),
-      input.query,
-    ),
-  }));
+        : answer
+          ? cardSegments(answer, cwd, skills)
+          : parseText(textKey(item.type, item, cwd, skills));
+    return {
+      entryId: item.type === "proposed_plan" || item.type === "subagent" ? item.id : item.messageId,
+      runId: item.runId,
+      count: countSegments(segments, input.query),
+    };
+  });
   return resultForSelection(selectMatch(docs, input), docs, snapshotSequence);
 }
 
@@ -251,7 +335,7 @@ function resultForSelection(
 
 /** A chat's texts stay in memory this long after its last search. */
 const TEXTS_KEPT = "1 minute";
-/** The texts of all kept chats together. One chat with more is read again for each search. */
+/** The texts of all kept chats together. Larger chats keep only counts and message ids. */
 const MAX_KEPT_CHARACTERS = 32 * 1024 * 1024;
 const MAX_KEPT_COUNTS = 8;
 /** Long enough to be worth a turn of the event loop, short enough that no chat notices. */
@@ -261,9 +345,26 @@ const itemKey = (threadId: string, itemId: string) => `${threadId}\n${itemId}`;
 
 const charactersOf = (chat: ChatTexts) => {
   let characters = 0;
-  for (const { payload, segments } of chat.items.values()) {
+  for (const {
+    payload,
+    text,
+    candidate,
+    segments,
+    entryId,
+    runId,
+    answer,
+  } of chat.items.values()) {
+    if (answer) for (const field of answer.texts) characters += field.length;
+    if (candidate) characters += candidate.key.text.length + candidate.letters.length;
     characters += payload?.length ?? 0;
-    if (segments !== undefined) for (const segment of segments) characters += segment.length;
+    // Reserve room for its lowercase letters, as long as we still hold the raw text.
+    if (text !== undefined) characters += text.length * 2 + entryId.length + (runId?.length ?? 0);
+    if (segments !== undefined)
+      for (const segment of segments)
+        characters +=
+          typeof segment === "string"
+            ? segment.length
+            : segment.filePath.length + segment.label.length;
   }
   return characters;
 };
@@ -282,8 +383,10 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       /** The chat shows what it was forked from as well. */
       readonly inherited: boolean;
       readonly types: ReadonlyArray<(typeof SEARCHED_ITEM_TYPES)[number]>;
+      readonly columns: Statement.Fragment;
     },
   ) => Effect.Effect<readonly FindRow[], SqlError.SqlError | ProjectionStoreV2Error>,
+  maxKeptCharacters = MAX_KEPT_CHARACTERS,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const encodeChatKey = Schema.encodeEffect(
@@ -306,6 +409,24 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
   const isSnapshotError = Schema.is(
     Schema.Union([ProjectionStoreReadError, ProjectionStoreThreadNotFoundError]),
   );
+  const keys = sql`thread_id AS sourceThreadId, turn_item_id AS sourceItemId`;
+  const details = sql`${keys}, run_id,
+    COALESCE(json_extract(payload_json, '$.messageId'), turn_item_id) AS entry_id,
+    json_extract(payload_json, '$.type') AS item_type`;
+  // The ordered scan already visits these rows. Bring short items along, leaving large
+  // bodies to the bounded reads below. For ordinary messages just the text suffices.
+  // Escaped UTF-16 stays in JSON: extracting a lone surrogate in SQLite replaces it.
+  const coldColumns = sql`${details},
+    CASE WHEN octet_length(payload_json) <= 4096 AND type NOT IN ('user_message','assistant_message')
+      THEN payload_json END AS payload_json,
+    CASE WHEN octet_length(payload_json) <= 4096 AND type IN ('user_message','assistant_message')
+      AND json_extract(payload_json, '$.type') = type
+      AND json_type(payload_json, '$.text') = 'text'
+      AND json_type(payload_json, '$.context') IS NULL
+      AND json_type(payload_json, '$.markdown') IS NULL
+      AND COALESCE(json_type(payload_json, '$.streaming'), 'false') = 'false'
+      AND instr(payload_json, '\\u') = 0
+      THEN json_extract(payload_json, '$.text') END AS plain_text`;
   const load = Effect.fn("ThreadFind.load")(function* (
     threadId: ThreadId,
     rows: readonly FindRow[],
@@ -314,30 +435,15 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     const sources = yield* encodeSources(
       rows.map((row) => ({ threadId: row.sourceThreadId, id: row.sourceItemId })),
     );
-    const stored = yield* sql<{
-      thread_id: string;
-      turn_item_id: string;
-      run_id: string | null;
-      payload_json: string;
-      entry_id: string;
-      item_type: OrchestrationV2TurnItem["type"];
-    }>`
-      SELECT item.thread_id, item.turn_item_id, item.run_id, item.payload_json,
-        COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id) AS entry_id,
-        json_extract(item.payload_json, '$.type') AS item_type
+    const stored = yield* sql<StoredFindItem>`
+      SELECT ${details}, payload_json
       FROM orchestration_v2_projection_turn_items AS item
       JOIN json_each(${sources}) AS wanted
         ON item.thread_id = json_extract(wanted.value, '$.threadId')
           AND item.turn_item_id = json_extract(wanted.value, '$.id')
     `;
     for (const row of stored) {
-      items.set(itemKey(row.thread_id, row.turn_item_id), {
-        type: row.item_type,
-        entryId: row.entry_id,
-        runId: row.run_id === null ? null : RunId.make(row.run_id),
-        payload: row.payload_json,
-        segments: undefined,
-      });
+      items.set(itemKey(row.sourceThreadId, row.sourceItemId), readItem(row));
     }
     if (stored.length < rows.length) return yield* new ProjectionStoreReadError({ threadId });
   });
@@ -347,17 +453,46 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     timeToLive: "1 minute",
     lookup: (key: TextKey) => Effect.sync(() => parseText(key)),
   });
-  const chats = new Map<string, ChatTexts>();
+  type KeptChat = ChatTexts | (ChatCounts & { readonly characters: number });
+  const retainedCharacters = (chat: KeptChat) =>
+    "items" in chat ? charactersOf(chat) : chat.characters;
+  const chats = new Map<string, KeptChat>();
   const forgetting = yield* FiberMap.make<string>();
   /** Keeps what this search read for the next one, and lets the longest unused chats go. */
-  const keep = Effect.fnUntraced(function* (key: string, chat: ChatTexts) {
+  const keep = Effect.fnUntraced(function* (key: string, chat: KeptChat) {
+    const existing = chats.get(key);
+    if (existing !== undefined && existing.sequence > chat.sequence) return;
     chats.delete(key);
-    chats.set(key, chat);
-    let characters = 0;
-    for (const [other, texts] of [...chats].toReversed()) {
-      characters += charactersOf(texts);
-      if (characters > MAX_KEPT_CHARACTERS) chats.delete(other);
+    if (
+      existing !== undefined &&
+      existing.sequence === chat.sequence &&
+      existing.counts !== chat.counts
+    ) {
+      for (const [query, docs] of existing.counts) {
+        if (!chat.counts.has(query)) chat.counts.set(query, docs);
+      }
+      while (chat.counts.size > MAX_KEPT_COUNTS) {
+        const oldest = chat.counts.keys().next().value;
+        if (oldest === undefined) break;
+        chat.counts.delete(oldest);
+      }
     }
+    let characters = retainedCharacters(chat);
+    let entry = chat;
+    if ("items" in chat && characters > maxKeptCharacters) {
+      // The count map fills as the search finishes. It holds no references to the texts.
+      const { sequence, sourceThreadIds, counts } = chat;
+      characters = 0;
+      for (const message of chat.messages)
+        characters += message.entryId.length + (message.runId?.length ?? 0);
+      if (characters > maxKeptCharacters) return;
+      entry = { sequence, sourceThreadIds, counts, characters };
+    }
+    for (const [other, texts] of [...chats].toReversed()) {
+      characters += retainedCharacters(texts);
+      if (characters > maxKeptCharacters) chats.delete(other);
+    }
+    chats.set(key, entry);
     yield* FiberMap.run(
       forgetting,
       key,
@@ -377,9 +512,14 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         JOIN source_threads s ON s.thread_id = t.thread_id
         WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
       )
-      SELECT COALESCE(MAX(sequence), 0) AS sequence FROM orchestration_events
-      WHERE application_event_version = 2 AND aggregate_kind = 'thread'
-        AND stream_id IN (SELECT thread_id FROM source_threads)
+      -- Seek the last event of each source. MAX over an IN list can walk
+      -- backwards through every newer chat on each keystroke.
+      SELECT COALESCE(MAX((
+        SELECT MAX(sequence) FROM orchestration_events
+          INDEXED BY idx_orchestration_events_agent_stream_sequence
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread'
+          AND stream_id = source_threads.thread_id
+      )), 0) AS sequence FROM source_threads
     `;
     return revision[0]?.sequence ?? 0;
   });
@@ -410,18 +550,22 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const subagents = input.subagents === true;
       const key = yield* encodeChatKey({ threadId, cwd, skills: input.skills ?? [], subagents });
       const known = chats.get(key);
-      if (known && known.sequence === (yield* readRevision(known.sourceThreadIds)))
-        return { key, cwd, chat: known };
+      if (known && known.sequence === (yield* readRevision(known.sourceThreadIds))) {
+        const counted = known.counts.get(input.query);
+        if (counted) return { key, chat: known, counted };
+        if ("items" in known) return { key, cwd, chat: known };
+      }
       const candidates = yield* readIndex(threadId, {
         inherited: active[0].fork_type === "run",
         types: SEARCHED_ITEM_TYPES.filter((type) => subagents || type !== "subagent"),
+        columns: known && "items" in known ? keys : coldColumns,
       });
       const sourceThreadIds = [
         ...new Set([threadId, ...candidates.map((row) => row.sourceThreadId)]),
       ];
       const sequence = yield* readRevision(sourceThreadIds);
       const items = new Map<string, FindItem>();
-      if (known) {
+      if (known && "items" in known) {
         const changed = yield* readChangedItems(known);
         for (const { sourceThreadId, sourceItemId } of candidates) {
           const id = itemKey(sourceThreadId, sourceItemId);
@@ -429,31 +573,56 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           if (item) items.set(id, item);
         }
       }
-      const missing = candidates.filter(
-        (row) => !items.has(itemKey(row.sourceThreadId, row.sourceItemId)),
-      );
+      const missing: FindRow[] = [];
+      for (const row of candidates) {
+        const id = itemKey(row.sourceThreadId, row.sourceItemId);
+        if ("payload_json" in row && (row.payload_json !== null || row.plain_text != null))
+          items.set(id, readItem(row));
+        else if (!items.has(id)) missing.push(row);
+      }
       for (let start = 0; start < missing.length; start += 128)
         yield* load(threadId, missing.slice(start, start + 128), items);
-      // Answers rendered inside question cards must not appear as separate matches.
-      const foldedAnswers = new Set<string>();
+      // The message fixes the order and jump target. Only the card knows the displayed
+      // words. Cache them on the card so a new revision of either half cannot stale the other.
+      const answers = new Map<string, FindItem>();
       for (const item of items.values()) {
-        if (item.type !== "user_input_request" || item.payload === undefined) continue;
-        const card = yield* decodeItem(item.payload);
-        if (card.type === "user_input_request" && card.questionAnswer)
-          foldedAnswers.add(`async-answer:${card.questionAnswer.requestId}`);
+        if (item.type !== "user_input_request") continue;
+        if (item.payload !== undefined) {
+          const card = yield* decodeItem(item.payload);
+          if (card.type === "user_input_request" && card.questionAnswer)
+            item.answer = cardText(card.questionAnswer);
+          item.payload = undefined;
+        }
+        if (item.answer) answers.set(item.answer.messageId, item);
       }
+      // The chat never shows such a message's own words while its card has the answer.
+      const uncovered: FindRow[] = [];
+      for (const row of candidates) {
+        const item = items.get(itemKey(row.sourceThreadId, row.sourceItemId))!;
+        if (item.type !== "user_message") continue;
+        if (answers.has(item.entryId)) {
+          item.payload = item.text = item.candidate = item.segments = undefined;
+        } else if (
+          item.payload === undefined &&
+          item.text === undefined &&
+          item.candidate === undefined &&
+          item.segments === undefined
+        ) {
+          uncovered.push(row);
+        }
+      }
+      for (let start = 0; start < uncovered.length; start += 128)
+        yield* load(threadId, uncovered.slice(start, start + 128), items);
       const chat: ChatTexts = {
         sequence,
         sourceThreadIds,
         items,
+        answers,
         messages: candidates.flatMap((row) => {
           const item = items.get(itemKey(row.sourceThreadId, row.sourceItemId))!;
-          return item.type === "user_input_request" ||
-            (item.type === "user_message" && foldedAnswers.has(item.entryId))
-            ? []
-            : [item];
+          return item.type === "user_input_request" ? [] : [item];
         }),
-        counts: new Map(),
+        counts: known && known.sequence === sequence ? known.counts : new Map(),
       };
       return { key, cwd, chat };
     },
@@ -472,29 +641,66 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     Stream.unwrap(
       Effect.gen(function* () {
         // Release SQLite before decoding and parsing. Both frames describe one snapshot.
-        const { key, cwd, chat } = yield* readChat(input);
-        yield* keep(key, chat);
-        const { messages, sequence } = chat;
-        const counted = chat.counts.get(input.query);
-        if (counted) {
+        const result = yield* readChat(input);
+        yield* keep(result.key, result.chat);
+        const { sequence } = result.chat;
+        if (result.counted) {
+          const { counted } = result;
           return Stream.succeed(resultForSelection(selectMatch(counted, input), counted, sequence));
         }
+        const { cwd, chat } = result;
+        const { messages } = chat;
+        const word = input.query.match(/[a-zA-Z]{3,}/)?.[0].toLowerCase();
         const showing = Effect.fnUntraced(function* (item: FindItem) {
           if (item.segments !== undefined) return item.segments;
-          const segments = yield* (
-            item.type === "subagent"
-              ? decodeSubagent(item.payload).pipe(Effect.map(subagentSegments))
-              : decodeText(item.payload).pipe(
-                  Effect.flatMap((text) =>
-                    Cache.get(parsedTexts, textKey(item.type, text, cwd, input.skills ?? [])),
-                  ),
-                )
-          ).pipe(
-            Effect.mapError(
-              (cause) => new ProjectionStoreReadError({ threadId: input.threadId, cause }),
-            ),
-          );
+          const readError = (cause: unknown) =>
+            new ProjectionStoreReadError({ threadId: input.threadId, cause });
+          let segments: readonly ThreadSearchSegment[];
+          if (item.answer) {
+            segments = cardSegments(item.answer.texts, cwd, input.skills ?? []);
+            item.answer.texts = [];
+          } else if (item.type === "subagent") {
+            segments = subagentSegments(
+              yield* decodeSubagent(item.payload).pipe(Effect.mapError(readError)),
+            );
+          } else {
+            const changed =
+              item.type === "user_message" &&
+              item.payload?.includes(`"${ANSWER_CHANGE_CONTEXT_KIND}"`)
+                ? changedCardText(yield* decodeItem(item.payload).pipe(Effect.mapError(readError)))
+                : undefined;
+            if (changed) {
+              item.segments = cardSegments(changed, cwd, input.skills ?? []);
+              item.payload = undefined;
+              return item.segments;
+            }
+            let key = item.candidate?.key;
+            if (!key) {
+              const text =
+                item.text !== undefined
+                  ? { text: item.text }
+                  : yield* decodeText(item.payload).pipe(Effect.mapError(readError));
+              key = textKey(item.type, text, cwd, input.skills ?? []);
+              if (word && key.role !== "plan") {
+                const letters = possibleLetters(key.text, cwd);
+                if (letters !== undefined && !letters.includes(word)) {
+                  // The next keystroke can test these letters without decoding the item again.
+                  const budget =
+                    item.text === undefined ? (item.payload?.length ?? 0) : item.text.length * 2;
+                  if (key.text.length + letters.length <= budget) {
+                    item.candidate = { key, letters };
+                    item.text = undefined;
+                    item.payload = undefined;
+                  }
+                  return [];
+                }
+              }
+            }
+            segments = yield* Cache.get(parsedTexts, key);
+          }
+          item.candidate = undefined;
           item.segments = segments;
+          item.text = undefined;
           item.payload = undefined;
           return segments;
         });
@@ -503,7 +709,14 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         const count = Effect.fnUntraced(function* (message: FindItem) {
           const cached = documents.get(message);
           if (cached) return cached;
-          const segments = message.segments ?? (yield* showing(message));
+          const source =
+            message.type === "user_message"
+              ? (chat.answers.get(message.entryId) ?? message)
+              : message;
+          const segments =
+            word && source.candidate && !source.candidate.letters.includes(word)
+              ? []
+              : (source.segments ?? (yield* showing(source)));
           const document: FindDocument = {
             entryId: message.entryId,
             runId: message.runId,

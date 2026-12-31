@@ -851,6 +851,113 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  const workflowWindow = (unsaved: () => boolean | Promise<boolean>) =>
+    ({
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        executeJavaScript: async () => unsaved(),
+        session: { flushStorageData: () => {} },
+      },
+    }) as unknown as Electron.BrowserWindow;
+
+  it.effect("asks before restarting to update and leaves the servers up on Keep working", () => {
+    let questions = 0;
+    let stopped = 0;
+    const harness = makeHarness({
+      mainWindow: workflowWindow(() => true),
+      answer: () => questions++,
+      stopBackend: Effect.sync(() => {
+        stopped++;
+      }),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        assert.isFalse((yield* updates.installWhenIdle).accepted);
+        assert.equal(stopped, 0);
+        assert.equal(harness.installRecords.size, 0);
+        assert.equal(harness.updateRestartMarkers.size, 0);
+        assert.isFalse(yield* updates.isInstallActive);
+        assert.isTrue((yield* updates.install).accepted);
+        assert.equal(questions, 2);
+        assert.equal(stopped, 1);
+        assert.equal(harness.quitAndInstalls(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect.each([false, true])(
+    "an automatic install waits for the drawing after the last chat stops (hung page: %s)",
+    (hung) => {
+      const pending = Promise.withResolvers<boolean>();
+      let unsaved = true;
+      let working = 1;
+      let questions = 0;
+      const checked = Deferred.makeUnsafe<void>();
+      const installed = Deferred.makeUnsafe<void>();
+      const harness = makeHarness({
+        quitAndInstall: Deferred.succeed(installed, undefined).pipe(Effect.asVoid),
+        mainWindow: workflowWindow(() => {
+          Deferred.doneUnsafe(checked, Effect.void);
+          return hung && unsaved ? pending.promise : unsaved;
+        }),
+        workingChats: () => Option.some(working),
+        answer: () => questions++,
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* flushCallbacks;
+          assert.isTrue((yield* updates.installWhenIdle).accepted);
+          working = 0;
+          yield* TestClock.adjust("7 seconds");
+          yield* Deferred.await(checked);
+          if (hung) yield* TestClock.adjust("750 millis");
+          yield* flushCallbacks;
+          const stillInstalling = yield* updates.isInstallActive;
+          pending.resolve(true);
+          assert.isFalse(stillInstalling);
+          assert.equal(harness.quitAndInstalls(), 0);
+          assert.equal(harness.installRecords.size, 0);
+          assert.isDefined((yield* updates.getState).installWhenIdle);
+          unsaved = false;
+          yield* TestClock.adjust("7 seconds");
+          yield* Deferred.await(installed);
+          assert.equal(harness.quitAndInstalls(), 1);
+          assert.equal(questions, 0);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
+
+  it.effect("shows that an update still waits for a drawing when no chat count arrived", () => {
+    const harness = makeHarness({
+      mainWindow: workflowWindow(() => true),
+      workingChats: () => Option.none(),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        yield* updates.installWhenIdle;
+        yield* TestClock.adjust("10 seconds");
+        yield* flushCallbacks;
+        assert.isDefined((yield* updates.getState).installWhenIdle);
+        assert.equal(harness.quitAndInstalls(), 0);
+        yield* updates.cancelInstallWhenIdle;
+        assert.isUndefined((yield* updates.getState).installWhenIdle);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("keeps windows and restarts backends when quitAndInstall fails", () => {
     const harness = makeHarness({
       quitAndInstall: Effect.fail(

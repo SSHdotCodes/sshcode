@@ -36,13 +36,20 @@ export function mergeScheduledMessagePickerValue(
     mode === "date" ? (utcDay ? picked.getUTCDate() : picked.getDate()) : previous.getDate();
   const hour = mode === "time" ? picked.getHours() : previous.getHours();
   const minute = mode === "time" ? picked.getMinutes() : previous.getMinutes();
-  const merged = new Date(year, month, day, hour, minute, 0, 0);
-  // A daylight-saving gap must not silently move the selected local time.
-  return merged.getFullYear() === year &&
-    merged.getMonth() === month &&
-    merged.getDate() === day &&
-    merged.getHours() === hour &&
-    merged.getMinutes() === minute
-    ? merged
-    : null;
+  const matches = (at: Date) =>
+    at.getFullYear() === year &&
+    at.getMonth() === month &&
+    at.getDate() === day &&
+    at.getHours() === hour &&
+    at.getMinutes() === minute;
+  // The local constructor always chooses the first of two repeated hours. Try the
+  // picker's offset first (on Android only the previous instant has the real date).
+  const source = mode === "time" && platform !== "android" ? picked : previous;
+  const preferred = new Date(
+    Date.UTC(year, month, day, hour, minute) + source.getTimezoneOffset() * 60_000,
+  );
+  if (matches(preferred)) return preferred;
+  // The new day may need a different offset. Still reject spring gaps.
+  const merged = new Date(year, month, day, hour, minute);
+  return matches(merged) ? merged : null;
 }

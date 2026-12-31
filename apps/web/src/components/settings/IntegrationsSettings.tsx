@@ -1,4 +1,5 @@
-import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { usePrivacyLabel, usePrivacyMode, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { DeviceHostUpdates } from "../device/DeviceHostUpdates";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
@@ -1008,11 +1009,17 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   } | null>(null);
   const [profilePendingRemoval, setProfilePendingRemoval] = useState<BrowserProfile | null>(null);
   const [profilePendingClear, setProfilePendingClear] = useState<BrowserProfile | null>(null);
-  const removalName = useKeptWhileClosing(
-    profilePendingRemoval !== null,
-    profilePendingRemoval?.name,
+  const hidden = usePrivacyMode();
+  const profileName = (profile: BrowserProfile | null) =>
+    profile && !isBuiltInBrowserProfileId(profile.id)
+      ? privateLabel("Account", profile.id, profile.name)
+      : profile?.name;
+  const removalName = profileName(
+    useKeptWhileClosing(profilePendingRemoval !== null, profilePendingRemoval),
   );
-  const clearName = useKeptWhileClosing(profilePendingClear !== null, profilePendingClear?.name);
+  const clearName = profileName(
+    useKeptWhileClosing(profilePendingClear !== null, profilePendingClear),
+  );
   const [profileRemovalError, setProfileRemovalError] = useState<string | null>(null);
   const [profileRemovalInFlight, setProfileRemovalInFlight] = useState(false);
   const serverConfigs = useServerConfigs();
@@ -1084,8 +1091,10 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 
   const clearProfileData = (id: string, name: string) => {
     if (!settingsHydrated || importInFlightRef.current) return;
+    const alias = isBuiltInBrowserProfileId(id) ? name : privacyLabel(true, "Account", id, name);
     if (!removalAvailable) {
       toastManager.add({
+        data: { whenNamesHidden: { title: `Could not clear ${alias}'s data` } },
         type: "error",
         title: `Could not clear ${name}'s data`,
         description: "Connect to a computer first.",
@@ -1099,12 +1108,22 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
       serverProfileData,
     )
       .then(() => {
-        toastManager.add({ type: "success", title: `Cleared ${name}'s cookies and cache` });
+        toastManager.add({
+          type: "success",
+          data: { whenNamesHidden: { title: `Cleared ${alias}'s cookies and cache` } },
+          title: `Cleared ${name}'s cookies and cache`,
+        });
       })
       .catch((error: unknown) => {
         toastManager.add({
           type: "error",
           title: `Could not clear ${name}'s data`,
+          data: {
+            whenNamesHidden: {
+              title: `Could not clear ${alias}'s data`,
+              description: "Profile data could not be cleared.",
+            },
+          },
           ...(error instanceof ServerProfileClearError ? { description: error.message } : {}),
         });
       });
@@ -1381,7 +1400,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
               )}
             >
               <span className="flex min-w-0 flex-1 items-center gap-2">
-                {builtIn ? (
+                {builtIn || hidden ? (
                   // Dimmed here rather than on the table: a wrapper-level dim
                   // stacks with the rename field's and the row menu button's
                   // own, landing them near 0.41 while every other disabled
@@ -1392,7 +1411,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
                       profileWritesDisabled && "opacity-64",
                     )}
                   >
-                    {profile.name}
+                    {profileName(profile)}
                   </span>
                 ) : (
                   <DraftInput
@@ -1420,7 +1439,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
                       size="icon-xs"
                       variant="ghost-muted"
                       disabled={profileWritesDisabled || importInFlight}
-                      aria-label={`${profile.name} options`}
+                      aria-label={`${profileName(profile)} options`}
                     />
                   }
                 >
@@ -1490,7 +1509,7 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
             </AlertDialogDescription>
             {profileRemovalError ? (
               <p aria-live="polite" className="text-sm text-destructive">
-                {profileRemovalError}
+                {hidden ? "Profile data could not be deleted." : profileRemovalError}
               </p>
             ) : null}
             {!removalAvailable ? (

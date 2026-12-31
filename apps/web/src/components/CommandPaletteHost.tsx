@@ -174,7 +174,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   }, [state.mode, state.open, toggleMode]);
 
   useEffect(() => {
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+    const onKeyDown = (event: globalThis.KeyboardEvent, beforeEditor = false) => {
       if (event.defaultPrevented) return;
       // Resolve with the complete shortcut context so customized bindings
       // using any documented `when` condition (e.g. previewFocus) work.
@@ -187,6 +187,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
           modelPickerOpen: composerHandleRef.current?.isModelPickerOpen() ?? false,
         }),
       });
+      if (beforeEditor && command !== "notes.open") return;
       if (
         command === null &&
         !event.isComposing &&
@@ -237,6 +238,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       if (command === "notes.open") {
         event.preventDefault();
         event.stopPropagation();
+        if (event.repeat) return;
         setOpen(false);
         void navigate({ to: "/notes" });
         return;
@@ -256,8 +258,26 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       event.stopPropagation();
       if (!event.repeat) toggleMode(mode);
     };
+    // Tiptap also takes Mod+Shift+I for italics. Let the configured Notes shortcut
+    // run first, leaving plain Mod+I and other editing keys to the composer.
+    const beforeComposer = (event: globalThis.KeyboardEvent) => {
+      if (
+        event.shiftKey &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.isComposing &&
+        event.keyCode !== 229 &&
+        event.target instanceof HTMLElement &&
+        event.target.closest('[data-composer-rich-text="true"]') !== null
+      ) {
+        onKeyDown(event, true);
+      }
+    };
+    window.addEventListener("keydown", beforeComposer, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", beforeComposer, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [
     appearanceMode,
     dispatch,

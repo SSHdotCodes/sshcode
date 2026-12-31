@@ -148,7 +148,11 @@ describe("attachment preview classification", () => {
   });
   it("rejects binary and invalid UTF-8 data", () => {
     expect(() => decodeFilePreviewText(new Uint8Array([65, 0, 66]))).toThrow("binary");
-    expect(() => decodeFilePreviewText(new Uint8Array([255]))).toThrow("UTF-8");
+    expect(() => decodeFilePreviewText(new Uint8Array([255, 1]))).toThrow("binary");
+    // "Müller" as an older spreadsheet exports it.
+    expect(decodeFilePreviewText(new Uint8Array([77, 252, 108, 108, 101, 114])).text).toBe(
+      "Müller",
+    );
   });
   it("does not corrupt a multi-byte character at the preview boundary", () => {
     const bytes = new Uint8Array(FILE_TEXT_PREVIEW_MAX_BYTES + 1).fill(97);

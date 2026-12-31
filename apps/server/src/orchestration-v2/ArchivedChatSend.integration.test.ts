@@ -109,6 +109,53 @@ it.effect("the user's answer to an old question card brings an archived chat bac
   }).pipe(Effect.scoped),
 );
 
+it.effect(
+  "an answer still on the wire when the phone archives the chat leaves the question open",
+  () =>
+    Effect.gen(function* () {
+      const server = yield* bootServer({
+        folder: yield* makeFaultFolder,
+        jobs: { ask: [{ card: "one" }, { say: "asked" }] },
+      });
+      yield* createProject(server);
+      yield* server.send(createThread(chat));
+      yield* server.send(userMessage(chat, ask("ask")));
+      yield* server.settle();
+      const answer = {
+        type: "runtime-request.respond",
+        threadId: chat,
+        requestId: RuntimeRequestId.make("card:one"),
+        answers: { q: "Red" },
+      } as const;
+      yield* server.send({
+        type: "thread.archive",
+        commandId: CommandId.make("archive"),
+        threadId: chat,
+      });
+      const delayed = yield* server
+        .send({
+          ...answer,
+          commandId: CommandId.make("delayed"),
+          requireUnarchived: true,
+        })
+        .pipe(Effect.provideService(UserClientCommand, true));
+      assert.isTrue(Exit.isFailure(delayed));
+      const { thread, runtimeRequests, runs } = yield* server.projections.getThreadRecords(chat, [
+        "runtimeRequests",
+        "runs",
+      ]);
+      assert.isNotNull(thread.archivedAt);
+      assert.equal(runtimeRequests[0]?.status, "pending");
+      assert.lengthOf(runs, 1);
+      const retry = yield* server
+        .send({ ...answer, commandId: CommandId.make("from-archive") })
+        .pipe(Effect.provideService(UserClientCommand, true));
+      assert.isTrue(Exit.isSuccess(retry));
+      yield* server.settle();
+      assert.isNull((yield* server.projections.getThread(chat)).archivedAt);
+    }).pipe(Effect.scoped),
+);
+
 it.effect("archiving a chat also ends the tools of a process it settled away from", () =>
   Effect.gen(function* () {
     const server = yield* bootServer({

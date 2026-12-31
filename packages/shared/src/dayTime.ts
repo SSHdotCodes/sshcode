@@ -1,4 +1,21 @@
 // @effect-diagnostics globalDate:off -- Names days on the viewer's calendar, from local midnights.
+/** A reusable date or time label that follows the device when it travels. Intl captures
+ * the zone at construction, so format the local clock fields in UTC using the offset
+ * at the displayed instant (which can differ from today's across a DST change). */
+export function localDateTimeFormatter(
+  locale: string | undefined,
+  options: Omit<Intl.DateTimeFormatOptions, "timeZone" | "timeZoneName">,
+) {
+  const formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" });
+  return {
+    format: (at: Date | number) => {
+      const date = typeof at === "number" ? new Date(at) : at;
+      return formatter.format(date.getTime() - date.getTimezoneOffset() * 60_000);
+    },
+    hour12: formatter.resolvedOptions().hour12,
+  };
+}
+
 export interface DayTimeFormats {
   /** `3:00 PM` */
   readonly time: (at: Date) => string;

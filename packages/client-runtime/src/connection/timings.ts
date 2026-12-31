@@ -33,9 +33,9 @@ export interface ConnectionTimingsShape {
   /** Try a second route after this much receive silence while establishing. */
   readonly routeFallbackDelayMs?: number;
   /**
-   * A connection younger than this answered on today's network moments ago: a return to the app or
-   * a network change still probes it, but starts no spare beside it. For a phone app, whose start
-   * reports its first "active" and network path right as the connection opens.
+   * A return to the app or a network change still probes a new connection, but waits until
+   * this age before starting a spare. A phone can report its first "active" and network
+   * path right as the connection opens.
    */
   readonly freshConnectionMs?: number;
   /**
@@ -44,6 +44,8 @@ export interface ConnectionTimingsShape {
    * to be long enough for a link that only stalls. Must exceed the 5 seconds between heartbeats.
    */
   readonly silenceCheckMs?: number;
+  /** Optionally start the probe a little before the silence warning. */
+  readonly silenceProbeAfterMs?: number;
   /**
    * After this much receive silence while connecting, dial every address again beside the pending
    * try. A request sent while the computer was away can hang long after it is back. Also lets the
@@ -56,6 +58,8 @@ export interface ConnectionTimingsShape {
    * says so. T3 Connect keeps to the retry waits.
    */
   readonly lookAgainAfterMs?: number;
+  /** After losing a working direct connection, look more often for this long. */
+  readonly quickLookForMs?: number;
   /** Optional acknowledgment deadline for replayable sends; other RPCs are unchanged. */
   readonly commandAckTimeout?: Duration.Input;
   /**
@@ -81,6 +85,13 @@ export const DEFAULT_CONNECTION_TIMINGS: ConnectionTimingsShape = {
 // Receiving data extends the wait, and a slow first dial can still win.
 export const WEB_CONNECTION_TIMINGS = {
   ...DEFAULT_CONNECTION_TIMINGS,
+  // A 15s stall can start just before a five-second heartbeat, and the window
+  // itself can be busy for two seconds. Race a spare well before giving up.
+  pingTimeout: "22 seconds",
+  // A queued heartbeat or prompt probe reply gets the spare dial’s grace first.
+  silenceProbeAfterMs: 8_000,
+  silenceCheckMs: 8_120,
+  quickLookForMs: 60_000,
   routeFallbackDelayMs: 300,
   redialAfterMs: 3_000,
   lookAgainAfterMs: 5_000,

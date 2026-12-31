@@ -66,8 +66,14 @@ function layerFor(input: {
         }),
         Layer.mock(CheckpointStore.CheckpointStore)({
           diffCheckpoints: input.diffCheckpoints ?? (() => Effect.succeed("diff")),
-          hasCheckpointRef: ({ checkpointRef }) =>
-            Effect.succeed(input.existingRefs?.includes(checkpointRef) === true),
+          checkpointFolders: ({ checkpointRefs }) =>
+            Effect.succeed(
+              new Map(
+                checkpointRefs
+                  .filter((ref) => !ref.endsWith("-start") || input.existingRefs?.includes(ref))
+                  .map((ref) => [ref, { folder: "project", worktree: "one" }]),
+              ),
+            ),
           listAuthoredPaths:
             input.authoredLookup ?? (() => Effect.succeed(input.authoredPaths ?? null)),
         }),
@@ -464,3 +470,34 @@ it.effect("guest diffs still render when the successful lookup proves HEAD did n
     assert.equal(result.diff, "diff");
   }).pipe(Effect.provide(layerFor({ projection: Effect.succeed(makeProjection()) }))),
 );
+
+it.effect("expands only the requested notebook among the turn's own edits", () => {
+  const layer = layerFor({
+    projection: Effect.succeed(makeProjection()),
+    authoredPaths: new Set(["trial.ipynb", "other.md"]),
+    diffCheckpoints: (input) =>
+      Effect.succeed(
+        input.format === "numstat"
+          ? ["trial.ipynb", "other.md", "pulled.ipynb"].map((name) => `1\t1\t${name}\0`).join("")
+          : input.fullContext
+            ? (input.filePaths ?? []).join(",")
+            : "partial",
+      ),
+  });
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const request = { threadId, fromTurnCount: 0, toTurnCount: 2, notebookPath: "trial.ipynb" };
+    const access = { canReadFiles: true };
+    assert.equal((yield* query.getTurnDiff(request, access)).diff, "trial.ipynb");
+    assert.equal((yield* query.getTurnDiff(request)).diff, "");
+    assert.equal(
+      (yield* query.getTurnDiff({ ...request, notebookPath: "other.md" }, access)).diff,
+      "",
+    );
+    assert.equal(
+      (yield* query.getTurnDiff({ ...request, notebookPath: "pulled.ipynb" }, access)).diff,
+      "",
+    );
+    assert.equal((yield* query.getTurnDiff(request, { requireAuthoredPaths: true })).diff, "");
+  }).pipe(Effect.provide(layer));
+});

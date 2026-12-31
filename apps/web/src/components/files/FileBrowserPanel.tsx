@@ -1,18 +1,21 @@
+import { privateNameNow } from "~/hooks/usePrivacyMode";
 import { cn } from "~/lib/utils";
 import { PanelLoading } from "~/components/ui/panel-loading";
 import { ListState } from "~/components/ui/list-state";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import type {
+  FileTree as FileTreeModel,
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import type { EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
-import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
+import type { ContextMenuItem, EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
+import { FileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
 import {
   type DragEvent as ReactDragEvent,
+  type MouseEvent as ReactMouseEvent,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -28,6 +31,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useComposerHandleContext } from "~/composerHandleContext";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { useFileTreeModel } from "~/hooks/useFileTreeModel";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import {
@@ -43,6 +47,17 @@ import { canCopyFile } from "~/lib/copyFile";
 import { fileDragProps } from "~/lib/fileDrag";
 import { isTreeFileDrag, rememberTreeDrag, splitDroppedItems } from "../chat/workspaceFileDrop";
 import { copyFilesIntoProject, projectUploadLimit } from "./projectFileDrop";
+import { EntryNameDialog, type EntryNameRequest } from "./EntryNameDialog";
+import {
+  canChangeEntries,
+  changeEntry,
+  deleteEntry,
+  duplicateEntry,
+  holdsFoldersOfChats,
+  lastDeletedEntry,
+  openNewFile,
+  restoreEntry,
+} from "./projectEntryChanges";
 import { createFileTreeDragMentionController } from "./fileTreeDragMention";
 import {
   areAllDirectoriesExpanded,
@@ -84,6 +99,16 @@ function treeRow(event: MouseEvent) {
 
 function treePath(entry: ProjectEntry): string {
   return entry.kind === "directory" ? `${entry.path}/` : entry.path;
+}
+
+function expandParents(model: FileTreeModel, path: string) {
+  let parent = "";
+  for (const segment of path.split("/").slice(0, -1)) {
+    parent = parent ? `${parent}/${segment}` : segment;
+    // Directory rows are registered with a trailing slash (see treePath).
+    const item = model.getItem(`${parent}/`) ?? model.getItem(parent);
+    if (item && "expand" in item) item.expand();
+  }
 }
 
 function RefreshFilesButton(props: { isPending: boolean; onRefresh: () => void }) {
@@ -158,7 +183,7 @@ export default function FileBrowserPanel({
   const keptRevealRef = useRef(keptSearch?.reveal ?? null);
   const [expandAll, setExpandAll] = useState(false);
   const pathSearch = useProjectPathSearch({ environmentId, cwd, query: query.slice(0, 256) }, 200);
-  const treeModelRef = useRef<ReturnType<typeof useFileTree>["model"] | null>(null);
+  const treeModelRef = useRef<FileTreeModel | null>(null);
   const {
     entries: directoryEntries,
     load,
@@ -229,6 +254,8 @@ export default function FileBrowserPanel({
     return () => mark.remove();
   }, [dropTarget]);
 
+  const canAddFiles = () =>
+    projectUploadLimit(environmentId) > 0 && !holdsFoldersOfChats(environmentId, cwd);
   const addFiles = (folder: string, files: File[]) => {
     void copyFilesIntoProject({ environmentId, cwd, folder }, files).then((saved) => {
       if (saved.length && treeModelRef.current === model) handleRefresh();
@@ -244,7 +271,7 @@ export default function FileBrowserPanel({
     const folder = path.slice(0, path.lastIndexOf("/") + 1);
     const root = over?.getRootNode();
     const list = root instanceof ShadowRoot ? root : null;
-    const allowed = !isTreeFileDrag() && !!projectUploadLimit(environmentId);
+    const allowed = !isTreeFileDrag() && canAddFiles();
     event.dataTransfer.dropEffect = allowed ? "copy" : "none";
     if (event.type === "drop") {
       setDropTarget(null);
@@ -264,6 +291,86 @@ export default function FileBrowserPanel({
           ? before
           : { folder, list },
     );
+  };
+
+  const [nameRequest, setNameRequest] = useState<EntryNameRequest | null>(null);
+  const place = { environmentId, cwd, threadId };
+  /** The entry a change left behind. The list goes to it, also out of a search it does not match. */
+  const [changedEntry, setChangedEntry] = useState<{ path: string } | null>(null);
+  const shownChangeRef = useRef<{ path: string } | null>(null);
+  const handleEntriesChanged = (path?: string) => {
+    if (treeModelRef.current !== model) return;
+    handleRefresh();
+    if (path === undefined) return;
+    void (async () => {
+      // The folders above it can be as new as the entry itself.
+      const segments = path.split("/");
+      for (let index = 0; index < segments.length; index++)
+        await load(segments.slice(0, index).join("/"), true);
+      setQuery("");
+      model.closeSearch();
+      setChangedEntry({ path });
+    })();
+  };
+  /** What the menu offers for the entry at `path`, or for the project itself. */
+  const changeMenu = (entry: { path: string; kind: ProjectEntry["kind"] } | null) => {
+    if (!canChangeEntries(environmentId, cwd)) return { items: [], deleted: undefined };
+    // Another window may delete something while this menu is open. Undo only what it names.
+    const deleted = lastDeletedEntry(place);
+    const items: ContextMenuItem[] = [
+      { id: "new-file", label: "New file…", separatorBefore: entry !== null },
+      { id: "new-folder", label: "New folder…" },
+      ...(entry
+        ? [
+            { id: "rename", label: "Rename or move…" },
+            { id: "duplicate", label: "Duplicate" },
+            { id: "delete", label: "Delete", destructive: true },
+          ]
+        : []),
+      ...(deleted
+        ? [
+            {
+              id: "undo-delete",
+              label: `Undo delete of “${privateNameNow("File", deleted.path, deleted.path.slice(deleted.path.lastIndexOf("/") + 1))}”`,
+            },
+          ]
+        : []),
+    ];
+    return { items, deleted };
+  };
+  const handleChangeMenuItem = (
+    clicked: string,
+    entry: { path: string; kind: ProjectEntry["kind"] } | null,
+    deleted: ReturnType<typeof lastDeletedEntry>,
+  ): boolean => {
+    if (clicked === "new-file" || clicked === "new-folder") {
+      const path = entry?.path ?? "";
+      setNameRequest({
+        kind: "create",
+        entryKind: clicked === "new-file" ? "file" : "directory",
+        folder: entry?.kind === "directory" ? `${path}/` : path.slice(0, path.lastIndexOf("/") + 1),
+      });
+    } else if (clicked === "undo-delete") {
+      if (deleted) void restoreEntry(place, deleted, handleEntriesChanged);
+    } else if (!entry) return false;
+    else if (clicked === "rename")
+      setNameRequest({ kind: "move", entryKind: entry.kind, path: entry.path });
+    else if (clicked === "duplicate") void duplicateEntry(place, entry.path, handleEntriesChanged);
+    else if (clicked === "delete") void deleteEntry(place, entry.path, handleEntriesChanged);
+    else return false;
+    return true;
+  };
+  /** Below the last row, the menu is about the project's own folder. */
+  const showProjectMenu = async (event: ReactMouseEvent) => {
+    if (treeRow(event.nativeEvent)) return;
+    const { items, deleted } = changeMenu(null);
+    if (items.length === 0) return;
+    event.preventDefault();
+    const clicked = await readLocalApi()?.contextMenu.show(items, {
+      x: event.clientX,
+      y: event.clientY,
+    });
+    if (clicked) handleChangeMenuItem(clicked, null, deleted);
   };
 
   /** Combines the file actions (open/reveal/open with) with the panel's own mention actions. */
@@ -293,15 +400,18 @@ export default function FileBrowserPanel({
       openDiff: entryKinds.get(relativePath) === "file" ? diffForFile?.(relativePath) : undefined,
     };
     const fileMenuItems = fileContextMenu.buildItems(fileTarget);
+    const entry = { path: relativePath, kind: item.kind };
+    const changes = changeMenu(entry);
     try {
       const clicked = await api.contextMenu.show(
         [
           ...fileMenuItems,
-          ...(item.kind === "directory" && projectUploadLimit(environmentId)
+          ...(item.kind === "directory" && canAddFiles()
             ? [{ id: "add-files", label: "Add files here…" }]
             : []),
           { id: "copy-mention", label: "Copy mention" },
           { id: "add-to-chat", label: "Add to chat" },
+          ...changes.items,
         ],
         position,
       );
@@ -314,6 +424,7 @@ export default function FileBrowserPanel({
         await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
         return;
       }
+      if (handleChangeMenuItem(clicked, entry, changes.deleted)) return;
       if (clicked === "add-files") {
         const picker = document.createElement("input");
         picker.type = "file";
@@ -331,7 +442,15 @@ export default function FileBrowserPanel({
       if (clicked === "copy-mention") {
         try {
           await writeTextToClipboard(mention);
-          toastManager.add({ type: "success", title: "Mention copied", description: relativePath });
+          toastManager.add({
+            type: "success",
+            title: "Mention copied",
+            description: privateNameNow(
+              item.kind === "file" ? "File" : "Folder",
+              relativePath,
+              relativePath,
+            ),
+          });
         } catch (error) {
           toastManager.add({
             type: "error",
@@ -380,7 +499,7 @@ export default function FileBrowserPanel({
       }),
     [],
   );
-  const { model } = useFileTree({
+  const model = useFileTreeModel({
     composition: {
       contextMenu: {
         triggerMode: "right-click",
@@ -725,16 +844,7 @@ export default function FileBrowserPanel({
     setQuery("");
     model.closeSearch();
 
-    // Directory rows are registered with a trailing slash (see treePath), so
-    // ancestor lookups must use the same form to expand them.
-    const segments = selectedPath.split("/");
-    let ancestorPath = "";
-    for (const segment of segments.slice(0, -1)) {
-      ancestorPath = ancestorPath ? `${ancestorPath}/${segment}` : segment;
-      const item = model.getItem(`${ancestorPath}/`) ?? model.getItem(ancestorPath);
-      if (item && "expand" in item) item.expand();
-    }
-
+    expandParents(model, selectedPath);
     if ("expand" in selectedItem) selectedItem.expand();
     selectedItem.select();
     model.scrollToPath(selectedTreePath, {
@@ -742,6 +852,16 @@ export default function FileBrowserPanel({
       offset: "center",
     });
   }, [entryKinds, model, selectedPath, selectedPathRevealId]);
+
+  useEffect(() => {
+    if (!changedEntry || shownChangeRef.current === changedEntry) return;
+    const { path } = changedEntry;
+    const treeKey = entryKinds.get(path) === "directory" ? `${path}/` : path;
+    if (!model.getItem(treeKey)) return;
+    shownChangeRef.current = changedEntry;
+    expandParents(model, path);
+    model.scrollToPath(treeKey, { focus: true, offset: "center" });
+  }, [changedEntry, entryKinds, model]);
 
   useEffect(() => {
     if (!query.trim()) {
@@ -924,6 +1044,7 @@ export default function FileBrowserPanel({
             setDropTarget(null);
         }}
         onDropCapture={handleFileDrag}
+        onContextMenu={(event) => void showProjectMenu(event)}
       >
         {dropTarget ? (
           <div
@@ -984,6 +1105,23 @@ export default function FileBrowserPanel({
           </div>
         ) : null}
       </div>
+      {nameRequest ? (
+        <EntryNameDialog
+          request={nameRequest}
+          onClose={() => setNameRequest(null)}
+          onSubmit={async (change) => {
+            const outcome = await changeEntry(place, change);
+            if ("error" in outcome) {
+              handleEntriesChanged();
+              return outcome.error;
+            }
+            if (change.kind === "create" && change.entryKind === "file")
+              openNewFile(place, outcome.path);
+            handleEntriesChanged(outcome.path);
+            return null;
+          }}
+        />
+      ) : null}
     </div>
   );
 }

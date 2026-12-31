@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import {
   pullRequestLinkProject,
@@ -77,6 +78,7 @@ function LinkPullRequestDialog({
   const [reference, setReference] = useState("");
   const [dirty, setDirty] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const label = usePrivacyLabel();
   const projects = useProjects();
   const environmentProjects = useMemo(
     () => projects.filter((project) => project.environmentId === threadRef.environmentId),
@@ -161,7 +163,9 @@ function LinkPullRequestDialog({
           />
           {resolved !== null && "link" in resolved ? (
             <p className="truncate text-muted-foreground text-xs">
-              {resolved.link.host}/{resolved.link.repository} #{resolved.link.number}
+              {label("Site", resolved.link.host, resolved.link.host)}/
+              {label("Project", resolved.link.repository, resolved.link.repository)} #
+              {resolved.link.number}
             </p>
           ) : null}
           {(validation ?? submitError) ? (

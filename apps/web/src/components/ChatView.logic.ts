@@ -1,8 +1,11 @@
 import { environmentFetch } from "../lib/environmentFetch";
+import { APP_MONITOR_TASK_PREFIX } from "./threadActionMenu.logic";
 import * as Option from "effect/Option";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { createKeeper, sameFlatEntries } from "../lib/keepValue";
+import { snoozeWakeDescription } from "./Sidebar.snooze";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AssetCreateUrlInput,
@@ -1106,6 +1109,7 @@ export function scheduledMessageConfirmation(
   task: Pick<ScheduledTask, "schedule" | "enabled" | "nextRunAt">,
   requestedTime: string,
   computer: string,
+  timestampFormat: TimestampFormat,
 ) {
   if (task.schedule.type !== "once" || !task.enabled || !task.nextRunAt) {
     return {
@@ -1114,12 +1118,8 @@ export function scheduledMessageConfirmation(
       description: `Check the task on ${computer} before scheduling again.`,
     };
   }
-  const savedTime = new Date(task.nextRunAt);
-  const description = `${computer} · ${savedTime.toLocaleString([], {
-    dateStyle: "medium",
-    timeStyle: "short",
-  })}`;
-  return savedTime.getTime() === Date.parse(requestedTime)
+  const description = `${computer} · ${snoozeWakeDescription(task.nextRunAt, new Date(), timestampFormat)}`;
+  return Date.parse(task.nextRunAt) === Date.parse(requestedTime)
     ? { type: "success" as const, title: "Message scheduled", description }
     : {
         type: "warning" as const,
@@ -1646,8 +1646,7 @@ export function hasCompactableConversation(input: {
   );
 }
 
-// Task ids for app-owned monitors in the background-work line, apart from provider tasks.
-export const APP_MONITOR_TASK_PREFIX = "app-monitor:";
+export { APP_MONITOR_TASK_PREFIX };
 
 /** Outside the loaded page a child is known by its node ID. The shell still
  * has its turn item ID, sibling counts and any held message. */

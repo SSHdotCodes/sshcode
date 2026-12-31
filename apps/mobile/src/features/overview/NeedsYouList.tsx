@@ -325,6 +325,7 @@ export function NeedsYouList(props: {
             threadId,
             requestId: row.item.requestId,
             answers: needsYouAnswers(action),
+            requireUnarchived: row.shell?.archivedAt === null,
             resendAfterSocketLoss: true,
           },
         });
@@ -565,7 +566,9 @@ function NeedsYouRowView(props: {
             )}
           </View>
           <Text
-            numberOfLines={props.compact ? 2 : 6}
+            numberOfLines={
+              props.compact ? 2 : buttons.some(({ type }) => type === "answer") ? undefined : 6
+            }
             className="pl-5.5 text-sm leading-normal text-foreground-secondary"
           >
             {needsYouDetailText(row)}

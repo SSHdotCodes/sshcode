@@ -1,3 +1,4 @@
+import { isDeletedResult, resultWalkState } from "../../subagentResults";
 import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -10,6 +11,7 @@ import {
   type SubagentListRowProps,
 } from "./SubagentListRow";
 import { heldRowOrder, useHeldKeys } from "./useHeldRows";
+import { useResultList } from "./useResultList";
 import { WindowedRows } from "./WindowedRows";
 import { Input } from "../ui/input";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
@@ -113,7 +115,9 @@ import { useRelatedThreadShells } from "../../state/relatedThreadShells";
 import {
   threadEnvironment,
   useOlderFinishedIds,
+  useDeletedFinishedIds,
   useFinishedSubagents,
+  useLiveDeletedThreadKeys,
   useRemoteFinishedIds,
   useThreadFamily,
   useThreadFamilyResult,
@@ -164,6 +168,10 @@ interface SubagentRowEntry {
   readonly needsYou: SubagentNeed | null;
   /** Set while it waits for its plan's limit to reset. */
   readonly pause: OrchestrationV2UsageLimitPause | undefined;
+  /** Its work ended in an error; one that was stopped is not. */
+  readonly failed: boolean;
+  /** It was stopped before it could finish. */
+  readonly stopped: boolean;
   readonly startedAt: number;
   readonly finishedAt: number;
 }
@@ -182,14 +190,27 @@ export function orderLiveSubagents(
   );
 }
 
-/** Newest result first. */
+/**
+ * Newest result first. While a team still works, those of it that failed lead: three quick
+ * results would push them out of sight. A failure from before that team keeps its place.
+ */
 export function orderFinishedSubagents(
   entries: ReadonlyArray<SubagentRowEntry>,
-): ReadonlyArray<SubagentRowEntry> {
-  return entries.toSorted(
-    (left, right) =>
-      right.finishedAt - left.finishedAt || (left.row.threadId < right.row.threadId ? -1 : 1),
+  live: ReadonlyArray<SubagentRowEntry>,
+): { readonly entries: ReadonlyArray<SubagentRowEntry>; readonly failedCount: number } {
+  const since = Math.min(
+    ...live.map((entry) => entry.startedAt).filter((startedAt) => startedAt > 0),
   );
+  const leads = (entry: SubagentRowEntry) => entry.failed && entry.finishedAt >= since;
+  return {
+    entries: entries.toSorted(
+      (left, right) =>
+        Number(leads(right)) - Number(leads(left)) ||
+        right.finishedAt - left.finishedAt ||
+        (left.row.threadId < right.row.threadId ? -1 : 1),
+    ),
+    failedCount: entries.filter(leads).length,
+  };
 }
 
 const GROUP_LABEL_CLASS =
@@ -197,7 +218,10 @@ const GROUP_LABEL_CLASS =
 
 /** What finished: the newest few, or all of them with a search by name. */
 function FinishedSubagents(props: {
+  readonly list: ReturnType<typeof useResultList<HTMLUListElement>>;
   readonly entries: ReadonlyArray<SubagentRowEntry>;
+  /** How many of the team that still works failed; their rows come first. */
+  readonly failedCount: number;
   /** How many more finished before those; their rows come once `onReachOlder` was called. */
   readonly olderCount: number;
   readonly onReachOlder: () => void;
@@ -205,12 +229,25 @@ function FinishedSubagents(props: {
   readonly olderRead: ThreadFamilyRead;
   /** Everything a row can be found by: its name, model and how it ended. */
   readonly searchText: (entry: SubagentRowEntry) => string;
-  readonly children: (entry: SubagentRowEntry) => ReactNode;
+  readonly children: (
+    entry: SubagentRowEntry,
+    results: ReadonlyArray<SubagentRowEntry>,
+  ) => ReactNode;
 }) {
-  const { entries, olderCount, onReachOlder, olderRead, searchText } = props;
+  const { entries, failedCount, olderCount, onReachOlder, olderRead, searchText } = props;
   const total = entries.length + olderCount;
+  const failedTotal = entries.filter((entry) => entry.failed).length;
+  const stoppedTotal = entries.filter((entry) => entry.stopped).length;
+  const finishedTotal = Math.max(0, total - failedTotal - stoppedTotal);
+  const outcomeLabel = [
+    finishedTotal > 0 ? `${finishedTotal.toLocaleString("en-US")} finished` : null,
+    failedTotal > 0 ? `${failedTotal.toLocaleString("en-US")} failed` : null,
+    stoppedTotal > 0 ? `${stoppedTotal.toLocaleString("en-US")} stopped` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const [open, toggle] = useThreadDetailsFold("agents");
-  const [query, setQuery] = useState("");
+  const { query, searchFor: setQuery, scroller } = props.list;
   // Pressing "All finished" is the start of a search: the field takes the typing and the list
   // comes into view. A list that was left open doesn't grab the keyboard when the panel opens.
   const [pressed, setPressed] = useState(false);
@@ -221,6 +258,13 @@ function FinishedSubagents(props: {
   const all = open && total > LATEST_FINISHED_COUNT;
   const finds = all ? subagentFinder(query) : null;
   const found = finds === null ? entries : entries.filter((entry) => finds(searchText(entry)));
+  useLayoutEffect(() => {
+    if (all)
+      props.list.restoreWindow(
+        (id) => found.findIndex((entry) => rowEntryKey(entry) === id),
+        SUBAGENT_LIST_ROW_HEIGHT,
+      );
+  });
   if (total === 0) return null;
   // The newest rows fill the list, so an open one asks for the rest when it is reached for.
   const reachOlder = all && olderCount > 0 ? onReachOlder : undefined;
@@ -229,6 +273,7 @@ function FinishedSubagents(props: {
       <div className={GROUP_LABEL_CLASS}>
         <span className="min-w-0 flex-1 truncate">
           Finished{all ? ` \u00b7 ${total.toLocaleString("en-US")}` : ""}
+          {failedCount > 0 ? ` \u00b7 ${failedCount.toLocaleString("en-US")} failed` : ""}
         </span>
         {all ? (
           <ThreadDetailsControl
@@ -266,12 +311,13 @@ function FinishedSubagents(props: {
               // A new search starts at its first match.
               key={query.trim()}
               label="Finished subagents"
+              scroller={scroller}
               rows={found}
               rowKey={rowEntryKey}
               rowHeight={SUBAGENT_LIST_ROW_HEIGHT}
               className={FINISHED_LIST_CLASS}
             >
-              {props.children}
+              {(entry) => props.children(entry, found)}
             </WindowedRows>
           )}
           {finds !== null && olderCount > 0 ? (
@@ -284,7 +330,7 @@ function FinishedSubagents(props: {
         <>
           <ul aria-label="Latest finished subagents" className="m-0 list-none p-0">
             {entries.slice(0, LATEST_FINISHED_COUNT).map((entry) => (
-              <Fragment key={rowEntryKey(entry)}>{props.children(entry)}</Fragment>
+              <Fragment key={rowEntryKey(entry)}>{props.children(entry, entries)}</Fragment>
             ))}
           </ul>
           {total > LATEST_FINISHED_COUNT ? (
@@ -298,7 +344,9 @@ function FinishedSubagents(props: {
               }}
             >
               <SearchIcon aria-hidden className="size-4 shrink-0" />
-              All {total.toLocaleString("en-US")} finished
+              {failedTotal === 0 && stoppedTotal === 0
+                ? `All ${total.toLocaleString("en-US")} finished`
+                : outcomeLabel}
             </ThreadDetailsControl>
           ) : null}
         </>
@@ -359,6 +407,7 @@ export function ThreadRelationshipsPanel(props: {
   const projection = useThreadProjectionPart(ref, relationshipParts);
   useThreadFamily(props.environmentId, props.threadId, "newest");
   const olderFinishedHere = useOlderFinishedIds(props.environmentId, props.threadId);
+  const deleted = useDeletedFinishedIds(props.environmentId, props.threadId);
   const remoteFinishedIds = useRemoteFinishedIds(props.environmentId, props.threadId);
   const olderFinishedIds = useMemo(
     () =>
@@ -367,7 +416,8 @@ export function ThreadRelationshipsPanel(props: {
         : [...olderFinishedHere, ...remoteFinishedIds],
     [olderFinishedHere, remoteFinishedIds],
   );
-  const [olderWanted, setOlderWanted] = useState(false);
+  const list = useResultList<HTMLUListElement>(ref);
+  const { olderWanted, setOlderWanted } = list;
   // The list of chats has no rows for these, so theirs come from the chat's own records.
   const remoteFinished = useFinishedSubagents(
     olderWanted && remoteFinishedIds.length > 0
@@ -573,8 +623,21 @@ export function ThreadRelationshipsPanel(props: {
   );
   const canMerge = mergeTargetThreadId !== null && latestMergeBackRun !== null;
   const canDetach = projection ? canDetachThreadProviderSession(projection) : false;
+  const remoteSubagentEnvironmentIds = useMemo(() => {
+    const ids = new Set<EnvironmentId>();
+    for (const row of relationshipRows) {
+      if (row.edge.kind !== "subagent" || isParentThreadRelationship(row.edge, props.threadId)) {
+        continue;
+      }
+      const agent = subagentsByThreadId.get(row.threadId);
+      const envId = agent?.remote?.environmentId ?? graph.nodes.get(row.threadId)?.environmentId;
+      if (envId && envId !== props.environmentId) ids.add(envId);
+    }
+    return [...ids];
+  }, [graph, props.environmentId, props.threadId, relationshipRows, subagentsByThreadId]);
+  const liveRemoteDeletedKeys = useLiveDeletedThreadKeys(remoteSubagentEnvironmentIds);
 
-  const { related, live, finished } = useMemo(() => {
+  const { related, live, finished, failedCount, deletedCount } = useMemo(() => {
     const approvals = new Set(
       askingInputs.filter((child) => child.hasPendingApprovals).map((child) => child.id),
     );
@@ -582,6 +645,7 @@ export function ThreadRelationshipsPanel(props: {
     const related: ThreadRelationshipWalkRow[] = [];
     const live: SubagentRowEntry[] = [];
     const finished: SubagentRowEntry[] = [];
+    let deletedCount = 0;
     for (const row of relationshipRows) {
       const { edge, threadId } = row;
       if (edge.kind !== "subagent" || isParentThreadRelationship(edge, props.threadId)) {
@@ -589,11 +653,22 @@ export function ThreadRelationshipsPanel(props: {
         continue;
       }
       const agent = subagentsByThreadId.get(threadId);
-      const shell = shellsByKey.get(
-        scopedThreadKey(
-          scopeThreadRef(graph.nodes.get(threadId)?.environmentId ?? props.environmentId, threadId),
-        ),
-      );
+      const rowEnvironmentId =
+        agent?.remote?.environmentId ??
+        graph.nodes.get(threadId)?.environmentId ??
+        props.environmentId;
+      const child = scopeThreadRef(rowEnvironmentId, threadId);
+      const childKey = scopedThreadKey(child);
+      const shell = shellsByKey.get(childKey);
+      // The panel keeps reports even after their chats are deleted. Team only shows the rest.
+      if (
+        (!agent?.remote && deleted.has(threadId)) ||
+        (shell
+          ? shell.deletedAt != null
+          : liveRemoteDeletedKeys.has(childKey) || isDeletedResult(child))
+      ) {
+        deletedCount++;
+      }
       const settled = SETTLED_ROW_STATUSES.has(edge.status ?? "");
       // Its own question, one from a subagent under it, or one on the other computer.
       const needsYou = subagentNeedsYou(shell?.source, {
@@ -607,6 +682,8 @@ export function ThreadRelationshipsPanel(props: {
         live: !settled || needsYou !== null,
         needsYou,
         pause: subagentPause(agent, shell?.source),
+        failed: edge.status === "failed" || edge.status === "error",
+        stopped: edge.status === "cancelled" || edge.status === "interrupted",
         startedAt:
           Date.parse(agent?.startedAt ?? agent?.firstSeenAt ?? shell?.createdAt ?? "") || 0,
         finishedAt: Math.max(
@@ -616,14 +693,19 @@ export function ThreadRelationshipsPanel(props: {
       };
       (entry.live ? live : finished).push(entry);
     }
+    const ordered = orderFinishedSubagents(finished, live);
     return {
       related,
       live: orderLiveSubagents(live),
-      finished: orderFinishedSubagents(finished),
+      finished: ordered.entries,
+      failedCount: ordered.failedCount,
+      deletedCount,
     };
   }, [
     askingInputs,
+    deleted,
     graph,
+    liveRemoteDeletedKeys,
     props.environmentId,
     props.threadId,
     relationshipRows,
@@ -650,6 +732,7 @@ export function ThreadRelationshipsPanel(props: {
     return olderFinishedIds.filter((threadId) => !listed.has(threadId)).length;
   }, [olderFinishedIds, relationshipRows, remoteFinished.subagents, removed]);
   const subagentCount = live.length + finished.length + olderCount;
+  const teamCount = subagentCount - deletedCount;
   // Subagents without a child thread yet have no row, so count them separately.
   const activeCount =
     (projection?.subagents.filter(
@@ -736,11 +819,29 @@ export function ThreadRelationshipsPanel(props: {
           ?.providers.find((provider) => provider.instanceId === leadModel.instanceId)
           ?.models.find((model) => model.slug === leadModel.model)?.name ?? leadModel.model);
 
-  const openThread = (threadId: ThreadId) => {
-    const ref = resolveRelatedThreadRef(props.environmentId, projection, threadId);
+  const openThread = (threadId: ThreadId, results?: ReadonlyArray<SubagentRowEntry>) => {
+    const remote = subagentsByThreadId.get(threadId)?.remote;
+    const ref = remote
+      ? scopeThreadRef(remote.environmentId, threadId)
+      : resolveRelatedThreadRef(props.environmentId, projection, threadId);
     // One that never started has no chat of its own to read its lead from.
-    rememberSubagentLead(ref, scopeThreadRef(props.environmentId, props.threadId));
-    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+    const lead = scopeThreadRef(props.environmentId, props.threadId);
+    rememberSubagentLead(ref, lead);
+    if (results) {
+      const index = results.findIndex((entry) => rowEntryKey(entry) === threadId);
+      list.remember(threadId, index * SUBAGENT_LIST_ROW_HEIGHT);
+    }
+    const siblings = results?.flatMap(({ row }) => {
+      const remote = subagentsByThreadId.get(row.threadId)?.remote;
+      return isMissing(row.threadId)
+        ? []
+        : [scopeThreadRef(remote?.environmentId ?? props.environmentId, row.threadId)];
+    });
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(ref),
+      ...(siblings && siblings.length > 1 ? { state: resultWalkState(ref, siblings, lead) } : {}),
+    });
   };
 
   const merge = async () => {
@@ -959,7 +1060,11 @@ export function ThreadRelationshipsPanel(props: {
     // A workflow's name is shorter than its child thread's title.
     const workflowName =
       agent === undefined ? undefined : workflowGroupsById.get(agent.id)?.workflow.workflowName;
-    return formatSubagentDisplayTitle(workflowName ?? rowThread?.title ?? agent?.title ?? threadId);
+    return privateLabel(
+      "Chat",
+      threadId,
+      formatSubagentDisplayTitle(workflowName ?? rowThread?.title ?? agent?.title ?? threadId),
+    );
   };
   const searchText = (entry: SubagentRowEntry) => {
     const { rowThread, providers } = rowFacts(entry.row.threadId);
@@ -972,7 +1077,10 @@ export function ThreadRelationshipsPanel(props: {
     return `${subagentTitle(entry.row.threadId, rowThread)} ${modelLabel} ${ended}`;
   };
 
-  const subagentRow = ({ row, needsYou, pause }: SubagentRowEntry) => {
+  const subagentRow = (
+    { row, needsYou, pause }: SubagentRowEntry,
+    results?: ReadonlyArray<SubagentRowEntry>,
+  ) => {
     const { threadId, edge } = row;
     const { rowEnvironmentId, rowThread, providers } = rowFacts(threadId);
     const projected = subagentsByThreadId.get(threadId);
@@ -985,7 +1093,7 @@ export function ThreadRelationshipsPanel(props: {
       providers,
       agent?.providerInstanceId ?? rowThread?.providerInstanceId,
     );
-    const title = privateLabel("Chat", threadId, subagentTitle(threadId, rowThread));
+    const title = subagentTitle(threadId, rowThread);
     const canStop =
       agent !== undefined &&
       (agent.origin === "app_owned" ||
@@ -1010,7 +1118,7 @@ export function ThreadRelationshipsPanel(props: {
       parentThread: currentThread ?? undefined,
       parentProject: currentProject,
       missing: isMissing(threadId),
-      onOpen: openThread,
+      onOpen: results ? (id) => openThread(id, results) : openThread,
       onStop:
         canStop && projected ? () => void stopSubagent(threadId, projected, title) : undefined,
       stopping: stoppingId === threadId,
@@ -1244,7 +1352,9 @@ export function ThreadRelationshipsPanel(props: {
             </WindowedRows>
           )}
           <FinishedSubagents
+            list={list}
             entries={shownFinished}
+            failedCount={failedCount}
             olderCount={olderCount}
             onReachOlder={() => setOlderWanted(true)}
             olderRead={olderRead}
@@ -1254,7 +1364,7 @@ export function ThreadRelationshipsPanel(props: {
           </FinishedSubagents>
         </div>
       )}
-      {subagentCount < 2 ? null : (
+      {subagentCount < 2 || teamCount === 0 ? null : (
         <ThreadDetailsControl
           part="row"
           tone="muted"
@@ -1266,7 +1376,9 @@ export function ThreadRelationshipsPanel(props: {
           }
         >
           <Rows3Icon aria-hidden className="size-4 shrink-0" />
-          All {subagentCount.toLocaleString("en-US")} on one page
+          {teamCount === 1
+            ? "Open team page"
+            : `${deletedCount ? "View" : "All"} ${teamCount.toLocaleString("en-US")} on one page`}
         </ThreadDetailsControl>
       )}
       {/* One quiet last line: start a subagent yourself; says so when the chat's switch is off.

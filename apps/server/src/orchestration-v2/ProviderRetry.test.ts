@@ -69,6 +69,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { waitsForInternet } from "./DelegatedTaskProgress.ts";
 import {
+  makeProviderReachTarget,
   makeReachesProvider,
   nextAutomaticProviderRetry,
   providerHost,
@@ -78,6 +79,7 @@ import { providerRetryCommand, sweep, uncertainRequest } from "./ProviderRetryWo
 import { withUnreadMessages } from "./MidTurnMessageReplay.ts";
 import { signInResumeCommand } from "./SignInRecoveryWorker.ts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { turnWait, turnWaitClock, turnWaitLabel } from "@t3tools/shared/chatControls";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -104,6 +106,11 @@ const adapter = {
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("Retry scheduling must not call a real provider"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
+const step = {
+  ...adapter,
+  instanceId: ProviderInstanceId.make("stepCode"),
+  driver: ProviderDriverKind.make("stepCode"),
+};
 const database = SqlitePersistence.layerMemory;
 const testRuntime = (runContinuationWorker: boolean) =>
   ThreadManagement.layer.pipe(
@@ -114,7 +121,7 @@ const testRuntime = (runContinuationWorker: boolean) =>
         EffectOutbox.layer.pipe(Layer.provide(database)),
         ProviderReplayHarness.layerWithRegistry(
           { name: "automatic-provider-retry" },
-          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          ProviderAdapterRegistry.layerFromAdapters([adapter, step]),
           { databaseLayer: database, runEffectWorker: false, runContinuationWorker },
         ),
       ),
@@ -154,6 +161,7 @@ const seedFailedRun = (
   restart = false,
   sender?: ThreadId,
   text = "Do the work.",
+  provider = adapter,
 ) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -166,7 +174,7 @@ const seedFailedRun = (
       threadId,
       projectId: ProjectId.make("project:automatic-provider-retry"),
       title: key,
-      modelSelection,
+      modelSelection: { ...modelSelection, instanceId: provider.instanceId },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -225,7 +233,11 @@ const seedFailedRun = (
         payload: {
           ...thread,
           status: "idle",
-          nativeThreadRef: { driver, nativeId: `native:${key}`, strength: "strong" },
+          nativeThreadRef: {
+            driver: provider.driver,
+            nativeId: `native:${key}`,
+            strength: "strong",
+          },
         },
       },
       { ...eventBase, id: EventId.make(`error:${key}`), type: "turn-item.updated", payload: error },
@@ -959,9 +971,14 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
-const seedSteeredFailure = (steerStatus: "completed" | "pending", legacy?: "old" | "missing") =>
+const seedSteeredFailure = (
+  steerStatus: "completed" | "pending",
+  legacy?: "old" | "missing",
+  queue = false,
+  terminalFailure = failure,
+) =>
   Effect.gen(function* () {
-    const { source, threadId } = yield* seedFailedRun("unread-steer");
+    const { source, threadId } = yield* seedFailedRun("unread-steer", queue, terminalFailure);
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -1212,6 +1229,49 @@ it.effect.each(["completed", "pending"] as const)(
       assert.lengthOf(retry?.text.match(/use the staging database/g) ?? [], 1);
       assert.include(retry?.text ?? "", "use the staging database");
       assert.include(retry?.text ?? "", "resume unfinished work");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+// Their turn failed before the worker could offer them.
+it.effect.each(["message that takes the place of the retry", "scheduled prompt"] as const)(
+  "a late %s starts instead of waiting for someone to resume the queue",
+  (kind) =>
+    Effect.gen(function* () {
+      const scheduled = kind === "scheduled prompt";
+      const { source, threadId, steerId, orchestrator } = yield* seedSteeredFailure(
+        "completed",
+        undefined,
+        true,
+        scheduled
+          ? makeProviderFailure({ class: "provider_error", message: "The agent exited." })
+          : failure,
+      );
+      const states = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+        runs
+          .filter((run) => run.id !== source.id)
+          .map((run) => [run.userMessageId === steerId, run.status, run.queueHeld ?? false]),
+      );
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual(yield* states, [[false, "queued", true]]);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:steer-follow-up:offer-before-failure"),
+        threadId,
+        messageId: steerId,
+        text: "use the staging database",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        steerQueuePosition: 2_000_001,
+        createdBy: "user",
+        creationSource: "web",
+        ...(scheduled ? { scheduledTaskId: ScheduledTaskId.make("nightly") } : {}),
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      // Nobody came back with a schedule, so it lets go of nothing.
+      assert.deepEqual(yield* states, [
+        [false, "queued", scheduled],
+        [true, "starting", false],
+      ]);
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -1602,6 +1662,73 @@ it.effect.each(["notice", "schedule"] as const)(
         waiting: [["queued", false]],
         retries: 1,
       });
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["continue", "stop"] as const)(
+  "a network retry waits for a live decision (%s)",
+  (choice) =>
+    Effect.gen(function* () {
+      const { source, threadId } = yield* seedFailedRun(
+        "waiting-for-decision",
+        false,
+        networkFailure,
+      );
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const request = {
+        id: RuntimeRequestId.make("waiting-for-decision"),
+        nodeId: source.rootNodeId!,
+        providerTurnId: ProviderTurnId.make("turn:waiting-for-decision"),
+        nativeRequestRef: null,
+        kind: "command",
+        responseCapability: { type: "live", providerSessionId: ProviderSessionId.make("live") },
+        createdAt: yield* DateTime.now,
+      } as const;
+      const decision = (status: "pending" | "resolved") =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`waiting-for-decision:${status}`),
+                type: "runtime-request.updated",
+                threadId,
+                runId: source.id,
+                nodeId: request.nodeId,
+                occurredAt: now,
+                payload: { ...request, status, resolvedAt: status === "pending" ? null : now },
+              },
+            ],
+          });
+        });
+      yield* decision("pending");
+      yield* TestClock.adjust("70 minutes");
+      const reconnect = sweep(() => Effect.succeed(true));
+      yield* reconnect;
+      const waiting = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(waiting.runs, 1);
+      assert.equal(waiting.runs[0]?.automaticProviderRetry?.status, "scheduled");
+      assert.equal(waiting.runtimeRequests[0]?.status, "pending");
+      if (choice === "stop")
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-during-decision"),
+          threadId,
+          runId: source.id,
+          holdQueue: true,
+        });
+      yield* decision("resolved");
+      yield* reconnect;
+      yield* reconnect;
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      if (choice === "stop") {
+        assert.lengthOf(runs, 1);
+        assert.equal(runs[0]?.automaticProviderRetry?.status, "cancelled");
+      } else {
+        assert.lengthOf(runs, 2);
+        assert.equal(runs[1]?.providerRetryContinuationOfRunId, source.id);
+      }
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2294,6 +2421,44 @@ it.effect("two sweeps share a provider lookup still blocked after its timeout", 
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("slow providers share one timeout window instead of delaying the others in turn", () =>
+  Effect.gen(function* () {
+    const { source } = yield* seedFailedRun("slow-links", false, networkFailure);
+    const candidates = ["claudeAgent", "claudeAgent_2", "grok", "codex"].map((name) => {
+      const id = ProviderInstanceId.make(name);
+      return {
+        ...source,
+        threadId: ThreadId.make(name),
+        providerInstanceId: id,
+        modelSelection: { ...source.modelSelection, instanceId: id },
+      };
+    });
+    yield* TestClock.adjust("5 seconds");
+    const times = new Map<string, number[]>();
+    const check = sweep((host) =>
+      Effect.gen(function* () {
+        const at = DateTime.toEpochMillis(yield* DateTime.now);
+        times.set(host, [...(times.get(host) ?? []), at]);
+        // Each connection hits its three-second timeout.
+        yield* Effect.sleep("3 seconds");
+        return false;
+      }),
+    ).pipe(
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provide(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getProviderRetryCandidates: () => Effect.succeed(candidates),
+        }),
+      ),
+    );
+    const running = yield* Effect.forkChild(check, { startImmediately: true });
+    yield* TestClock.adjust("10 seconds");
+    yield* Fiber.join(running);
+    assert.equal(times.size, 3);
+    for (const starts of times.values()) assert.deepEqual(starts, [5000]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a six-hour outage across restart costs no retries and two sweeps resume only once", () =>
   Effect.gen(function* () {
     const { threadId, source } = yield* seedFailedRun(
@@ -2353,6 +2518,40 @@ it.effect("a stream cut by a provider-only outage waits even after the last ordi
     assert.equal(waiting?.status, "scheduled");
     assert.isDefined(waiting?.networkDeadline);
   }),
+);
+
+it.effect("a blocked fallback host cannot strand Step Code when the internet returns", () =>
+  Effect.gen(function* () {
+    const { threadId, source } = yield* seedFailedRun(
+      "blocked-fallback",
+      true,
+      networkFailure,
+      false,
+      undefined,
+      "Finish this.",
+      step,
+    );
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    let up = false;
+    const check = sweep(() => Effect.succeed(false)).pipe(
+      Effect.provideService(
+        InternetReach,
+        Effect.sync(() => up),
+      ),
+    );
+    yield* TestClock.adjust("70 minutes");
+    yield* check;
+    assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+    up = true;
+    yield* TestClock.adjust("5 seconds");
+    yield* check;
+    yield* check;
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(runs[0]?.automaticProviderRetry?.status, "started");
+    assert.lengthOf(runs, 3);
+    assert.equal(runs[1]?.status, "queued");
+    assert.equal(runs[2]?.providerRetryContinuationOfRunId, source.id);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a network that lets only the chat's own provider through does not hold it back", () =>
@@ -2829,6 +3028,81 @@ it.effect.each(["news", "scheduled task"] as const)(
       assert.equal(after.queueHeld, true);
       assert.deepEqual(after.queueHoldReason, queueHoldReason);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["10 seconds", "5 minutes", "70 minutes"] as const)(
+  "a resumed chat keeps its two minutes of work across %s offline",
+  (duration) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust("2 minutes");
+      const { threadId, source } = yield* seedFailedRun("work-clock", false, networkFailure);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const worked = 120_000;
+      yield* sink.write({
+        events: [
+          {
+            type: "run.updated",
+            id: EventId.make("work-clock"),
+            threadId,
+            runId: source.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...source,
+              workStartedAt: DateTime.subtract(source.startedAt, { milliseconds: worked }),
+            },
+          },
+        ],
+      });
+      yield* TestClock.adjust(duration);
+      yield* sweep(() => Effect.succeed(false));
+      yield* sweep(() => Effect.succeed(true));
+      yield* TestClock.adjust("5 seconds");
+      const resumed = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+      const shell = (yield* orchestrator.getThreadShell(threadId))!;
+      assert.equal(resumed.providerRetryContinuationOfRunId, source.id);
+      assert.equal(
+        DateTime.toEpochMillis(yield* DateTime.now) -
+          DateTime.toEpochMillis(shell.activityRunStartedAt!),
+        worked + 5_000,
+      );
+      assert.deepEqual(resumed.workStartedAt, shell.activityRunStartedAt);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("chat lists count a connection wait from the failure until Stop or resume", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const shells = (threadId: ThreadId) =>
+      Effect.gen(function* () {
+        return [
+          (yield* orchestrator.getThreadShell(threadId))!,
+          ProjectionStore.threadShellFromProjection(
+            yield* orchestrator.getThreadProjection(threadId),
+          ),
+        ];
+      });
+    const waiting = yield* seedFailedRun("list-wait", false, networkFailure);
+    const stopped = yield* seedFailedRun("list-stop", false, networkFailure);
+    const busy = yield* seedFailedRun("list-busy");
+    for (const shell of yield* shells(busy.threadId)) assert.isNull(turnWait(shell));
+    yield* TestClock.adjust("70 minutes");
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    for (const shell of yield* shells(waiting.threadId)) {
+      const wait = turnWait(shell);
+      assert.isNotNull(wait);
+      assert.equal(turnWaitLabel(wait!), "Waiting for connection");
+      assert.equal(turnWaitClock(wait!, now), "1h 10m");
+    }
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      threadId: stopped.threadId,
+      commandId: CommandId.make("list-stop"),
+    });
+    yield* sweep(() => Effect.succeed(true));
+    for (const chat of [waiting, stopped])
+      for (const shell of yield* shells(chat.threadId)) assert.isNull(turnWait(shell));
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a long outage ends in stages, with another drop on resume", () =>
@@ -3687,4 +3961,75 @@ it.effect(
       Effect.provideService(InternetReach, Effect.succeed(true)),
       Effect.provideService(ProviderReach, () => Effect.succeed(false)),
     ),
+);
+
+it.effect("matches bracketed and bare IPv6 proxy exceptions with an optional port", () =>
+  Effect.gen(function* () {
+    for (const [entry, direct] of [
+      ["[2001:db8::1]", true],
+      ["2001:db8::1", true],
+      ["[2001:db8::1]:8443", true],
+      ["[2001:db8::1]:443", false],
+      ["2001:db8::2", false],
+    ] as const) {
+      const host = "https://[2001:db8::1]:8443";
+      const proxy = "http://proxy.example:3128";
+      const resolve = yield* makeProviderReachTarget.pipe(
+        Effect.provideService(HostProcess.Environment, {
+          ANTHROPIC_BASE_URL: host + "/api",
+          HTTPS_PROXY: proxy,
+          NO_PROXY: entry,
+        }),
+      );
+      assert.equal(yield* resolve("claudeAgent", undefined), direct ? host : proxy, entry);
+    }
+  }),
+);
+
+it.effect("an account's proxy exception applies to the default provider host", () =>
+  Effect.gen(function* () {
+    const resolve = yield* makeProviderReachTarget;
+    const id = ProviderInstanceId.make("claudeAgent_test");
+    const host = providerHost(id);
+    assert.equal(
+      yield* resolve(id, {
+        providerInstances: {
+          [id]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            environment: [
+              { name: "HTTPS_PROXY", sensitive: false, value: "http://proxy.example:3128" },
+              { name: "no_proxy", sensitive: false, value: host },
+            ],
+          },
+        },
+      }),
+      `https://${host}`,
+    );
+  }).pipe(Effect.provideService(HostProcess.Environment, {})),
+);
+
+it.effect("an account's empty NO_PROXY clears the computer's NO_PROXY", () =>
+  Effect.gen(function* () {
+    const id = ProviderInstanceId.make("claudeAgent_test");
+    const host = providerHost(id);
+    const resolve = yield* makeProviderReachTarget.pipe(
+      Effect.provideService(HostProcess.Environment, {
+        HTTPS_PROXY: "http://proxy.example:3128",
+        NO_PROXY: host,
+      }),
+    );
+    assert.equal(
+      yield* resolve(id, {
+        providerInstances: {
+          [id]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            environment: [{ name: "NO_PROXY", sensitive: false, value: "" }],
+          },
+        },
+      }),
+      "http://proxy.example:3128",
+    );
+  }),
 );

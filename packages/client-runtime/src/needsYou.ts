@@ -26,6 +26,8 @@ import { isChatOnSettledShelf, resolveChatStatus } from "./state/chatOrder.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { displayThreadTitle } from "./privacy.ts";
 import { formatProviderResetTime, signedOutByRun } from "./providerHealth.ts";
+import { scheduledTaskRunAction } from "./scheduledMessage.ts";
+import { agentExit } from "./state/providerErrorPresentation.ts";
 import { failureNeedsYou, UNOPENED_FAILURE_ATTENTION_MS } from "./state/threadInbox.ts";
 import { effectiveSnoozed } from "./state/threadSettled.ts";
 import { remoteHeldNeedsYouText, remoteLinkPeerName, threadLinksOf } from "./threadLinks.ts";
@@ -180,16 +182,17 @@ const FAILURE_WORDS: Record<string, string> = {
   provider_error: "The provider returned an error",
   transport_error: "Lost the connection to the provider",
   permission_error: "Stopped: a permission was refused",
-  validation_error: "The provider rejected the request",
+  validation_error: "Could not start the request",
 };
 
 /** The agent's own program ended. No connection was lost, and the message says how it ended. */
 const PROGRAM_ENDED =
   /\b(?:killed by signal|(?:exited|stopped) unexpectedly|stopped before it finished|stopped sending responses|could not read what the agent.s program sent)\b/iu;
 
-/** The error class in plain words; the raw message only when there is no class. */
+/** The error class in plain words; the message itself only where the class says nothing. */
 export function failureText(shell: Pick<EnvironmentThreadShell, "runtime">): string {
-  return failureWords(shell.runtime?.lastErrorClass, shell.runtime?.lastError);
+  const reason = failureWords(shell.runtime?.lastErrorClass, shell.runtime?.lastError);
+  return agentExit(reason) ?? reason;
 }
 
 export function failureWords(
@@ -207,8 +210,11 @@ export function failureWords(
     )
       ? FAILURE_WORDS[errorClass]
       : undefined;
-  if (words) return words;
   const message = lastError?.trim();
+  // A validation failure can come from local setup before a provider ever sees the request.
+  // Both broad classes need the short reason, with the same response-body filtering below.
+  if (words && (!message || (errorClass !== "provider_error" && errorClass !== "validation_error")))
+    return words;
   if (!message) return "Failed";
   // Provider responses can include the entire rejected input. Keep the HTTP
   // status for diagnosis without copying a response body to a compact list.
@@ -226,8 +232,7 @@ export function failureWords(
               : "The provider returned an error";
     return reason + " (" + status + ")";
   }
-  if (/^(?:\{|\[\s*\{)|\bbody\s*:|\{\s*"error"/iu.test(message))
-    return "The provider returned an error";
+  if (/^(?:\{|\[\s*\{)|\bbody\s*:|\{\s*"/iu.test(message)) return "The provider returned an error";
   return firstLine(message);
 }
 
@@ -371,6 +376,20 @@ function retryable(shell: EnvironmentThreadShell, now: number): boolean {
   return resetsAt === null || resetsAt <= now;
 }
 
+function leadIsWorking(lead: EnvironmentThreadShell | null): boolean {
+  const status = lead?.runtime?.status;
+  return (
+    status === "running" ||
+    status === "starting" ||
+    status === "waiting" ||
+    status === "queued" ||
+    status === "preparing"
+  );
+}
+
+/** A subagent's question wakes its resting lead, which takes a moment. */
+const LEAD_ANSWERS_WITHIN_MS = 60_000;
+
 /**
  * A failed subagent asks for the person when it failed in the last day, it was
  * not opened since, and its lead chat is not working: a working lead is
@@ -386,14 +405,7 @@ function subagentFailureNeedsYou(
   if (failedAt === null || now - failedAt >= UNOPENED_FAILURE_ATTENTION_MS) return false;
   const visitedAt = epochMs(shell.lastVisitedAt);
   if (visitedAt !== null && visitedAt >= failedAt) return false;
-  const leadStatus = lead?.runtime?.status;
-  return !(
-    leadStatus === "running" ||
-    leadStatus === "starting" ||
-    leadStatus === "waiting" ||
-    leadStatus === "queued" ||
-    leadStatus === "preparing"
-  );
+  return !leadIsWorking(lead);
 }
 
 function providerTitle(providers: ReadonlyArray<ServerProvider>, instanceId: ProviderInstanceId) {
@@ -592,14 +604,19 @@ export function needsYouEnvironmentRows(
           break;
         const forLead = questionIsForLead(shell);
         const lead = forLead ? leadShell(shell, index) : null;
+        // The lead answers it or asks the person itself, as for a failed subagent.
+        if (lead !== null && (leadIsWorking(lead) || now - since < LEAD_ANSWERS_WITHIN_MS)) break;
+        const answers = forLead ? [] : answerActions(item);
+        const text = item.text?.trim() || "Has a question";
         rows.push(
           chatRow(shell, {
             key,
             kind: "question",
-            text: firstLine(item.text?.trim() || "Has a question"),
+            // Whoever answers in the row must see how the question ends.
+            text: answers.length > 0 ? text : firstLine(text),
             since,
             item,
-            actions: forLead ? [OPEN] : [...answerActions(item), OPEN],
+            actions: [...answers, OPEN],
             ...(lead === null
               ? {}
               : lead.environmentId === environmentId
@@ -711,11 +728,14 @@ export function needsYouEnvironmentRows(
       stopped.lastAt = Math.max(stopped.lastAt, failedAt);
     } else if (failed) {
       const limited = shell.runtime?.lastErrorClass === "usage_limit";
+      const recovery = shell.limitRecovery;
+      const goesOn =
+        limited && recovery?.autoResume === true && recovery.runId === shell.latestRun?.runId;
       rows.push(
         chatRow(shell, {
           key: `${environmentId}:failed:${shell.id}:${shell.latestRun?.runId ?? ""}`,
           kind: "failed",
-          text: failureText(shell),
+          text: goesOn ? "Hit its usage limit and goes on by itself" : failureText(shell),
           since: failedAt,
           resetsAt: limited ? epochMs(shell.runtime?.usageLimitResetAt) : null,
           actions: retryable(shell, now) ? [{ type: "retry", label: "Try again" }, OPEN] : [OPEN],
@@ -791,7 +811,10 @@ export function needsYouEnvironmentRows(
       providerInstanceId: null,
       text: task.lastRunError ? firstLine(task.lastRunError) : "Its last run failed",
       since: epochMs(task.lastRunAt) ?? now,
-      actions: pausedItself ? [OPEN] : [{ type: "run-now", label: "Run now" }, OPEN],
+      actions:
+        pausedItself || !scheduledTaskRunAction(task)
+          ? [OPEN]
+          : [{ type: "run-now", label: "Run now" }, OPEN],
       shell: shell ?? null,
       scheduledTask: task,
     });
@@ -820,7 +843,7 @@ export function needsYouEnvironmentRows(
 const KIND_WORDS: Record<NeedsYouKind, string> = {
   approval: "Approval",
   question: "Question",
-  secret: "Secret",
+  secret: "Needs a key",
   plan: "Plan",
   failed: "Failed",
   "restart-stopped": "Interrupted",

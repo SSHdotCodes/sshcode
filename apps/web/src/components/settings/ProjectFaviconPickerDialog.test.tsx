@@ -28,10 +28,14 @@ vi.mock("~/state/server", () => ({
   primaryServerKeybindingsAtom: Symbol("keybindings"),
 }));
 
-vi.mock("~/hooks/usePrivacyMode", () => ({
-  usePrivacyMode: () => false,
-  usePrivacyLabel: () => (_kind: unknown, _identity: string, label: string) => label,
-}));
+const privacy = vi.hoisted(() => ({ enabled: false }));
+vi.mock("~/hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyMode: () => privacy.enabled,
+    usePrivacyLabel: () => privacyLabel.bind(null, privacy.enabled),
+  };
+});
 vi.mock("~/hooks/useTheme", () => ({
   useResolvedTheme: () => "dark",
 }));
@@ -59,6 +63,7 @@ import {
 describe("ProjectFaviconPickerDialog", () => {
   beforeEach(() => {
     hooks.reset();
+    privacy.enabled = false;
     Object.assign(search, { entries: [], isPending: false, matchedQuery: "" });
     vi.stubGlobal("navigator", { platform: "MacIntel" });
   });
@@ -126,6 +131,30 @@ describe("ProjectFaviconPickerDialog", () => {
     expect(onSelect).toHaveBeenCalledWith("assets/icon.png");
   });
 
+  it("chooses the original file from a list of private names", () => {
+    privacy.enabled = true;
+    const path = "zuqfolder/zuqimage.png";
+    search.entries = [{ path, kind: "file" }];
+    const onSelect = vi.fn();
+    hooks.beginRender();
+    const picker = ProjectFaviconPickerDialog({
+      cwd: "/qa",
+      environmentId: EnvironmentId.make("test"),
+      onOpenChange: vi.fn(),
+      onSelect,
+      open: true,
+      projectName: "Zuqproject",
+    });
+    const list = visitElements(picker, (element) => "onExecuteItem" in element.props)!.props as {
+      groups: Array<{ label: string; items: Array<{ title: string; description: string }> }>;
+      onExecuteItem: (item: unknown) => void;
+    };
+    const group = list.groups[0]!;
+    const item = group.items[0]!;
+    expect([group.label, item.title, item.description].join(" ")).not.toMatch(/zuq/i);
+    list.onExecuteItem(item);
+    expect(onSelect).toHaveBeenCalledWith(path);
+  });
   it("hides the native picker for WSL project paths", () => {
     expect(canPickExternalProjectFavicon("/home/me/project", "Win32")).toBe(false);
     expect(canPickExternalProjectFavicon("C:\\Users\\me\\project", "Win32")).toBe(true);
@@ -160,6 +189,7 @@ describe("ProjectFaviconPickerDialog", () => {
       type: "error",
       title: "Could not open image picker",
       description: "picker failed",
+      data: { whenNamesHidden: { description: "Could not select this file." } },
     });
   });
 });

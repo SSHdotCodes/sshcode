@@ -430,6 +430,7 @@ export interface ThreadManagementServiceShape {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
   }) => Effect.Effect<OrchestrationV2ThreadProjection, ThreadManagementError>;
+  readonly getPhoneAlertBaseline: Orchestrator.OrchestratorV2["Service"]["getPhoneAlertBaseline"];
   readonly getShellSnapshot: Orchestrator.OrchestratorV2["Service"]["getShellSnapshot"];
   readonly readShellSnapshot: (
     options?: ShellSnapshotOptions,
@@ -803,9 +804,9 @@ const make = Effect.gen(function* () {
       Effect.andThen(orchestrator.getCheckpointContext(threadId)),
     );
 
-  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
+  const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId, view) =>
     ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
+      Effect.andThen(orchestrator.getThreadSnapshot(threadId, view)),
       Effect.flatMap((snapshot) =>
         enrichProjection(snapshot.projection).pipe(
           Effect.map((projection) => ({ ...snapshot, projection })),
@@ -814,7 +815,7 @@ const make = Effect.gen(function* () {
     );
   const getThreadTranscript = Effect.fn("orchestrationV2.threadManagement.getThreadTranscript")(
     function* (threadId: ThreadId, purpose: "attachment" | "export" = "attachment") {
-      const { projection } = yield* getThreadSnapshot(threadId);
+      const { projection } = yield* getThreadSnapshot(threadId, "transcript");
       const transcript = {
         threadId: projection.thread.id,
         title: projection.thread.title,
@@ -2068,6 +2069,7 @@ const make = Effect.gen(function* () {
     getThreadSnapshotWindow,
     getProjectThreadRecords,
     getProjectThread,
+    getPhoneAlertBaseline: orchestrator.getPhoneAlertBaseline,
     getShellSnapshot: orchestrator.getShellSnapshot,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,

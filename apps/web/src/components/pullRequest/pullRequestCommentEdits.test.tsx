@@ -279,47 +279,52 @@ it.each(Object.entries(places))(
   },
 );
 
-it.each(["open", "reopened"])("keeps the next reply while sending (card %s)", async (view) => {
-  const answers: Array<(sent: boolean) => void> = [];
-  const card = places["the code"]!("Words").props as ComponentProps<typeof ReviewThreadCard>;
-  const open = () => {
-    act(() => {
-      renderer = create(
-        <ReviewThreadCard
-          {...card}
-          canReply
-          onReply={() => new Promise<boolean>((resolve) => answers.push(resolve))}
-        />,
+it.each(["open", "reopened", "retyped"])(
+  "keeps the next reply while sending (card %s)",
+  async (view) => {
+    const answers: Array<(sent: boolean) => void> = [];
+    const card = places["the code"]!("Words").props as ComponentProps<typeof ReviewThreadCard>;
+    const open = () => {
+      act(() => {
+        renderer = create(
+          <ReviewThreadCard
+            {...card}
+            canReply
+            onReply={() => new Promise<boolean>((resolve) => answers.push(resolve))}
+          />,
+        );
+      });
+      return renderer!.root;
+    };
+    let root = open();
+    const press = (label: string) =>
+      act(async () =>
+        root
+          .findAll((node) => node.type === "button" && node.props.children === label)[0]!
+          .props.onClick(),
       );
-    });
-    return renderer!.root;
-  };
-  let root = open();
-  const press = (label: string) =>
-    act(async () =>
-      root
-        .findAll((node) => node.type === "button" && node.props.children === label)[0]!
-        .props.onClick(),
-    );
-  const type = (value: string) =>
-    act(() =>
-      root.findByType("textarea").props.onChange({
-        target: { value },
-        currentTarget: { value },
-        nativeEvent: {},
-      }),
-    );
-  await press("Reply");
-  type("First reply");
-  await press("Reply");
-  if (view === "reopened") {
-    act(() => renderer!.unmount());
-    root = open();
-  }
-  type("Second reply");
-  await act(async () => answers[0]!(true));
-  expect(root.findByType("textarea").props.value).toBe("Second reply");
-  await press("Reply");
-  await act(async () => answers[1]!(true));
-  expect(root.findAllByType("textarea")).toEqual([]);
-});
+    const type = (value: string) =>
+      act(() =>
+        root.findByType("textarea").props.onChange({
+          target: { value },
+          currentTarget: { value },
+          nativeEvent: {},
+        }),
+      );
+    await press("Reply");
+    type("First reply");
+    await press("Reply");
+    if (view !== "open") {
+      act(() => renderer!.unmount());
+      root = open();
+    }
+    const next = view === "retyped" ? "First reply" : "Second reply";
+    if (view === "retyped") type("");
+    type(next);
+    await act(async () => answers[0]!(true));
+    expect(root.findByType("textarea").props.value).toBe(next);
+    await press("Reply");
+    await act(async () => answers[1]!(true));
+    expect(root.findAllByType("textarea")).toEqual([]);
+  },
+);

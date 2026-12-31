@@ -1,3 +1,6 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "../hooks/useSettings";
+import { receiveWindowMessage } from "../chatWindow/windowMessages";
 import { ProjectId, ThreadId, type VcsStatusResult } from "@t3tools/contracts";
 import { act, type ComponentProps, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -88,6 +91,7 @@ vi.mock("./ui/tooltip", async () => {
 import { ThreadRowLeadingStatus } from "./ThreadStatusIndicators";
 
 afterEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   state.configs.clear();
   vi.unstubAllGlobals();
 });
@@ -186,6 +190,7 @@ it("leases only visible palette results while retaining observed and cached PR b
 
 it("shows the known state of a chat's linked pull request, also with none on its branch", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   const link = {
     host: "github.com",
     repository: "example/repo",
@@ -239,6 +244,10 @@ it("shows the known state of a chat's linked pull request, also with none on its
       "PR #7 - Merged: Merged earlier",
       "PR #7, status pending",
     ]);
+    await act(async () =>
+      receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+    );
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain("Merged earlier");
   } finally {
     await act(async () => renderer?.unmount());
   }

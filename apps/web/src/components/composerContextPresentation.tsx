@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 /**
  * Wraps an inline chip node view: keeps the caret and text selection out of the chip and
  * paints the editor's node selection over it.
@@ -194,11 +195,13 @@ function uploadStatusSuffix(upload: AttachmentUploadState | undefined): string |
 }
 
 function attachmentTooltip(
+  name: string,
+  hidden: boolean,
   attachment: ComposerContextImage | ComposerFileAttachment,
   upload: AttachmentUploadState | undefined,
 ): string {
-  const lines = [attachment.name, formatAttachmentSize(attachment.sizeBytes)];
-  if (upload?.status === "failed") lines.push("", upload.reason);
+  const lines = [name, formatAttachmentSize(attachment.sizeBytes)];
+  if (upload?.status === "failed") lines.push("", hidden ? "Upload failed." : upload.reason);
   return lines.join("\n");
 }
 
@@ -206,13 +209,15 @@ function ImageContextChip(props: {
   record: ComposerContextImage;
   upload: AttachmentUploadState | undefined;
 }) {
+  const hidden = usePrivacyMode();
+  const name = usePrivacyLabel()("File", props.record.name, props.record.name);
   const actions = use(ComposerContextActionsContext);
   return (
     <Tooltip>
       <TooltipTrigger
         render={
           <ImageChipButton
-            name={props.record.name}
+            name={name}
             previewUrl={props.record.previewUrl}
             size={formatAttachmentSize(props.record.sizeBytes)}
             suffix={uploadStatusSuffix(props.upload)}
@@ -221,7 +226,7 @@ function ImageContextChip(props: {
         }
       />
       <TooltipPopup side="top" className="whitespace-pre-wrap">
-        {attachmentTooltip(props.record, props.upload)}
+        {attachmentTooltip(name, hidden, props.record, props.upload)}
       </TooltipPopup>
     </Tooltip>
   );
@@ -231,6 +236,8 @@ function FileContextChip(props: {
   record: ComposerFileAttachment;
   upload: AttachmentUploadState | undefined;
 }) {
+  const hidden = usePrivacyMode();
+  const name = usePrivacyLabel()("File", props.record.name, props.record.name);
   const actions = use(ComposerContextActionsContext);
   const resolvedTheme = useResolvedTheme();
   const needsReattach = composerFileNeedsReattach(props.record);
@@ -239,14 +246,14 @@ function FileContextChip(props: {
   const isVideo = videoMimeType(props.record) !== null;
   return (
     <FileChip
-      name={props.record.name}
+      name={name}
       size={size}
       isVideo={isVideo}
       theme={resolvedTheme}
       error={props.upload?.status === "failed"}
       unresolved={needsReattach}
       suffix={suffix}
-      accessibleLabel={`${isVideo && !needsReattach ? "Preview video" : "File"} attachment, ${props.record.name}, ${size}`}
+      accessibleLabel={`${isVideo && !needsReattach ? "Preview video" : "File"} attachment, ${name}, ${size}`}
       onOpen={
         !needsReattach
           ? () =>
@@ -255,8 +262,8 @@ function FileContextChip(props: {
       }
       tooltip={
         needsReattach
-          ? `${props.record.name} was not saved with this draft. Attach it again to send it.`
-          : attachmentTooltip(props.record, props.upload)
+          ? `${name} was not saved with this draft. Attach it again to send it.`
+          : attachmentTooltip(name, hidden, props.record, props.upload)
       }
     />
   );
@@ -278,8 +285,13 @@ function PullRequestContextChip(props: { record: ReviewCommentContext; kind: Con
   );
 }
 
-function previewAnnotationTooltip(annotation: PreviewAnnotationPayload): string {
-  const lines = [annotation.pageTitle?.trim() || annotation.pageUrl];
+function previewAnnotationTooltip(
+  annotation: PreviewAnnotationPayload,
+  privateLabel: ReturnType<typeof usePrivacyLabel>,
+): string {
+  const lines = [
+    privateLabel("Site", annotation.pageUrl, annotation.pageTitle?.trim() || annotation.pageUrl),
+  ];
   if (annotation.comment.trim()) lines.push("", annotation.comment.trim());
   const targets: string[] = [];
   const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -294,10 +306,13 @@ function previewAnnotationTooltip(annotation: PreviewAnnotationPayload): string 
 }
 
 function ComposerReviewCommentDetails({ comment }: { comment: ReviewCommentContext }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <div className="space-y-2 overflow-hidden rounded-lg border border-border/70 bg-background/70 p-3">
       <div className="space-y-1">
-        <div className="truncate text-xs font-medium text-foreground">{comment.filePath}</div>
+        <div className="truncate text-xs font-medium text-foreground">
+          {privateLabel("File", comment.filePath, comment.filePath)}
+        </div>
         <div className="text-secondary-label text-2xs">
           {comment.sectionTitle} · {comment.rangeLabel}
         </div>
@@ -319,7 +334,7 @@ function ComposerPreviewAnnotationDetails({
   annotation: PreviewAnnotationPayload;
   screenshot: ComposerContextImage | undefined;
 }) {
-  const summary = previewAnnotationTooltip(annotation);
+  const summary = previewAnnotationTooltip(annotation, usePrivacyLabel());
   // The draft drops the annotation's own data URL and keeps the crop as an image.
   const screenshotUrl = annotation.screenshot?.dataUrl || screenshot?.previewUrl;
   return (
@@ -352,6 +367,7 @@ function UnresolvedContextChip(props: { label: string }) {
 }
 
 interface ComposerContextRenderContext {
+  privateLabel: ReturnType<typeof usePrivacyLabel>;
   label: string;
 }
 
@@ -415,7 +431,10 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
         return (
           <ContextChip
             icon={isPullRequest ? <PullRequestGlyph.pullRequest /> : <MessageCircleIcon />}
-            label={reviewCommentContextLabel(entry.record)}
+            label={reviewCommentContextLabel(
+              entry.record,
+              context.privateLabel("File", entry.record.filePath, entry.record.filePath),
+            )}
             kindLabel={isPullRequest ? pullRequestContextKindLabel(entry.record) : "Review comment"}
             details={<ComposerReviewCommentDetails comment={entry.record} />}
             detailsMode={definition.capabilities.details}
@@ -431,7 +450,11 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
         entry.kind === "preview-annotation" ? (
           <ContextChip
             icon={<MousePointerClickIcon />}
-            label={previewAnnotationContextLabel(entry.record)}
+            label={
+              entry.record.comment.trim() || !entry.record.pageTitle?.trim()
+                ? previewAnnotationContextLabel(entry.record)
+                : context.privateLabel("Site", entry.record.pageUrl, entry.record.pageTitle.trim())
+            }
             kindLabel="Preview annotation"
             details={
               <ComposerPreviewAnnotationDetails
@@ -467,7 +490,9 @@ export function ComposerContextReferenceChip(props: {
   label: string;
 }): ReactElement {
   const records = use(ComposerContextRecordsContext);
+  const privateLabel = usePrivacyLabel();
   return composerContextPresentationRegistry.render(props.kind, records.get(props.contextId), {
     label: props.label,
+    privateLabel,
   });
 }

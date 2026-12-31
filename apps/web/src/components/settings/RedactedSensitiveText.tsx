@@ -1,3 +1,4 @@
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useMemo, useState } from "react";
 
 import { cn } from "../../lib/utils";
@@ -31,7 +32,9 @@ export function RedactedSensitiveText(props: {
   readonly hideTooltip: string;
   readonly className?: string;
 }) {
-  const [revealed, setRevealed] = useState(false);
+  const [show, setRevealed] = useState(false);
+  const hidden = usePrivacyMode();
+  const revealed = show && !hidden;
   const value = props.value?.trim();
   const redacted = useMemo(() => (value ? redactedPlaceholder(value) : ""), [value]);
 
@@ -48,6 +51,7 @@ export function RedactedSensitiveText(props: {
               revealed ? "text-muted-foreground" : "select-none text-muted-foreground blur-xs",
               props.className,
             )}
+            disabled={hidden}
             onClick={() => setRevealed((current) => !current)}
             aria-label={props.ariaLabel}
           >

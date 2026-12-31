@@ -34,7 +34,7 @@ export function groupThreadAutomations(
     .toSorted((a, b) => runsAt(a) - runsAt(b) || Number(b.enabled) - Number(a.enabled));
   const next = waiting.filter((task) => Number.isFinite(runsAt(task))).slice(0, 1);
   const later = waiting.filter((task) => !next.includes(task));
-  const foldLabel = later.length === 0 ? "Finished" : "Other automations";
+  const foldLabel = later.length === 0 ? "Finished" : "Other scheduled tasks";
   // A fold that hides a single row saves no space.
   return later.length === 1 && finished.length === 0
     ? { shown: [...failed, ...running, ...next, ...later], folded: [], foldLabel }
@@ -48,8 +48,10 @@ export function threadAutomationStatus(
 ): { readonly label: string; readonly tone: "attention" | "working" | "quiet" } {
   if (task.lastRunStatus === "failed") return { label: "Failed", tone: "attention" };
   if (task.lastRunStatus === "running") return { label: "Sending", tone: "working" };
-  if (isFinishedOnceTask(task, nowMs))
+  if (isFinishedOnceTask(task, nowMs)) {
+    if (task.lastRunHeldByBot) return { label: "Held", tone: "quiet" };
     return { label: task.lastRunStatus === "succeeded" ? "Done" : "Not sent", tone: "quiet" };
+  }
   if (!task.enabled) return { label: "Paused", tone: "quiet" };
   if (task.nextRunAt)
     return { label: nextRunLabel(task.nextRunAt, nowMs, "compact"), tone: "quiet" };

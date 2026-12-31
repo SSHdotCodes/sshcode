@@ -191,6 +191,40 @@ function openStringEnum(schema: Schema.Json): Schema.Json {
   };
 }
 
+// 0.180 can persist audio by file id instead of URL. User input uses camelCase,
+// Responses content (including tool output) uses snake_case.
+function acceptAudioFileIds(name: string, schema: Schema.Json): Schema.Json {
+  if (!isJsonSchemaNode(schema) || !Array.isArray(schema.oneOf)) return schema;
+  const userInput = name === "UserInput";
+  const url = userInput ? "url" : "audio_url";
+  const fileId = userInput ? "fileId" : "file_id";
+  const source = (key: string, prefix: string) => ({
+    type: "object",
+    title: prefix + name,
+    properties: { [key]: { type: "string" } },
+    required: [key],
+  });
+  return {
+    ...schema,
+    oneOf: schema.oneOf.map((variant: Schema.Json) => {
+      if (
+        !isJsonSchemaNode(variant) ||
+        variant.title !== (userInput ? "Audio" : "InputAudio") + name ||
+        !isJsonSchemaNode(variant.properties) ||
+        !(url in variant.properties)
+      )
+        return variant;
+      const { [url]: _url, ...properties } = variant.properties;
+      return {
+        ...variant,
+        properties,
+        required: ["type"],
+        anyOf: [source(url, userInput ? "Url" : "AudioUrl"), source(fileId, "FileId")],
+      };
+    }),
+  };
+}
+
 // Newer Codex identifies a generated image by `fileId` and omits the inline `result`.
 // Requiring `result` fails the whole notification decode and drops the finished image.
 function acceptImageFileIds(schema: Schema.Json): Schema.Json {
@@ -828,7 +862,11 @@ const generateFiles = Effect.fn("generateFiles")(function* () {
                   ? acceptSubagentModel(acceptImageFileIds(definitionSchema))
                   : definitionName === "Account"
                     ? acceptGcpAccount(definitionSchema)
-                    : definitionSchema),
+                    : ["UserInput", "ContentItem", "FunctionCallOutputContentItem"].includes(
+                          definitionName,
+                        )
+                      ? acceptAudioFileIds(definitionName, definitionSchema)
+                      : definitionSchema),
             localDefinitionNames,
             file.namespace,
             exportNameByQualifiedName,

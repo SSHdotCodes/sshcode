@@ -9,7 +9,10 @@ import { createAutocorrectLoader } from "./index.ts";
  * walk. See remoteCorrector.ts for the other end.
  */
 
-/** The loaded model holds about 600 MB, most of what a window left open uses. */
+/**
+ * The loaded model holds about 700 MB, most of what a window uses. A window that opens has none
+ * until somebody types in it: loading takes about a second.
+ */
 const MODEL_REST_AFTER_MS = 10 * 60_000;
 
 const scope = globalThis as unknown as {
@@ -23,5 +26,6 @@ startAutocorrectHost(
     post: (message) => scope.postMessage(message),
     listen: (handler) => scope.addEventListener("message", (event) => handler(event.data)),
   },
-  createAutocorrectLoader({ restAfterMs: MODEL_REST_AFTER_MS }).getAutocorrectEngine,
+  createAutocorrectLoader({ startWithTyping: true, restAfterMs: MODEL_REST_AFTER_MS })
+    .getAutocorrectEngine,
 );

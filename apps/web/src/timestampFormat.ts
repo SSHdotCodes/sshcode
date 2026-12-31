@@ -1,5 +1,5 @@
 import { type TimestampFormat } from "@t3tools/contracts/settings";
-import { calendarDaysUntil, formatDayTime } from "@t3tools/shared/dayTime";
+import { calendarDaysUntil, formatDayTime, localDateTimeFormatter } from "@t3tools/shared/dayTime";
 
 function getTimestampFormatOptions(
   timestampFormat: TimestampFormat,
@@ -83,19 +83,16 @@ export function resolveWeekStartsOn(locale: string | undefined): WeekdayIndex | 
 /** Week start for calendars, from the same locale timestamps are shown in. */
 export const weekStartsOn = resolveWeekStartsOn(timestampLocale);
 
-const timestampFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const timestampFormatterCache = new Map<string, ReturnType<typeof localDateTimeFormatter>>();
 
-function getTimestampFormatter(
-  timestampFormat: TimestampFormat,
-  includeSeconds: boolean,
-): Intl.DateTimeFormat {
+function getTimestampFormatter(timestampFormat: TimestampFormat, includeSeconds: boolean) {
   const cacheKey = `${timestampFormat}:${includeSeconds ? "seconds" : "minutes"}`;
   const cachedFormatter = timestampFormatterCache.get(cacheKey);
   if (cachedFormatter) {
     return cachedFormatter;
   }
 
-  const formatter = new Intl.DateTimeFormat(
+  const formatter = localDateTimeFormatter(
     timestampLocale,
     getTimestampFormatOptions(timestampFormat, includeSeconds),
   );
@@ -106,6 +103,17 @@ function getTimestampFormatter(
 /** Hours and minutes in the user's timestamp format, e.g. `4:30 PM` or `16:30`. */
 export function formatClockTime(ms: number, timestampFormat: TimestampFormat): string {
   return getTimestampFormatter(timestampFormat, false).format(new Date(ms));
+}
+
+const clockTimeCallbacks = new Map<TimestampFormat, (ms: number) => string>();
+
+/** `formatClockTime` as one stable callback per setting, for memoized presentation input. */
+export function clockTimeCallback(timestampFormat: TimestampFormat): (ms: number) => string {
+  const cached = clockTimeCallbacks.get(timestampFormat);
+  if (cached) return cached;
+  const callback = (ms: number) => formatClockTime(ms, timestampFormat);
+  clockTimeCallbacks.set(timestampFormat, callback);
+  return callback;
 }
 
 export function parseTimestampDate(isoDate: string): Date | null {
@@ -122,7 +130,7 @@ export function formatTimestamp(isoDate: string, timestampFormat: TimestampForma
 // Deliberately not the host locale: the tooltip's ordinal suffix and
 // day-before-month order below are English, so a localized month alone would
 // read "4th Juni 2026". Localizing the whole label is a separate change.
-const monthNameFormatter = new Intl.DateTimeFormat("en-US", { month: "long" });
+const monthNameFormatter = localDateTimeFormatter("en-US", { month: "long" });
 
 function ordinalSuffix(day: number): string {
   const lastTwo = day % 100;
@@ -163,11 +171,11 @@ export function formatShortTimestamp(isoDate: string, timestampFormat: Timestamp
   return getTimestampFormatter(timestampFormat, false).format(date);
 }
 
-const numericDateFormatter = new Intl.DateTimeFormat(timestampLocale, {
+const numericDateFormatter = localDateTimeFormatter(timestampLocale, {
   month: "numeric",
   day: "numeric",
 });
-const numericDateWithYearFormatter = new Intl.DateTimeFormat(timestampLocale, {
+const numericDateWithYearFormatter = localDateTimeFormatter(timestampLocale, {
   month: "numeric",
   day: "numeric",
   year: "numeric",
@@ -213,16 +221,13 @@ export function formatUpcomingTimestamp(
   return date ? formatDayTimestamp(date, timestampFormat, nowMs) : "";
 }
 
-const resetTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const resetTimeFormatters = new Map<string, ReturnType<typeof localDateTimeFormatter>>();
 
-function resetTimeFormatter(
-  timestampFormat: TimestampFormat,
-  options: Intl.DateTimeFormatOptions,
-): Intl.DateTimeFormat {
+function resetTimeFormatter(timestampFormat: TimestampFormat, options: Intl.DateTimeFormatOptions) {
   const key = `${timestampFormat}:${JSON.stringify(options)}`;
   const cached = resetTimeFormatters.get(key);
   if (cached) return cached;
-  const formatter = new Intl.DateTimeFormat(timestampLocale, options);
+  const formatter = localDateTimeFormatter(timestampLocale, options);
   resetTimeFormatters.set(key, formatter);
   return formatter;
 }
@@ -244,8 +249,7 @@ export function formatResetMoment(
   }
   const { minute, ...hour } = getTimestampFormatOptions(timestampFormat, false);
   const onTheHour =
-    date.getMinutes() === 0 &&
-    getTimestampFormatter(timestampFormat, false).resolvedOptions().hour12 === true;
+    date.getMinutes() === 0 && getTimestampFormatter(timestampFormat, false).hour12 === true;
   return resetTimeFormatter(timestampFormat, {
     ...(days > 0 ? { weekday: "short" } : {}),
     ...hour,

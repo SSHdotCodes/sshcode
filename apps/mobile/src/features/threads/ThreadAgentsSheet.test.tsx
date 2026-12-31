@@ -24,13 +24,16 @@ const harness = vi.hoisted(() => ({
   appListeners: new Set<(state: string) => void>(),
   subagents: [] as OrchestrationV2Subagent[],
   heldTasks: [] as OrchestrationV2PendingBackgroundTask[],
+  asking: [] as { id: ThreadId; lineage: { parentThreadId: ThreadId } }[],
   dispatch: vi.fn(),
 }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) =>
     atom === "shell"
       ? { pendingBackgroundTasks: harness.heldTasks, lineage: { rootThreadId: "thread" } }
-      : { subagents: harness.subagents, liveCount: harness.subagents.length },
+      : atom === "asking"
+        ? harness.asking
+        : { subagents: harness.subagents, liveCount: harness.subagents.length },
 }));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ dispatch: harness.dispatch }),
@@ -116,7 +119,10 @@ vi.mock("../../components/AppText", () => ({ AppText: "span" }));
 vi.mock("../../lib/useUniwindTheme", () => ({ useUniwindTheme: () => ({}) }));
 vi.mock("../../state/threads", () => ({
   environmentThreadDetails: { turnSubagentsAtom: () => null },
-  environmentThreadShells: { threadShellAtom: () => "shell" },
+  environmentThreadShells: {
+    threadShellAtom: () => "shell",
+    childThreadInputsAtom: () => "asking",
+  },
   useThreadFamily: () => undefined,
 }));
 vi.mock("../../native/StackHeader", () => ({
@@ -127,7 +133,15 @@ vi.mock("./HeldBackgroundWork", () => ({
   HeldBackgroundWorkRow: ({ item }: { item: { label: string } }) => <span>Held: {item.label}</span>,
 }));
 vi.mock("./SubagentRow", () => ({
-  SubagentRow: ({ elapsed }: { elapsed: ReactNode }) => <div>{elapsed}</div>,
+  SubagentRow: ({
+    elapsed,
+    needsYou,
+    subagent,
+  }: {
+    elapsed: ReactNode;
+    needsYou: boolean;
+    subagent: OrchestrationV2Subagent;
+  }) => <div data-row={needsYou ? `${subagent.id} needs you` : subagent.id}>{elapsed}</div>,
 }));
 vi.mock("../../components/MaterialScreenContent", () => ({ MaterialScreenContent: "div" }));
 vi.mock("./ThreadMonitors", () => ({ ThreadMonitorRows: () => null, useThreadMonitors: () => [] }));
@@ -170,6 +184,7 @@ beforeEach(() => {
   harness.appState = "active";
   harness.connectionState = "connected";
   harness.heldTasks = [];
+  harness.asking = [];
   harness.dispatch.mockClear();
   harness.subagents = [
     {
@@ -226,6 +241,26 @@ it("opens and closes a provider subagent's task and latest output in the sheet",
   expect(harness.dispatch).not.toHaveBeenCalled();
   act(() => button!.click());
   expect(host.textContent).not.toContain("Read the clock");
+});
+
+it("puts a subagent that waits for an answer first, also when one of its own asks", () => {
+  const agent = harness.subagents[0]!;
+  const lead = ThreadId.make("thread");
+  const chat = (name: string) => ThreadId.make(`${name}-chat`);
+  harness.subagents = ["works", "asks", "has-asking-child"].map((name) => ({
+    ...agent,
+    id: NodeId.make(name),
+    origin: "app_owned",
+    childThreadId: chat(name),
+  }));
+  harness.asking = [
+    { id: chat("asks"), lineage: { parentThreadId: lead } },
+    { id: chat("nested"), lineage: { parentThreadId: chat("has-asking-child") } },
+  ];
+  mount();
+  expect(
+    [...host.querySelectorAll("[data-row]")].map((row) => row.getAttribute("data-row")),
+  ).toEqual(["asks needs you", "has-asking-child needs you", "works"]);
 });
 
 it("stops ticking when another route covers the sheet", () => {

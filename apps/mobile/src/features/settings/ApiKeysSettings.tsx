@@ -7,6 +7,8 @@ import {
   apiKeyDescription,
   apiKeyConnectionLabel,
   apiKeyRecipient,
+  keyOfOneComputer,
+  proposalChatNote,
 } from "@t3tools/client-runtime/secret-request";
 import * as Redacted from "effect/Redacted";
 import { useState, useRef } from "react";
@@ -89,7 +91,7 @@ function ApiKeyEditor({
   const title = item ? "Replace API key" : "Add API key";
   const description = item
     ? `Replace ${item.name} and keep its expiry and tool connections. Tools already running may keep the old key, which works until you revoke it with its provider.`
-    : "Use this key in all private chats until you delete it. A paired setup keeps copies on Mac and Remote only.";
+    : "Use this key in all private chats until you delete it.";
   const action = busy ? "Saving…" : item ? "Replace key" : "Save key";
   return (
     <AppSheet title={title} onClose={onClose} hideHeaderAction={busy} preventNativeDismiss={busy}>
@@ -289,6 +291,7 @@ function ApiKeyRow(props: {
   readonly refresh: () => void;
 }) {
   const { item, environmentId } = props;
+  const alone = keyOfOneComputer(item);
   const [openedAt] = useState(Date.now);
   const [editing, setEditing] = useState(false);
   const [expiresAt, setExpiresAt] = useState(item.expiresAt);
@@ -302,6 +305,8 @@ function ApiKeyRow(props: {
   const act = async (
     action: "update" | "delete" | "connect" | "disconnect" | "dismiss",
     connection?: ApiKeyConnection,
+    /** The request said that Allow also lets the asking chat's commands get the key. */
+    forChat?: true,
   ) => {
     if (busy || !allowed) return;
     setBusy(true);
@@ -309,7 +314,15 @@ function ApiKeyRow(props: {
     try {
       const result = await (connection &&
       (action === "connect" || action === "disconnect" || action === "dismiss")
-        ? connectionCommand({ environmentId, input: { action, id: item.id, connection } })
+        ? connectionCommand({
+            environmentId,
+            input: {
+              action,
+              id: item.id,
+              connection,
+              ...(action === "connect" && forChat ? { forChat } : {}),
+            },
+          })
         : action === "delete"
           ? remove({ environmentId, input: { action: "delete", id: item.id } })
           : update({ environmentId, input: { action: "update", id: item.id, expiresAt } }));
@@ -347,17 +360,18 @@ function ApiKeyRow(props: {
       {editing && allowed && !item.originalMacCopy ? (
         <>
           <View className="gap-3 px-4 pb-1">
-            {item.proposals?.map(({ connection: c, args, publicOptions }) => (
+            {item.proposals?.map(({ connection: c, args, publicOptions, forChat }) => (
               <View key={"proposal-" + apiKeyConnectionLabel(c)} className="gap-2">
                 <Text className="text-sm font-medium text-foreground">
-                  Connect {c.tool} on {c.device}?
+                  {`Connect ${c.tool}${alone ? "" : ` on ${c.device}`}?`}
                 </Text>
                 <Text selectable className="text-sm text-foreground-muted">
-                  {apiKeyConnectionLabel(c)}
+                  {apiKeyConnectionLabel(c, alone)}
                   {c.baseVariable ? " · " + c.baseVariable : ""}
                 </Text>
                 <Text selectable className="text-sm font-medium text-foreground">
-                  {apiKeyRecipient(c, item.name)} Only connect programs and services you trust.
+                  {apiKeyRecipient(c, item.name, alone)}
+                  {proposalChatNote({ forChat })} Only connect programs and services you trust.
                 </Text>
                 {c.fileTemplate ? (
                   <Text selectable className="text-sm text-foreground-muted">
@@ -379,10 +393,10 @@ function ApiKeyRow(props: {
                 <View className="flex-row flex-wrap gap-2">
                   <RequestActionButton
                     label="Connect"
-                    accessibilityLabel={`Connect ${c.tool} on ${c.device}`}
+                    accessibilityLabel={`Connect ${c.tool}${alone ? "" : ` on ${c.device}`}`}
                     tone="secondary"
                     disabled={busy}
-                    onPress={() => void act("connect", c)}
+                    onPress={() => void act("connect", c, forChat)}
                   />
                   <RequestActionButton
                     label="Dismiss"
@@ -396,10 +410,10 @@ function ApiKeyRow(props: {
             {item.connections?.map((c) => (
               <View key={apiKeyConnectionLabel(c)} className="gap-2">
                 <Text selectable className="text-sm text-foreground">
-                  {apiKeyConnectionLabel(c)}
+                  {apiKeyConnectionLabel(c, alone)}
                 </Text>
                 <Text className="text-sm text-foreground-muted">
-                  {apiKeyRecipient(c, item.name)}
+                  {apiKeyRecipient(c, item.name, alone)}
                 </Text>
                 {c.kind !== "api" &&
                 !c.fileTemplate &&

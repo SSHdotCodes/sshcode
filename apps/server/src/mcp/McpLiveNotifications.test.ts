@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- NodeHttpServer.layer takes a native server factory.
+import * as NodeHttp from "node:http";
 import * as DebugLog from "../debug/DebugLog.ts";
 import { QaSandbox } from "../preview/QaSandbox.ts";
 import * as ComputerUseService from "../computer/ComputerUseService.ts";
@@ -50,7 +52,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema } from "effect/ai";
-import { HttpBody, HttpClient, HttpRouter, HttpServer } from "effect/http";
+import { FetchHttpClient, HttpBody, HttpClient, HttpRouter, HttpServer } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
@@ -319,6 +321,17 @@ const otherEnvironmentScope = scopeWith({
   environmentId: EnvironmentId.make("env-other"),
 });
 
+// NodeHttpServer.layerTest listens on a wildcard but its client calls IPv4 loopback.
+// On macOS a second server can bind that port on loopback and take the POST /mcp.
+const layerTestHttp = HttpServer.layerTestClient.pipe(
+  Layer.provide(
+    FetchHttpClient.layer.pipe(
+      Layer.provide(Layer.succeed(FetchHttpClient.RequestInit)({ keepalive: false })),
+    ),
+  ),
+  Layer.provideMerge(NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 })),
+);
+
 const layerTransport = McpHttpServer.layerMcpTransport.pipe(
   Layer.provide(ServerSettings.layerTest({})),
   Layer.provide(
@@ -559,7 +572,7 @@ it.effect("rejects a bad idle GET and cleans it up on disconnect and DELETE", ()
     });
     expect(ping.status).toBe(404);
     yield* ping.text;
-  }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  }).pipe(Effect.provide(layerTestHttp)),
 );
 
 const layerStubServices = Layer.mergeAll(
@@ -973,7 +986,7 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
     Effect.scoped,
     Effect.provide(
       Layer.mergeAll(
-        NodeHttpServer.layerTest,
+        layerTestHttp,
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-live-notifications-" }).pipe(
           Layer.provide(NodeServices.layer),
         ),
@@ -1110,7 +1123,7 @@ it.effect("scopes per-chat subagent switch tool-list notifications to that threa
       Layer.merge(ThreadLinkFiles.layer, ChatControls.layer).pipe(
         Layer.provideMerge(
           Layer.mergeAll(
-            NodeHttpServer.layerTest,
+            layerTestHttp,
             ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-subagents-scope-" }).pipe(
               Layer.provide(NodeServices.layer),
             ),
@@ -1226,6 +1239,10 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
                 "application/json",
               ),
             });
+            // The test server must own the exact address the client used.
+            expect(new URL(init.request.url).origin).toBe(
+              HttpServer.formatAddress((yield* HttpServer.HttpServer).address),
+            );
             expect(init.status).toBe(200);
             const sessionId = init.headers["mcp-session-id"]!;
             yield* init.text;
@@ -1335,7 +1352,7 @@ it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
         Layer.merge(ThreadLinkFiles.layer, ChatControls.layer).pipe(
           Layer.provideMerge(
             Layer.mergeAll(
-              NodeHttpServer.layerTest,
+              layerTestHttp,
               ServerConfig.layerTest(process.cwd(), {
                 prefix: `t3-mcp-subagents-${mode}-`,
               }).pipe(Layer.provide(NodeServices.layer)),

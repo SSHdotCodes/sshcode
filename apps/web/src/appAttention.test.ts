@@ -66,6 +66,47 @@ describe("app attention", () => {
     dispose();
   });
 
+  it("lets a live row pause when scrolled out during a window switch", () => {
+    const mark = Object.assign(fakeAnimation(Infinity), { animationName: "live-status-turn" });
+    const text = Object.assign(fakeAnimation(Infinity), {
+      animationName: "live-activity-focus-counter",
+    });
+    stubAnimations([mark, text]);
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const dispose = installAppAttentionMotionPause();
+    try {
+      focused.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      // Its intersection observer now also requests a pause.
+      mark.playState = "paused";
+      text.playState = "paused";
+      focused.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      expect([mark.playState, text.playState]).toEqual(["paused", "paused"]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("leaves a finished chat's aura paused after a switch back to the window", () => {
+    const aura = Object.assign(fakeAnimation(Infinity), { animationName: "aura-breathe-light" });
+    stubAnimations([aura]);
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const dispose = installAppAttentionMotionPause();
+    try {
+      focused.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      // SessionAura's CSS holds the effect on blur. The chat finishes, so its
+      // quiet row still asks for a pause after the window comes back.
+      aura.playState = "paused";
+      focused.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      expect(aura.playState).toBe("paused");
+    } finally {
+      dispose();
+    }
+  });
+
   it("lets go of rows that left the page while nobody was watching", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(false);
     stubAnimations([]);
@@ -202,10 +243,13 @@ describe("app attention", () => {
       const glow = loop("row-glow-breathe", 1011, 4000);
       const sway = loop("aura-sway", 1490, 8100);
       const stroke = loop("session-box-wet-paint", 1490, 2600);
+      const badge = loop("session-box-dab", 1490, 1900);
       const spinner = loop("working-strip", 1011, 9600);
       const sheen = loop("aura-sheen", 1011, 9700);
       const other = loop("spin", 1011, 1000);
-      stubAnimations([glow, sway, stroke, spinner, sheen, other].map(({ animation }) => animation));
+      stubAnimations(
+        [glow, sway, stroke, badge, spinner, sheen, other].map(({ animation }) => animation),
+      );
       vi.spyOn(document, "hasFocus").mockReturnValue(true);
       const dispose = installAppAttentionMotionPause();
       document.dispatchEvent(
@@ -215,13 +259,15 @@ describe("app attention", () => {
 
       expect(glow.timing.easing).toBe("steps(120)");
       expect(sway.timing.easing).toBe("steps(243)");
-      expect(stroke.timing.easing).toBe("steps(78)");
+      expect(badge.timing.easing).toBe("steps(57)");
       const step = 1000 / 30;
       const offStep = (time: number) => Math.abs(time / step - Math.round(time / step));
       expect(offStep(glow.animation.startTime)).toBeLessThan(0.001);
       expect(offStep(sway.animation.startTime)).toBeLessThan(0.001);
       expect(Math.abs(glow.animation.startTime - 1011)).toBeLessThanOrEqual(step / 2);
-      // The spinner's strip has steps of its own: stepped twice, it would show a picture twice.
+      // Both strips have steps of their own: stepped twice, they would show a picture twice.
+      expect(offStep(stroke.animation.startTime)).toBeLessThan(0.001);
+      expect(stroke.timing.easing).toBe("linear");
       expect(offStep(spinner.animation.startTime)).toBeLessThan(0.001);
       expect(spinner.timing.easing).toBe("linear");
       // A sheen crosses fast and then rests; other loops are not the working chats'.

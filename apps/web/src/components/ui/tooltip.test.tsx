@@ -211,6 +211,50 @@ describe("Tooltip lazy mounting", () => {
     expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
   });
 
+  it("closes at a click on its trigger, unless that trigger only explains itself", async () => {
+    for (const closeOnClick of [true, false]) {
+      await act(async () =>
+        root.render(
+          <TooltipProvider key={String(closeOnClick)} delay={0} closeDelay={0}>
+            <Tooltip>
+              <TooltipTrigger
+                closeOnClick={closeOnClick}
+                render={
+                  <div tabIndex={0} data-testid="row">
+                    <span data-testid="label">Context</span>
+                  </div>
+                }
+              />
+              <TooltipPopup>How full it is</TooltipPopup>
+            </Tooltip>
+            <p data-testid="beside">Beside</p>
+          </TooltipProvider>,
+        ),
+      );
+      const find = (id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`)!;
+      const press = (target: HTMLElement) =>
+        act(async () => {
+          for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"])
+            target.dispatchEvent(
+              new MouseEvent(type, { bubbles: true, cancelable: true, composed: true, detail: 1 }),
+            );
+          await vi.advanceTimersByTimeAsync(10);
+        });
+      const shown = () =>
+        document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent ?? null;
+      await act(async () => {
+        find("row").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+        find("row").dispatchEvent(new MouseEvent("mouseenter"));
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(shown()).toBe("How full it is");
+      await press(find("label"));
+      expect(shown()).toBe(closeOnClick ? null : "How full it is");
+      await press(find("beside"));
+      expect(shown()).toBeNull();
+    }
+  });
+
   it("dismisses a hovered tooltip that reports its open state when the area scrolls", async () => {
     const onOpenChange = vi.fn();
     await act(async () => {

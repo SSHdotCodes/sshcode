@@ -56,7 +56,9 @@ const stop = (
       commandId: CommandId.make(`stop:${client}:${run.id}`),
       threadId: chat,
       runId: run.id,
-      ...(extra.sendQueuedRunId === undefined ? { holdQueue: true } : extra),
+      ...(extra.sendQueuedRunId === undefined
+        ? { holdQueue: true }
+        : { keepHelpers: true, ...extra }),
     });
   });
 
@@ -187,13 +189,21 @@ export const raceActions: ReadonlyArray<RaceAction> = [
       });
     }),
     check: (server) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const done =
           timesFinished(server.world.state, "two") + timesFinished(server.world.state, "three");
         const sent = server.world.state.sent.some(
           (command) => command.type === "message.dispatch" && command.text === ask("two"),
         );
-        return done === (sent ? 1 : 0) ? [] : [`the edited message was done ${done} times`];
+        if (done !== (sent ? 1 : 0)) return [`the edited message was done ${done} times`];
+        if (!sent) return [];
+        const [edit] = yield* server.sql<{ readonly status: string }>`
+          SELECT status FROM orchestration_command_receipts WHERE command_id = 'edit'
+        `.pipe(Effect.orDie);
+        const expected = edit?.status === "accepted" ? "three" : "two";
+        return timesFinished(server.world.state, expected) === 1
+          ? []
+          : [`the agent missed ${expected} after an edit that was ${edit?.status ?? "never sent"}`];
       }),
   },
   {

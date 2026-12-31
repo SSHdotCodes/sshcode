@@ -8,15 +8,17 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { createRef, useEffect, useMemo } from "react";
 
-import { useConnectedEnvironmentIds } from "~/state/environments";
+import { readConnectedEnvironmentIds, useConnectedEnvironmentIds } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 
-import { askWhichFileToKeep, withdrawFileQuestion } from "./askWhichFileToKeep";
+import { askWhichFileToKeep, sayFileNotSaved, withdrawFileQuestion } from "./askWhichFileToKeep";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
+  checkBeforeFileSave,
   confirmProjectFileQueryData,
+  getProjectFileContentsSent,
   getProjectFileWriteCondition,
   getUnsavedProjectFileQueryData,
   rebaseProjectFileQueryData,
@@ -24,6 +26,8 @@ import {
 } from "./projectFilesQueryState";
 
 const FILE_SAVE_DEBOUNCE_MS = 500;
+/** A full disk or a drive that is away can be fine again a moment later, without a new edit. */
+const FILE_SAVE_RETRY_MS = 15_000;
 
 const isWriteFileError = Schema.is(ProjectWriteFileError);
 const isFileChanged = (error: unknown) =>
@@ -52,18 +56,43 @@ export function useFileSaveCoordinator({
       setup: () => {
         const file = [environmentId, cwd, relativePath] as const;
         let saved: string | undefined;
-        const coordinator = new FileSaveCoordinator({
+        let retrying = false;
+        /** Only the person can say what becomes of the edit. */
+        let asked = false;
+        const coordinator = new FileSaveCoordinator<unknown, unknown>({
           debounceMs: FILE_SAVE_DEBOUNCE_MS,
+          retryMs: FILE_SAVE_RETRY_MS,
+          canRetry: () => !asked,
+          isConnected: () => readConnectedEnvironmentIds().includes(environmentId),
           canPersist: () => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
           onPendingChange: (pending) => onPendingChange(relativePath, pending),
           persist: async () => {
             // A second editor can pick up the same draft before this save starts. Once
             // either confirms or drops it, the queued copy has no revision to write against.
             saved = undefined;
+            asked = false;
             const draft = getUnsavedProjectFileQueryData(...file);
             if (!draft) return AsyncResult.success(undefined);
             let contents = draft.contents;
+            let check = checkBeforeFileSave(...file, retrying);
             for (;;) {
+              if (check) {
+                const both = await rebaseProjectFileQueryData(...file);
+                if (!both) return AsyncResult.fail("unreadable");
+                if ("conflict" in both) {
+                  asked = true;
+                  askWhichFileToKeep(file, coordinator, both.conflict);
+                  return AsyncResult.fail("conflict");
+                }
+                contents = both.contents;
+                if (both.onDisk) {
+                  retrying = false;
+                  saved = contents;
+                  withdrawFileQuestion(file);
+                  return AsyncResult.success(undefined);
+                }
+              }
+              getProjectFileContentsSent(...file)?.add(contents);
               const result = await writeFile({
                 environmentId,
                 input: {
@@ -75,20 +104,25 @@ export function useFileSaveCoordinator({
                 },
               });
               if (result._tag === "Success") {
+                retrying = false;
+                getProjectFileContentsSent(...file)?.clear();
                 saved = contents;
                 withdrawFileQuestion(file);
                 setProjectFileBase(...file, contents, result.value?.revision);
                 return result;
               }
-              if (!isFileChanged(squashAtomCommandFailure(result))) return result;
-              // An agent changed the file since it was read. Its change stays, and so does the edit.
-              const both = await rebaseProjectFileQueryData(...file);
-              if (both === null) return result;
-              if ("conflict" in both) {
-                askWhichFileToKeep(file, coordinator, both.conflict);
+              const error = squashAtomCommandFailure(result);
+              if (!isFileChanged(error)) {
+                retrying = true;
+                // The computer's own answer. Without a connection the app says so elsewhere.
+                if (isWriteFileError(error)) {
+                  getProjectFileContentsSent(...file)?.delete(contents);
+                  sayFileNotSaved(file, coordinator, error.message);
+                }
                 return result;
               }
-              contents = both.contents;
+              // An agent changed the file since it was read.
+              check = true;
             }
           },
           onConfirmed: () =>

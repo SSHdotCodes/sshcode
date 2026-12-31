@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A plain program, started by the code under test.
 /** An ACP agent: Copilot, Qwen, Kimi, Hermes, MiniMax, Vibe, Devin, Kiro, Grok and Antigravity. */
 import * as NodeReadline from "node:readline";
-import { playTurn, unique } from "./moments.mjs";
+import { playTurn, unique, waitForSummary } from "./moments.mjs";
 
 let sessionId = `session-${unique}`;
 const write = (text) => new Promise((resolve) => process.stdout.write(text, () => resolve()));
@@ -39,6 +39,14 @@ const errors = {
 
 function prompt(id, text) {
   const turn = ++turns;
+  if (text.trim() === "/compact") {
+    const base = { sessionUpdate: "compaction_update", compactionId: "compact-" + turn };
+    void update({ ...base, status: "in_progress" });
+    return waitForSummary().then(async () => {
+      await update({ ...base, status: "completed", summary: [{ type: "text", text: "Checked." }] });
+      await send({ id, result: { stopReason: "end_turn" } });
+    });
+  }
   let calls = 0;
   const command = async (title, status, rawOutput) => {
     const toolCallId = `call-${unique}-${turn}-${++calls}`;
@@ -52,7 +60,22 @@ function prompt(id, text) {
     });
     if (status === "completed")
       await update({ sessionUpdate: "tool_call_update", toolCallId, status, rawOutput });
+    else if (process.env.WORST_MODEL_SETTING && text.includes("MOMENT:cut-off")) {
+      // Antigravity can keep a local command running after the prompt has failed.
+      void waitForSummary("command").then(() =>
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          rawOutput: "Built.",
+        }),
+      );
+    }
   };
+  void update({
+    sessionUpdate: "available_commands_update",
+    availableCommands: [{ name: "compact", description: "Summarize this chat" }],
+  });
   return playTurn(text, {
     session: sessionId,
     say: (words) =>

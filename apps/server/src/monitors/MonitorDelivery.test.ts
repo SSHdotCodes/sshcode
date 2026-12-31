@@ -625,12 +625,13 @@ it.effect("keeps retrying adoption after startup with a bounded delay", () =>
   }).pipe(Effect.scoped),
 );
 
-it.effect("treats archived and deleted threads as gone during monitor restart recovery", () =>
+it.effect("after a restart only archived, deleted and restricted chats lose their monitors", () =>
   Effect.gen(function* () {
     const activeId = ThreadId.make("active");
     const archivedId = ThreadId.make("archived");
     const deletedId = ThreadId.make("deleted");
     const restrictedId = ThreadId.make("restricted");
+    const planningId = ThreadId.make("planning");
     const missingId = ThreadId.make("missing");
     const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
       [
@@ -664,6 +665,16 @@ it.effect("treats archived and deleted threads as gone during monitor restart re
         } as unknown as OrchestrationV2ThreadShell,
       ],
       [
+        planningId,
+        {
+          id: planningId,
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          archivedAt: null,
+          deletedAt: null,
+        } as unknown as OrchestrationV2ThreadShell,
+      ],
+      [
         restrictedId,
         {
           id: restrictedId,
@@ -682,6 +693,7 @@ it.effect("treats archived and deleted threads as gone during monitor restart re
         archived: "gone",
         deleted: "gone",
         restricted: "denied",
+        planning: "ok",
         missing: "gone",
       });
     }).pipe(
@@ -700,6 +712,7 @@ it.effect("treats archived and deleted threads as gone during monitor restart re
                     archived: yield* access(archivedId),
                     deleted: yield* access(deletedId),
                     restricted: yield* access(restrictedId),
+                    planning: yield* access(planningId),
                     missing: yield* access(missingId),
                   };
                   yield* Queue.offer(results, snapshot);
@@ -998,9 +1011,10 @@ it.live("stopping a monitor does not wake an idle chat or leave held progress be
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a cancelled monitor drops held and retrying progress and acknowledges them", () =>
+it.effect.each([false, true])("Stop clears pending monitor output (whole chat %s)", (all) =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("stop-drops-held");
+    let generation = 0;
     const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
     const attempted = yield* Queue.unbounded<number>();
     const acknowledged = yield* Queue.unbounded<ReadonlyArray<number>>();
@@ -1038,7 +1052,8 @@ it.effect("a cancelled monitor drops held and retrying progress and acknowledges
         },
       });
       yield* TestClock.adjust("1 second");
-      // Explicit stop cancels everything without waking the chat.
+      // Stopping the whole chat invalidates the generation before the process exits.
+      if (all) generation++;
       yield* Queue.offer(events, {
         ...base,
         sequence: 3,
@@ -1049,11 +1064,13 @@ it.effect("a cancelled monitor drops held and retrying progress and acknowledges
           summary: "Build: stopped",
         },
       });
+      yield* TestClock.adjust(0);
+      const acked = (yield* Queue.clear(acknowledged)).flat().toSorted((a, b) => a - b);
+      expect(acked).toEqual([1, 2, 3]);
       yield* TestClock.adjust("5 minutes");
       expect(dispatched).toEqual([]);
       expect(yield* Queue.clear(attempted)).toEqual([]);
-      const acked = (yield* Queue.takeAll(acknowledged)).flat().toSorted((a, b) => a - b);
-      expect(acked).toEqual([1, 2, 3]);
+      expect(yield* Queue.size(acknowledged)).toBe(0);
     }).pipe(
       Effect.provide(
         MonitorDelivery.layer.pipe(
@@ -1062,7 +1079,7 @@ it.effect("a cancelled monitor drops held and retrying progress and acknowledges
               events: Stream.fromQueue(events),
               acknowledge: (event) =>
                 Queue.offer(acknowledged, event.sequences ?? [event.sequence]).pipe(Effect.asVoid),
-              canDeliver: () => true,
+              canDeliver: (event) => event.generation === generation,
               hasOpenWork: () => true,
               ownsCwd: () => false,
               recover: () => Effect.void,

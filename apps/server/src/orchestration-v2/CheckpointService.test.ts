@@ -889,7 +889,58 @@ it.effect("a chat that moved to another worktree never brings the old folder's f
       CheckpointService.OTHER_FOLDER_RESTORE_MESSAGE,
     );
     assert.deepEqual(yield* inWorktree, ["draft"]);
+    const marker = CheckpointService.movedStartRef(second.checkpoint.ref);
+    // A second rewind can follow a message that failed before starting its turn.
+    yield* checkpoints.deleteStaleRefs({
+      scope: third.scope,
+      keptRef: second.checkpoint.ref,
+      filesKept: false,
+      checkpoints: [third.checkpoint],
+    });
+    // Even a capture finishing after the rewind may only discard its own refs.
+    yield* checkpoints.deleteStaleRefs({ scope: third.scope, checkpoints: [third.checkpoint] });
+    yield* checkpoints.restore({ scope: third.scope, checkpoint: second.checkpoint });
+    assert.deepEqual(yield* inWorktree, ["draft"]);
+    // Keeping the files instead invalidates the starting point even for a stopped turn.
+    yield* checkpoints.deleteStaleRefs({
+      scope: third.scope,
+      keptRef: second.checkpoint.ref,
+      filesKept: true,
+      checkpoints: [],
+    });
+    assert.equal((yield* git("for-each-ref", "--format=%(refname)", marker)).stdout, "");
+    // A stopped turn can leave only the starting point, before its own capture finishes.
+    yield* checkpoints.captureBaseline({ scope: third.scope, ordinalWithinScope: 2 });
+    assert.equal((yield* git("for-each-ref", "--format=%(refname)", marker)).stdout.trim(), marker);
+    yield* checkpoints.deleteStaleRefs({
+      scope: third.scope,
+      keptRef: second.checkpoint.ref,
+      filesKept: false,
+      checkpoints: [],
+    });
+    // The next turn in a different worktree must replace the retained marker.
+    const elsewhere = path.join(root, "elsewhere");
+    yield* git("worktree", "add", "-b", "elsewhere", elsewhere);
+    yield* write(path.join(elsewhere, "another draft"));
+    const replacement = yield* turn(3, elsewhere);
+    assert.deepEqual(
+      replacement.checkpoint.files.map((file) => file.path),
+      ["turn-3"],
+    );
+    yield* checkpoints.restore({ scope: replacement.scope, checkpoint: second.checkpoint });
+    assert.isTrue(yield* fileSystem.exists(path.join(elsewhere, "another draft")));
+    yield* checkpoints.deleteStaleRefs({
+      scope: replacement.scope,
+      keptRef: second.checkpoint.ref,
+      filesKept: false,
+      checkpoints: [replacement.checkpoint],
+    });
     // Back in the project folder its own snapshots count again.
+    const back = yield* turn(3, project);
+    assert.deepEqual(
+      back.checkpoint.files.map((file) => file.path),
+      ["turn-3"],
+    );
     yield* checkpoints.restore({ scope: first.scope, checkpoint: first.checkpoint });
     assert.isTrue(yield* fileSystem.exists(path.join(project, "unsaved-work")));
     assert.isFalse(yield* fileSystem.exists(path.join(project, "turn-2")));

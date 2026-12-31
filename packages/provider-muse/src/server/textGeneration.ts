@@ -21,6 +21,7 @@ import {
   type MuseSdkHost,
 } from "./sdk.ts";
 import { resolveMuseReasoningEffort } from "./modelCatalog.ts";
+import { museIncompleteReply } from "./protocol.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { investigationUnsupported } from "@t3tools/provider-core/server/textGenerationOperations";
 import {
@@ -54,6 +55,7 @@ const TurnCompleted = Schema.Struct({
   sessionId: Schema.String,
   turnId: Schema.String,
   terminal: Schema.String,
+  finishReason: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(Schema.Struct({ message: Schema.String })),
 });
 const ApprovalRequested = Schema.Struct({
@@ -89,9 +91,10 @@ async function generateMuseText(
   let sessionId: string | undefined;
   const turnId = host.connection.mintCommandId();
   const messages = new Map<string, (typeof ItemNotification.Type)["item"]>();
-  let resolveCompletion: (text: string) => void = () => {};
+  type Reply = string | { incomplete: string };
+  let resolveCompletion: (reply: Reply) => void = () => {};
   let rejectCompletion: (error: unknown) => void = () => {};
-  const completion = new Promise<string>((resolve, reject) => {
+  const completion = new Promise<Reply>((resolve, reject) => {
     resolveCompletion = resolve;
     rejectCompletion = reject;
   });
@@ -134,10 +137,12 @@ async function generateMuseText(
         const completed = decodeCompleted(notification.params);
         if (completed.sessionId !== sessionId || completed.turnId !== turnId) return;
         if (completed.terminal === "completed") {
+          const incomplete = museIncompleteReply(completed.finishReason);
+          if (incomplete) return resolveCompletion({ incomplete });
           // A turn may include commentary before its final structured answer.
           const answer = [...messages.values()].findLast((item) => !item.retracted);
           if (answer?.truncated) {
-            rejectCompletion(new Error("Muse text generation returned a truncated response."));
+            resolveCompletion({ incomplete: "Muse returned an incomplete reply." });
           } else {
             resolveCompletion(answer?.text ?? "");
           }
@@ -301,6 +306,8 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
         }),
       ),
     );
+    if (typeof response !== "string")
+      return yield* new TextGenerationError({ operation, detail: response.incomplete });
     const decodeOutput = Schema.decodeEffect(input.outputSchema);
     return yield* decodeJson(extractJsonObject(response)).pipe(
       Effect.flatMap(decodeOutput),

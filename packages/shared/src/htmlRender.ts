@@ -417,6 +417,40 @@ export function readHtmlRenderLinkRequest(data: unknown):
     : undefined;
 }
 
+/** Drawn in an `<img>`, where an SVG runs no script and loads nothing. */
+const HTML_RENDER_DATA_IMAGE_PATTERN =
+  /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|svg\+xml|x-icon|vnd\.microsoft\.icon)[;,]/i;
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower === "::1" ||
+    lower === "::" ||
+    lower === "0.0.0.0" ||
+    /^127(?:\.\d{1,3}){3}$/.test(lower)
+  );
+}
+
+/** The viewer loads the picture with the app's own cookies, so never from the app's server. */
+function isSafeHtmlRenderImageSrc(src: string, parentOrigin?: string): boolean {
+  if (HTML_RENDER_DATA_IMAGE_PATTERN.test(src)) return true;
+  if (!/^https?:\/\//i.test(src)) return false;
+  let parsed: URL;
+  let pathname: string;
+  try {
+    parsed = new URL(src);
+    // The app's server also answers to an escaped path, such as /%61pi.
+    pathname = decodeURIComponent(parsed.pathname);
+  } catch {
+    return false;
+  }
+  if (parsed.origin === parentOrigin) return false;
+  // A picture of the project's own dev server is fine. The app's servers answer under /api.
+  return !(isLoopbackHost(parsed.hostname) && /^\/+api(?:\/|$)/i.test(pathname));
+}
+
 /**
  * The image a framed render's reader clicked, if `data` is an open-image
  * notification for an http(s) or inline image URL. Server-side publishing
@@ -424,13 +458,16 @@ export function readHtmlRenderLinkRequest(data: unknown):
  */
 export function readHtmlRenderImageRequest(
   data: unknown,
+  options?: { readonly parentOrigin?: string },
 ): { readonly src: string; readonly name: string } | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const { jsonrpc, method, params } = data as Record<string, unknown>;
   if (jsonrpc !== "2.0" || method !== OPEN_IMAGE_METHOD) return undefined;
   if (typeof params !== "object" || params === null) return undefined;
   const { src, name } = params as Record<string, unknown>;
-  if (typeof src !== "string" || !/^(?:https?:\/\/|data:image\/)/i.test(src)) return undefined;
+  if (typeof src !== "string" || !isSafeHtmlRenderImageSrc(src, options?.parentOrigin)) {
+    return undefined;
+  }
   const label = typeof name === "string" ? name.trim().slice(0, HTML_RENDER_MAX_TITLE_LENGTH) : "";
   return { src, name: label || "Image" };
 }

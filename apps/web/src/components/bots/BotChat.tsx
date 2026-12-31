@@ -1,4 +1,5 @@
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { displayBot } from "./botName";
 import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -40,6 +41,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { useState, type ReactElement } from "react";
 
+import { useKeptKeys, useKeptState } from "../../hooks/useKeptState";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
@@ -238,7 +240,8 @@ export function BotInfoPanel(
     "anchor" | "handle" | "onPresentationChange" | "defaultInlineOpen"
   > & { readonly environmentId: EnvironmentId; readonly bot: Bot },
 ) {
-  const { environmentId, bot } = props;
+  const { environmentId } = props;
+  const bot = displayBot(props.bot, usePrivacyLabel());
   const runtime = useBotsRuntime(environmentId, true);
   const botRuntime = runtime.byBotId.get(bot.id);
   const presence = useBotPresence(environmentId, bot, botRuntime);
@@ -351,7 +354,7 @@ export function BotInfoPanel(
             <ThreadDetailsControl
               tone="destructive"
               disabled={!canEdit}
-              onClick={() => void remove(environmentId, bot)}
+              onClick={() => void remove(environmentId, props.bot)}
             >
               <Trash2Icon className="size-4" />
               Delete {bot.name}
@@ -367,7 +370,10 @@ function SectionEmpty({ children }: { readonly children: string }) {
   return <p className="px-2.5 pb-1 text-xs leading-normal text-muted-foreground">{children}</p>;
 }
 
-function BotMemorySection(props: {
+const memoryPrefix = (environmentId: EnvironmentId, bot: Bot) =>
+  `bot-note:${environmentId}:${encodeURIComponent(bot.threadId)}:${encodeURIComponent(bot.id)}:`;
+
+export function BotMemorySection(props: {
   readonly environmentId: EnvironmentId;
   readonly bot: Bot;
   readonly runtime: BotRuntimeState | undefined;
@@ -376,17 +382,23 @@ function BotMemorySection(props: {
   readonly canEdit: boolean;
 }) {
   const memory = props.runtime?.memory ?? [];
+  const prefix = memoryPrefix(props.environmentId, props.bot);
+  // A note can be deleted or roll out of the bot's memory while someone edits it.
+  const deleted = useKeptKeys()
+    .filter((key) => key.startsWith(prefix))
+    .map((key) => key.slice(prefix.length))
+    .filter((id) => !memory.some((note) => note.id === id));
   return (
     <ThreadDetailsSection headingId="bot-info-memory" title={BOT_INFO_SECTIONS.memory}>
       {!props.loaded ? (
         <SectionEmpty>{props.failed ? "Couldn't load this right now." : "Loading…"}</SectionEmpty>
-      ) : memory.length === 0 ? (
+      ) : memory.length === 0 && deleted.length === 0 ? (
         <SectionEmpty>{BOT_MEMORY_EMPTY}</SectionEmpty>
       ) : (
         <ul className="m-0 list-none p-0">
-          {memory.toReversed().map((entry) => (
+          {[...memory.toReversed(), ...deleted].map((entry) => (
             <BotMemoryRow
-              key={entry.id}
+              key={prefix + (typeof entry === "string" ? entry : entry.id)}
               environmentId={props.environmentId}
               bot={props.bot}
               entry={entry}
@@ -402,21 +414,36 @@ function BotMemorySection(props: {
 export function BotMemoryRow(props: {
   readonly environmentId: EnvironmentId;
   readonly bot: Bot;
-  readonly entry: BotMemoryEntry;
+  readonly entry: BotMemoryEntry | string;
   readonly canEdit: boolean;
 }) {
-  const { entry } = props;
+  const entry = typeof props.entry === "string" ? null : props.entry;
+  const id = typeof props.entry === "string" ? props.entry : props.entry.id;
   const runBotCommand = useBotCommand();
-  const [editing, setEditing] = useState<{ original: string; text: string } | null>(null);
+  const [editing, setEditing] = useKeptState<{ original: string; text: string } | null>(
+    memoryPrefix(props.environmentId, props.bot) + id,
+    null,
+    (draft) => draft?.original !== draft?.text,
+  );
+  // An edit kept from an earlier visit comes back when the notes load, maybe while somebody types.
+  const [opened, setOpened] = useState(false);
   const [busy, setBusy] = useState(false);
+  const text = editing?.text.trim() ?? "";
+  const over = text.length - BOT_MEMORY_ENTRY_MAX;
+  const conflict =
+    editing &&
+    entry &&
+    entry.text !== editing.original &&
+    text !== editing.original &&
+    text !== entry.text;
+  const canSave = props.canEdit && !busy && !!entry && !conflict && text.length > 0 && over <= 0;
   const save = async () => {
-    if (busy || !editing) return;
-    const text = editing.text.trim();
-    if (text.length === 0) return;
+    if (!editing || !canSave) return;
     if (text === editing.original || text === entry.text) {
       setEditing(null);
       return;
     }
+    const stillCurrent = setEditing(editing);
     setBusy(true);
     const result = await runBotCommand(
       props.environmentId,
@@ -429,10 +456,10 @@ export function BotMemoryRow(props: {
       "Couldn't save the note",
     );
     setBusy(false);
-    if (result.ok) setEditing(null);
+    if (result.ok && stillCurrent()) setEditing(null);
   };
   const removeEntry = async () => {
-    if (busy) return;
+    if (busy || !entry) return;
     setBusy(true);
     await runBotCommand(
       props.environmentId,
@@ -445,10 +472,10 @@ export function BotMemoryRow(props: {
     return (
       <li className="space-y-1.5 px-2.5 py-1.5">
         <Textarea
-          autoFocus
+          autoFocus={opened}
           aria-label="Note"
           value={editing.text}
-          maxLength={BOT_MEMORY_ENTRY_MAX}
+          aria-invalid={over > 0}
           rows={3}
           disabled={busy}
           onChange={(event) => setEditing({ ...editing, text: event.target.value })}
@@ -462,21 +489,31 @@ export function BotMemoryRow(props: {
             }
           }}
         />
+        {!entry ? (
+          <p role="alert" className="text-xs text-destructive">
+            This note was deleted. You can still copy your edit.
+          </p>
+        ) : conflict ? (
+          <p role="alert" className="text-xs wrap-anywhere text-destructive">
+            This note changed. The saved note reads “{entry.text}”
+          </p>
+        ) : over > 0 ? (
+          <p role="alert" className="text-xs text-destructive">
+            {over} over {BOT_MEMORY_ENTRY_MAX}
+          </p>
+        ) : null}
         <div className="flex justify-end gap-1.5">
           <Button size="xs" variant="ghost" onClick={() => setEditing(null)}>
             Cancel
           </Button>
-          <Button
-            size="xs"
-            disabled={busy || editing.text.trim().length === 0}
-            onClick={() => void save()}
-          >
+          <Button size="xs" disabled={!canSave} onClick={() => void save()}>
             Save
           </Button>
         </div>
       </li>
     );
   }
+  if (!entry) return null;
   return (
     <li
       className={cn(
@@ -495,7 +532,10 @@ export function BotMemoryRow(props: {
           part="icon"
           aria-label="Edit note"
           disabled={!props.canEdit || busy}
-          onClick={() => setEditing({ original: entry.text, text: entry.text })}
+          onClick={() => {
+            setOpened(true);
+            setEditing({ original: entry.text, text: entry.text });
+          }}
         >
           <PencilIcon className="size-3.5" />
         </ThreadDetailsControl>
@@ -603,6 +643,7 @@ function BotRoutinesSection(props: {
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  const privateLabel = usePrivacyLabel();
   const routines = (tasksQuery.data?.tasks ?? []).filter(
     (task) => task.threadId === props.threadId && !isFinishedOnceTask(task, nowMs),
   );
@@ -639,34 +680,37 @@ function BotRoutinesSection(props: {
         <SectionEmpty>{BOT_ROUTINES_EMPTY}</SectionEmpty>
       ) : (
         <ul className="m-0 list-none p-0">
-          {routines.map((task) => (
-            <li
-              key={task.id}
-              className={cn(
-                "flex items-center rounded-lg py-1.5",
-                THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
-              )}
-            >
-              <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-foreground/80">{task.title}</p>
-                <p className="truncate text-2xs text-muted-foreground">
-                  {scheduleLabel(task.schedule, timestampFormat, task.nextRunAt)}
-                  {task.enabled && task.nextRunAt !== null
-                    ? ` · next ${relativeLabel(task.nextRunAt, nowMs)}`
-                    : task.enabled
-                      ? ""
-                      : " · off"}
-                </p>
-              </div>
-              <Switch
-                checked={task.enabled}
-                disabled={!canOperate || busyTaskId !== null}
-                aria-label={task.enabled ? `Turn off ${task.title}` : `Turn on ${task.title}`}
-                onCheckedChange={(enabled) => void toggle(task, enabled)}
-              />
-            </li>
-          ))}
+          {routines.map((task) => {
+            const title = privateLabel("Task", task.id, task.title);
+            return (
+              <li
+                key={task.id}
+                className={cn(
+                  "flex items-center rounded-lg py-1.5",
+                  THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
+                )}
+              >
+                <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium text-foreground/80">{title}</p>
+                  <p className="truncate text-2xs text-muted-foreground">
+                    {scheduleLabel(task.schedule, timestampFormat, task.nextRunAt)}
+                    {task.enabled && task.nextRunAt !== null
+                      ? ` · next ${relativeLabel(task.nextRunAt, nowMs)}`
+                      : task.enabled
+                        ? ""
+                        : " · off"}
+                  </p>
+                </div>
+                <Switch
+                  checked={task.enabled}
+                  disabled={!canOperate || busyTaskId !== null}
+                  aria-label={task.enabled ? `Turn off ${title}` : `Turn on ${title}`}
+                  onCheckedChange={(enabled) => void toggle(task, enabled)}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
     </ThreadDetailsSection>

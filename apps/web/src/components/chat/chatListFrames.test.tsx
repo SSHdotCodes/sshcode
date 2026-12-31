@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
-import { Activity, act, createRef } from "react";
+import { Activity, act, createRef, useLayoutEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -36,7 +36,7 @@ async function runFrames(count: number) {
   return ran;
 }
 
-async function show(mode: "visible" | "hidden") {
+async function show(mode: "visible" | "hidden", initialScrollAtEnd = true) {
   await act(async () =>
     root.render(
       <Activity mode={mode}>
@@ -48,7 +48,7 @@ async function show(mode: "visible" | "hidden") {
           renderItem={({ item }) => <div data-row>{item}</div>}
           estimatedItemSize={90}
           recycleItems={false}
-          initialScrollAtEnd
+          initialScrollAtEnd={initialScrollAtEnd}
         />
       </Activity>,
     ),
@@ -154,4 +154,118 @@ it("rests while its chat is hidden and carries on when it is shown again", async
   await runFrames(10);
   expect(scroller.scrollTop).toBe(before + 100);
   expect(frames.size).toBe(0);
+});
+
+it("draws the rows at its place when it was hidden right after a jump", async () => {
+  await show("visible", false);
+  await runFrames(20);
+  const scroller = host.querySelector(".h-full")!;
+  expect(host.textContent).not.toContain("row 19");
+  // The first scroll is handled at once, the next with a frame that never comes: the chat is left.
+  await act(async () => {
+    for (const top of [100, 3_400]) {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event("scroll"));
+    }
+  });
+  await show("hidden", false);
+  await show("visible", false);
+  await runFrames(20);
+  expect(scroller.scrollTop).toBe(3_400);
+  expect(host.textContent).toContain("row 19");
+});
+
+it("keeps text selected in an answer when the finished work row appears above it", async () => {
+  function Chat({ done }: { done: boolean }) {
+    const [fold, setFold] = useState(false);
+    useLayoutEffect(() => {
+      // oxlint-disable-next-line react/set-state-in-effect -- Reproduce the fold arriving before the list finishes removing the thinking row.
+      if (done) setFold(true);
+    }, [done]);
+    const rows = [
+      "prompt",
+      ...(fold ? ["finished"] : []),
+      "working",
+      "answer",
+      ...(done ? [] : ["thinking"]),
+    ];
+    return (
+      <LegendList
+        ref={list}
+        className="h-full"
+        data={rows}
+        keyExtractor={(item) => item}
+        extraData={rows.length}
+        recycleItems={false}
+        alwaysRender={{ keys: ["answer"] }}
+        renderItem={({ item }) => (
+          <div data-row={item}>{item === "answer" ? <p>Selected words</p> : item}</div>
+        )}
+        estimatedItemSize={ROW_HEIGHT}
+        maintainVisibleContentPosition
+      />
+    );
+  }
+  const showRows = async (done: boolean) => {
+    await act(async () => root.render(<Chat done={done} />));
+    await runFrames(10);
+  };
+  await showRows(false);
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(host.querySelector("[data-row=answer] p")!);
+  expect(selection.toString()).toBe("Selected words");
+  await showRows(true);
+  expect(host.textContent).toContain("finished");
+  expect(selection.toString()).toBe("Selected words");
+});
+
+it("moves every row below one that grows while the chat is being scrolled", async () => {
+  const rows = Array.from({ length: 60 }, (_, index) => `row ${index}`);
+  const heights = new Map<string, number>();
+  vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
+    const inside = this.querySelector("[data-row]")?.textContent ?? "";
+    return new DOMRect(
+      0,
+      0,
+      400,
+      this.classList.contains("h-full") ? viewport : (heights.get(inside) ?? ROW_HEIGHT),
+    );
+  });
+  await act(async () =>
+    root.render(
+      <LegendList
+        ref={list}
+        className="h-full"
+        data={rows}
+        keyExtractor={(item) => item}
+        renderItem={({ item }) => <div data-row>{item}</div>}
+        estimatedItemSize={ROW_HEIGHT}
+        recycleItems={false}
+      />,
+    ),
+  );
+  await runFrames(20);
+  const scroller = host.querySelector(".h-full")!;
+  // On the move, so the list may leave rows far below for later.
+  for (const top of [40, 80, 120]) {
+    await act(async () => {
+      scroller.scrollTop = top;
+      scroller.dispatchEvent(new Event("scroll"));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await runFrames(1);
+  }
+  heights.set("row 1", 3_000);
+  await act(async () => {
+    for (const observer of observers) observer.notify();
+  });
+  // A row far below has only an estimated height, which its neighbours share.
+  const { positionAtIndex, sizeAtIndex } = list.current!.getState();
+  const overlapping = rows.filter(
+    (_, index) =>
+      index > 0 &&
+      positionAtIndex(index)! < positionAtIndex(index - 1)! + (sizeAtIndex(index - 1) ?? 1),
+  );
+  expect(overlapping).toEqual([]);
+  expect(positionAtIndex(2)).toBe(ROW_HEIGHT + 3_000);
 });

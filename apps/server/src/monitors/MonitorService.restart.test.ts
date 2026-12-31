@@ -409,7 +409,7 @@ describe("monitors across a server restart", () => {
   );
 
   it.live.each([{ restartable: false }, { restartable: true }, { durable: true }])(
-    "a saved result still reaches a chat that was put into plan mode (%o)",
+    "a saved result still reaches a chat that lost full access (%o)",
     (options) =>
       Effect.gen(function* () {
         if ((yield* HostProcess.Platform) === "win32") return;
@@ -467,7 +467,10 @@ describe("monitors across a server restart", () => {
           yield* service.recover(() => Effect.succeed("denied"));
           const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
           expect(event?.monitorId).toBe(monitorId);
-          expect(event?.notification.outcome).toBe("failed");
+          expect(event?.notification).toMatchObject({
+            outcome: "failed",
+            summary: "Restart test: stopped because this chat no longer has full access",
+          });
           expect(yield* service.list(threadId)).toEqual([]);
         }),
       );

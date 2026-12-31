@@ -720,6 +720,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
       input: {
         threadId: selectedThread.id,
         terminalId,
+        expectedShellId: terminal.shellId,
         data: initialInput,
       },
     });
@@ -728,6 +729,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
     pendingLaunch?.initialInput,
     selectedThread,
     terminal.version,
+    terminal.shellId,
     terminalId,
     writeTerminal,
     canOperateTerminal,
@@ -809,12 +811,13 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
         input: {
           threadId: selectedThread.id,
           terminalId,
+          expectedShellId: terminal.shellId,
           data,
         },
       });
       return result._tag === "Success";
     },
-    [isRunning, selectedThread, terminalId, writeTerminal],
+    [isRunning, selectedThread, terminal.shellId, terminalId, writeTerminal],
   );
 
   const pasteSessionRef = useRef<ReturnType<typeof createTerminalPasteSession> | null>(null);
@@ -1025,10 +1028,12 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
         !readEnvironmentScope(selectedThread.environmentId, AuthTerminalOperateScope)
       )
         return;
-      void closeTerminal({
-        environmentId: selectedThread.environmentId,
-        input: { threadId: selectedThread.id, terminalId },
-      });
+      if (terminal.status === "exited") {
+        void closeTerminal({
+          environmentId: selectedThread.environmentId,
+          input: { threadId: selectedThread.id, terminalId, expectedShellId: terminal.shellId },
+        });
+      }
       if (navigation.isFocused()) {
         navigateAwayAfterExit();
         return;

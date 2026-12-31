@@ -52,7 +52,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { ChatAttachment, UserInputImage } from "./chatAttachment.ts";
+import { ChatAttachment, ImageAttachmentDimensions, UserInputImage } from "./chatAttachment.ts";
 import { ChatTabRef, ModelComparison } from "./chatTabs.ts";
 import {
   OrchestrationGetFullThreadDiffInput,
@@ -588,7 +588,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-  /** Manual wakes restart inactivity without changing the sidebar's sort position. */
+  /** A manual wake, or leaving the archive, restarts inactivity without changing the sidebar's sort position. */
   lastSnoozeWakeAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   limitRecovery: Schema.optional(Schema.NullOr(OrchestrationV2LimitRecovery)),
   /** The most recent automatic waits, even after their recovery is cleared. */
@@ -732,6 +732,10 @@ export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
    * background command's end), so losing it in a restart wakes the turn too.
    */
   wakesAgent: Schema.optional(Schema.Boolean),
+  /** How long it had run, when the restart was a clean one. */
+  ranSeconds: Schema.optional(NonNegativeInt),
+  /** Not cancelled: it goes on as this durable job, whose end wakes the agent. */
+  monitorId: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2RestartCancelledBackgroundWork =
   typeof OrchestrationV2RestartCancelledBackgroundWork.Type;
@@ -859,6 +863,8 @@ export const OrchestrationV2Run = Schema.Struct({
   delegatedTaskId: Schema.optional(NodeId),
   /** Outstanding child results included in this run's provider input. */
   carriedTaskIds: Schema.optional(Schema.Array(NodeId)),
+  /** Of these, the tasks still stopping when the prompt was prepared. Their results can arrive later. */
+  carriedStopTaskIds: Schema.optional(Schema.Array(NodeId)),
   /**
    * Wakes and continuations keep the start of the work they carry on.
    * Read it through orchestrationV2RunWorkStartedAt.
@@ -1334,6 +1340,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   itemIdentityVersion: Schema.optional(Schema.Literal(2)),
   /** Codex deduplicates additional context in memory; this survives its restart. */
   codexAdditionalContextDigest: Schema.optional(TrimmedNonEmptyString),
+  /** The next accepted prompt can point Codex back to the full chat. */
+  codexHistoryCondensed: Schema.optional(Schema.Literal(true)),
   /** ACP rejected this specific conversation's history. A broken transport alone is resumable. */
   invalidatedAcpSessionId: Schema.optional(TrimmedNonEmptyString),
   /** Base64 bytes sent as inline media to this native ACP session, including steers. */
@@ -2154,6 +2162,10 @@ export type OrchestrationV2TurnItemWait = typeof OrchestrationV2TurnItemWait.Typ
  */
 const SubagentForeground = Schema.optional(Schema.Literal(true));
 
+// The first tool event may precede its arguments. JSON drops an undefined input
+// from the event log and snapshots, but later events must still replay.
+const DynamicToolInput = Schema.Unknown.pipe(Schema.withDecodingDefault(Effect.succeed({})));
+
 const OrchestrationV2TurnItemBaseFields = {
   toolNonExecutionKind: Schema.optional(Schema.String),
   toolSurface: Schema.optional(ToolActivitySurface),
@@ -2380,6 +2392,10 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("run_interrupt_request"),
     /** An account move interrupts the provider without stopping the work. */
     forAccountMove: Schema.optionalKey(Schema.Literal(true)),
+    /** Send now. Also the only marker for keeping subagents on older servers. */
+    sendsNext: Schema.optionalKey(Schema.Literal(true)),
+    /** Only this reply was stopped. Its subagents and monitors work on. */
+    keepHelpers: Schema.optionalKey(Schema.Literal(true)),
     message: Schema.String,
   }),
   Schema.Struct({
@@ -2492,7 +2508,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
         }),
       ),
     ),
-    input: Schema.Unknown,
+    input: DynamicToolInput,
     output: Schema.optional(Schema.Unknown),
     overviewAction: Schema.optional(OverviewActionOffer),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
@@ -2721,6 +2737,16 @@ export function preservesThreadActivityTime(event: OrchestrationV2DomainEvent): 
 }
 
 export const OrchestrationV2ThreadProjection = Schema.Struct({
+  /** Header sizes for local pictures on the opening screen. Never a URL or file contents. */
+  openingImages: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        messageId: MessageId,
+        path: Schema.String,
+        ...ImageAttachmentDimensions.fields,
+      }),
+    ),
+  ),
   thread: OrchestrationV2AppThread,
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
@@ -2947,11 +2973,13 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /**
    * Presentation only. Sent whenever the activity run is running: null while it works, set while
    * everything it has in progress only waits (sleeps, agent and chat waits, foreground
-   * subagents). `subagents` counts what it waits on when known. Absent from servers before it.
+   * subagents). Also set between attempts while a chat waits for a connection.
+   * `subagents` counts what it waits on when known. Absent from servers before it.
    */
   turnWait: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
+        connection: Schema.optionalKey(Schema.Literal(true)),
         since: Schema.optional(IsoDateTime),
         until: Schema.optional(IsoDateTime),
         subagents: Schema.optional(NonNegativeInt),
@@ -3431,6 +3459,10 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("run_interrupt_request"),
     /** An account move interrupts the provider without stopping the work. */
     forAccountMove: Schema.optionalKey(Schema.Literal(true)),
+    /** Send now. Also the only marker for keeping subagents on older servers. */
+    sendsNext: Schema.optionalKey(Schema.Literal(true)),
+    /** Only this reply was stopped. Its subagents and monitors work on. */
+    keepHelpers: Schema.optionalKey(Schema.Literal(true)),
     message: Schema.String,
   }),
   Schema.Struct({
@@ -3536,7 +3568,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
         }),
       ),
     ),
-    input: Schema.Unknown,
+    input: DynamicToolInput,
     output: Schema.optional(Schema.Unknown),
     overviewAction: Schema.optional(OverviewActionOffer),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
@@ -3901,16 +3933,23 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     /** Archive only an idle thread that has run nothing since this run. */
     afterRunId: Schema.optional(RunId),
+    /**
+     * Ids of the monitors the person was told this stops. While a durable job runs that is not
+     * among them, or without this field, the server refuses.
+     */
+    stopsMonitors: Schema.optional(Schema.Array(Schema.String)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unarchive"),
     commandId: CommandId,
     threadId: ThreadId,
+    expectedArchivedAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.delete"),
     commandId: CommandId,
     threadId: ThreadId,
+    expectedArchivedAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.settle"),
@@ -4237,6 +4276,8 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     requestId: RuntimeRequestId,
     decision: Schema.optional(ProviderApprovalDecision),
+    /** An answer sent from an open chat must not undo a later archive on another device. */
+    requireUnarchived: Schema.optionalKey(Schema.Literal(true)),
     answers: Schema.optional(ProviderUserInputAnswers),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
   }),
@@ -4565,6 +4606,8 @@ export type OrchestrationV2ServerCommand =
     })
   | (Extract<OrchestrationV2Command, { readonly type: "thread.create" }> & {
       readonly worktreePending?: true;
+      /** A schedule opening a new chat, including one configured by an agent. */
+      readonly scheduledTaskId?: ScheduledTaskId;
       /** Recorded by the launch that resolved Auto. Never accepted from a client. */
       readonly autoModel?: ThreadAutoModel | undefined;
     })
@@ -4713,6 +4756,8 @@ export const OrchestrationV2ArchivedShellSnapshot = Schema.Struct({
   schemaVersion: PositiveInt,
   snapshotSequence: NonNegativeInt,
   projects: Schema.Array(OrchestrationProjectShell),
+  /** When this matches the request's knownThreadsDigest, threads is empty and the client keeps its rows. */
+  threadsDigest: Schema.optional(TrimmedNonEmptyString),
   threads: Schema.Array(OrchestrationV2ThreadShell),
 });
 export type OrchestrationV2ArchivedShellSnapshot = typeof OrchestrationV2ArchivedShellSnapshot.Type;
@@ -4885,6 +4930,8 @@ export const OrchestrationV2ThreadFamily = Schema.Struct({
   olderFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
   /** With a `newest` answer: the chat's finished subagents on another computer, which has their rows. */
   remoteFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** Finished local chats known to be deleted. Archived chats are still readable. */
+  deletedFinishedIds: Schema.optionalKey(Schema.Array(ThreadId)),
   /** The answer to `finished`: one record per subagent that has a chat, its texts cut to a line. */
   finishedSubagents: Schema.optionalKey(Schema.Array(OrchestrationV2Subagent)),
   /** The answer to `ranSince`. */
@@ -4939,6 +4986,8 @@ export const OrchestrationV2SubscribeThreadInput = Schema.Struct({
   acceptCompactIds: Schema.optionalKey(Schema.Boolean),
   /** Accept append-only message text relative to a record delivered on this subscription. */
   acceptTextAppends: Schema.optionalKey(Schema.Boolean),
+  /** Older clients only understand suffixes on message.updated, not streaming turn items. */
+  acceptTurnItemTextAppends: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SubscribeThreadInput = typeof OrchestrationV2SubscribeThreadInput.Type;
 
@@ -4995,12 +5044,30 @@ export const OrchestrationV2ThreadBoundedSnapshot = withRecordIdTable(
 );
 export type OrchestrationV2ThreadBoundedSnapshot = typeof OrchestrationV2ThreadBoundedSnapshot.Type;
 
+const HistoryItemKey = Schema.Struct({
+  id: TurnItemId,
+  ordinal: NonNegativeInt,
+  threadId: Schema.optionalKey(ThreadId),
+  type: Schema.optionalKey(Schema.Literal("fork")),
+});
+
 /** Older timeline page for progressive history. Rows are chronological. */
 export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
   Schema.Struct({
     snapshotSequence: NonNegativeInt,
     /** A conversation request that opted into receiving a full intermediate page. */
     includesActivity: Schema.optionalKey(Schema.Literal(true)),
+    /** The skipped range is [next, anchor) in timeline order. */
+    jump: Schema.optionalKey(
+      Schema.Struct({
+        next: HistoryItemKey,
+        anchor: HistoryItemKey,
+        /** Oldest source first. Only clients requesting around=2 can order fork windows. */
+        forkOrder: Schema.optionalKey(Schema.Array(ThreadId)),
+      }),
+    ),
+    /** First contiguous item when interrupt dependencies precede the page. */
+    pageStart: Schema.optionalKey(TurnItemId),
     items: projectedTurnItemArray(
       OrchestrationV2ProjectedTurnItem,
       OrchestrationV2ProjectedTurnItem.mapFields((fields) => ({
@@ -5095,7 +5162,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
       event: OrchestrationV2DomainEvent,
-      /** Wire-only message.updated suffix. Restore before applying or persisting the event. */
+      /** Wire-only message or streaming reply suffix. Restore before applying or saving the event. */
       textAppendFrom: Schema.optionalKey(NonNegativeInt),
     }),
     // After the known arm: union members are tried in order.
@@ -5480,7 +5547,10 @@ export const OrchestrationV2RpcSchemas = {
     output: OrchestrationGetFullThreadDiffResult,
   },
   getArchivedShellSnapshot: {
-    input: Schema.Struct({}),
+    input: Schema.Struct({
+      /** Null requests a first digest. Older clients omit this and always receive all rows. */
+      knownThreadsDigest: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+    }),
     output: OrchestrationV2ArchivedShellSnapshot,
   },
   getThreadCatchUp: {

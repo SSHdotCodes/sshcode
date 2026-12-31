@@ -7,6 +7,7 @@
  */
 import type {
   AutoModelDecision,
+  AutoModelReport,
   AutoModelWhy,
   ServerProvider,
   SubagentRankingsSnapshot,
@@ -152,6 +153,10 @@ export interface ModelRoutingHookShape {
     input: ModelRoutingSuggestInput,
   ) => Effect.Effect<ModelRoutingSuggestion | null>;
   readonly shadowAutoDecision: (input: ModelRoutingShadowInput) => Effect.Effect<void>;
+  /** Model and route ids for Usage, without asking the decision model. */
+  readonly usageExclusions?: Effect.Effect<
+    Omit<NonNullable<AutoModelReport["modelPicks"]>, "byWork">
+  >;
   /** Whether the owner wants no agent to pick this model (on this account) of its own accord. */
   readonly rulesOut?: (model: string, instanceId?: string) => boolean;
   /**

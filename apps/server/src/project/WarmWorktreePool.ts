@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 
 import { lock } from "proper-lockfile";
 import { ProjectId, T3_PROJECT_FILE_NAME, ThreadId } from "@t3tools/contracts";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -49,6 +50,7 @@ import {
   warmWorktreeRecordName,
 } from "../worktreesDirectory.ts";
 import * as ProjectService from "./ProjectService.ts";
+import { holdsStrangersPullRequest, isOwnSetupCommand } from "./ownSetupCommand.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 
 const MAX_IDLE_MS = Duration.toMillis(Duration.hours(24));
@@ -163,6 +165,8 @@ interface ClaimInput {
 interface WorktreeLease {
   readonly path: string;
   readonly setupReady: boolean;
+  /** The snapshot creates a new commit. Check its inputs before reusing the prepared install. */
+  readonly reuseAfterSnapshot?: (commit: string) => Effect.Effect<boolean>;
   /** The thread's workspace metadata has committed. */
   readonly publish: Effect.Effect<void>;
   readonly abandon: Effect.Effect<void>;
@@ -259,6 +263,9 @@ export const make = (options?: {
       Effect.map((current) => current.spareWorktrees ?? legacyCapacity),
     );
     const shell = env.SHELL || "/bin/sh";
+    // What a setup command gets: the login environment without this server's own settings and
+    // tokens, as in the terminal where the same command runs for a worktree made on demand.
+    const setupEnvironment = yield* mergeProviderInstanceEnvironment(undefined, env);
     // Effect's realPath keeps the caller's letter case; the native one returns the on-disk name,
     // so every path the pool compares has one spelling.
     const realNative = (target: string) => Effect.tryPromise(() => NodeFSP.realpath(target));
@@ -278,6 +285,16 @@ export const make = (options?: {
     const attempted = new Map<string, number>();
     const reservationGate = yield* Semaphore.make(1);
     const recentGate = yield* Semaphore.make(1);
+    const configGates = new Map<string, Semaphore.Semaphore>();
+    const withConfigLock = <A, E, R>(gitDir: string, effect: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        let gate = configGates.get(gitDir);
+        if (!gate) {
+          gate = Semaphore.makeUnsafe(1);
+          configGates.set(gitDir, gate);
+        }
+        return gate.withPermit(effect);
+      });
     const wake = yield* Queue.sliding<void>(1);
     const maintenanceGate = yield* Semaphore.make(1);
     // Context for a miss. An earlier refill decision need not be the cause of this claim.
@@ -597,6 +614,29 @@ export const make = (options?: {
         (projectScriptsInheritDefaults(serverSettings, source) ? declared?.command : undefined) ??
         null;
       if (command !== null && (!cache || command !== declared?.command)) return null;
+      // A branch's own command that the project does not have is offered in the chat, never run
+      // here. Neither is any command on a pull request from another repository.
+      const askGit = (cwd: string, args: ReadonlyArray<string>) =>
+        run(cwd, args, background).pipe(Effect.orElseSucceed(() => ""));
+      if (
+        command !== null &&
+        ((yield* holdsStrangersPullRequest({
+          checkout: target.cwd,
+          commit: target.commit,
+          git: askGit,
+        }).pipe(Effect.provideService(Path.Path, path))) ||
+          (script === null &&
+            !(yield* isOwnSetupCommand({
+              command,
+              projectRoot: source.workspaceRoot,
+              checkout: target.cwd,
+              git: askGit,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            ))))
+      )
+        return null;
 
       // Cold Git invokes post-checkout before setup. Only reuse where that hook
       // would be absent at checkout time, including ignored, generated dispatchers.
@@ -781,6 +821,7 @@ export const make = (options?: {
           cwd: slot,
           extendEnv: true,
           env: {
+            ...setupEnvironment,
             ...projectScriptRuntimeEnv({ project: { cwd: target.cwd }, worktreePath: slot }),
             ...(subagentWorktree ? { T3CODE_SUBAGENT_WORKTREE: "1" } : {}),
             T3CODE_WORKTREE_SETUP_CACHE: phase,
@@ -1098,8 +1139,12 @@ export const make = (options?: {
       const deleted = yield* inRepository(["update-ref", "-d", ref, claim.commit]);
       if (deleted.exitCode !== 0) return false;
       // `branch -D` also dropped the merge-base note the claim wrote; keep that parity.
-      for (const key of ["gh-merge-base", GitVcsDriver.BRANCH_START_COMMIT_KEY])
-        yield* inRepository(["config", "--unset", `branch.${claim.branch}.${key}`]);
+      yield* withConfigLock(
+        gitDir,
+        Effect.forEach(["gh-merge-base", GitVcsDriver.BRANCH_START_COMMIT_KEY], (key) =>
+          inRepository(["config", "--unset", `branch.${claim.branch}.${key}`]),
+        ),
+      );
       return true;
     });
 
@@ -1460,15 +1505,24 @@ export const make = (options?: {
       );
     }).pipe(maintenanceGate.withPermit, Effect.ignore);
 
-    /** Writes shared Git config, retrying only another process holding its lock. */
-    const writeConfig = Effect.fnUntraced(function* (cwd: string, args: readonly string[]) {
-      for (const backoff of [40, 80, 160, 320, 640, undefined]) {
-        const result = yield* runGit(cwd, ["config", ...args]);
-        if (result.exitCode === 0) return;
-        if (backoff === undefined || !/could not lock config file/i.test(result.stderr))
-          return yield* new WarmWorktreeError({ operation: "config" });
-        yield* Effect.sleep(Duration.millis(backoff + (yield* Random.nextIntBetween(0, 40))));
-      }
+    /** Writes shared Git config, serializing same-repo writes and retrying external lock holders. */
+    const writeConfig = Effect.fnUntraced(function* (
+      gitDir: string,
+      cwd: string,
+      args: readonly string[],
+    ) {
+      yield* withConfigLock(
+        gitDir,
+        Effect.gen(function* () {
+          for (const backoff of [40, 80, 160, 320, 640, undefined]) {
+            const result = yield* runGit(cwd, ["config", ...args]);
+            if (result.exitCode === 0) return;
+            if (backoff === undefined || !/could not lock config file/i.test(result.stderr))
+              return yield* new WarmWorktreeError({ operation: "config" });
+            yield* Effect.sleep(Duration.millis(backoff + (yield* Random.nextIntBetween(0, 40))));
+          }
+        }),
+      );
     });
 
     const attachBranchAtHead = Effect.fnUntraced(function* (
@@ -1640,9 +1694,11 @@ export const make = (options?: {
             const ready = record.ready;
             let journaled: Slot | undefined;
             let setupReady = false;
+            let reuseAfterSnapshot: WorktreeLease["reuseAfterSnapshot"];
             const claimable = yield* restore(
               Effect.gen(function* () {
-                setupReady = !input.requiresSetup && (yield* sameInputs(target, ready, setupPlan));
+                const same = yield* sameInputs(target, ready, setupPlan);
+                setupReady = same && !input.requiresSetup;
                 const keepModules = setupPlan.command !== null;
                 // Something already uses this checkout: never clean it or hand it out. A known
                 // reference makes it an ordinary worktree, as retirement would.
@@ -1717,15 +1773,28 @@ export const make = (options?: {
                 }).pipe(Effect.withSpan("WarmWorktreePool.checkout"));
                 journaled = created;
                 yield* writeRecord(slot, created);
-                if (setupReady && setupPlan.command !== null)
-                  yield* runPhase(
+                if (same && setupPlan.command !== null) {
+                  const reuse = runPhase(
                     target,
                     slot,
                     setupPlan.command,
                     "reuse",
                     input.subagentWorktree === true,
                   ).pipe(Effect.withSpan("WarmWorktreePool.reuseSetup"));
+                  if (input.requiresSetup) {
+                    // The base matched above. Compare the frozen edits against that same base,
+                    // using the new commit even if the parent's branch has moved since.
+                    reuseAfterSnapshot = (commit) =>
+                      sameInputs(target, { commit, key: ready.key }, setupPlan).pipe(
+                        Effect.flatMap((matches) =>
+                          matches ? Effect.isSuccess(reuse) : Effect.succeed(false),
+                        ),
+                        Effect.orElseSucceed(() => false),
+                      );
+                  } else yield* reuse;
+                }
                 yield* writeConfig(
+                  target.gitDir,
                   input.cwd,
                   baseBranch
                     ? [`branch.${input.branch}.gh-merge-base`, baseBranch]
@@ -1748,6 +1817,7 @@ export const make = (options?: {
             const lease: WorktreeLease = {
               path: slot,
               setupReady,
+              ...(reuseAfterSnapshot && { reuseAfterSnapshot }),
               publish: postponeRefill.pipe(
                 Effect.andThen(forget(slot)),
                 Effect.andThen(git.invalidateWorktreeCreationCaches(slot)),

@@ -28,6 +28,20 @@ const snapshot = (tree: string, tabId = "tab-a"): PreviewAutomationSnapshot => (
   actionTimeline: [],
   screenshot: { mimeType: "image/png", data: "", width: 1280, height: 800 },
 });
+/** The page an agent has after reading `changes` against the tree it read before. */
+const applied = (before: string, changes: string) => {
+  const lines = before.split("\n");
+  const hunks: Array<{ from: number; removed: number; lines: string[] }> = [];
+  for (const line of changes.split("\n")) {
+    const hunk = /^@(\d+) -(\d+)$/.exec(line);
+    if (hunk) hunks.push({ from: Number(hunk[1]), removed: Number(hunk[2]), lines: [] });
+    else hunks.at(-1)!.lines.push(line);
+  }
+  for (const hunk of hunks.toReversed()) lines.splice(hunk.from, hunk.removed, ...hunk.lines);
+  return lines.join("\n");
+};
+const hunks = (changes: string | undefined) => changes?.match(/^@/gm)?.length ?? 0;
+
 const tree = Array.from(
   { length: 60 },
   (_, i) => `- button "Account ${i}" [ref=t3-page-e${i}]`,
@@ -184,7 +198,7 @@ it.effect("drops repeated names and layout wrappers without moving content", () 
         '      - link "example.com" [ref=t3-page-e12]',
         `  - 'row "Invoice: 1042"':`,
         '    - button "Pay" [ref=t3-page-e16]',
-        '- generic "Opens menu" [ref=t3-page-e17] [cursor=pointer]',
+        '- generic "Opens menu" [ref=t3-page-e17]',
       ].join("\n"),
     );
     const full = yield* observations.observe("agent-a", snapshot(raw), { mode: "full" });
@@ -208,8 +222,7 @@ it.effect("keeps a control's own label only once and a heading's text always", (
     const compact = yield* observations.observe("agent-a", snapshot(raw), {});
     expect(compact.tree).toBe(
       [
-        "- heading [level=2]:",
-        "  - text: Pricing",
+        "- heading [level=2]: Pricing",
         '- link "Wikipedia The Free Encyclopedia" [ref=t3-page-e2]',
         '- button "Hide contents" [ref=t3-page-e3]',
       ].join("\n"),
@@ -278,7 +291,6 @@ it.effect("keeps controls and their context in interactive mode", () =>
     const interactive = yield* observations.observe("agent-a", snapshot(raw), {
       mode: "interactive",
     });
-    expect(interactive.mode).toBe("interactive");
     expect(interactive.tree).toBe(
       [
         "- banner:",
@@ -300,27 +312,27 @@ it.effect("returns compact trees and exact, smaller patches against explicit bas
     expect(first.tree).toBe(tree);
     const nextTree = tree.replace("Account 20", "Saved account 20");
     const next = yield* observations.observe("agent-a", snapshot(nextTree), {
-      since: first.snapshotId,
+      since: first.snapshotId!,
     });
-    expect(next.baseSnapshotId).toBe(first.snapshotId);
-    expect(next.changes).toBeDefined();
-    const lines = first.tree!.split("\n");
-    for (const change of next.changes!.toReversed())
-      lines.splice(change.fromLine, change.deleteCount, ...change.lines);
-    expect(lines.join("\n")).toBe(nextTree);
+    expect(applied(first.tree!, next.changes!)).toBe(nextTree);
     expect(Buffer.byteLength(JSON.stringify(next))).toBeLessThan(
       Buffer.byteLength(JSON.stringify(first)) / 4,
     );
     const unchanged = yield* observations.observe("agent-a", snapshot(nextTree), {
-      since: next.snapshotId,
+      since: next.snapshotId!,
     });
-    expect(unchanged.unchanged).toBe(true);
-    expect(unchanged.tree).toBeUndefined();
-    expect(unchanged.changes).toBeUndefined();
+    // Nothing new, so nothing repeated: the id the agent sent goes on standing for this page.
+    expect(unchanged).toEqual({ unchanged: true });
+    yield* TestClock.adjust("10 minutes");
+    yield* observations.observe("agent-a", snapshot(nextTree), { since: next.snapshotId! });
+    yield* TestClock.adjust("10 minutes");
+    expect(
+      yield* observations.observe("agent-a", snapshot(nextTree), { since: next.snapshotId! }),
+    ).toMatchObject({ unchanged: true });
     const retry = yield* observations.observe("agent-a", snapshot(nextTree), {
-      since: first.snapshotId,
+      since: first.snapshotId!,
     });
-    expect(retry.changes).toEqual(next.changes);
+    expect(retry.tree ?? applied(first.tree!, retry.changes!)).toBe(nextTree);
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
 
@@ -331,14 +343,11 @@ it.effect("keeps sparse edits small when early text changes shift the bounded ta
     const raw = tree.replace('Account 1"', `Account ${"expanded name ".repeat(12)}"`);
     const next = yield* observations.observe("agent-a", snapshot(raw), {
       maxChars: 2000,
-      since: first.snapshotId,
+      since: first.snapshotId!,
     });
     const full = yield* observations.observe("agent-a", snapshot(raw), { maxChars: 2000 });
-    expect(next.changes?.length).toBeGreaterThan(1);
-    const lines = first.tree!.split("\n");
-    for (const change of next.changes!.toReversed())
-      lines.splice(change.fromLine, change.deleteCount, ...change.lines);
-    expect(lines.join("\n")).toBe(full.tree);
+    expect(hunks(next.changes)).toBeGreaterThan(1);
+    expect(applied(first.tree!, next.changes!)).toBe(full.tree);
     expect(JSON.stringify(next).length).toBeLessThan(JSON.stringify(full).length / 2);
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
@@ -360,24 +369,19 @@ it.effect("reconstructs inserts, deletions, repeated lines, rewrites and empty p
     for (const variant of variants) {
       const first = yield* observations.observe("agent-a", snapshot(tree), {});
       const next = yield* observations.observe("agent-a", snapshot(variant), {
-        since: first.snapshotId,
+        since: first.snapshotId!,
       });
       const full = yield* observations.observe("agent-a", snapshot(variant), {});
-      const lines = first.tree!.split("\n");
-      if (next.changes)
-        for (const change of next.changes.toReversed())
-          lines.splice(change.fromLine, change.deleteCount, ...change.lines);
-      expect(next.tree ?? lines.join("\n")).toBe(full.tree);
+      expect(next.tree ?? applied(first.tree!, next.changes!)).toBe(full.tree);
     }
     const first = yield* observations.observe("agent-a", snapshot(tree), {});
     const renamed = yield* observations.observe(
       "agent-a",
       { ...snapshot(tree), title: "Updated title", loading: true },
-      { since: first.snapshotId },
+      { since: first.snapshotId! },
     );
-    expect(renamed.title).toBe("Updated title");
-    expect(renamed.loading).toBe(true);
-    expect(renamed.unchanged).toBeUndefined();
+    // The same tree under a new title: only the title and that it loads are news.
+    expect(renamed).toEqual({ title: "Updated title", loading: true, unchanged: true });
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
 
@@ -395,7 +399,7 @@ it.effect(
       ] as const) {
         const next = yield* observations.observe(namespace, page, {
           ...options,
-          since: first.snapshotId,
+          since: first.snapshotId!,
         });
         expect(next.tree).toBeDefined();
         expect(next.unchanged).toBeUndefined();
@@ -411,12 +415,12 @@ it.effect("expires baselines and safely falls back after eviction or an unknown 
     yield* TestClock.adjust("16 minutes");
     expect(yield* observations.observeActionChange("agent-a", snapshot(tree))).toBeUndefined();
     expect(
-      (yield* observations.observe("agent-a", snapshot(tree), { since: first.snapshotId })).tree,
+      (yield* observations.observe("agent-a", snapshot(tree), { since: first.snapshotId! })).tree,
     ).toBe(tree);
     for (let i = 0; i < 130; i++)
       yield* observations.observe("agent-a", snapshot(`${tree}\n- text: ${i}`), {});
     expect(
-      (yield* observations.observe("agent-a", snapshot(tree), { since: first.snapshotId })).tree,
+      (yield* observations.observe("agent-a", snapshot(tree), { since: first.snapshotId! })).tree,
     ).toBe(tree);
     expect(
       (yield* observations.observe("agent-a", snapshot(tree), { since: "unknown" })).tree,
@@ -458,7 +462,16 @@ it.effect(
         '- table [ref=t3-p-e1]:\n  - row "Plan Price Choose" [ref=t3-p-e2]:\n    - columnheader "Plan" [ref=t3-p-e3]\n    - columnheader "Price" [ref=t3-p-e4]\n    - columnheader "Choose" [ref=t3-p-e5]\n  - row "Pro $123 Buy" [ref=t3-p-e6]:\n    - cell "Pro" [ref=t3-p-e7]\n    - cell "$123" [ref=t3-p-e8]\n    - button "Buy" [ref=t3-p-e9]';
       const compact = yield* observations.observe("agent-a", snapshot(raw), {});
       expect(compact.tree?.match(/\$123/g)).toHaveLength(1);
-      expect(compact.tree).toContain('columnheader "Price"');
+      expect(compact.tree).toBe(
+        [
+          "- table:",
+          "  - columnheaders: Plan | Price | Choose",
+          "  - row:",
+          '    - cell "Pro"',
+          '    - cell "$123"',
+          '    - button "Buy" [ref=t3-p-e9]',
+        ].join("\n"),
+      );
       expect(compact.tree).toContain('button "Buy" [ref=t3-p-e9]');
       expect(compact.tree).not.toContain("t3-p-e8");
       const full = yield* observations.observe("agent-a", snapshot(raw), { mode: "full" });
@@ -507,12 +520,11 @@ it.effect("reports an action's page change against the caller's latest snapshot"
     const first = yield* observations.observe("agent-a", snapshot(tree), { mode: "interactive" });
     const clicked = tree.replace('"Account 3"', '"Account 3 (saved)"');
     const change = yield* observations.observeActionChange("agent-a", snapshot(clicked));
-    expect(change).toMatchObject({
-      baseSnapshotId: first.snapshotId,
-      changes: [
-        { fromLine: 3, deleteCount: 1, lines: ['- button "Account 3 (saved)" [ref=t3-page-e3]'] },
-      ],
+    expect(change).toEqual({
+      snapshotId: expect.any(String),
+      changes: '@3 -1\n- button "Account 3 (saved)" [ref=t3-page-e3]',
     });
+    expect(applied(first.tree!, change!.changes!)).toBe(clicked);
     // Another caller or tab has its own baseline.
     expect(yield* observations.observeActionChange("agent-b", snapshot(clicked))).toBeUndefined();
     expect(
@@ -521,7 +533,13 @@ it.effect("reports an action's page change against the caller's latest snapshot"
 
     // The next action diffs against the change the caller just saw.
     const again = yield* observations.observeActionChange("agent-a", snapshot(clicked));
-    expect(again).toMatchObject({ baseSnapshotId: change!.snapshotId, unchanged: true });
+    expect(again).toEqual({ unchanged: true });
+    expect(
+      yield* observations.observe("agent-a", snapshot(clicked), {
+        mode: "interactive",
+        since: change!.snapshotId!,
+      }),
+    ).toEqual({ unchanged: true });
 
     // A rewritten page is left for a snapshot, and the baseline stays the one the caller saw.
     const rewritten = Array.from(
@@ -529,14 +547,20 @@ it.effect("reports an action's page change against the caller's latest snapshot"
       (_, i) => `- link "Result number ${i} with a long title" [ref=t3-page-r${i}]`,
     ).join("\n");
     const large = yield* observations.observeActionChange("agent-a", snapshot(rewritten));
-    expect(large).toEqual({
+    expect(large).toEqual({ note: "The page changed a lot; take a snapshot to see it." });
+    // An action that leads to another page always says where to.
+    const moved = yield* observations.observeActionChange("agent-a", {
+      ...snapshot(rewritten),
+      url: "https://example.test/results",
+      title: "Results",
+    });
+    expect(moved).toMatchObject({ url: "https://example.test/results", title: "Results" });
+    const after = yield* observations.observeActionChange("agent-a", snapshot(clicked));
+    expect(after).toEqual({
       url: "https://example.test/account",
       title: "Account",
-      loading: false,
-      note: "The page changed a lot; take a snapshot to see it.",
+      unchanged: true,
     });
-    const after = yield* observations.observeActionChange("agent-a", snapshot(clicked));
-    expect(after).toMatchObject({ baseSnapshotId: again!.snapshotId, unchanged: true });
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
 
@@ -548,10 +572,7 @@ it.effect("shows a short changed page even when a patch would be longer", () =>
     const change = yield* observations.observeActionChange("agent-a", saved);
     expect(change).toMatchObject({ tree: "- status: Saved" });
     expect(change?.snapshotId).toBeDefined();
-    expect(yield* observations.observeActionChange("agent-a", saved)).toMatchObject({
-      baseSnapshotId: change!.snapshotId,
-      unchanged: true,
-    });
+    expect(yield* observations.observeActionChange("agent-a", saved)).toEqual({ unchanged: true });
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );
 
@@ -565,11 +586,11 @@ it.effect("clamps maxChars into 500-20000 and reports the clamp only when applie
 
     // Subsequent action diff reuses the clamped budget without repeating the clamp note.
     const same = yield* observations.observe("agent-a", snapshot(tree), {
-      since: low.snapshotId,
+      since: low.snapshotId!,
       maxChars: 500,
     });
     expect(same.unchanged).toBe(true);
-    expect(same.omitted).not.toContain("maxChars clamped to 500");
+    expect(same.omitted ?? []).not.toContain("maxChars clamped to 500");
 
     const high = yield* observations.observe("agent-a", snapshot('- button "Ok" [ref=e1]'), {
       maxChars: 80_000,
@@ -581,4 +602,192 @@ it.effect("clamps maxChars into 500-20000 and reports the clamp only when applie
     });
     expect(exact.omitted).toBeUndefined();
   }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect("folds what a table row or a wrapper only says into one line", () =>
+  Effect.gen(function* () {
+    const observations = yield* BrowserObservations.BrowserObservations;
+    const raw = [
+      "- table [ref=e1]:",
+      '  - row "Machine Chats Status" [ref=e2]:',
+      '    - columnheader "Machine" [ref=e3]',
+      '    - columnheader "Chats" [ref=e4]',
+      '    - columnheader "Status" [ref=e5]',
+      '  - row "Mac Online" [ref=e6]:',
+      '    - cell "Mac" [ref=e7]',
+      "    - cell [ref=e8]",
+      '    - cell "Online" [ref=e9]:',
+      "      - generic [ref=e10]: Online",
+      '  - row "a | b 2" [ref=e11]:',
+      '    - cell "a | b" [ref=e12]',
+      '    - cell "2" [ref=e13]',
+      '- switch "Keep awake" [checked] [ref=e14] [cursor=pointer]',
+      "- checkbox [checked] [ref=e15]",
+      '- switch "Beta" [ref=e16] [cursor=pointer]',
+      "- checkbox [checked] [ref=e17]",
+      '- combobox "Workspace" [ref=e18]:',
+      "  - generic [ref=e19]: Current checkout",
+      "- generic [ref=e20]: ·",
+      "- generic [ref=e21]: '*'",
+      "- status [ref=e22]",
+      "- dialog [ref=e23]",
+    ].join("\n");
+    const compact = yield* observations.observe("agent-a", snapshot(raw), {});
+    expect(compact.tree).toBe(
+      [
+        "- table:",
+        "  - columnheaders: Machine | Chats | Status",
+        // The empty cell keeps its place, so each value stays under its heading.
+        "  - row: Mac |  | Online",
+        // A cell with the divider in it is not folded.
+        "  - row:",
+        '    - cell "a | b"',
+        '    - cell "2"',
+        // The hidden field of the switch says the same again; one in another state does not.
+        '- switch "Keep awake" [checked] [ref=e14]',
+        '- switch "Beta" [ref=e16]',
+        "- checkbox [checked] [ref=e17]",
+        '- combobox "Workspace" [ref=e18]: Current checkout',
+        "- generic: '*'",
+        "- dialog",
+      ].join("\n"),
+    );
+    const interactive = yield* observations.observe("agent-a", snapshot(raw), {
+      mode: "interactive",
+    });
+    expect(interactive.tree).not.toContain("Machine");
+    expect(interactive.tree).toContain('switch "Beta" [ref=e16]');
+  }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect("names a page once per caller and tab, and again after a while", () =>
+  Effect.gen(function* () {
+    const observations = yield* BrowserObservations.BrowserObservations;
+    const url = "https://example.test/account";
+    expect(yield* observations.newUrl("agent-a", "tab-a", url)).toBe(url);
+    expect(yield* observations.newUrl("agent-a", "tab-a", url)).toBeUndefined();
+    expect(yield* observations.newUrl("agent-a", "tab-a", undefined)).toBeUndefined();
+    expect(yield* observations.newUrl("agent-b", "tab-a", url)).toBe(url);
+    expect(yield* observations.newUrl("agent-a", "tab-b", url)).toBe(url);
+    // A person or the page itself went elsewhere, and back.
+    expect(yield* observations.newUrl("agent-a", "tab-a", `${url}/2`)).toBe(`${url}/2`);
+    expect(yield* observations.newUrl("agent-a", "tab-a", url)).toBe(url);
+    // A snapshot names the page too.
+    yield* observations.observe("agent-c", snapshot(tree), {});
+    expect(yield* observations.newUrl("agent-c", "tab-a", url)).toBeUndefined();
+    yield* TestClock.adjust("10 minutes");
+    expect(yield* observations.newUrl("agent-a", "tab-a", url)).toBeUndefined();
+    yield* TestClock.adjust("6 minutes");
+    expect(yield* observations.newUrl("agent-a", "tab-a", url)).toBe(url);
+  }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect("sends the whole tree when a line of the page reads like the start of a change", () =>
+  Effect.gen(function* () {
+    const observations = yield* BrowserObservations.BrowserObservations;
+    const text = (last: string) => ({
+      ...snapshot(""),
+      accessibilityTree: undefined,
+      visibleText: `${tree}\n${last}`,
+    });
+    const first = yield* observations.observe("agent-a", text("before"), {});
+    const next = yield* observations.observe("agent-a", text("@1 -1"), {
+      since: first.snapshotId!,
+    });
+    expect(next.changes).toBeUndefined();
+    expect(next.tree).toContain("@1 -1");
+  }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect(
+  "reports loading finishing, re-tells expired page identity on actions, and clears title on navigation",
+  () =>
+    Effect.gen(function* () {
+      const observations = yield* BrowserObservations.BrowserObservations;
+      const page = snapshot(tree);
+      // A loading page that finishes with the same tree must say loading is false, not only unchanged.
+      const loading = yield* observations.observe("agent-load", { ...page, loading: true }, {});
+      expect(loading.loading).toBe(true);
+      const settled = yield* observations.observe(
+        "agent-load",
+        { ...page, loading: false },
+        {
+          since: loading.snapshotId!,
+        },
+      );
+      expect(settled).toEqual({ loading: false, unchanged: true });
+      // Once told it stopped loading, a later unchanged check omits loading again.
+      expect(
+        yield* observations.observe(
+          "agent-load",
+          { ...page, loading: false },
+          {
+            since: loading.snapshotId!,
+          },
+        ),
+      ).toEqual({ unchanged: true });
+
+      // An action after the 15-minute place TTL still re-tells url and title while the baseline lives.
+      yield* observations.newUrl("agent-ttl", "tab-a", page.url, page.title);
+      yield* TestClock.adjust("2 minutes");
+      yield* observations.observe("agent-ttl", page, {});
+      yield* TestClock.adjust("14 minutes");
+      expect(yield* observations.observeActionChange("agent-ttl", page)).toEqual({
+        url: page.url,
+        title: page.title,
+        unchanged: true,
+      });
+
+      // Navigating to a new URL clears the earlier page's title, even if the new page later reuses it.
+      const first = yield* observations.observe("agent-nav", page, {});
+      yield* observations.newUrl("agent-nav", "tab-a", "https://example.test/other", "Other");
+      expect(
+        yield* observations.observe(
+          "agent-nav",
+          { ...page, url: "https://example.test/other", title: page.title },
+          { since: first.snapshotId! },
+        ),
+      ).toEqual({ title: page.title, unchanged: true });
+    }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
+);
+
+it.effect(
+  "keeps focused switches deduped and leaves cells with leading or trailing pipes unfolded",
+  () =>
+    Effect.gen(function* () {
+      const observations = yield* BrowserObservations.BrowserObservations;
+      const raw = [
+        "- table [ref=e1]:",
+        '  - row "Host Note Status" [ref=e2]:',
+        '    - columnheader "Host" [ref=e3]',
+        '    - columnheader "Note" [ref=e4]',
+        '    - columnheader "Status" [ref=e5]',
+        '  - row "Pi | lead Idle" [ref=e6]:',
+        '    - cell "Pi" [ref=e7]',
+        '    - cell "| lead" [ref=e8]',
+        '    - cell "Idle" [ref=e9]',
+        '  - row "Box trail | Idle" [ref=e10]:',
+        '    - cell "Box" [ref=e11]',
+        '    - cell "trail |" [ref=e12]',
+        '    - cell "Idle" [ref=e13]',
+        '- switch "Keep awake" [checked] [active] [ref=e14]',
+        "- checkbox [checked] [ref=e15]",
+      ].join("\n");
+      const compact = yield* observations.observe("agent-a", snapshot(raw), {});
+      expect(compact.tree).toBe(
+        [
+          "- table:",
+          "  - columnheaders: Host | Note | Status",
+          "  - row:",
+          '    - cell "Pi"',
+          '    - cell "| lead"',
+          '    - cell "Idle"',
+          "  - row:",
+          '    - cell "Box"',
+          '    - cell "trail |"',
+          '    - cell "Idle"',
+          '- switch "Keep awake" [checked] [active] [ref=e14]',
+        ].join("\n"),
+      );
+    }).pipe(Effect.provide(BrowserObservations.layer.pipe(Layer.provide(NodeCrypto.layer)))),
 );

@@ -156,7 +156,9 @@ function createShownPhaseAtom(
         phase = presentation?.connection.phase ?? null;
         if (phase === "connected") wasConnected = true;
         else if (!dropped()) wasConnected = false;
-        drop.update(dropped() ? "dropped" : "steady", dropped() ? true : null);
+        // Already said to be silent, a drop is no news and needs no wait of its own.
+        const troubled = dropped() || presentation?.connection.checking === true;
+        drop.update(troubled ? "dropped" : "steady", troubled ? true : null);
       };
       get.subscribe(presentationAtom(environmentId), (presentation) => {
         read(presentation);

@@ -16,6 +16,18 @@ export function canContinueOnAnotherModel(
   );
 }
 
+/**
+ * Failures the same model can get past when asked again: a passing one, or one the owner has put
+ * right since, such as a sign-in. A usage limit waits for its reset, and has Resume.
+ */
+export function canTryAgain(errorClass: OrchestrationV2ProviderFailureClass): boolean {
+  return (
+    errorClass !== "usage_limit" &&
+    errorClass !== "permission_error" &&
+    errorClass !== "validation_error"
+  );
+}
+
 // The strongest general harnesses first; others keep the order they were given in.
 const DRIVER_ORDER = ["claudeAgent", "codex", "grok"];
 /** Lower is stronger; every other harness ranks equal, after these. */

@@ -6,11 +6,8 @@ import { threadEnvironment } from "../state/threads";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useUiStateStore } from "../uiStateStore";
 
-// Module-level so each thread is considered once per page load. The visit
-// command is idempotent server-side (the server keeps max(stored, supplied)),
-// so repeats across page loads are harmless — this only avoids re-dispatching
-// within a session.
-const migratedThreadKeys = new Set<string>();
+// Only pending and failed imports need a guard across renders and remounts.
+const attemptedImports = new Set<string>();
 // An unchanged row was already looked at, and nearly every row is unchanged in each update.
 const consideredThreads = new WeakSet<object>();
 
@@ -32,10 +29,8 @@ export function useThreadVisitedMigration(): void {
       // the local value in play and reconsider if the server upgrades.
       if (thread.lastVisitedAt === undefined) continue;
       const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-      if (migratedThreadKeys.has(threadKey)) continue;
-      migratedThreadKeys.add(threadKey);
       const local = useUiStateStore.getState().threadLastVisitedAtById[threadKey];
-      if (!local) continue;
+      if (!local || attemptedImports.has(threadKey)) continue;
       // If the server already has a watermark (including a mark-unread rewind
       // from another device), it is authoritative; drop the stale browser copy
       // instead of pushing it back over the server's state.
@@ -50,11 +45,15 @@ export function useThreadVisitedMigration(): void {
       }
       // A failed visit keeps the local copy and waits for the next page load. Its rollback
       // changes `threads`, so retrying from here would loop while a computer is offline.
+      attemptedImports.add(threadKey);
       void visitThreadMutation({
         environmentId: thread.environmentId,
         input: { threadId: thread.id, visitedAt: local },
       }).then((result) => {
-        if (result._tag === "Success") useUiStateStore.getState().clearThreadVisited(threadKey);
+        if (result._tag !== "Success") return;
+        attemptedImports.delete(threadKey);
+        const store = useUiStateStore.getState();
+        if (store.threadLastVisitedAtById[threadKey] === local) store.clearThreadVisited(threadKey);
       });
     }
   }, [threads, visitThreadMutation]);

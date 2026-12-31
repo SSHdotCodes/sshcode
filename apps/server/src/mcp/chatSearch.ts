@@ -36,13 +36,19 @@ export const searchChats = Effect.fn("mcp.searchChats")(function* (
         (projectId === undefined || match.projectId === projectId) &&
         (readable === null || readable.has(match.threadId)),
     )
-    .map(({ threadId, title, messageId, messageCreatedAt, activityAt, by, snippet }) => {
-      const at = messageCreatedAt ?? activityAt;
+    .map((match) => {
+      const { threadId, title, messageId, by, snippet, matchedPullRequest } = match;
+      const at = match.messageCreatedAt ?? match.activityAt;
       return {
         threadId,
         title: title ?? "",
+        ...(match.matchedModel ? { model: match.matchedModel } : {}),
         ...(at === undefined ? {} : { at: minute(at) }),
-        ...(messageId ? { by, snippet, itemId: TurnItemId.make(messageId) } : {}),
+        ...(messageId
+          ? { by, snippet, itemId: TurnItemId.make(messageId) }
+          : matchedPullRequest
+            ? { snippet: `PR ${matchedPullRequest}` }
+            : {}),
         ...(threadId === callerId ? { thisChat: true as const } : {}),
       };
     });

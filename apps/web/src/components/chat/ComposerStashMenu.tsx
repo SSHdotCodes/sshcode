@@ -1,6 +1,5 @@
 import { BookmarkIcon, FileIcon, SearchIcon } from "lucide-react";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 
 import { RelativeTimeLabel } from "~/components/RelativeTimeLabel";
 import { usePrivacyMode } from "~/hooks/usePrivacyMode";
@@ -18,13 +17,13 @@ function missingImageCount(entry: PromptStashEntry): number {
   return entry.droppedImageNames.length + (entry.unreadableImageNames?.length ?? 0);
 }
 
-function stashText(entry: PromptStashEntry, privacy = false) {
-  return promptPreviewText(assistantCitationsToPlainText(entry.prompt), entry.records, privacy);
+export function stashEntryText(entry: PromptStashEntry, privacy = false) {
+  return promptPreviewText(entry.prompt, entry.records, privacy);
 }
 
 export function stashEntrySnippet(
   entry: PromptStashEntry,
-  trimmed = stashText(entry),
+  trimmed = stashEntryText(entry),
   maxChars = SNIPPET_MAX_CHARS,
 ): string {
   if (trimmed.length > 0) {
@@ -49,7 +48,7 @@ export function stashEntrySnippet(
 function searchStash(entries: readonly PromptStashEntry[], query: string, privacy: boolean) {
   const needle = query.trim().toLowerCase();
   return entries.flatMap((entry) => {
-    let text = stashText(entry, privacy);
+    let text = stashEntryText(entry, privacy);
     if (!text && !privacy && entry.attachments.length + (entry.files?.length ?? 0) === 1) {
       text = entry.files?.[0]?.name ?? entry.attachments[0]?.name ?? "";
     }

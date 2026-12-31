@@ -552,6 +552,66 @@ describe("pickBestModels", () => {
     expect(picks.speed.ranked.some((c) => c.label === "Tiny")).toBe(false);
   });
 
+  it("fills Speed with measured answers first, then public figures, above the 80% floor", () => {
+    const timing = { responses: 30, outputTokens: 20_000, seconds: 500 };
+    const models = [
+      ["quick", 79, 500, 10_000],
+      ["paper", 100, 300, 12_000],
+      ["plain", 80, 250, 20_000],
+      ["wordy", 90, 200, 60_000],
+      ["unknown", 95, 200],
+    ] as const;
+    const { picks } = pickBestModels(
+      input({
+        benchmarks: {
+          ...benchmarks,
+          models: models.map(([id, index, outputTokensPerSecond, size]) => ({
+            id,
+            label: id,
+            scores: { index },
+            outputTokensPerSecond,
+            ...(size === undefined ? {} : { outputTokensPerTask: size }),
+          })),
+        },
+        routes: [
+          route("quick", { timing: { ...timing, seconds: 40 } }),
+          route("paper", {
+            timing: { ...timing, responses: 29 },
+            fastTiming: { ...timing, outputTokens: 19_999 },
+          }),
+          route("plain", { timing }),
+          route("wordy", { timing: { ...timing, seconds: 250 } }),
+          route("unknown", { timing: { ...timing, seconds: 100 } }),
+        ],
+      }),
+    );
+    expect(picks.speed.ranked.map((c) => c.label)).toEqual(["plain", "wordy", "unknown", "paper"]);
+    expect(picks.speed.winner?.speed).toMatchObject({
+      basis: "yours",
+      responses: 30,
+      secondsPerTask: 500,
+    });
+    expect(picks.speed.ranked[3]?.speed?.basis).toBe("public");
+  });
+
+  it("shows the measured account for Speed even when a busier account has no timings", () => {
+    const busy = used("apex-2", 600, 5_000_000);
+    const timed = used("vendor/apex-2", 12, 250_000, {
+      instanceId: "other",
+      routeLabel: "Other",
+      timing: { outputTokens: 200_000, seconds: 5_000, responses: 200 },
+    });
+    const routes = [busy, timed, route("solid-1.5")];
+    const { picks } = pickBestModels(input({ routes }));
+    expect(picks.quality.winner?.route).toBe(busy);
+    expect(picks.speed.winner?.route).toBe(timed);
+    expect(picks.speed.winner?.speed).toMatchObject({ basis: "yours", responses: 200 });
+    const balanced = pickBestModels(input({ routes, startsOn: () => ({ instanceId: "cloud" }) }));
+    expect(balanced.picks.speed.winner?.speed?.basis).toBe("public");
+    const disallowed = pickBestModels(input({ routes, canStart: (r) => r.instanceId !== "other" }));
+    expect(disallowed.picks.speed.winner?.speed?.basis).toBe("public");
+  });
+
   it("does not transfer a measured speed to a different route", () => {
     const recorded = used("apex-2", 100, 1_000_000, {
       instanceId: "cloud",

@@ -8,6 +8,7 @@ import {
   type ThreadLinkedPullRequest,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { cloneElement, type ReactElement, type ReactNode } from "react";
@@ -32,6 +33,7 @@ vi.mock("@effect/atom-react", () => ({ useAtomValue: () => serverConfig }));
 vi.mock("../hooks/useTheme", () => ({ useResolvedTheme: () => "dark" }));
 vi.mock("../hooks/useFileMetadata", () => ({ useFileMetadata: () => undefined }));
 vi.mock("../hooks/useSettings", () => ({
+  useClientSettingsHydrated: () => true,
   getClientSettings: () => DEFAULT_CLIENT_SETTINGS,
   useClientSettings: (select?: (value: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
     select ? select(DEFAULT_CLIENT_SETTINGS) : DEFAULT_CLIENT_SETTINGS,
@@ -175,9 +177,11 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function renderMarkdown(text: string) {
+async function renderMarkdown(text: string, plainValues = false) {
   await act(async () => {
-    renderer = create(<ChatMarkdown cwd="/work" threadRef={threadRef} text={text} />);
+    renderer = create(
+      <ChatMarkdown cwd="/work" threadRef={threadRef} text={text} plainValues={plainValues} />,
+    );
   });
 }
 
@@ -196,6 +200,68 @@ async function openContextMenu() {
 function offeredActions() {
   return state.choose.mock.lastCall![0].map((item: { id: string }) => item.id);
 }
+
+it("opens a file's actions at the focused path with Shift+F10 or the Menu key", async () => {
+  await renderMarkdown("Check src/almond.ts:12-18 here.", true);
+  const key = async (key: string, shiftKey = false) => {
+    await act(async () =>
+      anchor().props.onKeyDown?.({
+        key,
+        shiftKey,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+        currentTarget: { getBoundingClientRect: () => ({ left: 24, bottom: 98 }) },
+      }),
+    );
+  };
+  await key("F10");
+  await key("Enter");
+  expect(state.choose).not.toHaveBeenCalled();
+  state.choose.mockResolvedValue("copy-full");
+  await key("F10", true);
+  expect(state.choose).toHaveBeenCalledWith(expect.any(Array), { x: 24, y: 98 });
+  expect(state.copy).toHaveBeenCalledWith("/work/src/almond.ts:12", "path");
+  await key("ContextMenu");
+  expect(state.choose).toHaveBeenCalledTimes(2);
+  expect(state.openFile).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Check src/almond.ts:12-18 here.", "src/almond.ts:12"],
+  ["[Readme](/work/docs/readme.md:3:7)", "docs/readme.md:3:7"],
+  ["[Notes](work/notes.md)", "work/notes.md"],
+])("copies a path usable from the workspace for %s", async (text, expected) => {
+  await renderMarkdown(text, true);
+  state.choose.mockResolvedValueOnce("copy-relative").mockResolvedValueOnce("copy-full");
+  await openContextMenu();
+  await openContextMenu();
+  expect(state.copy.mock.calls).toEqual([
+    [expected, "path"],
+    [`/work/${expected}`, "path"],
+  ]);
+});
+
+it.each(["copy-full", "copy-relative"])(
+  "keeps the original path for %s and hides it in notices during recording",
+  async (action) => {
+    await renderMarkdown("Read src/almond.ts:12-18 here.", true);
+    state.choose.mockResolvedValue(action);
+    await openContextMenu();
+    const copied = state.copy.mock.lastCall![0];
+    expect(copied).toContain("src/almond.ts:12");
+    const notice = state.toast.mock.lastCall![0];
+    const hidden = { ...notice, ...notice.data?.whenNamesHidden };
+    expect(notice.description).toBe(copied);
+    expect(hidden.description).toBe(privacyLabel(true, "File", "/work/src/almond.ts", ""));
+
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    state.copy.mockRejectedValueOnce(new Error(`Cannot copy ${copied}`));
+    await openContextMenu();
+    const error = state.toast.mock.lastCall![0];
+    expect(error.description).toContain(copied);
+    expect({ ...error, ...error.data?.whenNamesHidden }.description).not.toContain("almond");
+  },
+);
 
 it("removes host actions after revocation while keeping file preview and copying", async () => {
   await renderMarkdown("[Readme](docs/readme.md)");
@@ -302,6 +368,23 @@ it("says once that a file could not open, whether the editor fails or throws", a
   expect(state.toast).toHaveBeenLastCalledWith(
     expect.objectContaining({ title: "Could not open file", description: "Bridge closed" }),
   );
+});
+
+it("hides file names in editor errors during recording", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const failure = new Error("Could not open /work/src/almond.ts");
+  state.openEditor
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(failure)))
+    .mockRejectedValueOnce(failure);
+  state.choose.mockResolvedValue("open");
+  await renderMarkdown("Check src/almond.ts:12-18 here.", true);
+  await openContextMenu();
+  await openContextMenu();
+  expect(state.toast).toHaveBeenCalledTimes(2);
+  for (const [notice] of state.toast.mock.calls) {
+    expect(notice.description).toContain("almond");
+    expect({ ...notice, ...notice.data?.whenNamesHidden }.description).not.toContain("almond");
+  }
 });
 
 it("does not reveal a file after revocation during its workspace lookup", async () => {

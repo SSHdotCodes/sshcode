@@ -322,7 +322,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
   ),
 );
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
-  Layer.provide(layerProjectService),
+  Layer.provide(Layer.merge(layerProjectService, GitVcsDriver.layer)),
 );
 // The pool is built before the orchestration layers that also provide ExecutionResources; the
 // shared layer instance gives it the same pins. TerminalManager comes from the server context.
@@ -360,6 +360,7 @@ const layerThreadLifecycleProvided = ThreadLifecycleService.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
 const layerSecretRequestsProvided = SecretRequests.layer.pipe(
+  Layer.provide(ProjectionStore.layer),
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerProjectService)),
 );
 // One instance: the effect worker counts the runs, the schedule list shows what came of it.

@@ -1528,7 +1528,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         };
         const abortController = new AbortController();
         let closing = false;
-        let hasConnected = false;
+        const connected = Deferred.makeUnsafe<void>();
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
           Queue.offer(events, event).pipe(Effect.asVoid);
@@ -3355,12 +3355,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           });
           switch (event.type) {
             case "server.connected":
-              if (hasConnected) {
+              if (!Deferred.doneUnsafe(connected, Exit.void)) {
                 for (const state of threads.values()) {
                   if (state.activeTurn !== null) state.activeTurn.usage.complete = false;
                 }
               }
-              hasConnected = true;
               return;
             case "message.updated":
               yield* handleMessageUpdated(event);
@@ -3715,6 +3714,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             message: detail,
             class: "transport_error",
           });
+          Deferred.doneUnsafe(connected, Exit.void);
           yield* updateProviderSession("error", detail);
           for (const state of threads.values()) {
             if (state.activeTurn !== null)
@@ -3732,7 +3732,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const subscription = yield* sdkCall("event.subscribe", {}, () =>
           client.event.subscribe(undefined, { signal: abortController.signal }),
         );
-        yield* Stream.fromAsyncIterable(
+        const readEvents = Stream.fromAsyncIterable(
           subscription.stream,
           (cause) =>
             new OpenCodeRuntime.OpenCodeRuntimeError({
@@ -3742,7 +3742,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             }),
         ).pipe(
           Stream.runForEach((event) => {
-            const reconnected = event.type === "server.connected" && hasConnected;
+            const reconnected =
+              event.type === "server.connected" && Deferred.isDoneUnsafe(connected);
             return reconnected
               ? handleEvent(event).pipe(
                   Effect.andThen(recoverMissedEvents().pipe(Effect.ignore({ log: true }))),
@@ -3757,12 +3758,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 : OpenCodeRuntime.openCodeRuntimeErrorDetail(Cause.squash(exit.cause)),
             ),
           ),
-          Effect.forkIn(scope),
         );
-        // Added after the reader, so it runs before the reader is interrupted: that waits for the
-        // next event, and an idle OpenCode can send none for long.
-        yield* Scope.addFinalizer(
-          scope,
+        // Abort before interrupting the reader, whose iterator waits for the next event.
+        // A cancelled open must not leave the reader without this finalizer.
+        yield* Effect.acquireRelease(Effect.forkIn(readEvents, scope), () =>
           Effect.sync(() => abortController.abort()),
         );
 
@@ -4878,6 +4877,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 turnInput.message.text.trim() === "/compact" &&
                 turnInput.message.attachments.length === 0;
               const parts = isCompaction ? [] : resolvePromptParts(turnInput);
+              // The SDK returns a lazy stream. A prompt sent before the first connection
+              // can lose its entire reply, including the idle event that ends the turn.
+              if (!Deferred.isDoneUnsafe(connected)) {
+                yield* Deferred.await(connected).pipe(
+                  Effect.timeout("10 seconds"),
+                  Effect.mapError(() => protocolError("OpenCode's event stream did not connect")),
+                );
+              }
               const startedAt = yield* DateTime.now;
               const syntheticNativeTurnId = `${sessionId}:attempt:${turnInput.attemptId}`;
               const providerTurnId = idAllocator.derive.providerTurn({

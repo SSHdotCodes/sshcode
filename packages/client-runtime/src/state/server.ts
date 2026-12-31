@@ -72,6 +72,20 @@ import {
 // Exported server state includes this type in its inferred public return type.
 export type { ServerConfigProjection } from "./serverConfigProjection.ts";
 
+/** Cancel a settings check with its page. The signal stays on the client. */
+const whileOpen = <A, E, R>(request: Effect.Effect<A, E, R>, signal: AbortSignal) => {
+  if (signal.aborted) return Effect.interrupt;
+  return Effect.raceFirst(
+    request,
+    Effect.callback<never>((resume) => {
+      const stop = () => resume(Effect.interrupt);
+      signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted) stop();
+      return Effect.sync(() => signal.removeEventListener("abort", stop));
+    }),
+  );
+};
+
 class SideChatPatchGap extends Schema.TaggedError<SideChatPatchGap>()("SideChatPatchGap", {}) {}
 
 function applySideChatTextAppend(state: SideChatState | null, patch: SideChatTextAppend) {
@@ -1371,6 +1385,23 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverGetStorageCleanupReport,
       idleTtlMs: 0,
     }),
+    /** Free space and the size of the chats; read again each time the page opens. */
+    storageUse: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:storage-use",
+      tag: WS_METHODS.serverGetStorageUse,
+      staleTimeMs: 0,
+    }),
+    /** The same with the size of every folder, which keeps the disk busy for a while. */
+    measureStorageUse: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:measure-storage-use",
+      tag: WS_METHODS.serverGetStorageUse,
+      execute: ({
+        signal,
+        ...input
+      }: EnvironmentRpcInput<typeof WS_METHODS.serverGetStorageUse> & {
+        readonly signal: AbortSignal;
+      }) => whileOpen(requestGuarded(WS_METHODS.serverGetStorageUse, input), signal),
+    }),
     updateStateAtom,
     settingsValueAtom,
     providersValueAtom,
@@ -1490,6 +1521,17 @@ export function createServerEnvironmentAtoms<R, E>(
     agentMcpServers: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-mcp-servers",
       tag: WS_METHODS.toolsAgentMcpServers,
+    }),
+    /** Starts one saved MCP server once and says whether it works. */
+    checkMcpServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:check-mcp-server",
+      tag: WS_METHODS.toolsCheckMcpServer,
+      execute: ({
+        signal,
+        ...input
+      }: EnvironmentRpcInput<typeof WS_METHODS.toolsCheckMcpServer> & {
+        readonly signal: AbortSignal;
+      }) => whileOpen(requestGuarded(WS_METHODS.toolsCheckMcpServer, input), signal),
     }),
     toolsList: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:tools-list",

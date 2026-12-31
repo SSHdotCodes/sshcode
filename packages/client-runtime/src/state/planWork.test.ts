@@ -251,6 +251,28 @@ describe("planWork", () => {
     }
   });
 
+  it("names the days right after the device travelled", () => {
+    vi.stubEnv("TZ", "Pacific/Kiritimati");
+    try {
+      const window = weekly({
+        usedPercent: 4,
+        dailyRise: [
+          { day: "2026-12-22", percent: 3 },
+          { day: "2026-12-23", percent: 1 },
+        ],
+      });
+      const { days } = run([report(mac, 1, [item("lead", 1)])], [], window);
+      // It is already the 24th there.
+      expect(days.slice(-3).map(({ day, label }) => [day, label])).toEqual([
+        ["2026-12-22", "Tue"],
+        ["2026-12-23", "Wed"],
+        ["2026-12-24", "Thu"],
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("shows the days before counting began as one, so the bars add up to the limit", () => {
     const daysOf = (...dailyRise: { day: string; percent: number }[]) =>
       run([report(mac, 1, [item("lead", 1)])], [], weekly({ usedPercent: 66, dailyRise })).days.map(

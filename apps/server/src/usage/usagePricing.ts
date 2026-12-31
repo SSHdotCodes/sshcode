@@ -182,11 +182,31 @@ function readLongRequestRates(entry: LiteLlmEntry, base: TokenRates): readonly L
  * Entries keep their full normalized key; a bare name is aliased only when no
  * canonical entry exists and every qualified entry has the same rate.
  */
+/** LiteLLM's names for the makers' own APIs. Anthropic's and OpenAI's models carry no prefix there. */
+const MAKER_ROUTES: ReadonlySet<string> = new Set([
+  "dashscope",
+  "deepseek",
+  "gemini",
+  "meta",
+  "minimax",
+  "mistral",
+  "moonshot",
+  "tencent",
+  "xai",
+  "zai",
+]);
+
 export function parseRateTable(document: unknown): RateTable {
   const table = new Map<string, ModelRate>();
   if (typeof document !== "object" || document === null) return table;
 
-  for (const [name, raw] of Object.entries(document as Record<string, unknown>)) {
+  const entries = document as Readonly<Record<string, unknown>>;
+  for (const [name, listed] of Object.entries(entries)) {
+    if (typeof listed !== "object" || listed === null) continue;
+    // A renamed model only points at its new name.
+    const { alias_of: alias } = listed as LiteLlmEntry;
+    const raw =
+      typeof alias === "string" && Object.hasOwn(entries, alias) ? entries[alias] : listed;
     if (typeof raw !== "object" || raw === null) continue;
     const entry = raw as LiteLlmEntry;
     const rates = readSpeedRates(entry, "");
@@ -198,11 +218,13 @@ export function parseRateTable(document: unknown): RateTable {
     table.set(key, long.length === 0 ? rates : { ...rates, long });
   }
 
-  // `null` marks a bare name claimed at conflicting rates: no alias for it.
+  // `null` marks a bare name claimed at conflicting rates: no alias for it, unless its maker lists it.
   const aliasCandidates = new Map<string, ModelRate | null>();
+  const makerRates = new Map<string, ModelRate>();
   for (const [key, rate] of table) {
     const alias = bareModelName(key);
     if (alias.length === 0 || alias === key || table.has(alias)) continue;
+    if (MAKER_ROUTES.has(key.slice(0, -alias.length - 1))) makerRates.set(alias, rate);
     const held = aliasCandidates.get(alias);
     if (held === undefined) {
       aliasCandidates.set(alias, rate);
@@ -210,8 +232,9 @@ export function parseRateTable(document: unknown): RateTable {
       aliasCandidates.set(alias, mergeAliasRate(held, rate));
     }
   }
-  for (const [alias, rate] of aliasCandidates) {
-    if (rate !== null) table.set(alias, rate);
+  for (const [alias, agreed] of aliasCandidates) {
+    const rate = agreed ?? makerRates.get(alias);
+    if (rate !== undefined) table.set(alias, rate);
   }
 
   return table;
@@ -283,6 +306,12 @@ function stripVariantSuffix(key: string): string {
   return bracket === -1 ? key : key.slice(0, bracket);
 }
 
+/** Devin and Antigravity write the effort behind the model: `claude-fable-5-2-high`. `-max` can be a model's own name. */
+const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh)$/u;
+
+/** `gpt-6-2-astra` for `gpt-6.2-astra`. */
+const withDottedVersion = (key: string) => key.replace(/(\d)-(\d)(?!\d)/u, "$1.$2");
+
 /**
  * Models we never price, regardless of the table.
  *
@@ -331,7 +360,9 @@ function resolveRate(table: RateTable, model: string): ModelRate | null {
   const key = stripVariantSuffix(normalizeRateKey(model));
   const bareName = bareModelName(key);
   if (bareName.length === 0 || UNPRICEABLE_MODELS.has(bareName)) return null;
-  return table.get(key) ?? null;
+  const base = key.replace(EFFORT_SUFFIX, "");
+  if (UNPRICEABLE_MODELS.has(base)) return null;
+  return table.get(key) ?? table.get(base) ?? table.get(withDottedVersion(base)) ?? null;
 }
 
 /** The parts of a transcript record that decide its price. */

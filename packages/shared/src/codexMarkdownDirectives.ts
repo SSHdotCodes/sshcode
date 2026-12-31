@@ -15,6 +15,7 @@ import {
   type CodexArtifactTemplate,
 } from "./codexArtifactTemplates.ts";
 import { codexFileCitationMarkdown, resolveCodexFileCitationLink } from "./codexFileCitations.ts";
+import { terminalOutputPlainText } from "./terminalOutput.ts";
 
 const COLON = 58;
 const DASH = 45;
@@ -351,7 +352,8 @@ export function renderCodexInlineDirectivesAsMarkdown(markdown: string): string 
 }
 
 /** Matches the Markdown emitted when users copy rendered Codex directive UI. */
-export function renderCodexDirectivesForCopy(markdown: string): string {
+export function renderCodexDirectivesForCopy(source: string): string {
+  const markdown = source.includes("\u001b[") ? terminalOutputPlainText(source) : source;
   if (
     !markdown.includes(`:${CODEX_FILE_CITATION_NAME}`) &&
     !markdown.includes(`:${CODEX_FOLLOW_UP_NAME}`) &&

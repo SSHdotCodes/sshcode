@@ -1,8 +1,7 @@
+import { copyNavigationName } from "./copyNavigationName";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
-import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
-import { stackedThreadToast, toastManager } from "./ui/toast";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
@@ -105,7 +104,7 @@ interface BranchToolbarProps {
   contextStripVisible?: boolean;
 }
 
-function showWorkspaceContextMenu(event: ReactMouseEvent, workspacePath: string, privacy: boolean) {
+function showWorkspaceContextMenu(event: ReactMouseEvent, workspacePath: string) {
   const api = readLocalApi();
   if (!api) return;
   event.preventDefault();
@@ -117,26 +116,7 @@ function showWorkspaceContextMenu(event: ReactMouseEvent, workspacePath: string,
     })
     .then((action) => {
       if (action !== "copy-path") return;
-      void writeTextToClipboard(workspacePath, "workspace path").then(
-        (didCopy) => {
-          if (didCopy) {
-            toastManager.add({
-              type: "success",
-              title: "Path copied",
-              description: privacy ? undefined : workspacePath,
-            });
-          }
-        },
-        (error: unknown) => {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Could not copy path",
-              description: error instanceof Error ? error.message : "An error occurred.",
-            }),
-          );
-        },
-      );
+      void copyNavigationName("Path", workspacePath);
     });
 }
 
@@ -220,7 +200,7 @@ const RunContextSelector = memo(function RunContextSelector({
       : (activeWorktreePath ?? workspaceRoot);
   const handleContextMenu = (event: ReactMouseEvent) => {
     if (isPanel && workspacePath) {
-      showWorkspaceContextMenu(event, workspacePath, privacy);
+      showWorkspaceContextMenu(event, workspacePath);
     }
   };
   const workspaceIcon = (

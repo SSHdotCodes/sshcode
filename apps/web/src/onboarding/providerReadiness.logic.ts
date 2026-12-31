@@ -176,7 +176,12 @@ export type AgentSetupAction =
   /** Open the welcome steps: they install and sign in Codex and Claude. */
   | { readonly kind: "welcome"; readonly label: "Install" | "Sign in" }
   /** Copy the installer (when there is one) and open the docs. */
-  | { readonly kind: "install"; readonly command: string | null; readonly docsUrl: string }
+  | {
+      readonly kind: "install";
+      readonly label: "Copy command" | "Open guide";
+      readonly command: string | null;
+      readonly docsUrl: string;
+    }
   /** Open the provider's own setup in Settings › Providers. */
   | { readonly kind: "settings"; readonly label: "Install" | "Sign in" | "Set up" };
 
@@ -216,7 +221,12 @@ function resolveAgentSetupAction(
     return { kind: "settings", label: "Install" };
   }
   const command = (platform === "windows" ? guide.windows : guide.posix) ?? null;
-  return { kind: "install", command, docsUrl: guide.docsUrl };
+  return {
+    kind: "install",
+    label: command === null ? "Open guide" : "Copy command",
+    command,
+    docsUrl: guide.docsUrl,
+  };
 }
 
 /**

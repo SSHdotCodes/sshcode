@@ -12,13 +12,18 @@ import {
 } from "@t3tools/contracts";
 import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
 import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkTaskHoldsCompletion,
+  hasPausedSubagents,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 
 import { failureWords, type NeedsYouRow } from "./needsYou.ts";
 import { displayThreadTitle } from "./privacy.ts";
 import { sessionBoxStepText } from "./state/sessionBoxes.ts";
+import { subagentPause } from "./state/subagentRuntime.ts";
+import { activeSubagentProgress } from "./state/threadExecution.ts";
 import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
 import { linksAsWords } from "@t3tools/shared/messagePreview";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
@@ -135,6 +140,10 @@ export function compactOverviewDigest(
 const at = (instant: DateTime.Utc | null | undefined) =>
   instant == null ? 0 : DateTime.toEpochMillis(instant);
 
+const turnStartedAt = (shell: OrchestrationV2ThreadShell) =>
+  at(shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt) ||
+  at(shell.createdAt);
+
 export function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
   return (
     shell.activeRunId !== null ||
@@ -147,13 +156,22 @@ export function hasActiveRun(shell: OrchestrationV2ThreadShell): boolean {
   );
 }
 
-/** A command left running, such as a dev server, doesn't hold the result. Older
- * snapshots may only have counts, without the tasks that say what wakes the agent. */
+/** A command left running, such as a dev server, doesn't hold the result. Neither does a chat
+ * whose work is done and that only watches its pull request. Older snapshots may only have
+ * counts, without the tasks that say what wakes the agent. */
 function waitingForWork(shell: OrchestrationV2ThreadShell): boolean {
   if (!shell.pendingBackgroundTasks?.length) return hasBackgroundWork(shell);
+  // The server includes each pull request watch in both the task list and the monitor count.
+  let watches = 0;
+  for (const task of shell.pendingBackgroundTasks) {
+    if (task.kind === "monitor" && task.taskId.startsWith("pull-request-watch:")) {
+      watches++;
+    } else if (backgroundWorkTaskHoldsCompletion(task)) {
+      return true;
+    }
+  }
   return (
-    backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks) ||
-    (shell.longRunningWork?.monitorCount ?? 0) > 0 ||
+    (shell.longRunningWork?.monitorCount ?? 0) > watches ||
     (shell.longRunningWork?.runningSubagentCount ?? 0) > 0
   );
 }
@@ -171,6 +189,8 @@ function finishedWaitAt(
     child.lineage.relationshipToParent !== "subagent" ||
     child.lineage.parentThreadId !== shell.id ||
     child.lineage.parentEnvironmentId !== undefined ||
+    // A usage limit ended its turn; it goes on by itself.
+    subagentPause(undefined, child) !== undefined ||
     hasActiveRun(child) ||
     waitingForWork(child)
       ? 0
@@ -189,7 +209,7 @@ function finishedWaitAt(
   if ((shell.longRunningWork?.runningSubagentCount ?? 0) > 0) return 0;
   for (const task of shell.pendingBackgroundTasks ?? []) {
     if (task.kind !== "subagent") continue;
-    if (task.held || task.childThreadId === undefined) return 0;
+    if (task.held || task.usageLimitPause || task.childThreadId === undefined) return 0;
     const completedAt = completedChildAt(byId.get(task.childThreadId));
     if (completedAt === 0) return 0;
     finishedAt = Math.max(finishedAt, completedAt);
@@ -202,6 +222,8 @@ export function overviewDigest(
   since: number,
   now: number,
   needsYou: ReadonlySet<ThreadId> = new Set(),
+  /** When its computer was last heard from. Silence after that says nothing about a chat. */
+  heardAt = now,
 ): {
   readonly finished: ReadonlyArray<OverviewDigestRow>;
   readonly working: ReadonlyArray<OverviewDigestRow>;
@@ -220,7 +242,8 @@ export function overviewDigest(
       byTask.set(`${parentId}\n${delegatedTaskHandle(taskId)}`, shell);
     }
   }
-  const workingParents = new Set<ThreadId>();
+  /** Leads with subagents at work, and when the one running longest started. */
+  const teamStartedAt = new Map<ThreadId, number>();
   for (const shell of shells) {
     const { parentThreadId, parentEnvironmentId, relationshipToParent } = shell.lineage;
     if (
@@ -230,9 +253,10 @@ export function overviewDigest(
       (!hasActiveRun(shell) && !waitingForWork(shell))
     )
       continue;
+    const startedAt = turnStartedAt(shell);
     let parentId: ThreadId | null = parentThreadId;
-    while (parentId !== null && !workingParents.has(parentId)) {
-      workingParents.add(parentId);
+    while (parentId !== null && startedAt < (teamStartedAt.get(parentId) ?? Infinity)) {
+      teamStartedAt.set(parentId, startedAt);
       const parent = byId.get(parentId);
       parentId =
         parent?.lineage.relationshipToParent === "subagent" &&
@@ -254,19 +278,20 @@ export function overviewDigest(
     )
       continue;
     const active = hasActiveRun(shell);
-    const background = waitingForWork(shell) || workingParents.has(shell.id);
     const settled =
       (shell.settledAt !== null && shell.settledOverride !== "active") ||
       shell.settledOverride === "settled";
+    const background =
+      waitingForWork(shell) ||
+      teamStartedAt.has(shell.id) ||
+      (!settled && hasPausedSubagents(shell.pendingBackgroundTasks));
     // Settling puts quiet chats away; a lead with a turn or subagents still running stays visible.
     if (settled && !active && !background) continue;
     const completedAt = at(shell.latestRunCompletedAt);
     const waitingSince = finishedWaitAt(shell, byId, byTask);
-    const startedAt =
-      at(shell.activityRunStartedAt ?? shell.latestRunStartedAt ?? shell.latestRunRequestedAt) ||
-      at(shell.createdAt);
+    const startedAt = turnStartedAt(shell);
     const lastOutputAt = active && !background ? quietTurnSince(shell) : null;
-    if (waitingSince > 0 && now - waitingSince >= 2 * MINUTE) {
+    if (waitingSince > 0 && heardAt - waitingSince >= 2 * MINUTE) {
       stuck.push({
         shell,
         at: waitingSince,
@@ -276,13 +301,13 @@ export function overviewDigest(
     } else if (
       lastOutputAt !== null &&
       shell.pendingRuntimeRequest === null &&
-      now - lastOutputAt >= NO_PROGRESS_AFTER_MS
+      heardAt - lastOutputAt >= NO_PROGRESS_AFTER_MS
     ) {
       stuck.push({
         shell,
         at: lastOutputAt,
         kind: "no-progress",
-        detail: `No new output for ${Math.floor((now - lastOutputAt) / MINUTE)} min`,
+        detail: `No new output for ${Math.floor((heardAt - lastOutputAt) / MINUTE)} min`,
       });
     } else if (
       shell.lineage.relationshipToParent !== "subagent" &&
@@ -306,9 +331,16 @@ export function overviewDigest(
           shell.backgroundWaitStartedAt === undefined
             ? completedAt
             : Date.parse(shell.backgroundWaitStartedAt);
+        const jobStartedAt = active ? startedAt : bgStartedAt || startedAt;
+        // Every report of a subagent starts a turn of its lead. The job, and its clock, go on.
+        const teamAt = Math.min(
+          teamStartedAt.get(shell.id) ?? Infinity,
+          Date.parse(activeSubagentProgress(shell.pendingBackgroundTasks ?? []).oldest ?? "") ||
+            Infinity,
+        );
         working.push({
           shell,
-          at: active ? startedAt : bgStartedAt || startedAt,
+          at: Math.min(jobStartedAt, teamAt),
           detail:
             shell.liveProgress?.stages.find((stage) => stage.status === "active")?.title ??
             shell.liveProgress?.updates[0]?.text ??
@@ -354,6 +386,8 @@ export function overviewDigestByEnvironment(
   needsYou: ReadonlyArray<NeedsYouRow>,
   since: number,
   now: number,
+  /** The computers that answer now; without it, all of them. */
+  connected?: ReadonlyArray<NeedsYouRow["environmentId"]>,
 ) {
   const grouped = new Map<NeedsYouRow["environmentId"], OrchestrationV2ThreadShell[]>();
   for (const { environmentId, source } of shells) {
@@ -372,7 +406,11 @@ export function overviewDigestByEnvironment(
       if (row.threadId && row.kind !== "monitor-died" && row.kind !== "scheduled-task")
         threadIds.add(row.threadId);
     }
-    const digest = overviewDigest(group, since, now, threadIds);
+    const heardAt =
+      connected === undefined || connected.includes(environmentId)
+        ? now
+        : group.reduce((latest, shell) => Math.max(latest, at(shell.updatedAt)), 0);
+    const digest = overviewDigest(group, since, now, threadIds, heardAt);
     finished.push(...digest.finished.map((row) => ({ ...row, environmentId })));
     working.push(...digest.working.map((row) => ({ ...row, environmentId })));
     stuck.push(...digest.stuck.map((row) => ({ ...row, environmentId })));

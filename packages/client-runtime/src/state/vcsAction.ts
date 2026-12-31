@@ -45,6 +45,7 @@ export const VcsActionOperation = Schema.Literals([
   "create_worktree",
   "init",
   "publish_repository",
+  "undo_commit",
   "prepare_pull_request_thread",
 ]);
 export type VcsActionOperation = typeof VcsActionOperation.Type;
@@ -93,6 +94,7 @@ export interface RunVcsStackedActionInput {
   readonly commitMessage?: string;
   readonly featureBranch?: boolean;
   readonly filePaths?: ReadonlyArray<string>;
+  readonly reviewedPaths?: ReadonlyArray<string>;
   /** The thread the action runs beside; the server links a pull request it creates to it. */
   readonly threadId?: ThreadId;
   readonly projectId?: ProjectId;
@@ -544,6 +546,7 @@ export function createVcsActionManager<R, E>(
           ...(input.commitMessage ? { commitMessage: input.commitMessage } : {}),
           ...(input.featureBranch ? { featureBranch: true } : {}),
           ...(input.filePaths?.length ? { filePaths: [...input.filePaths] } : {}),
+          ...(input.reviewedPaths ? { reviewedPaths: input.reviewedPaths } : {}),
           ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
           ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
         };

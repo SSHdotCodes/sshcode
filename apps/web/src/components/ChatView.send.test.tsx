@@ -26,7 +26,9 @@ import { act, type ReactNode, type RefObject, useImperativeHandle } from "react"
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { flushDrafts } from "../chatWindow/sharedDrafts";
 import { discardDeliveredSentDraft, DraftId, useComposerDraftStore } from "../composerDraftStore";
+import * as windowRole from "../chatWindow/chatWindowRole";
 import { useAttachmentUploadStore } from "../lib/attachmentUploadQueue";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -35,6 +37,8 @@ import { threadEnvironment } from "../state/threads";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
 import { answeredRequestsAtom } from "./chat/answeredRequests";
 import ChatView from "./ChatView";
+import { clearRepeatedMessage, getRepeatedMessage } from "./settings/repeatedMessage";
+import { repeatedMessageDraft } from "./settings/scheduledTasksSettings.logic";
 import type { ChatComposerProps } from "./chat/ChatComposer";
 import type { EditQueuedRunRequest } from "./chat/QueuedRunsControl";
 import { useRecoveredQueuedEdits } from "./chat/recoveredQueuedEdits";
@@ -155,7 +159,13 @@ vi.mock("../state/use-atom-command", async (load) => {
     ...actual,
     useAtomCommand: ((command, options) => {
       const run = actual.useAtomCommand(command, options);
-      if ((command as unknown) === threadEnvironment.editQueuedRun) {
+      if ((command as unknown) === serverEnvironment.upsertScheduledTask)
+        return async ({ input }: { input: { schedule: { runAt: string } } }) =>
+          AsyncResult.success({ task: { ...input, nextRunAt: input.schedule.runAt } });
+      if (
+        (command as unknown) === serverEnvironment.openSideChat ||
+        (command as unknown) === threadEnvironment.editQueuedRun
+      ) {
         return ({ input }: { input: unknown }) => {
           state.sent.push(input);
           return new Promise(() => {});
@@ -248,6 +258,10 @@ const router = createRouter({
 });
 
 beforeEach(() => {
+  Object.defineProperty(document, "fonts", {
+    configurable: true,
+    value: { addEventListener() {}, removeEventListener() {} },
+  });
   Object.assign(state, { plan: false, answer: null });
   state.sent.length = 0;
   usePendingUserInputDraftStore.setState({ answersByRequestKey: {} });
@@ -409,6 +423,46 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  "withdraws the offer to copy an unanswered send when it arrives beside a newer draft (plan %s)",
+  async (plan) => {
+    const chat = other!;
+    const { open, press, unmount } = view();
+    const add = vi.spyOn(toastManager, "add");
+    const close = vi.spyOn(toastManager, "close");
+    let answer!: (result: unknown) => void;
+    const answered = new Promise<unknown>((resolve) => (answer = resolve));
+    Object.assign(state, { resting: false, plan, answer: answered });
+    const draft = useComposerDraftStore.getState();
+    draft.setPrompt(chat, "first");
+    try {
+      await open(chat);
+      await press();
+      const sent = state.sent.at(-1) as { message: { messageId: string } };
+      await act(async () => draft.setPrompt(chat, "second"));
+      add.mockClear();
+      await act(async () => answer(AsyncResult.failure(Cause.interrupt())));
+      expect(add).toHaveBeenCalledOnce();
+      const notice = add.mock.calls[0]![0];
+      expect(notice.actionProps?.children).toBe("Copy message");
+      const toastId = add.mock.results[0]!.value;
+      expect(close).not.toHaveBeenCalledWith(toastId);
+      const detail = details.get(chat.threadId)!;
+      details.set(chat.threadId, {
+        projection: { ...detail.projection, messages: [{ id: sent.message.messageId } as never] },
+      });
+      await open(chat);
+      expect(close).toHaveBeenCalledWith(toastId);
+      expect(useComposerDraftStore.getState().getComposerDraft(chat)?.prompt).toBe("second");
+      expect(notice.description).toContain("Check the chat before sending it again");
+    } finally {
+      add.mockRestore();
+      close.mockRestore();
+      await unmount();
+    }
+  },
+);
+
 it("does not put a failed message behind a question that opened meanwhile", async () => {
   const chat = other!;
   const { open, press, unmount } = view();
@@ -540,6 +594,31 @@ it("keeps empty cells on the edges of a spreadsheet in a queued edit", async () 
   await press();
   await unmount();
   expect(state.sent).toMatchObject([{ text }]);
+});
+
+it("does not send a side question when saving a queued edit", async () => {
+  const { open, press, unmount } = view();
+  const saved = bootstraps.get(first!.threadId)!;
+  const toast = vi.spyOn(toastManager, "add");
+  const store = useComposerDraftStore.getState();
+  const text = "/side Which test failed?";
+  // A started chat has a locked provider and recognizes its side command.
+  bootstraps.set(first!.threadId, { ...saved, shell: { ...saved.shell, itemCount: 1 } });
+  try {
+    await editQueuedMessage(open);
+    const target = state.composer!.composerDraftTarget;
+    await act(async () => store.setPrompt(target, text));
+    await press();
+    expect(state.sent).toEqual([]);
+    expect(store.getComposerDraft(target)?.prompt).toBe(text);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "The queued message hasn't changed" }),
+    );
+  } finally {
+    bootstraps.set(first!.threadId, saved);
+    toast.mockRestore();
+    await unmount();
+  }
 });
 
 it("does not lock the message box of another chat while an edit is being saved", async () => {
@@ -813,7 +892,7 @@ it("does not double a typed answer when a code comment was added and an option i
   await unmount();
 });
 
-it("reuses the draft thread creation commandId when reopening Schedule after a lost reply", async () => {
+function allowScheduling() {
   Object.defineProperty(document, "fonts", {
     configurable: true,
     value: { addEventListener() {}, removeEventListener() {} },
@@ -825,7 +904,7 @@ it("reuses the draft thread creation commandId when reopening Schedule after a l
   const schedulePermissionAtom = serverEnvironment.upsertScheduledTask.permissionAtom(
     first!.environmentId,
   );
-  const configSpy = vi
+  return vi
     .spyOn(appAtomRegistry, "get")
     .mockImplementation(((atom: unknown) =>
       atom === environmentServerConfigsAtom
@@ -833,6 +912,37 @@ it("reuses the draft thread creation commandId when reopening Schedule after a l
         : atom === schedulePermissionAtom
           ? true
           : getAtom(atom as never)) as typeof appAtomRegistry.get);
+}
+
+it("a window opened as Schedule confirms cannot bring the scheduled prompt back", async () => {
+  const configSpy = allowScheduling();
+  const { open, unmount } = view();
+  const prompt = "Check the build tomorrow";
+  useComposerDraftStore.getState().setPrompt(first!, prompt);
+  flushDrafts();
+  try {
+    await open(first!);
+    await act(async () => {
+      await state.composer!.onScheduleMessage(
+        "2027-01-08T14:00:00.000Z",
+        CommandId.make("scheduled"),
+      );
+    });
+    const current = () => useComposerDraftStore.getState().getComposerDraft(first!)?.prompt;
+    expect(current()).toBeFalsy();
+    // A new window reads the saved copy before the debounce for normal typing fires.
+    await act(async () => {
+      await useComposerDraftStore.persist.rehydrate();
+    });
+    expect(current()).toBeFalsy();
+  } finally {
+    configSpy.mockRestore();
+    await unmount();
+  }
+});
+
+it("reuses the draft thread creation commandId when reopening Schedule after a lost reply", async () => {
+  const configSpy = allowScheduling();
   const draftId = DraftId.make("draft-schedule-retry");
   const draftThreadId = ThreadId.make("thread-draft-schedule-retry");
   const store = useComposerDraftStore.getState();
@@ -879,6 +989,96 @@ it("reuses the draft thread creation commandId when reopening Schedule after a l
     expect(createCommandIds[0]).toBe(createCommandIds[1]);
   } finally {
     configSpy.mockRestore();
+    await act(async () => root.unmount());
+  }
+});
+
+it("opens Repeat in the chat's own window and keeps the words when cancelled", async () => {
+  Element.prototype.getAnimations = () => [];
+  const role = vi.spyOn(windowRole, "isChatWindow").mockReturnValue(true);
+  // Only the path would reach the main window. It cannot see this window's message.
+  const navigate = vi.spyOn(router, "navigate").mockResolvedValue(undefined);
+  const { open, unmount } = view();
+  const store = useComposerDraftStore.getState();
+  const prompt = "Check new builds";
+  store.setPrompt(other!, prompt);
+  try {
+    await open(other!);
+    await act(async () => state.composer!.onRepeatMessage("07:30"));
+    await act(async () => vi.dynamicImportSettled());
+    expect(document.querySelector<HTMLTextAreaElement>("#scheduled-task-prompt")?.value).toBe(
+      prompt,
+    );
+    expect(document.querySelector<HTMLInputElement>("#scheduled-task-time")?.value).toBe("07:30");
+    await act(async () =>
+      [...document.querySelectorAll("button")]
+        .find((button) => button.textContent === "Cancel")!
+        .click(),
+    );
+    expect(document.querySelector("#scheduled-task-prompt")).toBeNull();
+    expect(store.getComposerDraft(other!)?.prompt).toBe(prompt);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(state.sent).toEqual([]);
+  } finally {
+    await unmount();
+    role.mockRestore();
+    navigate.mockRestore();
+  }
+});
+
+it("keeps a named account and worktree when repeating a new chat", async () => {
+  const draftId = DraftId.make("repeat-draft");
+  const threadId = ThreadId.make("repeat-chat");
+  const environmentId = other!.environmentId;
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(environmentId, project.id), draftId, {
+    threadId,
+    envMode: "worktree",
+    branch: "release",
+    startFromOrigin: true,
+  });
+  store.setModelSelection(draftId, threads[0]!.modelSelection, {
+    explicit: true,
+    accountPinned: true,
+  });
+  store.setPrompt(draftId, "Check the build");
+  const root = createRoot(document.createElement("div"));
+  const navigate = vi.spyOn(router, "navigate").mockResolvedValue(undefined);
+  try {
+    await act(async () =>
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <RouterContextProvider router={router}>
+            <ChatView
+              routeKind="draft"
+              environmentId={environmentId}
+              threadId={threadId}
+              draftId={draftId}
+            />
+          </RouterContextProvider>
+        </RegistryContext.Provider>,
+      ),
+    );
+    await act(async () => state.composer!.onRepeatMessage("07:30"));
+    const entry = navigate.mock.lastCall?.[0].state;
+    const message = getRepeatedMessage(
+      typeof entry === "object" ? entry.repeatedMessageId : undefined,
+    );
+    expect(message?.environmentId).toBe(environmentId);
+    expect(repeatedMessageDraft(message!)).toMatchObject({
+      accountPinned: true,
+      workspaceMode: "worktree",
+      baseRef: "release",
+      startFromOrigin: true,
+      prompt: "Check the build",
+      timeOfDay: "07:30",
+      threadId: "",
+    });
+    expect(JSON.stringify(entry)).not.toContain("Check the build");
+    expect(state.sent).toEqual([]);
+  } finally {
+    clearRepeatedMessage();
+    navigate.mockRestore();
     await act(async () => root.unmount());
   }
 });

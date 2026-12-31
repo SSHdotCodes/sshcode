@@ -4,6 +4,7 @@ import {
   FILE_SAVE_FAILURE_MESSAGES,
   ThreadId,
 } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -24,6 +25,7 @@ interface ToastOptions {
   readonly title?: string;
   readonly description?: string | undefined;
   readonly actionProps?: { readonly onClick: () => void } | undefined;
+  readonly data?: { readonly whenNamesHidden?: { readonly title?: string } } | undefined;
 }
 
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({
@@ -108,6 +110,9 @@ it("writes the file where the person chose, and says so", async () => {
     aborted: false,
   });
   expect(said()).toEqual({ type: "success", title: "Saved chosen.xlsx", description: undefined });
+  const alias = privacyLabel(true, "File", file.absolutePath, "Q3_ plan.xlsx");
+  expect(mocks.add.mock.calls[0]?.[0].data?.whenNamesHidden?.title).toBe(`Saving ${alias}…`);
+  expect(mocks.update.mock.calls.at(-1)?.[1].data?.whenNamesHidden?.title).toBe(`Saved ${alias}`);
 });
 
 it("says that a file is gone before it asks where to put it", async () => {
@@ -122,6 +127,9 @@ it("says that a file is gone before it asks where to put it", async () => {
     title: "Could not save Q3_ plan.xlsx",
     description: FILE_SAVE_FAILURE_MESSAGES.missing,
   });
+  expect(mocks.add.mock.calls.at(-1)?.[0].data?.whenNamesHidden?.title).toBe(
+    `Could not save ${privacyLabel(true, "File", file.absolutePath, "Q3_ plan.xlsx")}`,
+  );
 });
 
 it("says nothing when the dialog is closed", async () => {

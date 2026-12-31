@@ -8575,6 +8575,61 @@ it.effect.each([
     }),
 );
 
+it.effect(
+  "ProviderSessionManagerV2 ends what a planned restart keeps apart before the agent hears of it",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const log: Array<unknown> = [];
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("restarts-with-a-long-command");
+        const session = {
+          threadId,
+          providerSessionId: yield* ids.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          }),
+          modelSelection,
+          runtimePolicy,
+        };
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator: ids, threadId, now })],
+        });
+        yield* manager.open(session);
+        assert.deepEqual(yield* manager.scopedAgents!, [
+          {
+            unit: "t3code-codex-1.scope",
+            driver: CODEX_DRIVER,
+            instanceId: modelSelection.instanceId,
+            threadIds: new Set([threadId]),
+          },
+        ]);
+        yield* manager.release({
+          providerSessionId: session.providerSessionId,
+          reason: "manual_shutdown",
+        });
+        assert.deepEqual(log, []);
+        yield* manager.open(session);
+        yield* manager.shutdown;
+        assert.deepEqual(log, [["t3code-codex-1.scope", 1]]);
+        assert.equal((yield* Ref.get(state)).closeCount, 2);
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 60_000, scopeUnit: "t3code-codex-1.scope" }),
+        ),
+        Effect.provideService(AgentScope, {
+          ...AgentScope.defaultValue(),
+          endLeaving: (unit) =>
+            Ref.get(state).pipe(Effect.map(({ closeCount }) => void log.push([unit, closeCount]))),
+        }),
+      );
+    }),
+);
+
 it.effect("ProviderSessionManagerV2 ends what idle agents left in chats that are over", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -10531,6 +10586,9 @@ it.effect("ProviderSessionManagerV2 gives a new session its tools while the old 
           capabilities: ExclusiveCapabilities,
         }),
       ),
+      // Each yield still gives the other fiber a turn. Use microtasks for these
+      // steps so a busy host needn't schedule a million separate event-loop turns.
+      Effect.provideService(Scheduler.Scheduler, new Scheduler.MixedScheduler("sync")),
     );
   }),
 );

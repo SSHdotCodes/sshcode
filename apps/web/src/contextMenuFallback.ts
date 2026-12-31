@@ -428,6 +428,11 @@ export function showContextMenuFallback<T extends string>(
       const index = buttons.findIndex((b) => b === focused);
       if (index < 0) return;
       switch (event.key) {
+        case "Home":
+        case "End":
+          buttons[event.key === "Home" ? 0 : buttons.length - 1]!.focus();
+          closeMenusFromLevel(level + 1);
+          break;
         case "ArrowDown":
         case "ArrowUp": {
           const step = event.key === "ArrowDown" ? 1 : -1;

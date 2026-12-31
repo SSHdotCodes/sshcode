@@ -53,9 +53,14 @@ export function PullRequestComposer({
    */
   openReviewRequest?: number | undefined;
 }) {
-  const [open, setOpen] = useState(false);
+  const [composer, setComposer] = useState<{ open: boolean; mode: "comment" | "review" }>({
+    open: false,
+    mode: "comment",
+  });
+  // The two forms stay mounted across visits. Only close the visit that sent the post.
+  const closePosted = () =>
+    setComposer((current) => (current === composer ? { ...current, open: false } : current));
   const [reviewPending, setReviewPending] = useState(false);
-  const [requestedMode, setRequestedMode] = useState<"comment" | "review">("comment");
   const commentRef = useRef<HTMLTextAreaElement>(null);
   const reviewRef = useRef<HTMLTextAreaElement>(null);
   const pendingComments = usePendingReviewComments(reference);
@@ -70,8 +75,7 @@ export function PullRequestComposer({
   const [answeredOpenRequest, setAnsweredOpenRequest] = useState(openReviewRequest);
   if (openReviewRequest !== answeredOpenRequest) {
     setAnsweredOpenRequest(openReviewRequest);
-    setRequestedMode("review");
-    setOpen(true);
+    setComposer({ open: true, mode: "review" });
   }
 
   // What is offered is the intersection of two different questions: what this host can do at
@@ -83,14 +87,16 @@ export function PullRequestComposer({
   );
   if (!canComment && verdicts.length === 0) return null;
 
-  const mode = canComment ? (verdicts.length === 0 ? "comment" : requestedMode) : "review";
+  const mode = canComment ? (verdicts.length === 0 ? "comment" : composer.mode) : "review";
 
   return (
     <Popover
-      open={open}
+      open={composer.open}
       onOpenChange={(next) => {
-        if (next) setRequestedMode(reviewStarted ? "review" : "comment");
-        setOpen(next);
+        setComposer({
+          open: next,
+          mode: next ? (reviewStarted ? "review" : "comment") : composer.mode,
+        });
       }}
     >
       <PopoverTrigger
@@ -132,7 +138,8 @@ export function PullRequestComposer({
               value={[mode]}
               onValueChange={(next) => {
                 const value = next[0];
-                if (value === "comment" || value === "review") setRequestedMode(value);
+                if (value === "comment" || value === "review")
+                  setComposer({ open: true, mode: value });
               }}
             >
               <Toggle value="comment">Comment</Toggle>
@@ -183,7 +190,8 @@ export function PullRequestComposer({
               pending={reviewPending}
               onPendingChange={setReviewPending}
               onSubmitted={() => {
-                setOpen(false);
+                const { summaries, drafts } = usePullRequestReviewStore.getState();
+                if (!summaries[reviewKey] && !drafts[reviewKey]?.length) closePosted();
                 onReviewSubmitted();
               }}
               onRefused={onReviewRefused}
@@ -200,7 +208,7 @@ export function PullRequestComposer({
               textareaRef={commentRef}
               onCommentAction={onCommentAction}
               onCommented={onCommented}
-              onClose={() => setOpen(false)}
+              onClose={closePosted}
             />
           </div>
         ) : null}

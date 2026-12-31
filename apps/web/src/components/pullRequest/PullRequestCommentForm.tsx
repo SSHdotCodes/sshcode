@@ -7,7 +7,7 @@ import type { EnvironmentId, PullRequestDetailView, PullRequestRef } from "@t3to
 import { SendIcon } from "lucide-react";
 import { useState, type RefObject } from "react";
 
-import { useKeptText } from "~/hooks/useKeptText";
+import { useKeptMessage } from "~/hooks/useKeptMessage";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { sendOnce } from "~/state/sendOnce";
 
@@ -40,9 +40,11 @@ export function PullRequestCommentForm({
   onCommented: () => void;
   onClose: () => void;
 }) {
-  const [body, setBody] = useKeptText(
-    `pull-request-comment:${environmentId}:${pullRequestReviewKey(reference)}`,
-  );
+  const {
+    text: body,
+    setText: setBody,
+    clearSent,
+  } = useKeptMessage(`pull-request-comment:${environmentId}:${pullRequestReviewKey(reference)}`);
   const [submitting, setSubmitting] = useState<"comment" | "close" | "reopen" | null>(null);
   const postComment = useAtomCommand(pullRequestEnvironment.comment, {
     reportFailure: false,
@@ -61,15 +63,10 @@ export function PullRequestCommentForm({
   const submit = async (action: "comment" | "close" | "reopen") => {
     const trimmed = body.trim();
     if (trimmed.length === 0 || submitting !== null || actionPending) return;
-    // Reopening the pull request can put new words in the same draft before this post returns.
-    const clearPosted = () => setBody((current) => (current === body ? "" : current));
     setSubmitting(action);
     if (action !== "comment") {
       const result = await onCommentAction(trimmed, action);
-      if (result.commentPosted) {
-        clearPosted();
-        onClose();
-      }
+      if (result.commentPosted && clearSent()) onClose();
       setSubmitting(null);
       return;
     }
@@ -84,9 +81,8 @@ export function PullRequestCommentForm({
       toastManager.add(refusedPostToast("Could not post the comment", result));
       return;
     }
-    clearPosted();
     setSubmitting(null);
-    onClose();
+    if (clearSent()) onClose();
     onCommented();
   };
 

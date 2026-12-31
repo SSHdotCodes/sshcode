@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - A plain program, started by the code under test.
 /** Pi in RPC mode, and Step Code, which is made from it. Shapes recorded from Pi 1.0 (`simple`). */
+import * as NodeFS from "node:fs";
 import * as NodeReadline from "node:readline";
-import { playTurn, unique } from "./moments.mjs";
+import { playTurn, unique, waitForSummary } from "./moments.mjs";
 
 const write = (text) => new Promise((resolve) => process.stdout.write(text, () => resolve()));
 const send = (body) => write(`${JSON.stringify(body)}\n`);
@@ -30,6 +31,7 @@ const entries = [
 const addEntry = (message) => {
   const id = `e${entries.length}`;
   entries.push({ type: "message", id, parentId: entries.at(-1).id, message });
+  if (recordSession) NodeFS.appendFileSync(sessionFile, JSON.stringify(entries.at(-1)) + "\n");
 };
 const errors = {
   "signed-out":
@@ -38,7 +40,21 @@ const errors = {
   "disk-full": "ENOSPC: no space left on device, write",
 };
 
-let sessionFile = `${process.cwd()}/${unique}.jsonl`;
+const recordSession = process.env.WORST_RESTART_HOME;
+const sessionArg = recordSession ? process.argv.indexOf("--session") : -1;
+let sessionFile =
+  sessionArg >= 0
+    ? process.argv[sessionArg + 1]
+    : `${recordSession ?? process.cwd()}/${unique}.jsonl`;
+if (recordSession) {
+  if (sessionArg >= 0) {
+    const lines = NodeFS.readFileSync(sessionFile, "utf8").trim().split("\n");
+    entries.push(...lines.slice(1).map((line) => JSON.parse(line)));
+  } else {
+    const header = { type: "session", id: unique, cwd: process.cwd(), version: 3 };
+    NodeFS.writeFileSync(sessionFile, JSON.stringify(header) + "\n");
+  }
+}
 const waiting = new Map();
 let asked = 0;
 let stop;
@@ -160,7 +176,14 @@ for await (const line of NodeReadline.createInterface({ input: process.stdin }))
       tokens: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, total: 15 },
       contextUsage: { tokens: 15, contextWindow: 200000, percent: 0 },
     });
-  else if (command === "prompt" && record.message.startsWith("/"))
+  else if (command === "compact") {
+    void send({ type: "compaction_start", reason: "manual" });
+    void waitForSummary().then(async () => {
+      const result = { summary: "Checked.", firstKeptEntryId: "e1", tokensBefore: 5000 };
+      await send({ type: "compaction_end", reason: "manual", aborted: false, result });
+      answer(result);
+    });
+  } else if (command === "prompt" && record.message.startsWith("/"))
     // A command of the extension SSHCode loads, which starts no turn.
     answer({ disposition: "handled" });
   else if (command === "prompt") {

@@ -11,22 +11,28 @@ import {
   type OrchestrationV2ThreadProjection,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
+  RESTART_WAIT_AFTER_SECONDS,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { appDurableJobs } from "../monitors/appMonitorCounts.ts";
 import { moveQueue } from "./AccountMove.ts";
+import { readRunningCommands } from "./RunningCommands.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CLIENT_REQUESTED, makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { isProviderStorageFailure } from "../persistence/retrySqliteFull.ts";
 import { restartContinuationRun, undeliveredAccountMove } from "./RestartContinuation.ts";
 import {
@@ -210,16 +216,25 @@ function resolveStaleBackgroundItemProviderInstanceId(
   return projection.providerThreads[0]?.providerInstanceId ?? projection.thread.providerInstanceId;
 }
 
+/** A command cut while its agent waited for it is named to the agent from this long on. */
+const TOLD_AFTER_SECONDS = RESTART_WAIT_AFTER_SECONDS;
+
 /** Process-bound items lose their callbacks when the provider process ends. */
 const cancelledItem = (
   item: OrchestrationV2ThreadProjection["turnItems"][number],
   now: DateTime.Utc,
+  kept = false,
 ): OrchestrationV2ThreadProjection["turnItems"][number] =>
   item.type === "command_execution"
     ? {
         ...item,
         status: "cancelled",
-        output: [item.output, "The command's result was lost when the provider process ended."]
+        output: [
+          item.output,
+          kept
+            ? "The command goes on as a background job."
+            : "The command's result was lost when the provider process ended.",
+        ]
           .filter(Boolean)
           .join("\n\n"),
         completedAt: now,
@@ -239,6 +254,29 @@ export const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
+  /** Since when each running command runs, by its item and by its provider's task id. */
+  const readCommandStarts = (
+    sql === undefined
+      ? Effect.succeed([])
+      : readRunningCommands.pipe(Effect.provideService(SqlClient.SqlClient, sql))
+  ).pipe(
+    Effect.map(
+      (commands) =>
+        new Map(
+          commands.flatMap(({ id, taskId, startedAt }) =>
+            startedAt === undefined
+              ? []
+              : [id, ...(taskId ? [taskId] : [])].map((key) => [key, startedAt] as const),
+          ),
+        ),
+    ),
+    Effect.catch((error) =>
+      Effect.logWarning("Could not read how long commands had run", { error }).pipe(
+        Effect.as(new Map<string, number>()),
+      ),
+    ),
+  );
   const readRecoveryState = (threadId: ThreadId) =>
     recoveryStateWithEndedTurns(projections, threadId);
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
@@ -247,8 +285,18 @@ export const make = Effect.gen(function* () {
       trigger: "startup" | "shutdown",
       queueContinuation: boolean,
       sharedStops: Map<ProviderSessionId, OrchestrationV2DomainEvent>,
+      commandStarts: ReadonlyMap<string, number>,
     ) {
       const now = yield* DateTime.now;
+      /** The job a kept command goes on as, by its turn item or its provider's task id. */
+      const jobOf = (id: string) =>
+        appDurableJobs(stored.thread.id).find((job) => job.adoptedFrom?.includes(id))?.monitorId;
+      const ranSeconds = (id: string) => {
+        const startedAt = commandStarts.get(id);
+        return startedAt === undefined
+          ? undefined
+          : Math.max(0, Math.floor((DateTime.toEpochMillis(now) - startedAt) / 1_000));
+      };
       const finished = finishedRunIds(stored);
       const finishedStatus = (run: OrchestrationV2Run) =>
         (stored.nodes.find((node) => node.id === run.rootNodeId)?.checkpointScopeId ?? null) !==
@@ -407,8 +455,15 @@ export const make = Effect.gen(function* () {
         cancelled: OrchestrationV2RestartCancelledBackgroundWork,
       ) => {
         if (providerThreadId == null) return;
+        const ran = cancelled.id === undefined ? undefined : ranSeconds(cancelled.id);
+        const monitorId = cancelled.id === undefined ? undefined : jobOf(cancelled.id);
         const work = withDriverShellWake(
-          cancelled,
+          {
+            ...cancelled,
+            // After a crash nobody knows when it ended, only when it began.
+            ...(ran === undefined || trigger === "startup" ? {} : { ranSeconds: ran }),
+            ...(monitorId === undefined ? {} : { monitorId }),
+          },
           (projection.providerThreads ?? []).find((thread) => thread.id === providerThreadId)
             ?.driver,
         );
@@ -427,7 +482,20 @@ export const make = Effect.gen(function* () {
             : projection.providerThreads.find((thread) => thread.id === item.providerThreadId);
         const work = cancelledTurnItemWork(item, child?.nativeThreadRef?.nativeId ?? undefined);
         if (work === undefined) return;
-        recordCancelledBackgroundWork(awaiting, work);
+        // A provider may only mark the command on its roster. The item takes
+        // its place in the note, so keep the promise of a wake with it.
+        const rosterWake =
+          work.kind === "shell" &&
+          item.nativeItemRef?.nativeId != null &&
+          projection.providerThreads
+            .find((thread) => thread.id === awaiting)
+            ?.pendingBackgroundTasks?.some(
+              (task) =>
+                task.kind === "command" &&
+                task.taskId === item.nativeItemRef?.nativeId &&
+                task.wakesAgent,
+            );
+        recordCancelledBackgroundWork(awaiting, rosterWake ? { ...work, wakesAgent: true } : work);
         if (child?.nativeThreadRef?.nativeId)
           cancelledBackgroundNativeIds.add(child.nativeThreadRef.nativeId);
         if (item.nativeItemRef?.nativeId != null) {
@@ -465,10 +533,21 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
+      const detached = (run: OrchestrationV2Run) => {
+        if (run.status !== "running" || !projection.detachedSessionIds?.size) return false;
+        const session = projection.providerThreads.find(
+          (t) => t.id === run.providerThreadId,
+        )?.providerSessionId;
+        return session != null && projection.detachedSessionIds.has(session);
+      };
       // Graceful shutdown prepares the continuation before reconciliation.
       // Carry a hold across a second interruption only along that same chain.
       const interrupted = latestRun ? runs.find((run) => run.id === latestRun.id) : undefined;
+      const restartSource = interrupted && !detached(interrupted) ? interrupted : undefined;
       const knownMessages = new Set(queuedMessages.map((message) => message.id));
+      // Send now saved the interrupt and the selected message together. The interrupted
+      // turn won't continue, so nothing will release a restart hold on this queue.
+      const sendingNow = queuedRuns.some((run) => run.sendNext && !run.queueHeld);
       for (const run of queuedRuns) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -480,15 +559,15 @@ export const make = Effect.gen(function* () {
         } else {
           if (automaticWakeMessageIds.has(run.userMessageId) || followsPendingMove(run)) continue;
           // Without an interrupted source startup uses the same checks as an ordinary run end.
-          if (!interrupted && knownMessages.has(run.userMessageId)) continue;
+          if ((!interrupted || sendingNow) && knownMessages.has(run.userMessageId)) continue;
         }
-        const queueHoldReason: OrchestrationV2Run["queueHoldReason"] = interrupted
+        const queueHoldReason: OrchestrationV2Run["queueHoldReason"] = restartSource
           ? {
               kind: "restart",
-              sourceRunId: interrupted.id,
+              sourceRunId: restartSource.id,
               worktreePath: prior ? prior.worktreePath : thread.worktreePath,
               requiresWorktree:
-                prior?.requiresWorktree ?? interrupted.workspacePreparation?.type === "worktree",
+                prior?.requiresWorktree ?? restartSource.workspacePreparation?.type === "worktree",
             }
           : { kind: "manual" };
         events.push({
@@ -520,6 +599,8 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const run of runs) {
+        // The detach committed before the power cut. Match a live agent stop.
+        const status = detached(run) ? ("interrupted" as const) : ("cancelled" as const);
         const providerStartRequested = projection.attempts.find(
           (attempt) => attempt.id === run.activeAttemptId,
         )?.providerStartRequested;
@@ -537,7 +618,7 @@ export const make = Effect.gen(function* () {
           occurredAt: now,
           payload: {
             ...run,
-            status: "cancelled",
+            status,
             queuePosition: null,
             completedAt: now,
             // The turn had begun: a message that came from the queue stays in the chat.
@@ -571,7 +652,7 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: { ...attempt, status, completedAt: now },
           });
         }
         for (const node of projection.nodes.filter(
@@ -591,7 +672,7 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: { ...node, status, completedAt: now },
           });
         }
         for (const providerTurn of projection.providerTurns.filter(
@@ -610,7 +691,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: now },
+            payload: { ...providerTurn, status, completedAt: now },
           });
         }
         for (const message of projection.messages.filter(
@@ -638,17 +719,27 @@ export const make = Effect.gen(function* () {
               (candidate.inputIntent === "steer" ||
                 candidate.inputIntent === "promoted_queued_to_steer")
             ) &&
+            // Recovery finds a detached turn's unread news by its pending item.
+            // Cancelling that item would hide the wake from the startup scan.
+            !(
+              status === "interrupted" &&
+              candidate.type === "notification" &&
+              candidate.status === "pending"
+            ) &&
             candidate.type !== "secret_request" &&
             !isAppOwnedDelegationItem(candidate) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),
         )) {
-          // A running turn can resume without its native children.
+          // A running turn can resume without its native children, and without a word about a
+          // short command. A long one was worth something, and a kept one must not run twice.
           if (
             run.status === "waiting" ||
             run.id === moveSource?.id ||
-            (item.type === "subagent" && item.origin === "provider_native")
+            (item.type === "subagent" && item.origin === "provider_native") ||
+            (item.type === "command_execution" &&
+              (jobOf(item.id) !== undefined || (ranSeconds(item.id) ?? 0) >= TOLD_AFTER_SECONDS))
           )
             recordCancelledBackgroundItem(item);
           events.push({
@@ -659,7 +750,7 @@ export const make = Effect.gen(function* () {
             ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: cancelledItem(item, now),
+            payload: cancelledItem(item, now, jobOf(item.id) !== undefined),
           });
         }
       }
@@ -676,6 +767,42 @@ export const make = Effect.gen(function* () {
           ),
         );
         for (const [index, run] of cutRuns.entries()) {
+          // The restart did not end this turn. Record the stop as its stream's end would have:
+          // whatever reads why the turn ended then holds what it never read for the person.
+          if (detached(run)) {
+            const failure = makeProviderFailure({
+              cause: { _tag: "ProviderAdapterEventStreamError", cause: CLIENT_REQUESTED },
+              class: "unknown",
+            });
+            events.push({
+              id: yield* allocateEventId(),
+              type: "turn-item.updated",
+              threadId: projection.thread.id,
+              runId: run.id,
+              ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: ids.derive.runSignalTurnItem({ runId: run.id, signal: "agent-stopped" }),
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: run.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: firstOrdinal + index,
+                status: "failed",
+                title: "Turn stopped",
+                type: "error",
+                failure,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+            continue;
+          }
           events.push({
             id: yield* allocateEventId(),
             type: "turn-item.updated",
@@ -788,7 +915,7 @@ export const make = Effect.gen(function* () {
           ...(item.nodeId === null || item.nodeId === undefined ? {} : { nodeId: item.nodeId }),
           providerInstanceId,
           occurredAt: now,
-          payload: cancelledItem(item, now),
+          payload: cancelledItem(item, now, jobOf(item.id) !== undefined),
         });
         if (item.nodeId !== null && item.nodeId !== undefined) {
           const staleItemNode = openNodes.find(
@@ -848,14 +975,16 @@ export const make = Effect.gen(function* () {
         }
         if (providerThread.ownerNodeId === null) {
           for (const task of providerThread.pendingBackgroundTasks ?? []) {
+            const kept = task.kind === "command" && jobOf(task.taskId) !== undefined;
             if (
               cancelledBackgroundNativeIds.has(task.taskId) ||
-              (task.parentTaskId !== undefined &&
+              (!kept &&
+                task.parentTaskId !== undefined &&
                 cancelledBackgroundNativeIds.has(task.parentTaskId))
             )
               continue;
             cancelledBackgroundNativeIds.add(task.taskId);
-            recordCancelledBackgroundWork(providerThread.id, cancelledRosterTaskWork(task));
+            recordCancelledBackgroundWork(providerThread.id, cancelledRosterTaskWork(task, kept));
           }
         }
         events.push({
@@ -1158,6 +1287,7 @@ export const make = Effect.gen(function* () {
       // until all their chats have committed their own continuation or cancellation.
       // If recovery itself is cut, the next startup can still decide for the remaining chats.
       const sharedStops = new Map<ProviderSessionId, OrchestrationV2DomainEvent>();
+      const commandStarts = yield* readCommandStarts;
       const reconcileThread = Effect.fnUntraced(function* (threadId: ThreadId) {
         const projection = yield* readRecoveryState(threadId).pipe(
           Effect.mapError(
@@ -1226,6 +1356,7 @@ export const make = Effect.gen(function* () {
           trigger,
           queueContinuation,
           sharedStops,
+          commandStarts,
         );
         terminalizedRuns += result.terminalizedRuns;
         stoppedSessions += result.stoppedSessions;

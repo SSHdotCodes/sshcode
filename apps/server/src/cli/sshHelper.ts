@@ -3,6 +3,7 @@
 // @effect-diagnostics globalDateInEffect:off
 // The helpers mirror the inline Node snippets the SSH launch script used to
 // run, byte for byte in behaviour, so they stay on plain Node APIs.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -67,10 +68,37 @@ const pickPort = Command.make("pick-port", {
   ),
 );
 
+const watchedPidAlive = (watchedPid: number | null): boolean => {
+  if (watchedPid === null || !Number.isInteger(watchedPid) || watchedPid <= 0) {
+    return true;
+  }
+  try {
+    process.kill(watchedPid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+  try {
+    const stat = NodeFS.readFileSync(`/proc/${watchedPid}/stat`, "utf8");
+    return !/\) [ZX] /.test(stat);
+  } catch {}
+  try {
+    const result = NodeChildProcess.spawnSync("ps", ["-o", "stat=", "-p", String(watchedPid)], {
+      encoding: "utf8",
+    });
+    if (result.status === 0 && typeof result.stdout === "string") {
+      const state = result.stdout.trim();
+      if (state === "" || state.startsWith("Z")) {
+        return false;
+      }
+    }
+  } catch {}
+  return true;
+};
+
 export const probe = (port: number, probeTimeoutMs: number) =>
   new Promise<boolean>((resolve) => {
     const request = NodeHttp.get(
-      { hostname: "127.0.0.1", port, path: "/", timeout: probeTimeoutMs },
+      { hostname: "127.0.0.1", port, path: "/", agent: false, timeout: probeTimeoutMs },
       (response) => {
         response.resume();
         response.once("end", () => {
@@ -85,9 +113,10 @@ export const probe = (port: number, probeTimeoutMs: number) =>
       resolve(false);
     });
     request.once("error", () => resolve(false));
+    request.once("close", () => resolve(false));
   });
 
-/** Exits 0 once the loopback server answers, 1 when the deadline passes first. */
+/** Exits 0 once the loopback server answers, 1 when the deadline passes or watched PID exits first. */
 const waitReady = Command.make("wait-ready", {
   port: Argument.Int("port"),
   timeoutMs: Argument.Int("timeout-ms"),
@@ -95,9 +124,24 @@ const waitReady = Command.make("wait-ready", {
 }).pipe(
   Command.withHandler(({ port, timeoutMs, probeTimeoutMs }) =>
     Effect.promise(async () => {
+      const rawPid = process.env.T3_WAIT_READY_PID ?? "";
+      const watchedPid = rawPid === "" ? null : Number.parseInt(rawPid, 10);
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        if (await probe(port, probeTimeoutMs)) return;
+        if (!watchedPidAlive(watchedPid)) {
+          process.exitCode = 1;
+          return;
+        }
+        if (await probe(port, probeTimeoutMs)) {
+          if (!watchedPidAlive(watchedPid)) {
+            process.exitCode = 1;
+          }
+          return;
+        }
+        if (!watchedPidAlive(watchedPid)) {
+          process.exitCode = 1;
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       process.exitCode = 1;

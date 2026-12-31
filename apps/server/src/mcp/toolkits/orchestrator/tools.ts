@@ -9,7 +9,15 @@ import {
   MonitorStopAnswer,
   MonitorListResult,
 } from "@t3tools/contracts";
-import { ThreadInterruptAnswer, ThreadListAnswer, ThreadWaitAnswer } from "../../agentAnswers.ts";
+import {
+  DelegateTaskAnswer,
+  ScheduledTaskAnswer,
+  ScheduledTaskListAnswer,
+  ThreadInterruptAnswer,
+  ThreadListAnswer,
+  ThreadReadAnswer,
+  ThreadWaitAnswer,
+} from "../../agentAnswers.ts";
 import * as MonitorMcpService from "../../MonitorMcpService.ts";
 import {
   OrchestratorMcpCapabilitiesInput,
@@ -20,7 +28,6 @@ import {
   OrchestratorMcpCouncilInput,
   OrchestratorMcpCouncilResult,
   OrchestratorMcpDelegateTaskInput,
-  OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpDeleteScheduledTaskInput,
   OrchestratorMcpDeleteScheduledTaskResult,
   OrchestratorMcpAskUserInput,
@@ -34,9 +41,7 @@ import {
   ScheduledTaskPreviewWebhookInput,
   ScheduledTaskPreviewWebhookResult,
   OrchestratorMcpListScheduledTasksInput,
-  OrchestratorMcpListScheduledTasksResult,
   OrchestratorMcpSaveScheduledTaskInput,
-  OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
   OrchestratorMcpMergeTaskInput,
@@ -46,7 +51,6 @@ import {
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadListInput,
   OrchestratorMcpThreadReadInput,
-  OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
@@ -72,7 +76,7 @@ import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 import { TeamBoardToolInput } from "../../../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_DESCRIPTION, TEAM_BOARD_TOOL } from "../../../teamBoard/model.ts";
 
-import { UsageLimitsInput, UsageLimitsResult } from "../../OrchestratorUsageLimits.ts";
+import { UsageLimitsAnswer, UsageLimitsInput } from "../../OrchestratorUsageLimits.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -105,7 +109,7 @@ const UsageLimitsTool = Tool.make("usage_limits", {
   description:
     "Provider quotas, credits, resets and freshness. Refreshes stale readings for up to 3s. Use to choose subagent providers; spare quota is no reason to delegate. limited is authoritative; 100% can be rounded.",
   parameters: UsageLimitsInput,
-  success: UsageLimitsResult,
+  success: UsageLimitsAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -121,7 +125,7 @@ export const DelegateTaskTool = Tool.make("delegate_task", {
     "Start a child owned by this thread with a self-contained task brief and no parent history. Async wakes on finish. Worktree uses the last local commit, without uncommitted edits unless withEdits=true. Pass an absolute repositoryPath in a scratch chat. Inherits settings; modes may step down. Use a new clientRequestId for each task or independent review round (reuse only for retries). Follow up via t3_thread_send with its taskId. IDs/keys work in every thread tool and task_status/cancel until workspace removal. Wait returns on result, question or waitTimedOut; page via nextSummaryOffset. " +
     AGENT_EFFORT_GUIDANCE,
   parameters: OrchestratorMcpDelegateTaskInput,
-  success: OrchestratorMcpDelegateTaskResult,
+  success: DelegateTaskAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -132,9 +136,9 @@ export const DelegateTaskTool = Tool.make("delegate_task", {
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
-    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for more. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
+    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for more. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. waiting_for_children: its turn ended, its subagents work. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
   parameters: OrchestratorMcpTaskStatusInput,
-  success: Schema.Union([OrchestratorMcpDelegateTaskResult, OrchestratorMcpTaskTeamResult]),
+  success: Schema.Union([DelegateTaskAnswer, OrchestratorMcpTaskTeamResult]),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -182,14 +186,14 @@ const WorkflowStopTool = Tool.make("t3_workflow_stop", {
 
 export const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
-    "Create with prompt + schedule. Patch via scheduledTaskId, pause with enabled=false. schedule is an object like {type:'interval',everyMs:60000}, {type:'fixed_time',timeOfDay:'09:00'}, {type:'once',runAt:'2027-01-15T14:30:00Z'} or {type:'webhook'}. Defaults to this chat. Once steers or starts. Report nextRunAt or webhookSetup (copy URL in app).",
+    "Create with prompt + schedule. scheduledTaskId patches, enabled=false pauses. schedule is an object like {type:'interval',everyMs:60000}, {type:'fixed_time',timeOfDay:'09:00'}, {type:'once',runAt:'2027-01-15T14:30:00Z'} or {type:'webhook'}. Defaults to this chat. Once steers or starts. Report nextRunAt or webhookSetup (copy URL in app).",
   parameters: OrchestratorMcpSaveScheduledTaskInput,
-  success: OrchestratorMcpScheduleTaskResult,
+  success: ScheduledTaskAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Schedule a recurring task")
+  .annotate(Tool.Title, "Schedule a task")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
@@ -214,8 +218,8 @@ const PreviewWebhookTool = Tool.make("webhook_preview", {
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
   description:
-    "List project schedules or all outside chats. scheduledTaskId adds the prompt. Edit via schedule_task.",
-  success: OrchestratorMcpListScheduledTasksResult,
+    "Project schedules or all outside chats. On and unsent unless stated. scheduledTaskId adds prompt. See scheduled_task_runs.",
+  success: ScheduledTaskListAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -238,7 +242,7 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 
 const RequestApiKeyTool = Tool.make("request_api_key", {
   description:
-    "Request a missing key or access privately. The owner picks scope and expiry. Only all-chat keys sync across paired machines. Wait for the reply. Batch saved keys with prepare_api_key.",
+    "Request a missing key or access privately. The owner picks scope and expiry. Wait for the reply. Batch saved keys with prepare_api_key.",
   parameters: Schema.Struct({
     name: ApiKeyName,
     provider: Schema.optional(ApiKeyName).annotate({
@@ -279,22 +283,22 @@ const ListApiKeysTool = Tool.make("list_api_keys", {
 
 const PrepareApiKeyTool = Tool.make("prepare_api_key", {
   description:
-    "Pass name or batch names. The owner approves once per chat or repo. Run the one-use, 60-second ticket here; launcher sets SDK env. Never print, encode, write or extract keys. For owner approval pass name + connect (exact executable + public args or HTTPS endpoint). APIs/proxies: kind/tool='api', variable='API_KEY', delivery='env'. File delivery needs path variable + optional public fileTemplate with one {{KEY}}. Harnesses use env + baseVariable. Never use project defaults for agent login.",
+    "Pass name or batch names. The owner approves once per chat or repo. Run the one-use, 60-second ticket here; launcher sets SDK env. Never print, encode, write or extract keys. To ask the owner for one tool or custom API pass name + connect (target: exact executable + public args, or HTTPS base; the rest has defaults). File delivery needs path variable + optional public fileTemplate with one {{KEY}}. Harnesses use env + baseVariable. Never use project defaults for agent login.",
   parameters: Schema.Struct({
     name: Schema.optional(ApiKeyName),
     connect: Schema.optional(
       Schema.Struct({
-        device: ApiKeyConnection.fields.device,
-        kind: ApiKeyConnection.fields.kind,
-        variable: ApiKeyConnection.fields.variable,
-        tool: ApiKeyConnection.fields.tool,
         target: ApiKeyConnection.fields.target,
+        device: Schema.optional(ApiKeyConnection.fields.device),
+        kind: Schema.optional(ApiKeyConnection.fields.kind),
+        variable: Schema.optional(ApiKeyConnection.fields.variable),
+        tool: Schema.optional(ApiKeyConnection.fields.tool),
         baseVariable: ApiKeyConnection.fields.baseVariable,
         publicOptions: Schema.optional(ApiKeyPublicOptions),
         args: Schema.optional(
           Schema.Array(Schema.String.check(Schema.isMaxLength(2048))).check(Schema.isMaxLength(32)),
         ),
-        delivery: ApiKeyConnection.fields.delivery,
+        delivery: Schema.optional(ApiKeyConnection.fields.delivery),
         fileTemplate: ApiKeyConnection.fields.fileTemplate,
       }),
     ),
@@ -305,10 +309,7 @@ const PrepareApiKeyTool = Tool.make("prepare_api_key", {
   success: Schema.Union([
     Schema.Struct({ command: Schema.String }),
     Schema.Struct({ status: Schema.Literal("asked"), note: Schema.String }),
-    Schema.Struct({
-      proposed: Schema.Struct({ device: ApiKeyConnection.fields.device, tool: Schema.String }),
-      launch: Schema.String,
-    }),
+    Schema.Struct({ launch: Schema.String }),
     Schema.Struct({
       commands: Schema.Array(
         Schema.Struct({
@@ -374,7 +375,7 @@ export const CreateThreadsTool = Tool.make("create_threads", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Create T3 threads")
+  .annotate(Tool.Title, "Create threads")
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
@@ -387,7 +388,7 @@ const ThreadListTool = Tool.make("t3_thread_list", {
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "List T3 threads")
+  .annotate(Tool.Title, "List threads")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
@@ -396,7 +397,7 @@ const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
     "Latest ~30k chars. messages includes plans, activity tools, user only human messages (newest first). Older beforePosition=prevPosition. Forward fromEnd=false then afterPosition=nextPosition. query does all-words match over whole thread ignoring case, newest first with snippets. Keep query/view and page while search.hasMoreMatches is not false. For full text use itemId alone then textOffset=nextTextOffset (UTF-16). Full child read acks delivery. sourceThreadId defaults here.",
   parameters: OrchestratorMcpThreadReadInput,
-  success: OrchestratorMcpThreadReadResult,
+  success: ThreadReadAnswer,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
@@ -425,7 +426,7 @@ export const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a T3 thread within your permission modes. Peers wake on finish; independent reviews use delegate_task. Child follow-ups use taskId; a completed task gets a new short taskId and wakes parent (if workspace was removed, delegate again). Answer pending questions via t3_pending_request_respond, never a message. Across computers use auto, steer, or queue (never restart). Auto starts idle or steers busy (child-to-parent auto batches text <=2m; queue wakes now). Reuse clientRequestId only on retry.",
+    "Message a thread within your permission modes. Peers wake on finish; independent reviews use delegate_task. Child follow-ups use taskId; a completed task gets a new short taskId and wakes parent (if workspace was removed, delegate again). Answer pending questions via t3_pending_request_respond, never a message. Across computers use auto, steer, or queue (never restart). Auto starts idle or steers busy (child-to-parent auto batches text <=2m; queue wakes now). Reuse clientRequestId only on retry.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -496,7 +497,7 @@ const monitorDependencies = [
 
 const MonitorStartTool = Tool.make("monitor_start", {
   description:
-    "Run a monitored shell command (full-access/default). Returns monitorId and wakes on output/exit. Own process >10m: durable:true survives restarts and keeps logPath. External waits: read-only check with restartable:true + silenceMs for stalls. Default 1h timeout unless persistent:true (max 24h). Use line-buffered output and wakeOn regex for milestones. Stop/archive/removal kills the entire process group. Max 8/thread; reuse clientRequestId only on retry.",
+    "Run paid or 10m+ commands here, never in shell (full-access/default). durable:true survives restarts, returns logPath and wakes on exit. External waits need read-only restartable:true and silenceMs for stalls. Only watchers default to 1h unless persistent:true. timeoutMs max 24h. Line-buffer and set wakeOn regex for milestones. Stop/archive/removal kills the entire process group. 8 watchers, 64 jobs/chat. Reuse clientRequestId only on retry.",
   parameters: MonitorStartInput,
   success: MonitorStartResult,
   failure: OrchestratorMcpFailure,
@@ -522,7 +523,7 @@ const MonitorStopTool = Tool.make("monitor_stop", {
 
 const MonitorListTool = Tool.make("monitor_list", {
   description:
-    "List this thread's monitors. includeOutput=true adds recent output. Wait for wakes instead of polling. Native Claude monitors use Monitor.",
+    "List this chat's monitors. Use includeOutput for watchers, logPath for durable jobs. Don't poll. Native Claude monitors use Monitor.",
   parameters: Schema.Struct({ includeOutput: Schema.optional(Schema.Boolean) }),
   success: MonitorListResult,
   failure: OrchestratorMcpFailure,

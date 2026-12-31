@@ -44,7 +44,7 @@ export const isMovedWake = (
 // The server words a monitor's summary as "<what it watches>: <what happened>".
 // The description may hold colons of its own, so what happened is matched by name.
 const MONITOR_SUMMARY =
-  /^([\s\S]*): (output|wakeOn disabled|no output for [^:]+|stopped(?:: output rate limit exceeded)?|timed out|exited with code -?\d+|exited on signal [^\s:]+|process failed|process disappeared without an exit receipt|ended: the server restarted[^:]*)$/;
+  /^([\s\S]*): (output|wakeOn disabled|no output for [^:]+|stopped(?:: output rate limit exceeded| because this chat no longer has full access)?|timed out|exited with code -?\d+|exited on signal [^\s:]+|Linux closed a program [^:]+(?:ended: [^:]+)?|process failed|process disappeared without an exit receipt|ended: the server restarted[^:]*)$/;
 
 export interface MonitorNotificationParts {
   readonly description: string;
@@ -66,11 +66,28 @@ function monitorEventLead(event: string, updates: number): string | null {
   return event.charAt(0).toUpperCase() + event.slice(1);
 }
 
+/** Keep the same event or update count while the description is hidden. */
+export function privateMonitorSummary(item: NotificationItem) {
+  const parts = monitorNotificationParts(item);
+  const event = parts
+    ? monitorEventLead(parts.event, 1)
+    : /^(\d+ updates) · /.exec(item.summary)?.[1];
+  return event ?? "Monitor update";
+}
+
 /** The server stores "delegated task" in what it reports; every client calls that a subagent. */
 function subagentSummary(summary: string): string {
   return summary
     .replace(/^((?:\d+ of )?\d+) delegated tasks\b/, "$1 subagents")
     .replace(/^Delegated task\b/, "Subagent");
+}
+
+/** The computer puts task titles after the count, or in quotes for a single task. */
+export function privateSubagentSummary(item: NotificationItem) {
+  if (item.source.kind !== "delegated_task") return null;
+  return subagentSummary(item.summary)
+    .replace(/^((?:\d+ of )?\d+ subagents (?:finished|stopped|failed)):[\s\S]*$/, "$1")
+    .replace(/^Subagent "[\s\S]*" /, "Subagent ");
 }
 
 /**

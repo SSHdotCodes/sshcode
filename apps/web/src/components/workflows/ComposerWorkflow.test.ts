@@ -33,6 +33,7 @@ describe("matchComposerWorkflowItems", () => {
         id: `workflow:${opus.id}`,
         type: "workflow",
         workflowId: opus.id,
+        updatedAt: opus.updatedAt,
         label: "Opus team",
         description: "Workflow · 5 agents",
       },
@@ -50,6 +51,7 @@ describe("matchComposerWorkflowItems", () => {
 describe("sending a message box with a workflow picked", () => {
   const environmentId = EnvironmentId.make("computer");
   const workflowId = WorkflowId.make("wf_release");
+  const updatedAt = "2026-12-23T00:00:00.000Z";
   const store = () => useComposerDraftStore.getState();
   const newChat = (name: string, envMode: "local" | "worktree" = "local") => {
     const target = DraftId.make(name);
@@ -59,7 +61,7 @@ describe("sending a message box with a workflow picked", () => {
       { threadId: ThreadId.make(`thread-${name}`), envMode },
     );
     store().setPrompt(target, "Ship it");
-    setComposerWorkflow(name, { workflowId, name: "Release" });
+    setComposerWorkflow(name, { workflowId, name: "Release", updatedAt });
     return { targetKey: name, target, chatThreadId: null };
   };
   const server = () => {
@@ -88,7 +90,9 @@ describe("sending a message box with a workflow picked", () => {
     expect(await startPendingWorkflow(box, start)).toBeNull();
     answer();
     expect((await first)?.result.ok).toBe(true);
-    expect(requests).toEqual([{ workflowId, task: "Ship it", projectId: "project" }]);
+    expect(requests).toEqual([
+      { workflowId, expectedUpdatedAt: updatedAt, task: "Ship it", projectId: "project" },
+    ]);
     expect(store().getComposerDraft(box.target)?.prompt ?? "").toBe("");
     // The workflow is used up: the next message is a normal one.
     expect(await startPendingWorkflow(box, start)).toBeNull();
@@ -97,7 +101,7 @@ describe("sending a message box with a workflow picked", () => {
   it("lets an existing chat lead, and keeps what was typed while the run started", async () => {
     const chat = scopeThreadRef(environmentId, ThreadId.make("chat"));
     store().setPrompt(chat, "Ship it");
-    setComposerWorkflow("chat", { workflowId, name: "Release" });
+    setComposerWorkflow("chat", { workflowId, name: "Release", updatedAt });
     const { requests, start, answer } = server();
     const first = startPendingWorkflow(
       { targetKey: "chat", target: chat, chatThreadId: chat.threadId },
@@ -106,8 +110,21 @@ describe("sending a message box with a workflow picked", () => {
     store().setPrompt(chat, "Ship it, and then");
     answer();
     await first;
-    expect(requests).toEqual([{ workflowId, task: "Ship it", chatThreadId: "chat" }]);
+    expect(requests).toEqual([
+      { workflowId, expectedUpdatedAt: updatedAt, task: "Ship it", chatThreadId: "chat" },
+    ]);
     expect(store().getComposerDraft(chat)?.prompt).toBe("Ship it, and then");
+  });
+
+  it("asks for the workflow version picked before typing the task", async () => {
+    const box = newChat("picked");
+    const selected = "2026-12-24T00:00:00.000Z";
+    setComposerWorkflow("picked", { workflowId, name: "Release", updatedAt: selected });
+    const { requests, start, answer } = server();
+    const sent = startPendingWorkflow(box, start);
+    answer();
+    await sent;
+    expect(requests[0]).toMatchObject({ workflowId, expectedUpdatedAt: selected });
   });
 
   it("keeps the task and the workflow when the start fails", async () => {

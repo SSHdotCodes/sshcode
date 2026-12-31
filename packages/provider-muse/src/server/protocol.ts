@@ -33,6 +33,7 @@ export const MuseItem = Schema.Struct({
         attempt: Schema.Int,
         status: Schema.String,
         label: Schema.optional(Schema.String),
+        modelId: Schema.optional(Schema.String),
         terminal: Schema.optional(Schema.String),
         durationMs: Schema.optional(Schema.Finite),
         /** Present on a failed attempt, even one whose `terminal` is `completed`. */
@@ -55,6 +56,7 @@ export const MuseItem = Schema.Struct({
   tool: Schema.optional(Schema.String),
   args: Schema.optional(Schema.String),
   visibleOutput: Schema.optional(Schema.String),
+  modelVisibleContent: Schema.optional(Schema.Array(Schema.Unknown)),
   patchRef: Schema.optional(
     Schema.Struct({
       id: NonEmptyString,
@@ -74,7 +76,12 @@ export const MuseItem = Schema.Struct({
   role: Schema.optional(Schema.String),
   controlStatus: Schema.optional(Schema.String),
   result: Schema.optional(
-    Schema.Struct({ summary: Schema.String, text: Schema.optional(Schema.String) }),
+    Schema.Struct({
+      summary: Schema.String,
+      text: Schema.optional(Schema.String),
+      errorKind: Schema.optional(Schema.String),
+      superseded: Schema.optional(Schema.Boolean),
+    }),
   ),
   usage: Schema.optional(MuseUsage),
   outcome: Schema.optional(Schema.String),
@@ -185,11 +192,25 @@ export const MuseTurnCompleted = Schema.Struct({
   turnId: NonEmptyString,
   terminal: NonEmptyString,
   reason: Schema.optional(Schema.String),
+  finishReason: Schema.optional(Schema.String),
   error: Schema.optional(
-    Schema.Struct({ message: Schema.String, kind: Schema.optional(Schema.String) }),
+    Schema.Struct({
+      message: Schema.String,
+      kind: Schema.optional(Schema.String),
+      // Bad optional metadata must not invalidate the terminal notification.
+      quota: Schema.optional(Schema.Unknown),
+    }),
   ),
   usage: Schema.optional(MuseUsage),
 });
+
+/** Muse 1.5 can finish a turn successfully with the last reply cut short. */
+export function museIncompleteReply(finishReason: string | undefined) {
+  if (finishReason === "length") return "Muse reached the reply length limit.";
+  if (finishReason === "content_filter") return "Muse’s content filter stopped this reply.";
+  return undefined;
+}
+
 /** `turn/retryScheduled` for the whole turn, `turn/modelRetryScheduled` (no `reason`) for one request. */
 export const MuseRetryScheduled = Schema.Struct({
   turnId: NonEmptyString,

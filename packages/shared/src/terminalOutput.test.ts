@@ -47,6 +47,36 @@ describe("appendTerminalOutput", () => {
     expect(feed(["[1/3]", "\r[2/3]", "\r[3/3] done\nnext"]).text).toBe("[3/3] done\nnext");
   });
 
+  it.each([
+    ["lint:   FAIL\r\tPASS\tok", "lint:   PASS\tok"],
+    ["lint:\tFAIL\r\tPASS", "lint:\tPASS"],
+    ["x\tissue   FAIL\r\t\tPASS", "x\tissue   PASS"],
+    ["old\rnew\tend", "new\tend"],
+    ["old\rx\tend", "xld     end"],
+    ["\u001b[31mtest\u001b[0m    FAIL\r\tPASS", "\u001b[0;31mtest\u001b[0m    PASS"],
+    ["one\tfield\r\ntwo\tfield\r\r\n", "one\tfield\ntwo\tfield\n"],
+    // A first field that grows takes blanks of the tab behind it, not the next field.
+    ["9%\t1 MB\tdisk\r100%\t120 MB\tdisk", "100%    120 MB  disk"],
+    ["10%\tdisk\r9%\tdisk", "9%%\tdisk"],
+    ["1234567\tab\r12345678\tab", "12345678ab      ab"],
+    ["a\tb\r\u001b[4X", "        b"],
+    ["a\tbc\u001b[2D\u001b7\r12\u001b8X", "12      Xc"],
+  ])("moves to the next field during a tabbed redraw of %j", (input, expected) => {
+    for (let cut = 0; cut <= input.length; cut++) {
+      const state = feed([input.slice(0, cut)]);
+      const rest = input.slice(cut);
+      expect(appendTerminalOutput(state, rest).text).toBe(expected);
+      expect(feed([terminalOutputResumeText(state), rest]).text).toBe(expected);
+    }
+  });
+
+  it("redraws very long tabbed lines without reading them again for every tab", () => {
+    const row = Array.from({ length: 7_000 }, (_, field) => `field${field % 100}`).join("\t");
+    const elapsed = startCpuTimer();
+    expect(feed(Array.from({ length: 20 }, () => `${row}\r`)).text).toBe(row);
+    expect(elapsed()).toBeLessThan(500);
+  });
+
   it("redraws several lines in place when the cursor moves up", () => {
     // docker pull / pnpm style: print two bars, move up two lines, redraw both.
     const frames = [
@@ -66,6 +96,22 @@ describe("appendTerminalOutput", () => {
     expect(plain("progress 100%\rdone\u001b[K")).toBe("done");
     expect(plain("abc\b\bX")).toBe("aXc");
     expect(plain("12345\u001b[3GX")).toBe("12X45");
+  });
+
+  it("erases the old status without moving the cursor or clearing the next field", () => {
+    const input = "\u001b[31mFAIL\u001b[0m | test\r\u001b[4XOK";
+    for (let cut = 0; cut <= input.length; cut++) {
+      const state = feed([input.slice(0, cut)]);
+      const rest = input.slice(cut);
+      expect(appendTerminalOutput(state, rest).text).toBe("OK   | test");
+      expect(feed([terminalOutputResumeText(state), rest]).text).toBe("OK   | test");
+    }
+  });
+
+  it("limits erased characters to the existing line, defaulting to one", () => {
+    expect(plain("12345\r\u001b[X\u001b[2G\u001b[0X")).toBe("  345");
+    expect(plain("abc\r\u001b[999999999X")).toBe("   ");
+    expect(plain("abc\u001b[8G\u001b[5X")).toBe("abc");
   });
 
   it("leaves a blank where half of an emoji was overwritten or erased", () => {
@@ -288,6 +334,17 @@ describe("appendTerminalOutput under adversarial output", () => {
     );
     expect(state.screen.settled.length).toBeLessThanOrEqual(2 * 4_096);
     expect(state.truncated).toBe(true);
+  });
+
+  it("keeps up with short log lines and lets a later chunk redraw their tail", () => {
+    const chunk = "build ok\n".repeat(100_000);
+    let state = EMPTY_TERMINAL_OUTPUT;
+    const spent = startCpuTimer();
+    for (let i = 0; i < 4; i++) state = appendTerminalOutput(state, chunk);
+    expect(spent()).toBeLessThan(200);
+    const updated = appendTerminalOutput(state, "\u001b[A\u001b[7G\u001b[32mOK");
+    expect(terminalOutputPlainText(updated.text).endsWith("build ok\nbuild OK\n")).toBe(true);
+    expect(state.text.endsWith("build ok\nbuild ok\n")).toBe(true);
   });
 });
 

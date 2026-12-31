@@ -230,7 +230,14 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
   const baseDir =
     typeof baseDirOrPrefix === "string"
       ? baseDirOrPrefix
-      : yield* fs.makeTempDirectoryScoped({ prefix: baseDirOrPrefix.prefix });
+      : yield* Effect.acquireRelease(
+          fs.makeTempDirectory({ prefix: baseDirOrPrefix.prefix }),
+          // A file still being written as a test ends leaves its folder not empty for a moment.
+          (directory) =>
+            fs
+              .remove(directory, { recursive: true, force: true })
+              .pipe(Effect.retry({ times: 20 }), Effect.ignore),
+        );
   const derivedPaths = yield* deriveServerPaths(baseDir, devUrl);
   yield* ensureServerDirectories(derivedPaths);
 

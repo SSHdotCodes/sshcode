@@ -431,3 +431,32 @@ export function threadMediaIndex(
   });
   return items;
 }
+
+/** Look for embedded pictures in recent replies without walking the whole history. */
+export function openingImageRows(projection: MediaProjection) {
+  return projection.visibleTurnItems
+    .slice(-8)
+    .filter(
+      ({ item }) =>
+        item.type === "assistant_message" &&
+        item.text.length <= 32_768 &&
+        (item.text.includes("![") || /<img\b/i.test(item.text)),
+    );
+}
+
+export function openingImageResources(
+  projection: MediaProjection,
+  threadId: ThreadId,
+  workspaceRoot: string | undefined,
+) {
+  return threadMediaIndex(projection, { workspaceRoot })
+    .flatMap(({ kind, target, messageId }) =>
+      kind === "image" &&
+      messageId &&
+      target.type === "asset" &&
+      target.resource._tag === "media-file"
+        ? [{ ...target.resource, threadId, scope: messageId }]
+        : [],
+    )
+    .slice(-4);
+}

@@ -11,6 +11,8 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -83,9 +85,10 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
     readonly wait?: Duration.Input;
     readonly unsupported?: boolean;
     readonly systemChrome?: boolean;
+    readonly wrapFs?: (fs: FileSystem.FileSystem) => FileSystem.FileSystem;
   } = {},
 ) {
-  const fs = yield* FileSystem.FileSystem;
+  const fs = (options.wrapFs ?? ((real) => real))(yield* FileSystem.FileSystem);
   const path = yield* Path.Path;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-preview-browser-test-" });
   const archive = options.archive ?? browserArchive;
@@ -107,6 +110,7 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
         },
     ...(options.wait === undefined ? {} : { wait: options.wait }),
   }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fs),
     Effect.provideService(HostProcess.Platform, hostPlatform),
     Effect.provideService(HostProcess.Architecture, "x64"),
     Effect.provideService(
@@ -201,13 +205,42 @@ it.layer(NodeServices.layer)("PreviewBrowser", (it) => {
       const error = yield* browser.executable.pipe(Effect.flip);
 
       expect(error._tag).toBe("PreviewBrowserInstallError");
-      expect(error.message).toMatch(
-        /^SSHCode could not install its headless browser: .+ Try again\.$/,
-      );
+      expect(error.message).toMatch(/^SSHCode could not install its browser: .+ Try again\.$/);
+      expect(error.message.match(/Try again/g)).toHaveLength(1);
       expect(yield* fs.readDirectory(installRoot)).toEqual([]);
       yield* browser.executable.pipe(Effect.flip);
       expect(requests).toHaveLength(2);
     }),
+  );
+
+  it.effect.each([{ stage: "download" }, { stage: "unpack" }])(
+    "names a disk that fills up during the $stage, not the network",
+    ({ stage }) =>
+      Effect.gen(function* () {
+        let sinks = 0;
+        const { browser } = yield* makeHarness({
+          wrapFs: (fs) => ({
+            ...fs,
+            sink: (path, options) =>
+              ++sinks < (stage === "download" ? 1 : 2)
+                ? fs.sink(path, options)
+                : Sink.fail(
+                    PlatformError.systemError({
+                      _tag: "Unknown",
+                      module: "FileSystem",
+                      method: "write",
+                      pathOrDescriptor: path,
+                      cause: Object.assign(new Error("ENOSPC: no space left on device, write"), {
+                        code: "ENOSPC",
+                      }),
+                    }),
+                  ),
+          }),
+        });
+        expect((yield* Effect.flip(browser.executable)).message).toBe(
+          "SSHCode could not install its browser: The disk is full on the computer this chat runs on. Free some space there. Try again.",
+        );
+      }),
   );
 
   it.effect.each([
@@ -321,7 +354,5 @@ it("tells the agent how far the install has come", () => {
       totalBytes: 126_646_931,
       unpacking: false,
     }).message,
-  ).toBe(
-    "SSHCode is installing its headless browser (37 of 127 MB downloaded). Try again in a minute.",
-  );
+  ).toBe("SSHCode is installing its browser (37 of 127 MB downloaded). Try again in a minute.");
 });

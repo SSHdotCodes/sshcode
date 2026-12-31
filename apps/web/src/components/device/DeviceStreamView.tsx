@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { DevicePlatform, EnvironmentId } from "@t3tools/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -76,6 +77,7 @@ export function DeviceStreamView(props: {
     requested: null,
     error: null,
   });
+  const label = usePrivacyLabel();
   const model = deviceModel(props.platform, props.deviceName ?? "");
   const isDuo = model?.id === "iphone-duo";
   const [presentation, setPresentation] = useState<"phone" | "flat">("phone");
@@ -573,7 +575,11 @@ export function DeviceStreamView(props: {
         {status !== "streaming" && !(retainingFrame && showPhone) ? (
           <div className="absolute inset-0">
             <DeviceLoadingView
-              name={props.deviceName ?? "Device"}
+              name={
+                props.deviceName === undefined
+                  ? "Device"
+                  : label("Computer", props.deviceName, props.deviceName)
+              }
               description={props.deviceDescription ?? ""}
               stage="stream"
               message={status === "error" ? (detail ?? "Stream failed.") : "Connecting video…"}

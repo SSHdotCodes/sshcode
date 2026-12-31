@@ -47,6 +47,7 @@ import { loadStateFile } from "../persistence/stateFile.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import { exceededDispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as RuntimePolicy from "../orchestration-v2/RuntimePolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerConfig from "../config.ts";
@@ -565,41 +566,70 @@ const make = Effect.gen(function* () {
     const liveRuntime = yield* liveRuntimeFor(providerThread);
     // Re-read per question. Admission reopens the side harness when its owner
     // changes; a switch racing this read must not reach the old adapter.
-    const current = Effect.suspend(() =>
-      threads.getThreadRecords(input.threadId, ["providerThreads"]),
-    ).pipe(
-      Effect.flatMap((latest) =>
-        Effect.gen(function* () {
-          if (latest.thread.modelSelection.instanceId !== adapter.instanceId) {
-            return yield* failed("no-provider-session");
-          }
-          const stored =
-            latest.providerThreads.find((candidate) => candidate.id === boundProviderThread.id) ??
-            boundProviderThread;
-          const row =
-            stored.providerInstanceId === adapter.instanceId
-              ? stored
-              : {
-                  ...stored,
-                  providerInstanceId: adapter.instanceId,
-                  providerSessionId: null,
-                };
-          const selection = yield* resolveSelection(latest.thread.modelSelection);
-          if (selection === null)
-            return yield* failed("failed", "Choose an effort in the model picker first.");
-          const policy = yield* runtimePolicies.resolve({
-            thread: latest.thread,
-            modelSelection: selection,
-          });
-          const runtime = yield* liveRuntimeFor(row);
-          return {
-            providerThread: row,
-            modelSelection: selection,
-            runtimePolicy: policy,
-            ...(runtime === undefined ? {} : { liveRuntime: runtime }),
-          } satisfies ProviderAdapter.ProviderAdapterV2SideChatCurrent;
-        }),
-      ),
+    const current = Effect.gen(function* () {
+      // Claude takes permissions at process start. Follow changes from before
+      // this read so a change while the fork opens cannot be missed.
+      const afterSequence =
+        adapter.driver === "claudeAgent"
+          ? yield* threads.getThreadEventSequence(input.threadId)
+          : undefined;
+      const latest = yield* threads.getThreadRecords(input.threadId, ["providerThreads"]);
+      if (latest.thread.modelSelection.instanceId !== adapter.instanceId) {
+        return yield* failed("no-provider-session");
+      }
+      const stored =
+        latest.providerThreads.find((candidate) => candidate.id === boundProviderThread.id) ??
+        boundProviderThread;
+      const row =
+        stored.providerInstanceId === adapter.instanceId
+          ? stored
+          : {
+              ...stored,
+              providerInstanceId: adapter.instanceId,
+              providerSessionId: null,
+            };
+      const selection = yield* resolveSelection(latest.thread.modelSelection);
+      if (selection === null)
+        return yield* failed("failed", "Choose an effort in the model picker first.");
+      const policy = yield* runtimePolicies.resolve({
+        thread: latest.thread,
+        modelSelection: selection,
+      });
+      const runtime = yield* liveRuntimeFor(row);
+      const permissionsTightened =
+        afterSequence === undefined || policy.runtimeMode === "approval-required"
+          ? undefined
+          : threads
+              .streamStoredEventsFrom({
+                threadId: input.threadId,
+                afterSequence,
+                eventType: "thread.runtime-mode-updated",
+              })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "thread.runtime-mode-updated" &&
+                    exceededDispatchModeLimit(event.payload, policy) === "runtime",
+                ),
+                Stream.runHead,
+                Effect.asVoid,
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver: adapter.driver,
+                      detail: "Could not follow this chat’s permissions. Ask again.",
+                      cause,
+                    }),
+                ),
+              );
+      return {
+        providerThread: row,
+        modelSelection: selection,
+        runtimePolicy: policy,
+        ...(permissionsTightened === undefined ? {} : { permissionsTightened }),
+        ...(runtime === undefined ? {} : { liveRuntime: runtime }),
+      } satisfies ProviderAdapter.ProviderAdapterV2SideChatCurrent;
+    }).pipe(
       Effect.mapError(
         (cause) =>
           new ProviderAdapter.ProviderAdapterProtocolError({

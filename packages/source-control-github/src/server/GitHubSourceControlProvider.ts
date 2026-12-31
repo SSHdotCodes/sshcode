@@ -956,9 +956,12 @@ export const make = Effect.gen(function* () {
         Effect.catch(() =>
           Effect.gen(function* () {
             yield* runGit(input.cwd, "fetchPullRef", [
+              "-c",
+              "protocol.ext.allow=never",
               "fetch",
               "--quiet",
               "--no-tags",
+              "--",
               yield* baseRemote,
               `refs/pull/${pullRequest.number}/head`,
             ]);
@@ -973,7 +976,7 @@ export const make = Effect.gen(function* () {
       );
 
       yield* Effect.gen(function* () {
-        if (!exists) yield* runGit(input.cwd, "branch", ["branch", localBranch, target.ref]);
+        if (!exists) yield* runGit(input.cwd, "branch", ["branch", "--", localBranch, target.ref]);
         yield* Effect.scoped(git.switchRef({ cwd: input.cwd, refName: localBranch }));
         if (exists) {
           yield* runGit(
@@ -981,7 +984,14 @@ export const make = Effect.gen(function* () {
             "sync",
             input.force === true
               ? ["reset", "--hard", "--quiet", target.ref]
-              : ["merge", "--ff-only", "--quiet", target.ref],
+              : [
+                  "merge",
+                  "--ff-only",
+                  "--no-squash",
+                  "--no-overwrite-ignore",
+                  "--quiet",
+                  target.ref,
+                ],
           );
         }
         // Tracking is set once the branch is the pull request's, so a sync that fails leaves an

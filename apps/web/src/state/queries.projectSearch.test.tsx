@@ -16,8 +16,14 @@ vi.mock("./projects", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./projects")>();
   return {
     ...actual,
-    projectContentSearch: ({ input }: { input: { query: string; useRegex: boolean } }) =>
-      searches.atoms.get(`${input.useRegex ? "regex" : "text"} ${input.query}`),
+    projectContentSearch: ({
+      input,
+    }: {
+      input: { query: string; useRegex: boolean; fileFilters?: { include: string } };
+    }) =>
+      searches.atoms.get(
+        `${input.useRegex ? "regex" : "text"} ${input.query}${input.fileFilters?.include ?? ""}`,
+      ),
     projectEnvironment: {
       ...actual.projectEnvironment,
       searchEntries: ({ input }: { input: { cwd: string; query: string } }) =>
@@ -41,6 +47,7 @@ type ContentSearch = ReturnType<typeof useProjectContentSearch>;
 function ContentProbe(props: {
   query: string;
   useRegex: boolean;
+  include?: string;
   onResult: (result: ContentSearch) => void;
 }) {
   props.onResult(
@@ -51,6 +58,7 @@ function ContentProbe(props: {
       caseSensitive: false,
       wholeWord: false,
       useRegex: props.useRegex,
+      ...(props.include ? { fileFilters: { include: props.include, exclude: "" } } : {}),
     }),
   );
   return null;
@@ -116,19 +124,45 @@ describe("project searches", () => {
     expect(shown()).toEqual(["appv", []]);
   });
 
+  it("makes a file hit selectable within 100 ms when the search takes 40 ms", () => {
+    const registry = AtomRegistry.make();
+    let latest: ContentSearch;
+    const answer = Atom.make<AsyncResult.AsyncResult<unknown, Error>>(AsyncResult.initial(true));
+    searches.atoms.set("text lamp", answer);
+    for (const query of ["", "l", "la", "lam", "lamp"]) {
+      const element = (
+        <RegistryContext.Provider value={registry}>
+          <ContentProbe query={query} useRegex={false} onResult={(result) => (latest = result)} />
+        </RegistryContext.Provider>
+      );
+      act(() => vi.advanceTimersByTime(25));
+      act(() => {
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+      });
+    }
+    expect(latest!.isPending).toBe(true);
+    act(() => vi.advanceTimersByTime(50));
+    act(() => vi.advanceTimersByTime(40));
+    act(() => registry.set(answer, AsyncResult.success({ matches: ["lamp"], truncated: false })));
+    expect(latest!.matches).toEqual(["lamp"]);
+    expect(latest!.isPending).toBe(false);
+  });
+
   it("keeps the found lines on screen until the next query's answer arrives", () => {
     const registry = AtomRegistry.make();
     let latest: ContentSearch;
-    const type = (query: string, useRegex = false) => {
+    const type = (query: string, useRegex = false, include = "") => {
       const answer = Atom.make<AsyncResult.AsyncResult<unknown, Error>>(
         AsyncResult.initial(true),
       ).pipe(Atom.keepAlive);
-      searches.atoms.set(`${useRegex ? "regex" : "text"} ${query}`, answer);
+      searches.atoms.set(`${useRegex ? "regex" : "text"} ${query}${include}`, answer);
       const element = (
         <RegistryContext.Provider value={registry}>
           <ContentProbe
             query={query}
             useRegex={useRegex}
+            include={include}
             onResult={(result) => (latest = result)}
           />
         </RegistryContext.Provider>
@@ -139,7 +173,16 @@ describe("project searches", () => {
       });
       act(() => vi.advanceTimersByTime(200));
       return (matches: string[]) =>
-        act(() => registry.set(answer, AsyncResult.success({ matches, truncated: false })));
+        act(() =>
+          registry.set(
+            answer,
+            AsyncResult.success({
+              matches,
+              truncated: false,
+              ...(include ? { fileFiltersApplied: true } : {}),
+            }),
+          ),
+        );
     };
 
     type("use")(["use a", "used b"]);
@@ -153,5 +196,16 @@ describe("project searches", () => {
     // Other options ask for something else.
     type("used", true);
     expect(latest!.matches).toEqual([]);
+
+    type("used")(["used b"]);
+    const answerDocs = type("used", false, "docs/");
+    expect(latest!.isPending).toBe(true);
+    expect(latest!.matches).toEqual([]);
+    const answerSource = type("used", false, "src/");
+    answerDocs(["stale"]);
+    expect(latest!.matches).toEqual([]);
+    answerSource(["used in source"]);
+    expect(latest!.matches).toEqual(["used in source"]);
+    expect(latest!.isPending).toBe(false);
   });
 });

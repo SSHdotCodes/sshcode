@@ -6,6 +6,8 @@ import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeStream from "node:stream";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import {
   McpServerName,
@@ -1193,6 +1195,101 @@ describe("owner-approved destinations", () => {
         );
       }),
   );
+
+  it("runs a virtual environment's python as approved, and names what differs otherwise", async () => {
+    const home = await NodeFSP.realpath(
+      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "connected-venv-")),
+    );
+    try {
+      // Not /usr/bin/python3 itself: on a Mac that is a stub which runs under no other name.
+      const [system, version] = NodeChildProcess.execFileSync(
+        "/usr/bin/python3",
+        [
+          "-c",
+          "import os,sys;print(os.path.realpath(sys.executable));print('python%d.%d' % sys.version_info[:2])",
+        ],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("\n") as [string, string];
+      const packages = NodePath.join(home, ".venv", "lib", version, "site-packages");
+      await NodeFSP.mkdir(packages, { recursive: true });
+      await NodeFSP.mkdir(NodePath.join(home, ".venv", "bin"));
+      await NodeFSP.writeFile(
+        NodePath.join(home, ".venv", "pyvenv.cfg"),
+        `home = ${NodePath.dirname(system)}\n`,
+      );
+      await NodeFSP.writeFile(NodePath.join(packages, "only_here.py"), "found = 'package'\n");
+      const python = NodePath.join(home, ".venv", "bin", "python");
+      await NodeFSP.symlink(system, python);
+      const script = NodePath.join(home, "run_probe.py");
+      await NodeFSP.writeFile(
+        script,
+        "import os, sys, only_here\nprint(only_here.found, len(os.environ['PARALLEL_API_KEY']), sys.argv[1:])\n",
+      );
+      const args = [script, "--effort", "xhigh"];
+      const proposal = {
+        device: "Remote",
+        kind: "service",
+        tool: "probe",
+        variable: "PARALLEL_API_KEY",
+        target: python,
+        delivery: "env",
+      } as const;
+      const connection = pinConnection(proposal, args, [], system)!;
+      expect(connection).toMatchObject({ target: python, resolved: system });
+      const select = async (
+        command: readonly string[],
+        approved = connection,
+        asked: { kind: string; tool: string } = proposal,
+      ) =>
+        selectToolBindings(
+          [{ ...key, name: "PARALLEL_API_KEY", connections: [approved] }],
+          asked,
+          command,
+          "Remote",
+          1,
+          await NodeFSP.realpath(command[0]!),
+        );
+      const launch = async (binding = connection, command = [python, ...args]) => {
+        const stream = new NodeStream.PassThrough();
+        let out = "";
+        stream.on("data", (chunk: Buffer) => (out += chunk.toString()));
+        const bindings = [{ ...binding, name: "PARALLEL_API_KEY", value: fake }];
+        const code = await launchTool(command, Redacted.make(JSON.stringify(bindings)), stream);
+        return { code, out };
+      };
+      expect(await select([python, ...args])).toHaveLength(1);
+      expect(await launch()).toEqual({
+        code: 0,
+        out: `package ${fake.length} ['--effort', 'xhigh']\n`,
+      });
+      // The refusal says which part it is, and what works.
+      await expect(select([python, script])).rejects.toThrow(/arguments differ.*prepare_api_key/);
+      await expect(select([system, ...args])).rejects.toThrow(`approved as ${python}`);
+      await expect(
+        select([python, ...args], connection, { kind: "service", tool: "other" }),
+      ).rejects.toThrow("No service named other is connected here.");
+      // The file behind the link is no stand-in for it, and a link that moved needs a new approval.
+      expect((await launch(connection, [system, ...args])).code).not.toBe(0);
+      const other = await NodeFSP.realpath("/bin/sh");
+      await NodeFSP.rm(python);
+      await NodeFSP.symlink(other, python);
+      await expect(select([python, ...args])).rejects.toThrow(`leads to ${other} now`);
+      expect((await launch()).code).not.toBe(0);
+      // An approval from before links were followed never started, and still does not.
+      const { resolved: _, ...old } = connection;
+      await expect(select([python, ...args], old)).rejects.toThrow("The program differs");
+      expect((await launch(old)).code).not.toBe(0);
+      // A link cannot hide a program that keeps its own plan sign-in.
+      expect(pinConnection(proposal, args, [], "/opt/bin/claude")).toBeUndefined();
+      expect(validateConnection({ ...connection, resolved: "/opt/bin/codex" }, "X_KEY")).toBe(
+        false,
+      );
+    } finally {
+      await NodeFSP.rm(home, { recursive: true, force: true });
+    }
+  });
 
   it("enforces BoundCommand and selectToolBindings duplicate-variable, option-limit, stdin, and helper paths", async () => {
     const exe = await NodeFSP.realpath(process.execPath);

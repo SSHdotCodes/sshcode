@@ -98,6 +98,22 @@ function markBinaryFiles(files: ReadonlyArray<ParsedFileDiff>, patch: string) {
     if (binary.has(`${file.prevObjectId}..${file.newObjectId}`)) file.isBinary = true;
 }
 
+// With git diff -w, a context line can end the new file before a deleted tail.
+// Pierre applies its missing-newline marker to both sides, joining two old lines.
+function restoreDeletedLineBreak(file: FileDiffMetadata) {
+  const hunk = file.hunks.at(-1);
+  if (!hunk?.noEOFCRAdditions || !hunk.noEOFCRDeletions) return;
+  const tail = hunk.hunkContent.at(-1);
+  if (tail?.type !== "change" || tail.additions !== 0) return;
+  const index = tail.deletionLineIndex - 1;
+  const line = file.deletionLines[index];
+  if (line === undefined || line.endsWith("\n")) return;
+
+  file.deletionLines[index] = line + "\n";
+  file.deletionCharacterCount++;
+  hunk.noEOFCRDeletions = !file.deletionLines.at(-1)?.endsWith("\n");
+}
+
 interface RenderablePatchOptions {
   ignoreWhitespace?: boolean;
   /**
@@ -242,13 +258,15 @@ export function getRenderablePatch(
   if (!normalizedPatch?.trim()) return null;
 
   try {
+    // Only a Git marker means a missing newline, even on the last line in the patch.
     const parsedPatches = parsePatchFiles(
-      normalizedPatch,
+      normalizedPatch + "\n",
       buildPatchCacheKey(normalizedPatch, cacheScope),
     );
     const sourceFiles = parsedPatches.flatMap((parsedPatch) => parsedPatch.files);
     markBinaryFiles(sourceFiles, normalizedPatch);
     const files = sourceFiles.map((file) => {
+      restoreDeletedLineBreak(file);
       const filtered = options.ignoreWhitespace ? hideWhitespaceChanges(file) : file;
       return options.compactPartialHunkOffsets ? compactPartialHunkOffsets(filtered) : filtered;
     });

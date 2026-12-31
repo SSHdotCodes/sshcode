@@ -33,6 +33,7 @@ import {
   NO_BROADCAST_CHOICES,
   tickEveryone,
   tickRecipient,
+  tickSelected,
   tickTeam,
   type BroadcastNotice,
   type BroadcastRecipient,
@@ -117,6 +118,7 @@ const list = (
   threads: ReadonlyArray<EnvironmentThreadShell>,
   options: {
     lead?: EnvironmentThreadShell;
+    chats?: ReadonlyArray<string>;
     canSend?: (environmentId: EnvironmentId) => boolean;
   } = {},
 ) =>
@@ -126,6 +128,7 @@ const list = (
       options.lead === undefined
         ? null
         : { environmentId: options.lead.environmentId, threadId: options.lead.id },
+    chats: options.chats?.map((id) => ({ environmentId: mac, threadId: ThreadId.make(id) })),
     canSend: options.canSend ?? (() => true),
     driverOf: (_, instanceId) =>
       ProviderDriverKind.make(instanceId === claude ? "claudeAgent" : "acpRegistry"),
@@ -393,6 +396,113 @@ describe("who a broadcast lists and ticks", () => {
     expect(broadcastSummary(rows.map((entry) => entry.recipient))).toBe(
       "149 working: get it now. 1 waiting: starts a new turn.",
     );
+  });
+});
+
+describe("a message to selected chats", () => {
+  const threads = [
+    chat("busy"),
+    chat("idle", finished),
+    chat("settled", { ...finished, settledOverride: "settled" }),
+    chat("asks", { ...running, ...asks("user_input") }),
+    chat("archived", { ...finished, archivedAt: at }),
+    chat("not selected"),
+  ];
+
+  it("lists them in their order, idle ones too, and nobody else", () => {
+    const chats = ["settled", "busy", "archived", "idle", "asks", "unknown"];
+    expect(
+      list(threads, { chats }).map(({ title, stateLabel, delivery }) => [
+        title,
+        stateLabel,
+        delivery,
+      ]),
+    ).toEqual([
+      ["settled", "Idle", "new-turn"],
+      ["busy", "Working", "now"],
+      ["idle", "Idle", "new-turn"],
+      ["asks", "Needs your answer", "after-answer"],
+    ]);
+  });
+
+  it("starts with selected chats ticked, including one waiting for an answer", () => {
+    const rows = list(threads, { chats: ["busy", "idle", "asks"] }).map(row);
+    const choices = tickSelected(rows);
+    expect(rows.map((each) => isBroadcastTicked(each, choices))).toEqual([true, true, true]);
+  });
+
+  it("unticks a selected chat when it learns that someone else sees it", () => {
+    const recipients = list(threads, { chats: ["busy", "idle"] });
+    const before = recipients.map(row);
+    const choices = tickSelected(before);
+    expect(before.map((each) => isBroadcastTicked(each, choices))).toEqual([true, true]);
+    const after = nextBroadcastRows(
+      before,
+      recipients.map((recipient) =>
+        recipient.title === "idle" ? { ...recipient, sharedWith: "Work" } : recipient,
+      ),
+    );
+    expect(after.map((each) => isBroadcastTicked(each, choices))).toEqual([true, false]);
+  });
+
+  it("deduplicates selected chats", () => {
+    expect(list(threads, { chats: ["busy", "busy"] }).map((r) => r.title)).toEqual(["busy"]);
+  });
+
+  it("says how many it wakes", () => {
+    const recipients = list(threads, { chats: ["busy", "idle", "settled"] });
+    expect(broadcastSummary(recipients)).toBe("1 working: gets it now. 2 idle: start a new turn.");
+    const waiting = chat("waits", waitingOnSubagents);
+    expect(
+      broadcastSummary(list([...threads, waiting], { chats: ["waits", "idle", "settled"] })),
+    ).toBe("1 waiting and 2 idle: start a new turn.");
+  });
+
+  it("wakes idle chats and leaves out one that was archived meanwhile", async () => {
+    const live = new Map(threads.map((thread) => [thread.id, thread]));
+    const told: Array<[string, string | undefined]> = [];
+    const broadcast = createBroadcast({
+      text: "Commit",
+      targets: list(threads, { chats: ["busy", "idle", "settled"] }),
+      wakesIdle: true,
+      newId: () => "id",
+      readThread: ({ threadId }) => live.get(threadId) ?? null,
+      send: async ({ input }) => {
+        told.push([input.threadId, input.dispatchMode]);
+        return sent;
+      },
+    });
+    live.set(ThreadId.make("settled"), chat("settled", { ...finished, archivedAt: at }));
+    const result = await broadcast.run();
+    expect(told).toEqual([
+      ["busy", "steer"],
+      ["idle", "auto"],
+    ]);
+    expect(result).toMatchObject({ sent: 2, finished: [{ title: "settled" }], failed: [] });
+  });
+
+  it("keeps its own unsent words and stays about the same chats when some failed", async () => {
+    const refs = ["b", "a"].map((id) => ({ environmentId: mac, threadId: ThreadId.make(id) }));
+    let request: BroadcastRequest | null = null;
+    const notices: BroadcastNotice[] = [];
+    const app = createBroadcastDesk({
+      read: () => request,
+      write: (next) => void (request = next),
+      notify: (notice) => void notices.push(notice),
+    });
+    app.openForChats(refs);
+    app.setDraft(null, "To these two", refs);
+    expect(app.draft(null)).toBe("");
+    expect(app.draft(null, [...refs].reverse())).toBe("To these two");
+    const [target] = list(threads, { chats: ["idle"] });
+    const result: BroadcastResult = {
+      sent: 1,
+      finished: [],
+      failed: [{ target: target!, reason: "Tower is not connected." }],
+    };
+    await app.run({ text: "To these two", run: async () => result }, ({ title }) => title);
+    expect(request).toMatchObject({ lead: null, chats: refs, run: { result } });
+    expect(app.draft(null, refs)).toBe("");
   });
 });
 

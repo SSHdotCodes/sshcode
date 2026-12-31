@@ -24,6 +24,7 @@ import {
   INVALID_INTERVAL_HOURS,
   omitUnsupportedScheduleClears,
   scheduledTaskFormProblem,
+  scheduledTaskNameFromPrompt,
   scheduledTaskHasWebhookSecret,
   scheduledTaskMerge,
 } from "@t3tools/client-runtime/scheduled-task-form";
@@ -101,6 +102,7 @@ function defaultSchedule(now = Date.now()): ScheduleDraft {
   return {
     ...DEFAULT_SCHEDULE,
     onceAt: scheduledMessageLocalDateTime(now + 3_600_000),
+    savedRunAt: scheduledMessageInstant(now + 3_600_000, now) ?? undefined,
   };
 }
 
@@ -151,7 +153,7 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
     const runAt =
       draft.savedRunAt && scheduledMessageLocalDateTime(draft.savedRunAt) === draft.onceAt
         ? draft.savedRunAt
-        : scheduledMessageInstant(draft.onceAt, 0);
+        : (scheduledMessageInstant(draft.onceAt) ?? scheduledMessageInstant(draft.onceAt, 0));
     return runAt === null
       ? null
       : { type: "once", runAt, ...(draft.prepareWorkspace ? { prepareWorkspace: true } : {}) };
@@ -525,8 +527,9 @@ export function scheduledTaskInput(
     !current.config?.scheduledTaskCatchUp
   )
     return stop("Update required", "Update SSHCode on this computer to run missed tasks.");
+  const title = draft.title.trim() || scheduledTaskNameFromPrompt(draft.prompt);
   const problem = scheduledTaskFormProblem({
-    name: draft.title,
+    name: title,
     prompt: draft.prompt,
     project: draft.projectId !== null,
     model: draft.modelSelection !== null,
@@ -556,7 +559,7 @@ export function scheduledTaskInput(
             expectedEditMark: task.editMark,
           }
         : {}),
-      title: draft.title.trim(),
+      title,
       prompt: draft.prompt.trim(),
       projectId: draft.projectId,
       modelSelection: draft.modelSelection,

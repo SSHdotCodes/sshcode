@@ -8,7 +8,7 @@
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { KnownTerminalSession } from "@t3tools/client-runtime/state/terminal";
 import { type ScopedThreadRef } from "@t3tools/contracts";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { windowLayoutRecords } from "./lib/storage";
@@ -857,21 +857,33 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
  */
 export function useForgetClosedTerminalIds(
   threadRef: ScopedThreadRef | null,
-  listedIds: readonly string[] | null,
+  sessions: ReadonlyArray<KnownTerminalSession> | null,
 ): void {
   const forgetClosedTerminalIds = useTerminalUiStateStore((state) => state.forgetClosedTerminalIds);
-  const previousRef = useRef<{ threadKey: string; listedIds: readonly string[] } | null>(null);
-  useEffect(() => {
-    if (threadRef === null || listedIds === null) return;
+  const previousRef = useRef<{
+    threadKey: string;
+    sessions: ReadonlyArray<KnownTerminalSession>;
+  } | null>(null);
+  // Before the drawer takes over the same list, which leaves out what is closed here.
+  useLayoutEffect(() => {
+    if (threadRef === null || sessions === null) return;
     const threadKey = terminalThreadKey(threadRef);
     const previous = previousRef.current;
-    previousRef.current = { threadKey, listedIds };
+    previousRef.current = { threadKey, sessions };
     // Only an id that was listed and is gone has ended. One closed right after it was opened
-    // is not listed yet and still arrives from the older state.
+    // is not listed yet and still arrives from the older state. An id that goes on with another
+    // shell has ended too: the server closes just the shell that was seen here.
     if (previous?.threadKey !== threadKey) return;
-    const endedIds = previous.listedIds.filter((terminalId) => !listedIds.includes(terminalId));
+    const listed = new Map(sessions.map((session) => [session.target.terminalId, session]));
+    const endedIds = previous.sessions.flatMap((before) => {
+      const { terminalId } = before.target;
+      const now = listed.get(terminalId);
+      const shellId = before.state.summary?.shellId;
+      const replaced = shellId !== undefined && now?.state.summary?.shellId !== shellId;
+      return now === undefined || replaced ? [terminalId] : [];
+    });
     if (endedIds.length > 0) forgetClosedTerminalIds(threadRef, endedIds);
-  }, [forgetClosedTerminalIds, listedIds, threadRef]);
+  }, [forgetClosedTerminalIds, sessions, threadRef]);
 }
 
 /** Same terminal ids (order ignored) — avoids reconcile when only server session ordering differs. */

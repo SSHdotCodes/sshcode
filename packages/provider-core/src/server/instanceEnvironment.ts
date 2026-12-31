@@ -4,6 +4,15 @@ import * as Effect from "effect/Effect";
 
 import { expandHomeVariable } from "./pathExpansion.ts";
 
+/**
+ * Long commands run as jobs of their own that outlive a restart. `0` switches it off for the server
+ * that owns the jobs, never for the commands themselves.
+ */
+export const restartJobsEnabled = (
+  environment: NodeJS.ProcessEnv = process.env,
+  platform = HostProcess.Platform.defaultValue(),
+) => environment.T3CODE_RESTART_JOBS !== "0" && (platform === "linux" || platform === "darwin");
+
 export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   environment: ProviderInstanceEnvironment | undefined,
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -50,6 +59,7 @@ export function withAnthropicClaudeOutputLimit(environment: NodeJS.ProcessEnv): 
 // and chat temp, thread identity, provider homes and tool paths remain available.
 const serverOnly = new Set([
   "T3CODE_ENVIRONMENT_LABEL",
+  "T3CODE_RESTART_JOBS",
   "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
   "T3CODE_HOME",
   "T3CODE_PORT",

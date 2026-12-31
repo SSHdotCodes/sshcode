@@ -1,3 +1,5 @@
+import { usePrivacyLabel, usePrivacyMode } from "../hooks/usePrivacyMode";
+import { copyHiddenField } from "../lib/copyHiddenField";
 import {
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
@@ -183,11 +185,17 @@ export function ProjectScriptEditorDialog({
   const [keybinding, setKeybinding] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
   const [autoOpenPreview, setAutoOpenPreview] = useState(false);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | { detail: string } | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useComposerMenuState(!canEditActions);
   const [savingRequest, setSavingRequest] = useState<ProjectScriptEditorRequest | null>(null);
   const pendingSubmissionRef = useRef<{ request: ProjectScriptEditorRequest } | null>(null);
 
+  const hidden = usePrivacyMode();
+  const privateLabel = usePrivacyLabel();
+  // The dialog can still be visible during its exit after the request clears.
+  const hideName = hidden && (!request || !!request.initial.name);
+  const hideCommand = hidden && (!request || !!request.initial.command);
+  const hideUrl = hidden && (!request || !!request.initial.previewUrl);
   const isOpen = request !== null;
   const isEditing = request?.scriptId != null;
   const isSaving = request !== null && savingRequest === request;
@@ -215,7 +223,7 @@ export function ProjectScriptEditorDialog({
     setKeybinding(request.initial.keybinding ?? "");
     setPreviewUrl(request.initial.previewUrl ?? "");
     setAutoOpenPreview(request.initial.autoOpenPreview);
-    setValidationError(request.error ?? null);
+    setValidationError(request.error ? { detail: request.error } : null);
     setSavingRequest(null);
   }, [request, setIconPickerOpen]);
 
@@ -301,7 +309,9 @@ export function ProjectScriptEditorDialog({
         autoOpenPreview: trimmedPreviewUrl.length > 0 ? autoOpenPreview : false,
       } satisfies NewProjectScriptInput;
     } catch (error) {
-      setValidationError(error instanceof Error ? error.message : "Could not save action.");
+      setValidationError(
+        error instanceof Error ? { detail: error.message } : "Could not save action.",
+      );
       return;
     }
 
@@ -315,7 +325,9 @@ export function ProjectScriptEditorDialog({
         if (result._tag === "Failure") {
           if (!isAtomCommandInterrupted(result)) {
             const error = squashAtomCommandFailure(result);
-            setValidationError(error instanceof Error ? error.message : "Could not save action.");
+            setValidationError(
+              error instanceof Error ? { detail: error.message } : "Could not save action.",
+            );
           }
         } else {
           close();
@@ -323,7 +335,9 @@ export function ProjectScriptEditorDialog({
       }
     } catch (error) {
       if (pendingSubmissionRef.current === submission) {
-        setValidationError(error instanceof Error ? error.message : "Could not save action.");
+        setValidationError(
+          error instanceof Error ? { detail: error.message } : "Could not save action.",
+        );
       }
     }
     if (pendingSubmissionRef.current === submission) {
@@ -398,7 +412,9 @@ export function ProjectScriptEditorDialog({
                       id="script-name"
                       autoFocus
                       placeholder="Test"
-                      value={name}
+                      value={hideName ? privateLabel("Tool", name, name) : name}
+                      readOnly={hideName}
+                      onCopy={copyHiddenField(hideName, name)}
                       onChange={(event) => setName(event.target.value)}
                     />
                   </div>
@@ -423,7 +439,9 @@ export function ProjectScriptEditorDialog({
                   <Textarea
                     id="script-command"
                     placeholder="bun test"
-                    value={command}
+                    value={hideCommand ? "Command hidden" : command}
+                    readOnly={hideCommand}
+                    onCopy={copyHiddenField(hideCommand, command)}
                     onChange={(event) => setCommand(event.target.value)}
                   />
                 </div>
@@ -432,7 +450,9 @@ export function ProjectScriptEditorDialog({
                   <Input
                     id="script-preview-url"
                     placeholder="http://localhost:5173"
-                    value={previewUrl}
+                    value={hideUrl ? privateLabel("Site", previewUrl, previewUrl) : previewUrl}
+                    readOnly={hideUrl}
+                    onCopy={copyHiddenField(hideUrl, previewUrl)}
                     onChange={(event) => setPreviewUrl(event.target.value)}
                   />
                   <p className="text-xs text-muted-foreground">
@@ -479,7 +499,11 @@ export function ProjectScriptEditorDialog({
                 </label>
                 {validationError && (
                   <p role="alert" className="text-sm text-destructive">
-                    {validationError}
+                    {typeof validationError === "string"
+                      ? validationError
+                      : hidden
+                        ? "Turn off screen recording privacy to see the error."
+                        : validationError.detail}
                   </p>
                 )}
               </fieldset>
@@ -510,7 +534,7 @@ export function ProjectScriptEditorDialog({
       <AlertDialog open={deleteConfirmOpen && canEditActions} onOpenChange={setDeleteConfirmOpen}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete action "{name}"?</AlertDialogTitle>
+            <AlertDialogTitle>Delete action "{privateLabel("Tool", name, name)}"?</AlertDialogTitle>
             <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

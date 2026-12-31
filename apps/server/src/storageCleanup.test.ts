@@ -285,6 +285,7 @@ const cleanupFixture = (
     worktreeAfterDays: 8,
     worktreeOnDelete: true,
   },
+  includeGitLeftovers = false,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -492,7 +493,9 @@ const cleanupFixture = (
                             payload_json: JSON.stringify(thread),
                             workspaceRoot: repo,
                           }))
-                        : [],
+                        : includeGitLeftovers && strings.join("").includes("workspace_root AS cwd")
+                          ? [{ cwd: repo }]
+                          : [],
         )) as unknown as SqlClient.SqlClient),
       Effect.provideService(GitManager.GitManager, {
         invalidateStatus: () => Effect.void,
@@ -753,6 +756,28 @@ describe("owner-selected storage maintenance", () => {
           expect(yield* fixture.fs.readFileString(`${fixture.worktree}/tracked.txt`)).toBe(
             "unsaved\n",
           );
+        }),
+      ),
+  );
+
+  it.effect(
+    "daily snapshot cleanup recovers from a year-long clock correction and ignores small ones",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS + 365 * DAY_MS);
+          const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup, true);
+          yield* fixture.service.runNow;
+          const index =
+            fixture.repo + "/.git/t3-checkpoint-index-64db055a-52ec-4cb7-980f-f271ad7c0549";
+          yield* fixture.fs.writeFileString(index, "scratch");
+          yield* fixture.fs.utimes(index, 1, 1);
+          yield* TestClock.setTime(NOW_MS + 365 * DAY_MS - 60_000);
+          yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(index)).toBe(true);
+          yield* TestClock.setTime(NOW_MS);
+          yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(index)).toBe(false);
         }),
       ),
   );

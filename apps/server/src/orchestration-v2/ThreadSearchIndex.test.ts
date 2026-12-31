@@ -26,6 +26,35 @@ const threads = ["one", "two", "three"].map((threadId) => ({
   activityAt: threadId === "two" ? "2026-10-27T02:00:00.000Z" : "2026-10-27T01:00:00.000Z",
 }));
 
+it.effect(
+  "ranks a whole title word ahead of newer fragments on the first and following pages",
+  () =>
+    Effect.gen(function* () {
+      const index = yield* openSearchIndex(":memory:");
+      const titles = ["Headlamp prototype", "Lampshade sketch", "Desk lamp", "Lamp wiring", "Lamp"];
+      yield* index.syncThreads(
+        titles.map((title, i) => ({
+          threadId: String(i),
+          projectId: "project",
+          title,
+          archived: false,
+          activityAt: `2026-10-2${9 - i}T12:00:00.000Z`,
+        })),
+      );
+      const order = ["4", "2", "3", "0", "1"];
+      assert.deepEqual(idsOf(yield* index.names("lamp")), order);
+      const first = yield* index.keyword("lamp", 2);
+      assert.deepEqual(idsOf(first), order.slice(0, 2));
+      const more = yield* index.keyword("lamp", 4, first.nextCursor);
+      assert.deepEqual(idsOf(more), order.slice(2));
+      const { score, archived, updatedAt, threadId } = first.nextCursor!.names!;
+      const legacy = yield* index.keyword("lamp", 4, {
+        names: { score, archived, updatedAt, threadId },
+      });
+      assert.deepEqual(idsOf(legacy), order.slice(2));
+    }).pipe(Effect.scoped),
+);
+
 it.effect("ranks title phrases and distinct title words before message hits across pages", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");
@@ -223,6 +252,21 @@ it.effect("retrieves a recent prefix before an old exact phrase across pages", (
     assert.equal(result.matches[0]?.threadId, "two");
     const more = yield* index.keyword("red green blue", 1, result.nextCursor);
     assert.equal(more.matches[0]?.messageId, "exact");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("ranks a corrected title word as it would the intended spelling", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[0]!, title: "Lantern" },
+      { ...threads[1]!, firstUserMessageId: "opening" },
+      { ...threads[2]!, title: "Lanternfish" },
+    ]);
+    yield* index.upsert([doc("opening", "two", "Bring a lantern")]);
+    const intended = idsOf(yield* index.keyword("lantern"));
+    assert.deepEqual(intended, ["one", "two", "three"]);
+    assert.deepEqual(idsOf(yield* index.keyword("lantren")), intended);
   }).pipe(Effect.scoped),
 );
 
@@ -708,6 +752,56 @@ it.effect("a snippet names the message's chips instead of showing their links", 
   }).pipe(Effect.scoped),
 );
 
+it.effect("the message phase reuses the title scan once, while the same chats are visible", () =>
+  Effect.gen(function* () {
+    let scans = 0;
+    const index = yield* openSearchIndex(":memory:", { onNameScan: () => scans++ });
+    yield* index.syncThreads(threads);
+    yield* index.upsert([doc("message", "two", "chat one")]);
+    const names = yield* index.names("chat one");
+    assert.deepEqual(idsOf(names), ["one"]);
+    const combined = yield* index.keyword("chat one");
+    assert.deepEqual(idsOf(combined), ["one", "two"]);
+    assert.equal(scans, 1);
+    // A second request must not inherit message hits from the first one.
+    assert.deepEqual(yield* index.keyword("chat one"), combined);
+    yield* index.names("chat one");
+    yield* index.patchThreads({ remove: ["one"], upsert: [] });
+    assert.deepEqual(idsOf(yield* index.keyword("chat one")), ["two"]);
+    yield* index.names("chat two");
+    assert.deepEqual(idsOf(yield* index.keyword("chat three")), ["three"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("scores lower priority matches only where they can change the result", () =>
+  Effect.gen(function* () {
+    const scans: number[] = [];
+    const index = yield* openSearchIndex(":memory:", { onKeywordScan: (hits) => scans.push(hits) });
+    yield* index.syncThreads(threads.map((t) => ({ ...t, firstUserMessageId: t.threadId })));
+    yield* index.upsert([
+      doc("one", "one", "violet lantern"),
+      doc("prefix", "one", "violet lanterns"),
+      doc("two", "two", "ultraviolet lantern"),
+      doc("three", "three", "violet"),
+      doc("later", "three", "lantern"),
+    ]);
+    const first = yield* index.keyword("violet lantern", 1);
+    assert.deepEqual(idsOf(first), ["two"]);
+    assert.isDefined(first.nextCursor);
+    const next = yield* index.keyword("violet lantern", 2, first.nextCursor);
+    assert.deepEqual(idsOf(next), ["one", "three"]);
+    assert.equal(next.matches[0]?.messageId, "one");
+    // One exact match and one fragment. Paging reuses the entire ranking.
+    assert.deepEqual(scans, [2]);
+
+    // A later exact match wins the excerpt, but the fragment in the opening still promotes it.
+    yield* index.upsert([doc("exact", "two", "violet lantern")]);
+    const again = yield* index.keyword("violet lantern", 1);
+    assert.equal(again.matches[0]?.messageId, "exact");
+    assert.isTrue(again.matches[0]?.about);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("later pages reuse the search only while the chats and scope still match", () =>
   Effect.gen(function* () {
     let scans = 0;
@@ -777,6 +871,109 @@ it.effect("ranks the day remembered in a question in both title and message sear
     yield* index.upsert([doc("file", "2027-01-04", "Read 2026-12-25-juniper.csv")]);
     assert.equal((yield* index.keyword("2026-12-25-juniper.csv", 2)).matches[0]?.messageId, "file");
   }).pipe(Effect.scoped),
+);
+
+it.effect("short calendar searches and agent questions use the same day as the chat list", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-14T17:00:00.000Z"));
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[0]!, activityAt: "2026-11-14T17:00:00.000Z" },
+      { ...threads[2]!, activityAt: "2026-11-13T17:00:00.000Z" },
+    ]);
+    yield* index.upsert([doc("new", "one", "oatmeal"), doc("old", "three", "oatmeal")]);
+    for (const query of [
+      "Nov 13 oatmeal",
+      "2026-11-13 oatmeal",
+      "oatmeal on November 13, 2026",
+      "the chat from yesterday about oatmeal",
+    ]) {
+      assert.deepEqual(idsOf(yield* index.keyword(query)), ["three", "one"], query);
+      assert.deepEqual(idsOf(yield* said(index, query)), ["three", "one"], query);
+    }
+    assert.equal((yield* index.names("Nov 13 chat", 1)).matches[0]?.threadId, "three");
+    assert.isEmpty((yield* said(index, "2026-11-13-oatmeal.csv")).matches);
+    assert.isEmpty((yield* index.keyword("2026-11-31 oatmeal")).matches);
+    assert.isEmpty((yield* index.keyword("error 13 oatmeal")).matches);
+    yield* index.upsert([doc("year", "one", "Report for 2026")]);
+    assert.isEmpty((yield* said(index, "Nov 13 2026")).matches);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("understands a topic with today or yesterday beside it, after the words themselves", () =>
+  Effect.gen(function* () {
+    const local = (date: string) =>
+      DateTime.makeZonedUnsafe(`${date}T00:00:00Z`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      });
+    yield* TestClock.setTime(DateTime.toEpochMillis(local("2027-01-07")) + 3_600_000);
+    const index = yield* openSearchIndex(":memory:");
+    const dates = ["2027-01-07", "2027-01-06", "2027-01-05"];
+    yield* index.syncThreads(
+      dates.map((date) => ({
+        threadId: date,
+        projectId: "project",
+        title: "Shuttle timetable",
+        archived: false,
+        activityAt: DateTime.formatIso(local(date)),
+      })),
+    );
+    yield* index.upsert(dates.map((date) => doc(date, date, "Sparrow tracker")));
+    const yesterdayFirst = ["2027-01-06", "2027-01-07", "2027-01-05"];
+    assert.deepEqual(idsOf(yield* index.names("shuttle today")), dates);
+    assert.deepEqual(idsOf(yield* index.names("yesterday shuttle")), yesterdayFirst);
+    for (const query of ["sparrow yesterday", "Yesterday sparrow"]) {
+      const first = yield* index.keyword(query, 1);
+      const more = yield* index.keyword(query, 5, first.nextCursor);
+      assert.deepEqual([...idsOf(first), ...idsOf(more)], yesterdayFirst, query);
+      assert.deepEqual(idsOf(yield* said(index, query)), yesterdayFirst, query);
+    }
+    // A chat that says both words is the one meant.
+    yield* index.upsert([doc("said", "2027-01-05", "The sparrow left yesterday")]);
+    assert.deepEqual(idsOf(yield* index.keyword("sparrow yesterday")), ["2027-01-05"]);
+    assert.deepEqual(idsOf(yield* index.keyword("yesterday")), ["2027-01-05"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "prefers last week's chats across New Year without losing other pages or literal filenames",
+  () =>
+    Effect.gen(function* () {
+      const local = (date: string) =>
+        DateTime.makeZonedUnsafe(`${date}T00:00:00Z`, {
+          timeZone: DateTime.zoneMakeLocal(),
+          adjustForTimeZone: true,
+        });
+      yield* TestClock.setTime(DateTime.toEpochMillis(local("2027-01-07")));
+      const index = yield* openSearchIndex(":memory:");
+      const dates = ["2027-01-04", "2027-01-03", "2026-12-28", "2026-12-27"];
+      yield* index.syncThreads(
+        dates.map((date) => ({
+          threadId: date,
+          projectId: "project",
+          title: "Shuttle timetable",
+          archived: false,
+          activityAt: DateTime.formatIso(local(date)),
+        })),
+      );
+      yield* index.upsert(dates.map((date) => doc(date, date, "Sparrow tracker")));
+      const order = ["2027-01-03", "2026-12-28", "2027-01-04", "2026-12-27"];
+      assert.deepEqual(idsOf(yield* index.names("shuttle last week")), order);
+      for (const query of [
+        "last week sparrow",
+        "sparrow from last week",
+        "the chat from last week about sparrow",
+      ]) {
+        const first = yield* index.keyword(query, 1);
+        assert.isDefined(first.nextCursor);
+        const more = yield* index.keyword(query, 5, first.nextCursor);
+        assert.deepEqual([...idsOf(first), ...idsOf(more)], order, query);
+        assert.deepEqual(idsOf(yield* said(index, query)), order, query);
+      }
+      assert.isEmpty((yield* index.keyword("last week")).matches);
+      assert.isEmpty((yield* index.keyword("last week-sparrow.csv")).matches);
+    }).pipe(Effect.scoped),
 );
 
 it.effect("a search that names yesterday keeps every chat across its pages", () =>
@@ -1318,6 +1515,102 @@ it.effect("finds what was said only in the chats asked for, however many others 
   }).pipe(Effect.scoped),
 );
 
+it.effect("a model and a title word beat a passing mention of both", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[2]!, title: "Orchard review", model: "muse-large" },
+      threads[1]!,
+    ]);
+    yield* index.upsert([doc("aside", "two", "The muse model could also help with the orchard")]);
+    for (const page of [yield* index.keyword("muse orchard"), yield* said(index, "muse orchard")]) {
+      assert.deepEqual(idsOf(page), ["three", "two"]);
+      assert.equal(page.matches[0]?.matchedModel, "muse-large");
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a version digit in a selected model does not outrank a real number", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[1]!, title: "Invoice review", model: "muse-5" },
+      threads[2]!,
+    ]);
+    yield* index.upsert([doc("number", "three", "Please check invoice 5")]);
+    assert.equal((yield* index.keyword("invoice 5")).matches[0]?.messageId, "number");
+    assert.equal((yield* said(index, "invoice 5")).matches[0]?.messageId, "number");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a model and words from a message find the message, also for an agent", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    const model = "muse-ember-2.5";
+    yield* index.syncThreads([
+      { ...threads[2]!, model },
+      { ...threads[1]!, model: "muse-ember-2.6" },
+    ]);
+    yield* index.upsert([
+      doc("old", "three", "The orchard invoice is ready"),
+      doc("wrong-model", "two", "An orchard invoice from another chat"),
+    ]);
+    for (const query of ["muse-ember-2.5 orchard", "orchard invoice muse-ember-2.5"]) {
+      for (const page of [yield* index.keyword(query), yield* said(index, query)]) {
+        assert.deepEqual(idsOf(page), ["three"], query);
+        assert.deepInclude(page.matches[0], {
+          matchedModel: model,
+          messageId: MessageId.make("old"),
+          archived: true,
+        });
+      }
+      assert.isEmpty((yield* said(index, query, { threadIds: [ThreadId.make("two")] })).matches);
+    }
+    const first = yield* index.keyword("muse orchard", 1);
+    assert.deepEqual(idsOf(first), ["two"]);
+    assert.deepEqual(idsOf(yield* index.keyword("muse orchard", 1, first.nextCursor)), ["three"]);
+    yield* index.patchThreads({ remove: [], upsert: [threads[2]!] });
+    assert.isEmpty((yield* index.keyword("muse-ember-2.5 orchard")).matches);
+    assert.isEmpty((yield* said(index, "2 orchard")).matches);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a remembered sentence beats newer matches that just have the same keywords", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([threads[2]!, { ...threads[1]!, title: "Check the build" }]);
+    yield* index.upsert([
+      doc("exact", "three", "Please wait for the window to close before reconnecting."),
+      doc("loose", "two", "Close the window and wait for replies."),
+      doc("later", "three", "Close the window and wait again."),
+    ]);
+    const query = "wait for the window to close";
+    const first = yield* index.keyword(query, 1);
+    assert.equal(first.matches[0]?.messageId, "exact");
+    assert.deepEqual(idsOf(yield* index.keyword(query, 1, first.nextCursor)), ["two"]);
+    const agent = yield* said(index, query, { limit: 1 });
+    assert.equal(agent.matches[0]?.messageId, "exact");
+    assert.deepEqual(idsOf(yield* said(index, query, { threadIds: [ThreadId.make("two")] })), [
+      "two",
+    ]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("an agent looking for a file sees the path before guesses without punctuation", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("exact", "three", "Try src/ledger/total.ts first"),
+      doc("loose", "two", "Move src ledger total ts to the top"),
+      doc("later", "three", "src ledger total ts"),
+    ]);
+    const first = yield* said(index, "src/ledger/total.ts", { limit: 1 });
+    assert.equal(first.matches[0]?.messageId, "exact");
+    assert.deepEqual(idsOf(yield* said(index, "src/ledger/total.ts")), ["three", "two"]);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("says what was said: the newest message with the words, also of a chat named so", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");
@@ -1435,4 +1728,81 @@ it.effect(
       yield* index.patchThreads({ upsert: [{ ...chats[3]!, context: ["horizon"] }], remove: [] });
       assert.equal((yield* index.keyword("horizon", 1)).matches[0]?.messageId, "later");
     }).pipe(Effect.scoped),
+);
+
+it.effect("keeps the day in the final results for a two-word topic", () =>
+  Effect.gen(function* () {
+    const local = (date: string) =>
+      DateTime.makeZonedUnsafe(`${date}T12:00:00Z`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      });
+    yield* TestClock.setTime(DateTime.toEpochMillis(local("2027-01-07")));
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(
+      ["2027-01-07", "2027-01-06"].map((date) => ({
+        threadId: date,
+        projectId: "project",
+        title: "Shuttle timetable",
+        archived: false,
+        activityAt: DateTime.formatIso(local(date)),
+      })),
+    );
+    const query = "shuttle timetable yesterday";
+    const expected = ["2027-01-06", "2027-01-07"];
+    assert.deepEqual(idsOf(yield* index.names(query)), expected);
+    assert.deepEqual(idsOf(yield* index.keyword(query)), expected);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("reuses the keyword scan when paging an unchanged topic with a day beside it", () =>
+  Effect.gen(function* () {
+    let scans = 0;
+    const index = yield* openSearchIndex(":memory:", { onKeywordScan: () => scans++ });
+    yield* index.syncThreads(threads);
+    yield* index.upsert(threads.map(({ threadId }) => doc(threadId, threadId, "saffron")));
+    const first = yield* index.keyword("saffron today", 1);
+    assert.isDefined(first.nextCursor);
+    assert.isTrue(first.nextCursor?.dated);
+    const firstScans = scans;
+    const next = yield* index.keyword("saffron today", 1, first.nextCursor);
+    assert.notEqual(next.matches[0]?.threadId, first.matches[0]?.threadId);
+    assert.equal(scans, firstScans);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not switch a literal today search to a dated search when page 2 empties", () =>
+  Effect.gen(function* () {
+    const local = (date: string) =>
+      DateTime.makeZonedUnsafe(`${date}T12:00:00Z`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      });
+    yield* TestClock.setTime(DateTime.toEpochMillis(local("2027-01-07")));
+    const index = yield* openSearchIndex(":memory:");
+    const todayIso = DateTime.formatIso(local("2027-01-07"));
+    const olderIso = DateTime.formatIso(local("2027-01-05"));
+    const literal = {
+      threadId: "lit-1",
+      projectId: "project",
+      title: "Shuttle today",
+      archived: false,
+      activityAt: todayIso,
+    };
+    yield* index.syncThreads([
+      literal,
+      { ...literal, threadId: "lit-2", activityAt: olderIso },
+      { ...literal, threadId: "other", title: "Shuttle notes", activityAt: olderIso },
+    ]);
+    const first = yield* index.keyword("shuttle today", 1);
+    assert.equal(first.matches[0]?.threadId, "lit-1");
+    assert.isDefined(first.nextCursor);
+    assert.isFalse(first.nextCursor?.dated);
+    yield* index.patchThreads({ upsert: [], remove: ["lit-2"] });
+    const next = yield* index.keyword("shuttle today", 1, first.nextCursor);
+    assert.deepEqual(idsOf(next), []);
+    // A cursor from an older window can still fall back to the day.
+    const legacy = { names: first.nextCursor!.names! };
+    assert.deepEqual(idsOf(yield* index.keyword("shuttle today", 1, legacy)), ["lit-1"]);
+  }).pipe(Effect.scoped),
 );

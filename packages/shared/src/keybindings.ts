@@ -51,6 +51,8 @@ export const EVENT_CODE_SHORTCUT_KEYS: Readonly<Record<string, string>> = {
   Quote: "'",
   Semicolon: ";",
   Slash: "/",
+  // Option+Space produces a non-breaking space on macOS.
+  Space: " ",
 };
 
 function isPrintableAscii(value: string): boolean {

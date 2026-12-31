@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { hasRuntimeModelCatalog } from "../../providerModels";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
@@ -203,7 +204,7 @@ export function modelPickerEmptyState(searching: boolean, favorites: boolean, ca
   }
   return {
     title: "No models available",
-    description: "Check the selected provider in Settings › Providers.",
+    description: "Check your agents in Settings › Providers, then refresh.",
   };
 }
 
@@ -589,6 +590,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     onToggleModel,
     onSelectAuto,
   } = props;
+  const accountName = useAccountName();
   const autoSelected = onSelectAuto !== undefined && props.autoSelected === true;
   const [searchQuery, setSearchQuery] = useState("");
   // Asks every provider for its current models, so a new release shows up now.
@@ -2082,10 +2084,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       const health = providerHealthNotice(entry.snapshot, openedAt, route.source.slug);
       return {
         key: route.key,
-        label: route.label,
+        label: accountName(entry.instanceId, route.label, entry.driverKind),
         wrapLabel: hasVibeRoutes(activeMakerModel),
         driverKind: entry.driverKind,
-        displayName: entry.displayName,
+        displayName: accountName(entry.instanceId, entry.displayName, entry.driverKind),
         acpRegistryAgentId: entry.acpRegistryAgentId,
         acpRegistryIconUrl: entry.acpRegistryIconUrl,
         selected: route === activeRoute,
@@ -2110,6 +2112,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       };
     });
   }, [
+    accountName,
     accountProviders,
     accounts,
     activeMakerModel,
@@ -2128,7 +2131,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       align="center"
       {...modelPickerEmptyState(
         isSearching,
-        selectedInstanceId === "favorites",
+        selectedInstanceId === "favorites" &&
+          allRouteSources.some((source) => source.unavailableReason === null),
         searchedModel !== null && modelManagerHarnessEntries.length > 0,
       )}
     />
@@ -2477,7 +2481,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                 model={{ slug: model.slug, name: model.name }}
                                 instanceId={model.instanceId}
                                 driverKind={model.driverKind}
-                                providerDisplayName={model.rowLabel}
+                                providerDisplayName={accountName(
+                                  model.instanceId,
+                                  model.rowLabel,
+                                  model.driverKind,
+                                )}
                                 providerAccentColor={model.instanceAccentColor}
                                 acpRegistryAgentId={model.acpRegistryAgentId}
                                 acpRegistryIconUrl={model.acpRegistryIconUrl}
@@ -2560,7 +2568,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                           }}
                         >
                           {providerSetupEntries.length > 1
-                            ? `Set up ${entry.displayName}`
+                            ? `Set up ${accountName(entry.instanceId, entry.displayName, entry.driverKind)}`
                             : "Open provider setup"}
                         </InlineButton>
                       </div>

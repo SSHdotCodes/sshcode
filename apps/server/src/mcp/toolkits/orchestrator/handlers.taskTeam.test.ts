@@ -137,7 +137,6 @@ it.effect("task_status opts into a team page and keeps the single-task form", ()
       expect(one.structuredContent).toEqual({
         taskId: "task-a",
         status: "running",
-        workState: "working",
         providerInstanceId: "codex",
       });
       const notTeam = yield* invoke({ taskId: "task-b", team: false });
@@ -207,7 +206,6 @@ it.effect(
         expect(answer.structuredContent).toEqual({
           taskId: "task-a",
           status: "completed",
-          workState: "result_available",
           providerInstanceId: "codex",
           latestTerminalSummary: "Both tests pass now.",
         });
@@ -221,7 +219,7 @@ it.effect(
 it("documents team paging without losing single-task delivery and wait guidance", () => {
   const tool = OrchestratorToolkit.tools.task_status;
   expect(tool.description).toBe(
-    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for more. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. workState: working, waiting_for_children or result_available. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
+    "Read one subagent's status or clipped report. Use team=true for your direct children, questions first, or team=nextCursor for more. Don't poll running tasks. Wakes deliver results. Pass waitForChangeMs to wait for a status change, up to 25 seconds. summary is the original result; pass nextSummaryOffset or a wake's UTF-16 offset as summaryOffset. latestTerminal* covers later non-monitor turns, omitted when they would repeat summary. waiting_for_children: its turn ended, its subagents work. failure may be retryable; hasPendingChildRuns flags later turns. Wakes and terminal reads ack delivery. Team reads never do.",
   );
   const schema = advertisedJsonSchema(tool) as {
     readonly properties: Record<string, { readonly description?: string }>;

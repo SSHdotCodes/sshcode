@@ -11,6 +11,7 @@ import * as AgentToolPolicy from "../mcp/AgentToolPolicy.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import {
+  localLeads,
   privateToolChat,
   registerThreadLinkAndLineageCheck,
   resetBotsRuntimeForTests,
@@ -28,6 +29,43 @@ const visible = (name: string, threadId: string) =>
 
 describe("bot tool visibility", () => {
   afterEach(() => resetBotsRuntimeForTests());
+  it("names the chats a subagent works for on this computer, and no others", () => {
+    const edges = new Map<string, [parent: string, kind: string, environment?: string]>([
+      ["child", ["root", "subagent"]],
+      ["grandchild", ["child", "subagent"]],
+      ["fork", ["root", "fork"]],
+      ["below-fork", ["fork", "subagent"]],
+      ["remote", ["root", "subagent", "environment:mac"]],
+      ["orphan", ["gone", "subagent"]],
+      ["loop-a", ["loop-b", "subagent"]],
+      ["loop-b", ["loop-a", "subagent"]],
+    ]);
+    // Before the index is there, nobody has a lead.
+    expect(localLeads("child")).toEqual([]);
+    registerThreadLinkAndLineageCheck({
+      isLive: (id) => id !== "gone",
+      isLinked: () => false,
+      lineageOf: (id) => {
+        const edge = edges.get(id);
+        return edge
+          ? {
+              parentThreadId: edge[0],
+              relationshipToParent: edge[1],
+              ...(edge[2] ? { parentEnvironmentId: edge[2] } : {}),
+            }
+          : undefined;
+      },
+    });
+    expect(localLeads("root")).toEqual([]);
+    expect(localLeads("grandchild")).toEqual(["child", "root"]);
+    // A fork is its own chat; what it starts works for it, not for the chat it came from.
+    expect(localLeads("fork")).toEqual([]);
+    expect(localLeads("below-fork")).toEqual(["fork"]);
+    // A lead on the other computer, a deleted one, and a chain that bites its tail.
+    expect(localLeads("remote")).toEqual([]);
+    expect(localLeads("orphan")).toEqual([]);
+    expect(localLeads("loop-a")).toEqual(["loop-b"]);
+  });
   it("requires a live, entirely private local chain before giving a tool access", () => {
     const live = new Set(["root", "child", "remote", "orphan", "grandchild", "fork"]);
     const parent = new Map([

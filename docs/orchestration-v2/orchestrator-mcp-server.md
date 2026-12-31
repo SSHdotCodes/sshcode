@@ -281,7 +281,7 @@ a service.
 Reads a delegated task from the parent thread's durable projection. A task ID
 from another parent thread is rejected. `status: "starting"` means the child's provider has not started its turn
 yet, so a task that stays there has not begun work. `workState` distinguishes active work, a finished turn waiting for children,
-and an available result. The task remains nonterminal until its known work
+and an available result; a chat's agent gets it only where `status` does not already say so. The task remains nonterminal until its known work
 finishes. Its published `summary` then remains stable across later follow-ups. `hasPendingChildRuns` reports later queued or executing turns;
 `latestTerminal*` exposes later executed, non-monitor results without replacing
 the published task result.

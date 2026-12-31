@@ -3,7 +3,7 @@ import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threa
 import { createFileRoute } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 
-import { pendingOpeningImages } from "../components/chat/chatIntent";
+import { pendingOpeningImages, stopPreparingChat } from "../components/chat/chatIntent";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails, environmentThreadShells } from "../state/threads";
 import { resolveThreadRouteRef } from "../threadRoutes";
@@ -33,7 +33,8 @@ export const Route = createFileRoute("/_chat/$environmentId/$threadId")({
     // Startup lets the sidebar paint first. Draft ids are reserved until their chat exists.
     if (!ref || !appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref))) return;
     const atom = environmentThreadDetails.stateAtom(ref);
-    if (ready(appAtomRegistry.get(atom))) return pendingOpeningImages(scopedThreadKey(ref));
+    const key = scopedThreadKey(ref);
+    if (ready(appAtomRegistry.get(atom))) return pendingOpeningImages(key);
     return new Promise<void>((resolve) => {
       const { signal } = abortController;
       const images = new AbortController();
@@ -53,18 +54,22 @@ export const Route = createFileRoute("/_chat/$environmentId/$threadId")({
         resolve();
       };
       const timer = setTimeout(finish, 50);
+      // Load the image reader alongside the transcript so it can use the same 50 ms.
+      const reader = import("../components/chat/chatOpeningImages").catch(() => undefined);
       let preparing = false;
       const unsubscribe = appAtomRegistry.subscribe(atom, (state) => {
         if (done || preparing || !ready(state)) return;
         if (Option.isNone(state.data)) return finish();
         const projection = state.data.value;
         preparing = true;
-        void import("../components/chat/chatOpeningImages")
-          .then(({ prepareChatImages }) =>
-            done ? undefined : prepareChatImages(ref, projection, images.signal),
+        void reader
+          .then((module) =>
+            done ? undefined : module?.prepareChatImages(ref, projection, images.signal),
           )
           .then(finish, finish);
       });
+      // Take over after subscribing. Dropping the last reader would restart the request.
+      stopPreparingChat(key);
       signal.addEventListener("abort", finish, { once: true });
     });
   },

@@ -475,16 +475,26 @@ const make = Effect.gen(function* () {
       );
     });
 
+  const holdUpdate = (runtime: BotRuntime, item: BotWakeItem) =>
+    Effect.gen(function* () {
+      // A paused bot has no delivery until Resume. Confirm a message or routine only
+      // once it survives a restart. Watched events have no sender to retry them.
+      const confirmHold = runtime.bot.paused && item.kind !== "event";
+      if (confirmHold) yield* readUnreadWatches(runtime);
+      const held = addItem(runtime.held, item);
+      const noteId = yield* uuid;
+      if (confirmHold) yield* saveWatches({ ...runtime, held, noteId });
+      runtime.held = held;
+      runtime.noteId = noteId;
+      if (!confirmHold) yield* saveWatches(runtime).pipe(Effect.ignore);
+      if (runtime.bot.paused) yield* publish;
+    }).pipe(Effect.uninterruptible);
+
   /** Holds one update and wakes the bot now, after the batch window, or on resume. Under the lock. */
   const enqueue = (runtime: BotRuntime, item: BotWakeItem, urgent: boolean) =>
     Effect.gen(function* () {
-      runtime.held = addItem(runtime.held, item);
-      runtime.noteId = yield* uuid;
-      yield* saveWatches(runtime).pipe(Effect.ignore);
-      if (runtime.bot.paused) {
-        yield* publish;
-        return "held" as const;
-      }
+      yield* holdUpdate(runtime, item);
+      if (runtime.bot.paused) return "held" as const;
       if (urgent) {
         const delivered = yield* deliver(runtime);
         return delivered ? ("now" as const) : ("held" as const);
@@ -871,12 +881,29 @@ const make = Effect.gen(function* () {
     }),
   );
 
-  const remove = (botId: string) =>
+  const remove = ({
+    botId,
+    expectedName,
+    expectedThreadId,
+  }: Extract<BotOperation, { type: "delete" }>) =>
     Effect.gen(function* () {
       const runtime = runtimes.get(botId);
       const bot = runtime?.bot ?? view.list.find((candidate) => candidate.id === botId);
       if (bot === undefined) return yield* fail("notFound", "That bot no longer exists.");
       const id = yield* uuid;
+      if (expectedName !== undefined || expectedThreadId !== undefined) {
+        // The settings stream can be behind a rename. Check before deleting the home chat.
+        const latest = yield* settings.getSettings.pipe(
+          Effect.mapError(() => fail("unavailable", "Couldn't check the bot. Try again.")),
+        );
+        const saved = latest.bots.list.find((candidate) => candidate.id === botId);
+        if (
+          saved?.threadId !== bot.threadId ||
+          (expectedName !== undefined && saved.name !== expectedName) ||
+          (expectedThreadId !== undefined && saved.threadId !== expectedThreadId)
+        )
+          return yield* fail("invalid", "This bot changed. Check it and try again.");
+      }
       yield* threads
         .dispatch({
           type: "thread.delete",
@@ -947,6 +974,20 @@ const make = Effect.gen(function* () {
               ? existing.name
               : yield* cleanName(operation.name, latest.list, existing.id);
           savedBot = mergeBot(existing, checkedName);
+          // Compare only the fields being replaced. A retry may already have
+          // saved those words before the chat rename or its answer failed.
+          if (
+            (operation.expectedName !== undefined &&
+              existing.name !== operation.expectedName &&
+              existing.name !== savedBot.name) ||
+            (operation.expectedPersonality !== undefined &&
+              (existing.personality ?? "") !== operation.expectedPersonality &&
+              existing.personality !== savedBot.personality)
+          )
+            return yield* fail(
+              "invalid",
+              "This bot changed. Copy your edits and reopen it to see the latest version.",
+            );
           return latest.list.map((bot) => (bot.id === current.id ? savedBot : bot));
         }),
       );
@@ -1332,7 +1373,7 @@ const make = Effect.gen(function* () {
         case "pause":
           return requireOn.pipe(Effect.andThen(setPaused(operation.botId, operation.paused)));
         case "delete":
-          return remove(operation.botId).pipe(Effect.uninterruptible);
+          return remove(operation).pipe(Effect.uninterruptible);
         case "memory":
           return requireOn.pipe(
             Effect.andThen(requireBot(operation.botId)),

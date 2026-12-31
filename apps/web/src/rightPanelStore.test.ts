@@ -45,6 +45,28 @@ describe("rightPanelStore", () => {
     expect(useRightPanelStore.getState().getUserActionRevision(refA)).toBe(revision + 1);
   });
 
+  it("takes the tabs of a renamed file or folder along, and leaves the others", () => {
+    const store = useRightPanelStore.getState();
+    const tabs = (ref = refA) =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, ref).surfaces.map(
+        (surface) => surface.id,
+      );
+    const active = () =>
+      selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, refA)?.id;
+    for (const path of ["src/app.ts", "src2/b.ts", "src/deep/a.ts"]) store.openFile(refA, path);
+    store.openFile(refB, "src/app.ts");
+
+    store.moveFile(refA, "src", "lib/code");
+    expect(tabs()).toEqual(["file:lib/code/app.ts", "file:src2/b.ts", "file:lib/code/deep/a.ts"]);
+    expect(active()).toBe("file:lib/code/deep/a.ts");
+    expect(tabs(refB)).toEqual(["file:src/app.ts"]);
+
+    // A tab that still showed a deleted file of that name does not stay beside it.
+    store.moveFile(refA, "lib/code/deep/a.ts", "src2/b.ts");
+    expect(tabs()).toEqual(["file:lib/code/app.ts", "file:src2/b.ts"]);
+    expect(active()).toBe("file:src2/b.ts");
+  });
+
   it("goes back to the tab looked at before when the active one closes", () => {
     const store = useRightPanelStore.getState();
     const active = () =>

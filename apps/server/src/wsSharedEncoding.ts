@@ -12,6 +12,7 @@
  *
  * @module wsSharedEncoding
  */
+import { makeFastBatchEncoder } from "@t3tools/client-runtime/rpc/fast-codec";
 import {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadStreamItem,
@@ -70,7 +71,10 @@ function largeSnapshot(item: StreamItem) {
 
 const sharedChunkCodec = <S extends Schema.Codec<StreamItem, unknown>>(itemSchema: S) => {
   const codecFor = RpcSerialization.json.codecFor;
-  const encodeItem = Schema.encodeUnknownExit(codecFor(itemSchema));
+  const codec = codecFor(itemSchema);
+  const encodeItem = Schema.encodeUnknownExit(codec);
+  const encodeList =
+    itemSchema.ast === OrchestrationV2ShellStreamItem.ast ? makeFastBatchEncoder(codec) : undefined;
   const encodeChunk = Schema.encodeUnknownEffect(codecFor(Schema.NonEmptyArray(itemSchema)));
   const decodeChunk = Schema.decodeUnknownEffect(codecFor(Schema.NonEmptyArray(itemSchema)));
   const textOf = (item: StreamItem): string | undefined => {
@@ -103,7 +107,12 @@ const sharedChunkCodec = <S extends Schema.Codec<StreamItem, unknown>>(itemSchem
                   snapshot === undefined
                     ? textOf(item)
                     : yield* snapshotJson(snapshot.record, snapshot.field, (record) => {
-                        const result = encodeItem({ ...item, [snapshot.field]: record });
+                        const batch = { ...item, [snapshot.field]: record };
+                        if (encodeList) {
+                          const result = encodeList(batch);
+                          if (result !== undefined) return result;
+                        }
+                        const result = encodeItem(batch);
                         return Exit.isSuccess(result) ? result.value : undefined;
                       });
                 if (text === undefined)

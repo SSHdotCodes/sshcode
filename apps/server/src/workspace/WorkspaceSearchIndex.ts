@@ -1,4 +1,6 @@
 import * as NodeModule from "node:module";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect Path has no matchesGlob for file filters.
+import * as NodePath from "node:path";
 
 import type {
   DirItem,
@@ -49,6 +51,8 @@ const WORKSPACE_INDEX_SCORED_PAGE_SIZE = 200;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
 export const WORKSPACE_INDEX_IDLE_TTL = "15 minutes";
+/** The library's watcher is up within milliseconds of the first scan, or it hangs. */
+const WATCHER_START_WAIT_MS = 2_000;
 /** The library takes in this many new files after a scan, and drops the rest without a word. */
 const WORKSPACE_INDEX_NEW_FILES_PER_SCAN = 1024;
 /** A read answers from the previous scan when the one that takes in missed changes takes longer. */
@@ -305,7 +309,23 @@ function patternStart(query: string): RegExpExecArray | null {
   return (lonePath ? first : words.find(([word]) => !isGrepFilterWord(word))) ?? null;
 }
 
-function regexQuery(query: string, caseSensitive: boolean): string {
+function preserveRegexSpacing(query: string) {
+  if (!/^ | $|  |\t/.test(query)) return query;
+  // In extended mode, escapes and quantifiers, a space can be part of the
+  // syntax. A literal \{ does not begin a quantifier.
+  if (
+    /\(\?[A-Za-z]*x|\\[ \t]/.test(query) ||
+    /(?<!\\)\{[^{}]*[ \t]/.test(query.replaceAll("\\\\", "_"))
+  )
+    return query;
+  const pattern = searchText(query);
+  if (!pattern) return query;
+  const encoded = pattern.text.replaceAll(" ", "\\x20").replaceAll("\t", "\\x09");
+  return pattern.prefix + (isGrepFilterWord(encoded) ? FORCED_TEXT : "") + encoded + pattern.suffix;
+}
+
+function regexQuery(rawQuery: string, caseSensitive: boolean): string {
+  const query = preserveRegexSpacing(rawQuery);
   const pattern = patternStart(query);
   // With `R` the end of a line, `$`, is also where a file has Windows line endings.
   const flags = `${caseSensitive ? "" : "i"}${query.includes("$") ? "R" : ""}`;
@@ -357,12 +377,66 @@ function anyCaseRegexQuery(text: string): string | null {
   return beyondAscii ? `${text.slice(0, pattern.index)}${FORCED_TEXT}${folded}` : null;
 }
 
+/** Keep fff's filters apart from the text. One space separates each filter from the pattern. */
+function searchText(query: string) {
+  const words = [...query.matchAll(/\S+/g)];
+  // A statement such as `a = b/c[i];` can look like a glob to fff.
+  const filter = (word: string) => !/[;()"']/u.test(word) && isGrepFilterWord(word);
+  const first = words.findIndex(([word]) => !filter(word));
+  if (first < 0) return undefined;
+  const last = words.findLastIndex(([word]) => !filter(word));
+  if (words.slice(first, last).some(([word]) => filter(word))) return undefined;
+  const start = first === 0 ? 0 : words[first - 1]!.index + words[first - 1]![0].length + 1;
+  const end = last === words.length - 1 ? query.length : words[last + 1]!.index - 1;
+  return { prefix: query.slice(0, start), text: query.slice(start, end), suffix: query.slice(end) };
+}
+
+// fff splits even regex queries on whitespace, and treats backslash-n as a newline
+// even after an escaped backslash. Hex escapes keep both in a single literal pattern.
+function literalPattern(text: string, caseSensitive: boolean) {
+  const escaped = text.replace(/[\\^$.*+?()[\]{}| \t]/g, (letter) => {
+    if (letter === "\\") return "\\x5c";
+    if (letter === " ") return "\\x20";
+    if (letter === "\t") return "\\x09";
+    return "\\" + letter;
+  });
+  return caseSensitive ? escaped : "(?i)" + foldBeyondAscii(escaped);
+}
+
 function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">): {
   readonly searchQuery: string;
   readonly regexMode: boolean;
+  readonly overlapping?: RegExp;
 } {
   if (input.useRegex) {
     return { searchQuery: regexQuery(input.query, input.caseSensitive), regexMode: true };
+  }
+  const preserveSpacing = /^ | $|  |\t|\\n/i.test(input.query);
+  if (input.wholeWord || preserveSpacing) {
+    const pattern = searchText(input.caseSensitive ? input.query : input.query.toLowerCase());
+    if (pattern) {
+      const { prefix, text, suffix } = pattern;
+      // Reject ASCII word continuations before fff's per-file limit. The Unicode
+      // check below still decides which of the returned ranges to show.
+      if (input.wholeWord && /^\w(?:[\x20-\x7e]*\w)?$/.test(text) && !text.includes("\\")) {
+        const literal = literalPattern(text, true);
+        const flags = input.caseSensitive ? "(?-u)" : "(?i-u)";
+        return {
+          searchQuery: `${prefix}${FORCED_TEXT}${flags}\\b${literal}\\b${suffix}`,
+          regexMode: true,
+          // A regex skips overlapping hits. Plain search finds "a a" twice in "a a a".
+          ...(/\W/.test(text)
+            ? { overlapping: new RegExp(`(?=(${literal}))`, input.caseSensitive ? "g" : "gi") }
+            : {}),
+        };
+      }
+      if (preserveSpacing) {
+        return {
+          searchQuery: prefix + FORCED_TEXT + literalPattern(text, input.caseSensitive) + suffix,
+          regexMode: true,
+        };
+      }
+    }
   }
   if (input.caseSensitive) return { searchQuery: input.query, regexMode: false };
   const anyCase = anyCaseRegexQuery(input.query);
@@ -371,6 +445,42 @@ function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">)
   return anyCase === null
     ? { searchQuery: input.query.toLowerCase(), regexMode: false }
     : { searchQuery: anyCase, regexMode: true };
+}
+
+/** Bare names match at any depth. Paths start at the project root, folders include descendants. */
+function filePatterns(text: string) {
+  return text.split(",").flatMap((value) => {
+    const input = toPosixPath(value.trim());
+    const rooted = input.includes("/");
+    const pattern = input.replace(/^\.?\//, "");
+    if (!pattern) return [];
+    if (pattern.endsWith("/") && !/[*?]/.test(pattern))
+      return [(path: string) => path.startsWith(pattern)];
+    const glob = pattern.endsWith("/") ? pattern + "**" : pattern;
+    // Only * and ? are special. Pasted paths like app/[id] must stay literal.
+    const escaped = glob.replace(/[[({]/g, "[$&]");
+    return [
+      (path: string) =>
+        NodePath.posix.matchesGlob(rooted ? path : NodePath.posix.basename(path), escaped),
+    ];
+  });
+}
+
+function contentFileFilter(filters: NonNullable<ProjectSearchContentsInput["fileFilters"]>) {
+  const include = filePatterns(filters.include);
+  const exclude = filePatterns(filters.exclude);
+  // Grep groups lines by file. Match the path once, even for a file with hundreds of hits.
+  let previous: string | undefined;
+  let accepted = false;
+  return (relativePath: string) => {
+    if (previous === relativePath) return accepted;
+    previous = relativePath;
+    const path = toPosixPath(relativePath);
+    accepted =
+      (include.length === 0 || include.some((matches) => matches(path))) &&
+      !exclude.some((matches) => matches(path));
+    return accepted;
+  };
 }
 
 function mapContentMatchRanges(
@@ -399,10 +509,8 @@ function mapContentMatchRanges(
 }
 
 /**
- * Whole-word filtering happens after the grep rather than by wrapping the
- * pattern in boundary regex: consuming boundaries such as `(?:^|\W)` swallow
- * the separator between adjacent matches and widen the reported ranges, and
- * `\b` cannot match punctuation-edged queries at all. Matching VS Code, a
+ * The grep's ASCII word boundaries miss Unicode letters and cannot match
+ * punctuation-edged queries. Check every result here. Matching VS Code, a
  * match edge is a word boundary when it touches the line edge, the
  * neighbouring character is not a word character, or the match's own edge
  * character is not a word character.
@@ -575,6 +683,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }).pipe(Effect.orDie),
   );
   let lastScanAt = yield* Clock.currentTimeMillis;
+  // The native scan is already running. Do the first content search's Git read now,
+  // before waitForIndexReady can spend a full 50 ms polling interval on a small folder.
+  const firstIgnored = variant === "content" ? yield* listIgnoredPaths : undefined;
   let initialScanTimedOut = false;
   yield* waitForIndexReady(
     cwd,
@@ -595,6 +706,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           : Effect.fail(error),
     }),
   );
+
+  const readyAt = yield* Clock.currentTimeMillis;
 
   const hasIncompleteInitialScan = () => initialScanTimedOut && finder.isScanning();
 
@@ -663,20 +776,17 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return health.ok && !health.value.git.repositoryFound;
   }).pipe(Effect.orElseSucceed(() => false));
 
-  let lastIgnored:
-    | {
-        readonly value: IgnoredPaths & { readonly hides: (path: string) => boolean };
-        readonly at: number;
-      }
-    | undefined;
+  const visiblePaths = Effect.fnUntraced(function* (ignored: IgnoredPaths, at: number) {
+    const hides = (yield* leavesOutHidden)
+      ? (path: string) => HIDDEN_PATH.test(path) || isAtOrBelow(ignored.paths, path)
+      : (path: string) => isAtOrBelow(ignored.paths, path);
+    return { value: { ...ignored, hides }, at };
+  });
+  let lastIgnored = firstIgnored && (yield* visiblePaths(firstIgnored, lastScanAt));
   const currentIgnoredPaths = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     if (lastIgnored === undefined || now - lastIgnored.at > IGNORED_PATHS_REUSE_MS) {
-      const ignored = yield* listIgnoredPaths;
-      const hides = (yield* leavesOutHidden)
-        ? (path: string) => HIDDEN_PATH.test(path) || isAtOrBelow(ignored.paths, path)
-        : (path: string) => isAtOrBelow(ignored.paths, path);
-      lastIgnored = { value: { ...ignored, hides }, at: now };
+      lastIgnored = yield* visiblePaths(yield* listIgnoredPaths, now);
     }
     return lastIgnored.value;
   });
@@ -765,7 +875,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
   });
 
-  const scanAgain = Effect.fn("WorkspaceSearchIndex.refresh")(function* () {
+  const scanAgain = Effect.fn("WorkspaceSearchIndex.refresh")(function* (forSearch = false) {
     if (!(yield* scanIdle)) yield* waitForScan;
     lastIgnored = undefined;
     newFiles = 0;
@@ -777,13 +887,30 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       yield* Effect.sleep("50 millis");
       if (yield* scanIdle) yield* startScan;
     }
+    // A background refresh alone need not run Git.
+    if (forSearch && variant === "content") yield* currentIgnoredPaths;
     yield* waitForScan;
     lastScanAt = yield* Clock.currentTimeMillis;
     missedChangesScanned = scanned;
   });
 
-  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = () =>
-    scanAgain().pipe(Effect.catchTags({ WorkspaceSearchIndexScanTimedOut: () => Effect.void }));
+  const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
+    "WorkspaceSearchIndex.takeInChanges",
+  )(function* () {
+    yield* watch;
+    // While starting its watcher hangs, as on a very busy Mac, the library accepts scans and does
+    // none, so its files stay as they were found first. Only a new index reads the folder again.
+    const waited = (yield* Clock.currentTimeMillis) - readyAt;
+    if (watching === false && !initialScanTimedOut && waited >= WATCHER_START_WAIT_MS) {
+      return yield* new WorkspaceSearchIndexRefreshFailed({
+        cwd,
+        reason: "The file watcher has not started.",
+      });
+    }
+    yield* scanAgain().pipe(
+      Effect.catchTags({ WorkspaceSearchIndexScanTimedOut: () => Effect.void }),
+    );
+  });
 
   const scope = yield* Effect.scope;
   // A folder this large keeps the library's own following of changes, as each scan takes so long.
@@ -801,7 +928,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       if (!missed && age >= 0 && age < 30_000) return;
       const answer = yield* Deferred.make<void>();
       takingIn = answer;
-      yield* scanAgain().pipe(
+      yield* scanAgain(true).pipe(
         Effect.catch((cause) => {
           tooLargeToScanAgain = cause._tag === "WorkspaceSearchIndexScanTimedOut";
           return Effect.logWarning("Failed to take missed changes into the search index", {
@@ -944,7 +1071,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     "WorkspaceSearchIndex.searchContents",
   )(function* (input) {
     yield* takeInMissedChanges;
-    const { searchQuery, regexMode } = buildContentSearchQuery(input);
+    const { searchQuery, regexMode, overlapping } = buildContentSearchQuery(input);
     const deadline = performance.now() + CONTENT_SEARCH_TIME_BUDGET_MS;
     // Grep cursors advance by file, so whole-word post-filtering needs enough
     // raw candidates from the current file before moving to the next one.
@@ -958,6 +1085,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     let nextCursor: GrepCursor | null = null;
     let regexFallbackError: string | undefined;
     const ignored = yield* currentIgnoredPaths;
+    const accepts = input.fileFilters ? contentFileFilter(input.fileFilters) : null;
     // fff takes a query of one filter word alone for text. With others before it, it would filter.
     const filters = isGrepFilterWord(/\S+/.exec(input.query)?.[0] ?? "") ? "" : ignored.filters;
 
@@ -977,14 +1105,21 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       );
 
       for (const match of result.items) {
-        if (ignored.hides(match.relativePath)) continue;
+        if (ignored.hides(match.relativePath) || (accepts && !accepts(match.relativePath)))
+          continue;
         const inFile = (matchesPerFile.get(match.relativePath) ?? 0) + 1;
         matchesPerFile.set(match.relativePath, inFile);
         if (inFile > maxMatchesPerFile) {
           fileCutShort = true;
           continue;
         }
-        const matchRanges = mapContentMatchRanges(match.lineContent, match.matchRanges).filter(
+        const ranges = overlapping
+          ? Array.from(match.lineContent.matchAll(overlapping), (hit) => ({
+              start: hit.index,
+              end: hit.index + hit[1]!.length,
+            }))
+          : mapContentMatchRanges(match.lineContent, match.matchRanges);
+        const matchRanges = ranges.filter(
           (range) => !input.wholeWord || isWholeWordRange(match.lineContent, range),
         );
         if (matchRanges.length === 0 || isUnlisted(match.relativePath)) continue;
@@ -1002,6 +1137,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return {
       matches: matches.slice(0, input.limit),
       truncated: matches.length > input.limit || fileCutShort || nextCursor !== null,
+      ...(accepts ? { fileFiltersApplied: true as const } : {}),
       ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
     };
   });

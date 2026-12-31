@@ -65,19 +65,40 @@ export const closeUndoneTurnRequests = Effect.fn("closeUndoneTurnRequests")(func
       cohort?.disposition === "open" ? (cohort.delivery?.taskIds ?? []) : [],
     ),
   );
+  let stopsKept: Map<NodeId, RunId> | undefined;
   for (const task of subagents) {
     if (task.origin !== "app_owned") continue;
-    const { state, observedByRunId } = task.completionDelivery ?? {};
+    const { state, observedByRunId, withNextTurn } = task.completionDelivery ?? {};
     const read = state === "delivered" || state === "acknowledged";
+    const disposed = { state: "disposed", observedByRunId: null } as const;
     let completionDelivery: OrchestrationV2Subagent["completionDelivery"];
     if (task.runId !== null && runIds.has(task.runId)) {
-      if (read || state === "disposed") continue;
-      completionDelivery = { state: "disposed", observedByRunId: null };
+      if (read || (state === "disposed" && !withNextTurn)) continue;
+      completionDelivery = disposed;
     } else {
-      const forgotten = read && observedByRunId != null && runIds.has(observedByRunId);
+      // One still being stopped keeps its Stop signal, and the next turn hears of it again.
+      const forgotten =
+        (read || state === "disposed") && observedByRunId != null && runIds.has(observedByRunId);
       const unreported = state === "claimed" && reportedTaskIds.has(task.id);
       if (!forgotten && !unreported) continue;
-      completionDelivery = { state: "pending", observedByRunId: null, withNextTurn: true };
+      // A completed turn before the one that read the result could only have carried the
+      // Stop. Keep that distinction when undoing the result, also for restart recovery.
+      if (forgotten && task.status === "completed" && stopsKept === undefined) {
+        const { runs: carriers } = yield* projections.getThreadRecords(threadId, ["runs"], {
+          recoveryRuns: "carriers",
+        });
+        stopsKept = new Map();
+        for (const carrier of carriers) {
+          if (carrier.status !== "completed" || runIds.has(carrier.id)) continue;
+          for (const id of carrier.carriedTaskIds ?? []) stopsKept.set(id, carrier.id);
+        }
+      }
+      completionDelivery = {
+        state: state === "disposed" ? "disposed" : "pending",
+        observedByRunId:
+          forgotten && task.status === "completed" ? (stopsKept?.get(task.id) ?? null) : null,
+        withNextTurn: true,
+      };
     }
     events.push({
       id: yield* eventId(),

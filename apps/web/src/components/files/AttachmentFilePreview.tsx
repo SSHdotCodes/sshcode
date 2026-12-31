@@ -1,5 +1,7 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
+import { isNotebookFile } from "@t3tools/shared/notebookPreview";
 import { frontMatterAsCode } from "@t3tools/shared/markdownFrontMatter";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -28,6 +30,8 @@ import { environmentFetch } from "~/lib/environmentFetch";
 import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame } from "./BrowserDocumentFrame";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
+import { NotebookPreview } from "./NotebookPreview";
+import { useAttachmentHtmlScripts, WorkspaceHtmlScriptsBar } from "./WorkspaceHtmlScripts";
 import {
   FILE_SURFACE_SUBHEADER_CLASS,
   FileSurfaceAction,
@@ -46,9 +50,13 @@ export const ReadOnlySourcePreview = lazyWithPreload(
   { placeholder: <FileSurfaceLoading className="p-4" /> },
 );
 
-function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: boolean): string {
+function renderedToggleLabel(
+  mode: "markdown" | "html" | "table" | "notebook",
+  rendered: boolean,
+): string {
   if (mode === "markdown") return rendered ? "Show markdown source" : "Show rendered markdown";
   if (mode === "table") return rendered ? "Show source" : "Show table";
+  if (mode === "notebook") return rendered ? "Show source" : "Show notebook";
   return rendered ? "Show HTML source" : "Show rendered page";
 }
 
@@ -77,11 +85,20 @@ export function AttachmentFilePreview(props: {
   onRemove?: () => void;
   onClose?: () => void;
 }) {
+  const fileLabel = usePrivacyLabel()("File", props.name, props.name);
   const [undrawable, setUndrawable] = useState(false);
   const kind = undrawable ? "unsupported" : filePreviewKind(props);
   const delimiter = filePreviewDelimiter(props);
   const renderedMode =
-    kind === "markdown" ? "markdown" : kind === "html" ? "html" : delimiter ? "table" : null;
+    kind === "markdown"
+      ? "markdown"
+      : kind === "html"
+        ? "html"
+        : delimiter
+          ? "table"
+          : kind === "text" && isNotebookFile(props.name)
+            ? "notebook"
+            : null;
   const attachmentId = props.asset?.attachmentId;
   const dragProps = props.asset
     ? fileDragProps({
@@ -123,6 +140,10 @@ export function AttachmentFilePreview(props: {
   const [localUrl, setLocalUrl] = useState<string | null>(null);
   const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
   const [rendered, setRendered] = useState(true);
+  const [scriptsAllowed, setScriptsAllowed] = useAttachmentHtmlScripts(
+    props.asset,
+    props.file ?? null,
+  );
   const [revision, setRevision] = useState(0);
   const [content, setContent] = useState<{ text: string; truncated: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -207,11 +228,7 @@ export function AttachmentFilePreview(props: {
   // Only the raw-text body honours word wrap. A rendered table or Markdown lays itself out,
   // so offering the toggle there would be a control that visibly does nothing.
   const showsRawText =
-    failure === null &&
-    needsText &&
-    content !== null &&
-    !(delimiter && rendered) &&
-    !(kind === "markdown" && rendered);
+    failure === null && needsText && content !== null && !(renderedMode && rendered);
 
   const save = () => {
     setSaving(true);
@@ -253,7 +270,7 @@ export function AttachmentFilePreview(props: {
   ) : needsText && content ? (
     delimiter && rendered ? (
       <DelimitedTablePreview
-        name={props.name}
+        name={fileLabel}
         text={content.text}
         delimiter={delimiter}
         placeKey={placeKey}
@@ -266,21 +283,44 @@ export function AttachmentFilePreview(props: {
           className="mx-auto max-w-4xl px-6 py-5"
         />
       </ScrollArea>
+    ) : renderedMode === "notebook" && rendered ? (
+      <NotebookPreview
+        name={fileLabel}
+        text={content.text}
+        placeKey={placeKey}
+        cwd={undefined}
+        source={<ReadOnlySourcePreview name={props.name} text={content.text} placeKey={placeKey} />}
+      />
     ) : (
       <ReadOnlySourcePreview name={props.name} text={content.text} placeKey={placeKey} />
     )
   ) : kind === "pdf" || kind === "html" ? (
-    <BrowserDocumentFrame
-      src={url}
-      title={props.name}
-      pdf={kind === "pdf"}
-      htmlRender={props.htmlRender === true}
-      threadRef={props.threadRef}
-    />
+    kind === "html" && props.htmlRender !== true ? (
+      <>
+        <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
+        <BrowserDocumentFrame
+          key={String(scriptsAllowed)}
+          src={url}
+          title={fileLabel}
+          pdf={false}
+          htmlRender={false}
+          scriptsAllowed={scriptsAllowed}
+          threadRef={props.threadRef}
+        />
+      </>
+    ) : (
+      <BrowserDocumentFrame
+        src={url}
+        title={fileLabel}
+        pdf={kind === "pdf"}
+        htmlRender={props.htmlRender === true}
+        threadRef={props.threadRef}
+      />
+    )
   ) : kind === "audio" ? (
     <AudioPreview
       src={url}
-      name={props.name}
+      name={fileLabel}
       revision={
         props.asset
           ? `${props.asset.environmentId}:${props.asset.attachmentId}:${revision}`
@@ -295,7 +335,7 @@ export function AttachmentFilePreview(props: {
         controls
         playsInline
         src={media.url ?? undefined}
-        aria-label={props.name}
+        aria-label={fileLabel}
         className="max-h-full max-w-full"
         onError={() => setError("Could not load video.")}
       />
@@ -307,7 +347,7 @@ export function AttachmentFilePreview(props: {
         ref={cancelDetachedImage}
         {...dragProps}
         src={media.url ?? undefined}
-        alt={props.name}
+        alt={fileLabel}
         className="max-h-full max-w-full object-contain"
         onError={() => {
           const foreignFormat =
@@ -334,7 +374,7 @@ export function AttachmentFilePreview(props: {
             {...dragProps}
             className="min-w-0 truncate px-0.5 font-medium text-foreground"
           >
-            {props.name}
+            {fileLabel}
           </span>
           {props.sizeBytes > 0 ? (
             <span className="ml-2 shrink-0 text-muted-foreground">

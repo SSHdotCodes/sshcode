@@ -30,8 +30,8 @@ import {
   OrchestrationV2GetShellSnapshotError,
   WS_METHODS,
   WsRpcGroup,
+  OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadFamily,
-  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -45,6 +45,7 @@ import {
   FAST_DECODE_FAILED,
   compileFastJsonDecoder,
   decodeShellSnapshotFastEffect,
+  makeFastBatchEncoder,
   makeFastJsonCodec,
   withFastStreamCodecs,
 } from "./fastCodec.ts";
@@ -847,6 +848,73 @@ describe("AST-compiled fastCodec", () => {
       name: "root",
       children: [{ name: "   ", children: [] }],
     });
+  });
+
+  it("encodes list batches with the same checks, keys and order as the RPC codec", () => {
+    const codec = Schema.toCodecJson(OrchestrationV2ShellStreamItem);
+    const encode = makeFastBatchEncoder(codec);
+    const ordinary = Schema.encodeUnknownExit(codec);
+    const check = (value: unknown) => {
+      const expected = ordinary(value);
+      const actual = encode(value);
+      if (Exit.isFailure(expected)) {
+        expect(actual).toBeUndefined();
+        return;
+      }
+      assertExactValue(actual, expected.value);
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(expected.value));
+    };
+    const thread = makeRealisticThreadShell({
+      toolOverrides: { mcpServers: { search: true }, skills: { report: false } },
+      extra: true,
+    });
+    const batch = (row: unknown) => ({
+      kind: "snapshot",
+      snapshot: {
+        schemaVersion: 2,
+        snapshotSequence: 7,
+        projects: [],
+        threads: [thread, row],
+        archivedThreads: [],
+      },
+    });
+    expect(Exit.isSuccess(ordinary(batch(thread)))).toBe(true);
+    check(batch(thread));
+    for (const field of Object.keys(thread)) {
+      for (const value of [null, undefined, 0, "", false, {}])
+        check(batch({ ...thread, [field]: value }));
+    }
+    check(batch({ ...thread, toolOverrides: { skills: { " ": true } } }));
+    check(batch({ ...thread, toolOverrides: { skills: { test: "no" } } }));
+    const rng = makeRng(5029);
+    const decode = Schema.decodeUnknownExit(codec);
+    for (let i = 0; i < 50; i++) {
+      const decoded = decode(generateEncodedFromAst(codec.ast, rng));
+      if (Exit.isSuccess(decoded)) check(decoded.value);
+    }
+    // Exercise every optional field of OrchestrationV2ThreadShell (populated, broken, and shuffled keys).
+    const shellAst = Schema.toCodecJson(OrchestrationV2ThreadShell).ast as SchemaAST.Objects;
+    const decodedThread = Schema.decodeUnknownExit(Schema.toCodecJson(OrchestrationV2ThreadShell));
+    const encodedThread = ordinary(batch(thread));
+    if (!Exit.isSuccess(encodedThread)) {
+      throw new Error("expected base thread encoding to succeed");
+    }
+    const baseWire = (encodedThread.value as { snapshot: { threads: Record<string, unknown>[] } })
+      .snapshot.threads[0]!;
+    for (const ps of shellAst.propertySignatures) {
+      const name = String(ps.name);
+      const generated = generateEncodedFromAst(ps.type, rng);
+      const candidate = decodedThread({ ...baseWire, [name]: generated });
+      if (Exit.isSuccess(candidate)) check(batch(candidate.value));
+      check(batch({ ...thread, [name]: generated }));
+    }
+    const shuffled: Record<string, unknown> = {};
+    for (const key of Object.keys(thread).toReversed()) {
+      shuffled[key] = (thread as Record<string, unknown>)[key];
+    }
+    check(batch(shuffled));
+    check(batch({}));
+    check(batch(null));
   });
 
   it("decodes realistic fixtures fast and identically to Schema (subagents, options, tasks, PRs, pins, snoozes, tabs, all 24 turn items)", () => {

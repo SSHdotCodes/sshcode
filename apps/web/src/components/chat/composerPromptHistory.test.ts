@@ -1,5 +1,6 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
@@ -11,6 +12,8 @@ import {
   type ComposerPromptHistoryPosition,
   insertEarlierPrompt,
   matchEarlierPrompts,
+  promptPreviewText,
+  promptWithVisibleLabels,
 } from "./composerPromptHistory";
 import { formatInlineContextReference } from "../../lib/composerContextReferences";
 import { threadContextRecord, threadContextReference } from "../../lib/composerContextRecords";
@@ -290,5 +293,34 @@ describe("earlier prompts picker", () => {
     expect(insertEarlierPrompt("Also check the logs\n", "Ship the build")).toBe(
       "Also check the logs\n\nShip the build",
     );
+  });
+
+  it("shows quote words without t3-citation addresses and masks paths when privacy is on", () => {
+    const prompt = `Follow up: ${serializeAssistantCitation({
+      version: 1,
+      environmentId: EnvironmentId.make("local"),
+      threadId: ThreadId.make("t1"),
+      messageId: MessageId.make("m1"),
+      text: "Check src/almond.ts:12-18 here.",
+      start: 0,
+      end: 31,
+      prefix: "",
+      suffix: "",
+    })}`;
+    const alias = privacyLabel(true, "File", "/project/src/almond.ts", "");
+    expect(promptWithVisibleLabels(prompt, [], false, false, "/project")).toBe(
+      "Follow up: Check src/almond.ts:12-18 here.",
+    );
+    expect(promptWithVisibleLabels(prompt, [], true, false, "/project")).toBe(
+      `Follow up: Check ${alias} here.`,
+    );
+    expect(promptPreviewText(prompt, [], false, "/project")).toBe(
+      "Follow up: Check src/almond.ts:12-18 here.",
+    );
+    expect(promptPreviewText(prompt, [], true, "/project")).toBe(`Follow up: Check ${alias} here.`);
+    expect(
+      matchEarlierPrompts([{ id: "1", prompt, mentions: [] }], "almond", false)[0]?.preview,
+    ).toBe("Follow up: Check src/almond.ts:12-18 here.");
+    expect(matchEarlierPrompts([{ id: "1", prompt, mentions: [] }], "almond", true)).toEqual([]);
   });
 });

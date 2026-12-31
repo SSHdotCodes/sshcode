@@ -74,6 +74,37 @@ describe("WebSocket message compression", () => {
       );
     }).pipe(Effect.scoped),
   );
+  it.effect(
+    "lets the socket compress small phone updates once and keeps large replies chunkable",
+    () =>
+      Effect.gen(function* () {
+        const url = new URL(
+          "ws://localhost/ws?messageCompression=deflate-raw&messageFraming=chunks-v1",
+        );
+        const codec = (extensions?: string) =>
+          RpcSerialization.RpcSerialization.pipe(
+            Effect.provide(ownerRpcSerializationLayerFor(url, extensions)),
+            Effect.map((serialization) => serialization.makeUnsafe()),
+          );
+        const update = { _tag: "Chunk", requestId: "1", values: ["Read a file".repeat(200)] };
+        const reader = inflatingJson.makeUnsafe();
+        for (const extensions of [undefined, "x-permessage-deflate"]) {
+          const binary = (yield* codec(extensions)).encode(update)!;
+          assert.instanceOf(binary, Uint8Array);
+          assert.deepEqual(reader.decode(binary), [update]);
+        }
+        const socket = yield* codec("permessage-deflate; client_max_window_bits");
+        const text = socket.encode(update)!;
+        assert.strictEqual(text, JSON.stringify(update));
+        assert.deepEqual(reader.decode(text), [update]);
+        // Character count alone puts this under one frame, but the UTF-8 bytes exceed it.
+        const large = { ...update, values: ["界".repeat(3000)] };
+        const binary = socket.encode(large)!;
+        assert.instanceOf(binary, Uint8Array);
+        assert.deepEqual(reader.decode(binary), [large]);
+      }),
+  );
+
   it.effect("compresses only for a client that asked for raw deflate", () =>
     Effect.gen(function* () {
       assert.strictEqual(

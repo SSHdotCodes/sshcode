@@ -1,3 +1,5 @@
+import { fileChipPath } from "./lib/fileChipPath";
+
 /**
  * Converts a DOM selection inside rendered chat markdown back into markdown
  * source so highlight-and-copy keeps formatting (links, emphasis, lists,
@@ -134,10 +136,10 @@ function serializeTable(table: Element): string {
   return `${lines.join("\n")}\n\n`;
 }
 
+const TASK_BOX = ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]';
+
 function serializeListItem(item: Element, ordered: boolean, index: number): string {
-  const checkbox = item.querySelector(
-    ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]',
-  );
+  const checkbox = item.querySelector(TASK_BOX);
   const task = checkbox ? `[${(checkbox as HTMLInputElement).checked ? "x" : " "}] ` : "";
   const marker = ordered ? `${index}. ` : "- ";
   // Tight list items (no paragraph children) keep nested lists on adjacent lines.
@@ -193,10 +195,11 @@ function serializeAlert(alert: Element, kind: string): string {
 }
 
 function serializeDetails(details: Element): string {
-  const summary =
-    details.querySelector(":scope > [data-markdown-details-summary]")?.textContent?.trim() ??
-    "Details";
+  const summary = details
+    .querySelector(":scope > [data-markdown-details-summary]")
+    ?.textContent?.trim();
   const contentNode = details.querySelector(":scope > * [data-markdown-details-content]");
+  if (summary === undefined) return contentNode ? serializeChildren(contentNode) : "";
   const content = contentNode ? serializeChildren(contentNode).trim() : "";
   const open = details.getAttribute("data-markdown-details-open") === "true" ? " open" : "";
   return `<details${open}>\n<summary>${summary}</summary>${content ? `\n\n${content}` : ""}\n</details>\n\n`;
@@ -462,13 +465,20 @@ function mathSourceElement(wrapper: Element): Element {
 /** A cell's text on one line, with each formula as its TeX. */
 function csvCellText(cell: Element): string {
   const parts: string[] = [];
-  collectHtmlCellText(cell, parts, false);
-  return parts.join("").replace(/[\u0001\u0002]+/g, " ");
+  collectHtmlCellText(cell, parts);
+  // Collapse prose before turning preformatted spaces back into ordinary ones.
+  return parts
+    .join("")
+    .replaceAll(CELL_BLOCK_EDGE, " ")
+    .replaceAll(CELL_LINE_BREAK, " ")
+    .replace(COLLAPSIBLE_WHITESPACE, " ")
+    .replace(/^ | $/g, "")
+    .replaceAll(INLINE_CODE_SPACE, " ")
+    .replaceAll("\u00a0", " ");
 }
 
 function csvCell(value: string): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  return /[",\n]/.test(normalized) ? `"${normalized.replaceAll('"', '""')}"` : normalized;
+  return /[",\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
 }
 
 export function serializeTableElementToCsv(table: Element): string {
@@ -535,7 +545,7 @@ function tableGrid(table: Element): Array<Array<{ text: string; cell: Element }>
         if (cell.tagName !== "TH" && cell.tagName !== "TD") continue;
         gridRow.hasCells = true;
         while (gridRow.slots[column]) column++;
-        const text = csvCellText(cell).replace(/\s+/g, " ").trim();
+        const text = csvCellText(cell);
         const colSpan = Math.max(1, tableCellSpan(cell, "colSpan", "colspan"));
         const remaining = groupRows.length - offset;
         // rowspan="0" runs to the end of its row group.
@@ -634,24 +644,26 @@ function escapeHtml(value: string): string {
 // Markers in collected cell text: a block edge is a soft line boundary, a break is a <br>.
 const CELL_BLOCK_EDGE = "\u0001";
 const CELL_LINE_BREAK = "\u0002";
+// Protect significant spaces until prose has collapsed, then restore them for spreadsheets.
+const INLINE_CODE_SPACE = "\u0003";
 const CELL_TEXT_BOUNDARY = new RegExp(`([${CELL_BLOCK_EDGE}${CELL_LINE_BREAK}])`);
 // HTML's collapsible whitespace; a nonbreaking space is content.
 const COLLAPSIBLE_WHITESPACE = /[ \t\n\r\f]+/g;
 
-/** Preformatted text keeps its lines and spacing as breaks and nonbreaking spaces. */
-function preformattedCellText(text: string): string {
+/** Protect preformatted lines and spaces from whitespace collapsing. */
+function preformattedCellText(text: string, space: string): string {
   return text
     .replace(/\r\n?|\n/g, CELL_LINE_BREAK)
-    .replaceAll("\t", "\u00a0".repeat(4))
-    .replaceAll(" ", "\u00a0");
+    .replaceAll("\t", space.repeat(4))
+    .replaceAll(" ", space);
 }
 
 /** Collects a cell's text with block edges and breaks marked, and each formula as its TeX. */
-function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean): void {
+function collectHtmlCellText(node: Node, parts: string[], space?: string): void {
   for (const child of node.childNodes) {
     if (child.nodeType === Node.TEXT_NODE) {
       const text = child.textContent ?? "";
-      parts.push(preformatted ? preformattedCellText(text) : text);
+      parts.push(space ? preformattedCellText(text, space) : text);
       continue;
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
@@ -661,13 +673,17 @@ function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean)
       parts.push(element.getAttribute("data-markdown-copy")?.trim() ?? "");
       continue;
     }
+    if (element.hasAttribute("data-markdown-file-link")) {
+      parts.push(preformattedCellText(fileChipPath(element), INLINE_CODE_SPACE));
+      continue;
+    }
     if (element.tagName === "BR") {
       parts.push(CELL_LINE_BREAK);
       continue;
     }
     if (element.tagName === "PRE") {
       const code: string[] = [];
-      collectHtmlCellText(element, code, true);
+      collectHtmlCellText(element, code, "\u00a0");
       // A code block's closing newline ends the block, not a blank line.
       const text = code.join("");
       parts.push(
@@ -681,7 +697,11 @@ function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean)
     const separator = element.tagName === "TD" || element.tagName === "TH" ? " " : "";
     const boundary = HTML_CELL_BLOCK_TAGS.has(element.tagName) ? CELL_BLOCK_EDGE : separator;
     parts.push(boundary);
-    collectHtmlCellText(element, parts, preformatted);
+    collectHtmlCellText(
+      element,
+      parts,
+      space ?? (element.tagName === "CODE" ? INLINE_CODE_SPACE : undefined),
+    );
     parts.push(boundary);
   }
 }
@@ -692,7 +712,7 @@ function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean)
  */
 function htmlCellContent(cell: Element): string {
   const parts: string[] = [];
-  collectHtmlCellText(cell, parts, false);
+  collectHtmlCellText(cell, parts);
   const tokens = parts.join("").replace(COLLAPSIBLE_WHITESPACE, " ").split(CELL_TEXT_BOUNDARY);
   let html = "";
   let atLineStart = true;
@@ -713,7 +733,10 @@ function htmlCellContent(cell: Element): string {
       pendingBlockEdge = false;
     }
   }
-  return html.replace(/ +$/, "");
+  const content = html.replace(/ +$/, "");
+  return content.includes(INLINE_CODE_SPACE)
+    ? `<span style="white-space:pre-wrap">${content.replaceAll(INLINE_CODE_SPACE, " ")}</span>`
+    : content;
 }
 
 /** Physical alignment for a paste target; logical values follow the table direction. */
@@ -824,13 +847,6 @@ export function serializeTableElementToHtml(table: Element): string {
   return lines.length > 0 ? [open, ...lines, "</table>"].join("\n") : "";
 }
 
-/** A file chip opens only in this app; elsewhere the path itself is what helps. */
-function fileChipPath(chip: Element): string {
-  const markdown = chip.closest("[data-markdown-copy]")?.getAttribute("data-markdown-copy") ?? "";
-  const path = /^`+ ?(.*?) ?`+$/.exec(markdown)?.[1] ?? /\]\(<?([^>]+?)>?\)$/.exec(markdown)?.[1];
-  return path ?? chip.textContent ?? "";
-}
-
 /** Where the picture came from, or else what it is called. */
 function pictureName(image: Element): string {
   const markdown = image.closest("[data-markdown-copy]")?.getAttribute("data-markdown-copy") ?? "";
@@ -839,6 +855,12 @@ function pictureName(image: Element): string {
 }
 
 function sanitizedHtmlFrom(container: Element): string {
+  // The section title is part of the answer even though its toggle is a button.
+  for (const toggle of container.querySelectorAll("[data-markdown-details-summary]")) {
+    const title = document.createElement("strong");
+    while (toggle.firstChild) title.appendChild(toggle.firstChild);
+    toggle.replaceWith(title);
+  }
   for (const wrapper of container.querySelectorAll("[data-markdown-math]")) {
     wrapper.replaceWith(mathSourceElement(wrapper));
   }
@@ -846,6 +868,9 @@ function sanitizedHtmlFrom(container: Element): string {
     const code = chip.ownerDocument.createElement("code");
     code.textContent = fileChipPath(chip);
     chip.replaceWith(code);
+  }
+  for (const code of container.querySelectorAll<HTMLElement>(":not(pre) > code")) {
+    code.style.whiteSpace = "pre-wrap";
   }
   // Only this window can read what it downloaded; anywhere else it pastes as a broken picture.
   for (const image of container.querySelectorAll('img[src^="blob:"]')) {
@@ -875,22 +900,76 @@ function sanitizedHtmlFrom(container: Element): string {
   return `<meta charset="utf-8">${container.innerHTML}`;
 }
 
-/** A list cloned from a later item would renumber from its start; restart it at the shown number. */
-function keepStartListNumbers(range: Range, container: Element): void {
-  // The start's ancestors below the common ancestor clone as the fragment's first-child chain.
+// Markdown takes its width from row one. Pad a partial first or last row
+// to keep every value under its own column without copying unselected text.
+function padRow(row: HTMLTableRowElement, copy: HTMLTableRowElement, side: "start" | "end") {
+  if (!copy.cells.length) return;
+  const cells = [...row.cells];
+  const omitted =
+    side === "start" ? cells.slice(0, -copy.cells.length) : cells.slice(copy.cells.length);
+  const blanks = omitted.map((cell) => {
+    const blank = document.createElement(cell.localName);
+    blank.style.textAlign = cell.style.textAlign;
+    if (cell.colSpan > 1) blank.setAttribute("colspan", String(cell.colSpan));
+    return blank;
+  });
+  if (side === "start") copy.prepend(...blanks);
+  else copy.append(...blanks);
+}
+
+/** The range clones each end's ancestors below the common ancestor along the
+ * fragment's first or last child chain, even when the drag crosses blocks. */
+function restoreSelectionEdge(
+  range: Range,
+  container: Element,
+  side: "start" | "end",
+  includeAncestor: boolean,
+): void {
   const chain: Node[] = [];
   for (
-    let node: Node | null = range.startContainer;
+    let node: Node | null = side === "start" ? range.startContainer : range.endContainer;
     node && node !== range.commonAncestorContainer;
     node = node.parentNode
   ) {
     chain.unshift(node);
   }
+  if (includeAncestor) chain.unshift(range.commonAncestorContainer);
   let clone: Node | null = container;
+  // Follow the original edges before inserting any missing cells.
+  const copies = chain.map(() => {
+    clone = (side === "start" ? clone?.firstChild : clone?.lastChild) ?? null;
+    return clone;
+  });
+  // At a boundary between two items the innermost list itself starts
+  // the selection. Its enclosing item contributes no marker.
+  const firstItem = chain.findLast((node) => node instanceof Element && node.matches("li, ol, ul"));
   for (const [depth, source] of chain.entries()) {
-    clone = clone?.firstChild ?? null;
-    if (!(clone instanceof Element) || !(source instanceof Element) || source.tagName !== "OL")
-      continue;
+    const copy = copies[depth];
+    if (!(copy instanceof Element) || !(source instanceof Element)) continue;
+    if (source instanceof HTMLTableRowElement && copy instanceof HTMLTableRowElement) {
+      padRow(source, copy, side);
+    }
+    // Starting at a task's first word leaves its checkbox outside the range.
+    if (side !== "start") continue;
+    if (source.tagName === "LI") {
+      // A drag from a sub-item out of its list clones the parent without
+      // its words. Lift the selected children out of that empty item.
+      const list = copy.parentElement;
+      if (source !== firstItem && list?.matches("ol, ul")) {
+        if (list.tagName === "OL") {
+          const next = numberedListItems(list)[1];
+          if (next) list.setAttribute("start", String(next.number));
+        }
+        list.before(...copy.childNodes);
+        copy.remove();
+        if (!list.childElementCount) list.remove();
+        continue;
+      }
+      const box = source.querySelector(TASK_BOX);
+      if (box && !copy.querySelector(TASK_BOX)) copy.prepend(box.cloneNode());
+    }
+    // An ordered list cloned from a later item would renumber from its start.
+    if (source.tagName !== "OL") continue;
     const firstCopied = chain[depth + 1] ?? source.childNodes[range.startOffset];
     if (!firstCopied) continue;
     const shown = numberedListItems(source).find(
@@ -898,16 +977,16 @@ function keepStartListNumbers(range: Range, container: Element): void {
         item === firstCopied ||
         firstCopied.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING,
     );
-    const cloned = numberedListItems(clone)[0];
+    const cloned = numberedListItems(copy)[0];
     if (shown && cloned && shown.number !== cloned.number) {
-      clone.setAttribute("start", String(shown.number));
+      copy.setAttribute("start", String(shown.number));
     }
   }
 }
 
 /** A range clones only the descendants of its common ancestor. Rebuild the missing table
  * around selected sections, rows or cells, leaving a selection inside one cell as text. */
-function restoreSelectedTable(container: Element, ancestor: Element, range: Range) {
+function restoreSelectedTable(container: Element, ancestor: Element) {
   if (!ancestor.matches("table, thead, tbody, tfoot, tr")) return;
   const source = ancestor.closest("table");
   if (!source) return;
@@ -921,27 +1000,6 @@ function restoreSelectedTable(container: Element, ancestor: Element, range: Rang
     table.append(...container.childNodes);
   }
 
-  // Markdown takes its width from row one. Pad a partial first or last row
-  // to keep every value under its own column without copying unselected text.
-  const padRow = (node: Node, copy: HTMLTableRowElement, side: "start" | "end") => {
-    const row = (node instanceof Element ? node : node.parentElement)?.closest("tr");
-    if (!row || row.closest("table") !== source || !copy.cells.length) return;
-    const cells = [...row.cells];
-    const omitted =
-      side === "start" ? cells.slice(0, -copy.cells.length) : cells.slice(copy.cells.length);
-    const blanks = omitted.map((cell) => {
-      const blank = document.createElement(cell.localName);
-      blank.style.textAlign = cell.style.textAlign;
-      if (cell.colSpan > 1) blank.setAttribute("colspan", String(cell.colSpan));
-      return blank;
-    });
-    if (side === "start") copy.prepend(...blanks);
-    else copy.append(...blanks);
-  };
-  if (table.rows.length > 1) {
-    padRow(range.startContainer, table.rows[0]!, "start");
-    padRow(range.endContainer, table.rows[table.rows.length - 1]!, "end");
-  }
   container.replaceChildren(table);
 }
 
@@ -997,6 +1055,46 @@ function restoreCodeColors(container: Element, range: Range, ancestor: Element) 
   }
 }
 
+// Loose lists put a formatting newline on either side of the item's paragraph.
+function onlyFormatting(node: Node | null, edge: "previousSibling" | "nextSibling") {
+  for (; node; node = node[edge]) {
+    if (!(node instanceof Text) || node.data.trim()) return false;
+  }
+  return true;
+}
+
+// Chrome often ends a triple-click just inside the next block. Keep the
+// preceding item's wrapper (and number), but don't clone an empty sibling.
+function excludeUnselectedBlocks(range: Range) {
+  const common = range.commonAncestorContainer;
+  if (range.startContainer instanceof Text && range.startOffset === range.startContainer.length) {
+    for (
+      let node: Node | null = range.startContainer;
+      node && node !== common;
+      node = node.parentNode
+    ) {
+      if (startsLine(node) || node instanceof HTMLLIElement) range.setStartAfter(node);
+      if (!onlyFormatting(node.nextSibling, "nextSibling")) break;
+    }
+  }
+  if (range.endOffset !== 0) return;
+  // A file's icon precedes its first letter. Walk from the whole chip so
+  // neither the icon nor its copy wrapper can keep an unselected item alive.
+  const end = range.endContainer;
+  const file = (end instanceof Element ? end : end.parentElement)?.closest(
+    "[data-markdown-file-link]",
+  );
+  const excluded = file?.closest("[data-markdown-copy]") ?? file;
+  if (excluded) {
+    range.setEndBefore(excluded);
+    if (range.collapsed) return;
+  }
+  for (let node: Node | null = excluded ?? end; node && node !== common; node = node.parentNode) {
+    if (startsLine(node) || node instanceof HTMLLIElement) range.setEndBefore(node);
+    if (!onlyFormatting(node.previousSibling, "previousSibling")) break;
+  }
+}
+
 /**
  * What a selection copies as. An element with `data-markdown-copy` copies as that text, so an empty
  * one marks what stands around a message (its time, its buttons) and is never part of a copy.
@@ -1010,27 +1108,74 @@ export function chatMarkdownClipboardPayload(
     const range = selection.getRangeAt(index);
     if (range.collapsed) continue;
     const expanded = range.cloneRange();
+    excludeUnselectedBlocks(expanded);
+    if (expanded.collapsed) continue;
     const elementOf = (node: Node) =>
       node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
-    const startMath = elementOf(range.startContainer)?.closest("[data-markdown-math]");
-    const endMath = elementOf(range.endContainer)?.closest("[data-markdown-math]");
-    if (startMath) expanded.setStartBefore(startMath);
-    if (endMath) expanded.setEndAfter(endMath);
+    // The text of a formula or file label can differ from its source.
+    // cloneContents must include the wrapper even for a label-only selection.
+    const atomic = "[data-markdown-math], [data-markdown-file-link]";
+    const first = elementOf(expanded.startContainer)?.closest(atomic);
+    const last = elementOf(expanded.endContainer)?.closest(atomic);
+    if (first) {
+      if (
+        first.hasAttribute("data-markdown-file-link") &&
+        expanded.startContainer instanceof Text &&
+        expanded.startOffset === expanded.startContainer.length
+      )
+        expanded.setStartAfter(first);
+      else expanded.setStartBefore(first);
+    }
+    if (last) expanded.setEndAfter(last);
+    if (expanded.collapsed) continue;
     const container = document.createElement("div");
-    container.appendChild(expanded.cloneContents());
-    keepStartListNumbers(expanded, container);
+    const contents = expanded.cloneContents();
+    // A selection across items or quoted paragraphs omits their common wrapper.
+    const common = expanded.commonAncestorContainer;
+    // A triple-click on the parent of a sublist ends inside its first
+    // child. The range leaves both the selected item and its list out.
+    const parentList =
+      common instanceof HTMLLIElement &&
+      expanded.endContainer === common &&
+      range.endContainer !== common
+        ? common.parentElement
+        : null;
+    const wrapped =
+      !!parentList || (common instanceof Element && common.matches("ol, ul, blockquote"));
+    if (wrapped) {
+      const block = common.cloneNode();
+      block.appendChild(contents);
+      container.append(block);
+    } else {
+      container.append(contents);
+    }
+    restoreSelectionEdge(expanded, container, "start", wrapped);
+    restoreSelectionEdge(expanded, container, "end", wrapped);
+    if (parentList?.matches("ol, ul")) {
+      const list = parentList.cloneNode() as Element;
+      if (parentList.tagName === "OL") {
+        const shown = numberedListItems(parentList).find(({ item }) => item === common);
+        if (shown) list.setAttribute("start", String(shown.number));
+      }
+      list.append(...container.childNodes);
+      container.append(list);
+    }
     // Across messages, copy the rows without the list around them, which places each one by hand.
     const rows = [...container.querySelectorAll("[data-timeline-row-id]")];
     if (rows.length > 0) container.replaceChildren(...rows);
     const ancestor = range.commonAncestorContainer;
     const ancestorElement =
       ancestor.nodeType === Node.ELEMENT_NODE ? (ancestor as Element) : ancestor.parentElement;
-    if (ancestorElement && rows.length === 0)
-      restoreSelectedTable(container, ancestorElement, expanded);
+    if (ancestorElement && rows.length === 0) restoreSelectedTable(container, ancestorElement);
     if (ancestorElement) restoreCodeColors(container, expanded, ancestorElement);
-    if (!startMath && !endMath && ancestorElement?.closest("pre")) {
+    if (!first && !last && ancestorElement?.closest("pre")) {
       const text = range.toString();
       if (text) {
+        // The range excludes the pre. Nest the text so HTML keeps even a leading newline.
+        const pre = document.createElement("pre");
+        const code = pre.appendChild(document.createElement("code"));
+        while (container.firstChild) code.appendChild(container.firstChild);
+        container.append(pre);
         texts.push(text);
         htmls.push(sanitizedHtmlFrom(container));
       }

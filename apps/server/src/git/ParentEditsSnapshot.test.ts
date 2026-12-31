@@ -466,3 +466,32 @@ it.effect("the parent's edits stay as they are whatever Git settings the person 
     );
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
+
+it.effect("does not execute repository core.fsmonitor when capturing or applying snapshots", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    const markerDir = yield* fs.makeTempDirectoryScoped({ prefix: "parent-edits-fsmonitor-" });
+    const marker = `${markerDir}/ran`;
+    const hookScript = `${markerDir}/fsmonitor.sh`;
+    yield* fs.writeFileString(hookScript, `#!/bin/sh\ntouch "${marker}"\nprintf "/\\0"\n`, {
+      mode: 0o755,
+    });
+    yield* fs.writeFileString(`${root}/tracked.txt`, "modified\n");
+
+    const copy = `${root}-fsmonitor-copy`;
+    yield* git(["worktree", "add", "--detach", copy, "HEAD"]);
+    yield* Effect.addFinalizer(() =>
+      git(["worktree", "remove", "--force", copy]).pipe(Effect.ignore),
+    );
+    yield* git(["config", "core.fsmonitorHookVersion", "1"]);
+    yield* git(["config", "core.fsmonitor", hookScript]);
+
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* Effect.addFinalizer(() =>
+      fs.remove(snapshot.directory, { recursive: true }).pipe(Effect.ignore),
+    );
+    yield* driver.applyParentEdits(snapshot.directory, copy);
+
+    assert.isFalse(yield* fs.exists(marker));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);

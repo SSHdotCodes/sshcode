@@ -24,6 +24,7 @@ export const ConnectionCatalogDocument = Schema.Struct({
   profiles: Schema.Array(ConnectionProfile),
   credentials: Schema.Array(StoredConnectionCredential),
   remoteDpopTokens: Schema.Array(TokenStore.RemoteDpopAccessToken),
+  relayDirectSignInRefusals: Schema.optionalKey(Schema.Array(TokenStore.RelayDirectSignInRefusal)),
   githubRoutingPermissions: Schema.optionalKey(Schema.Array(StoredGitHubRoutingPermission)),
   // Saved environments the user switched off. They stay registered with their
   // credentials and cache but never connect until switched back on. Older
@@ -34,6 +35,13 @@ export const ConnectionCatalogDocument = Schema.Struct({
 });
 export type ConnectionCatalogDocument = typeof ConnectionCatalogDocument.Type;
 
+// Normal decoding drops fields added by a newer version, including fields on a
+// known route. Treat those lists like other partial reads so a save keeps the original.
+export const decodeWholeConnectionCatalog = Schema.decodeOption(
+  Schema.fromJsonString(ConnectionCatalogDocument),
+  { onExcessProperty: "error" },
+);
+
 export const EMPTY_CONNECTION_CATALOG_DOCUMENT: ConnectionCatalogDocument = Object.freeze({
   schemaVersion: 1,
   targets: [],
@@ -42,6 +50,9 @@ export const EMPTY_CONNECTION_CATALOG_DOCUMENT: ConnectionCatalogDocument = Obje
   remoteDpopTokens: [],
   disabledEnvironmentIds: [],
 });
+
+export const UNREADABLE_CONNECTION_CATALOG_NOTICE =
+  "Your paired computers could not be read, so none were loaded and the saved list was left untouched.";
 
 const readableEntries = <S extends Schema.Codec<unknown, unknown>>(entry: S) => {
   const decode = Schema.decodeUnknownOption(entry);
@@ -52,13 +63,14 @@ const readableTargets = readableEntries(PersistedConnectionTarget);
 const readableProfiles = readableEntries(ConnectionProfile);
 const readableCredentials = readableEntries(StoredConnectionCredential);
 const readableTokens = readableEntries(TokenStore.RemoteDpopAccessToken);
+const readableRelayRefusals = readableEntries(TokenStore.RelayDirectSignInRefusal);
 const readableEnvironmentIds = readableEntries(EnvironmentId);
 const readableGitHubPermissions = readableEntries(StoredGitHubRoutingPermission);
 
 /**
  * What can still be read of a saved catalog that does not decode as a whole, or null when none
- * of it can. One entry this version does not know, such as after going back to an older one,
- * must not cost every saved computer.
+ * of it can. One damaged entry, or one this version does not know after going back to an older
+ * one, must not cost every saved computer. Whoever saves over such a catalog keeps a copy first.
  */
 export function salvageConnectionCatalog(raw: string): ConnectionCatalogDocument | null {
   let parsed: unknown;
@@ -71,6 +83,7 @@ export function salvageConnectionCatalog(raw: string): ConnectionCatalogDocument
   const saved = parsed as Record<string, unknown>;
   if (saved.schemaVersion !== 1 || !Array.isArray(saved.targets)) return null;
   const targets = readableTargets(saved.targets);
+  if (targets.length === 0 && saved.targets.length > 0) return null;
   const environmentIds = new Set(targets.map((target) => target.environmentId));
   const connectionIds = new Set(targets.flatMap((target) => connectionIdOf(target) ?? []));
   return {
@@ -85,6 +98,13 @@ export function salvageConnectionCatalog(raw: string): ConnectionCatalogDocument
     remoteDpopTokens: readableTokens(saved.remoteDpopTokens).filter((token) =>
       environmentIds.has(token.environmentId),
     ),
+    ...(saved.relayDirectSignInRefusals === undefined
+      ? {}
+      : {
+          relayDirectSignInRefusals: readableRelayRefusals(saved.relayDirectSignInRefusals).filter(
+            (refusal) => environmentIds.has(refusal.environmentId),
+          ),
+        }),
     disabledEnvironmentIds: readableEnvironmentIds(saved.disabledEnvironmentIds).filter((id) =>
       environmentIds.has(id),
     ),
@@ -148,10 +168,19 @@ function removeRouteMetadata(
     ...document,
     profiles: document.profiles.filter((value) => !connectionIds.has(value.connectionId)),
     credentials: document.credentials.filter((value) => !connectionIds.has(value.connectionId)),
-    // The DPoP token belongs to the T3 Connect route.
+    // The DPoP token and relay refusal belong to the T3 Connect route.
     remoteDpopTokens: relayRemoved
       ? document.remoteDpopTokens.filter((value) => !environmentIds.has(value.environmentId))
       : document.remoteDpopTokens,
+    ...(document.relayDirectSignInRefusals === undefined
+      ? {}
+      : {
+          relayDirectSignInRefusals: relayRemoved
+            ? document.relayDirectSignInRefusals.filter(
+                (value) => !environmentIds.has(value.environmentId),
+              )
+            : document.relayDirectSignInRefusals,
+        }),
   };
 }
 
@@ -246,6 +275,15 @@ export function removeConnectionFromCatalog(
       (value) => value.environmentId,
       environmentId,
     ),
+    ...(next.relayDirectSignInRefusals === undefined
+      ? {}
+      : {
+          relayDirectSignInRefusals: removeCatalogValue(
+            next.relayDirectSignInRefusals,
+            (value) => value.environmentId,
+            environmentId,
+          ),
+        }),
     disabledEnvironmentIds: removeCatalogValue(
       next.disabledEnvironmentIds,
       (value) => value,
@@ -296,6 +334,42 @@ export function putRemoteDpopTokenInCatalog(
       document.remoteDpopTokens,
       (value) => value.environmentId,
       token,
+    ),
+  };
+}
+
+export function putRelayRefusalInCatalog(
+  document: ConnectionCatalogDocument,
+  refusal: TokenStore.RelayDirectSignInRefusal,
+): ConnectionCatalogDocument {
+  const registered = document.targets.some(
+    (target) =>
+      target._tag === "RelayConnectionTarget" && target.environmentId === refusal.environmentId,
+  );
+  if (!registered) {
+    return document;
+  }
+  return {
+    ...document,
+    relayDirectSignInRefusals: replaceCatalogValue(
+      document.relayDirectSignInRefusals ?? [],
+      (value) => value.environmentId,
+      refusal,
+    ),
+  };
+}
+
+export function removeRelayRefusalFromCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+): ConnectionCatalogDocument {
+  if (document.relayDirectSignInRefusals === undefined) return document;
+  return {
+    ...document,
+    relayDirectSignInRefusals: removeCatalogValue(
+      document.relayDirectSignInRefusals,
+      (value) => value.environmentId,
+      environmentId,
     ),
   };
 }

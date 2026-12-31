@@ -108,13 +108,18 @@ export function backgroundWorkHasAgentsSheetRows(
  * in Connections.
  */
 export function connectionFloatingStatus(input: {
+  readonly relayOutage?: true | undefined;
   readonly connectionError: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly environmentLabel: string | null;
   readonly onReconnect: () => void;
 }): FloatingWorkingStatus | null {
   const recovery = connectionRecovery(
-    { phase: input.connectionState, error: input.connectionError },
+    {
+      phase: input.connectionState,
+      error: input.connectionError,
+      ...(input.relayOutage && input.connectionError !== null ? { relayOutage: true } : {}),
+    },
     input.environmentLabel ?? "Environment",
   );
   return recovery === null

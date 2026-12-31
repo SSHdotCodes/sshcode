@@ -231,6 +231,11 @@ it.effect("reads a hub again for whoever asks, however long nobody was there", (
     yield* sources.refreshStale;
     expect(yield* Ref.get(reads)).toBe(2);
 
+    // The last reading is now over an hour in the future.
+    yield* TestClock.setTime(60 * 60_000);
+    yield* sources.refreshStale;
+    expect(yield* Ref.get(reads)).toBe(3);
+
     // A hub that hangs holds up the one who asks for three seconds, and the next not at all.
     yield* Ref.set(hang, true);
     yield* TestClock.adjust("11 minutes");
@@ -238,7 +243,7 @@ it.effect("reads a hub again for whoever asks, however long nobody was there", (
     yield* TestClock.adjust("3 seconds");
     yield* Fiber.join(asked);
     yield* sources.refreshStale;
-    expect(yield* Ref.get(reads)).toBe(3);
+    expect(yield* Ref.get(reads)).toBe(4);
   }).pipe(
     Effect.provide(
       ServerSettings.layerTest({

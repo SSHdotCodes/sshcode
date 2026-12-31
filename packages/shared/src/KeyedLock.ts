@@ -1,5 +1,8 @@
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Ref from "effect/Ref";
+import * as References from "effect/References";
 import * as Semaphore from "effect/Semaphore";
 
 export interface KeyedLock<Key> {
@@ -57,10 +60,15 @@ export const make = <Key>(waitSpan?: string): Effect.Effect<KeyedLock<Key>> =>
           ({ semaphore, contended }) =>
             waitSpan === undefined || !contended
               ? semaphore.withPermit(effect)
-              : Effect.uninterruptibleMask((restore) =>
-                  restore(semaphore.take(1)).pipe(
-                    Effect.withSpan(waitSpan),
-                    Effect.andThen(restore(effect).pipe(Effect.ensuring(semaphore.release(1)))),
+              : Effect.useSpan(waitSpan, (span) =>
+                  // withPermit installs the release before cancellation can reach the new holder.
+                  // End the wait span here, or on exit if we were cancelled while still waiting.
+                  semaphore.withPermit(
+                    Effect.gen(function* () {
+                      const timed = yield* References.TracerTimingEnabled;
+                      span.end(timed ? yield* Clock.currentTimeNanos : 0n, Exit.void);
+                      return yield* effect;
+                    }),
                   ),
                 ),
           () => release(key),

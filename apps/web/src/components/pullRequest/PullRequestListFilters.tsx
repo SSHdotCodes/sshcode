@@ -263,6 +263,7 @@ function PullRequestAuthorFilter({
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const shown = value === undefined ? undefined : resolvePullRequestAuthorFilter(value, null);
+  const label = usePrivacyLabel();
   const login = shown?.toLowerCase() ?? "";
   const selected = options.find((option) => option.actor.login.toLowerCase() === login);
   const visible = [
@@ -286,7 +287,7 @@ function PullRequestAuthorFilter({
         <UserRoundIcon aria-hidden className="size-3.5" />
         <span className="flex-1">Author</span>
         <span className="min-w-0 max-w-32 truncate text-xs text-muted-foreground">
-          {shown ?? "Anyone"}
+          {shown ? label("Person", login, shown) : "Anyone"}
         </span>
       </MenuSubTrigger>
       <MenuSubPopup>
@@ -319,7 +320,9 @@ function PullRequestAuthorFilter({
             <MenuRadioItem key={option.actor.login.toLowerCase()} value={option.actor.login}>
               <span className="flex min-w-0 items-center gap-2">
                 <PullRequestActorAvatar actor={option.actor} />
-                <span className="min-w-0 flex-1 truncate">{option.actor.login}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {label("Person", option.actor.login.toLowerCase(), option.actor.login)}
+                </span>
                 <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                   {option.mergedCount} merges loaded
                 </span>
@@ -342,6 +345,7 @@ function PullRequestLabelFilter({
   options: ReadonlyArray<PullRequestLabelFacet>;
   onChange: (labels: ReadonlyArray<string>) => void;
 }) {
+  const label = usePrivacyLabel();
   const selected = new Set(value.map((name) => name.toLowerCase()));
   const visible = [
     ...value
@@ -384,7 +388,7 @@ function PullRequestLabelFilter({
                     className="size-2.5 shrink-0 rounded-full bg-muted-foreground"
                     {...(dot ? { style: { backgroundColor: dot } } : {})}
                   />
-                  <span className="min-w-0 flex-1 truncate">{option.name}</span>
+                  <span className="min-w-0 flex-1 truncate">{label("Tag", key, option.name)}</span>
                   <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                     {option.count}
                   </span>

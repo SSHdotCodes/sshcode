@@ -26,6 +26,14 @@ export function clampSnapshotUserTurnLimit(limit?: number): number {
     : Math.max(1, Math.min(THREAD_HISTORY_PAGE_POLICY.maxUserTurns, Math.floor(limit)));
 }
 
+// A jump needs context on both sides. Seek at most half a window past
+// the target before asking the backwards reader for the whole window.
+export const THREAD_JUMP_PAGE_POLICY = {
+  ...THREAD_HISTORY_PAGE_POLICY,
+  maxItems: 100,
+  maxTurnItems: 100,
+} as const;
+
 export const OLDER_THREAD_USER_TURN_LIMIT = 20;
 /** Targeted jumps (`throughEntryId`) widen up to the byte budget so a 20k-message chat doesn't take hundreds of round-trips. */
 export const TARGETED_THREAD_USER_TURN_LIMIT = 400;
@@ -727,7 +735,11 @@ export function buildBoundedThreadProjection(input: {
 }
 
 /** A media cursor can resume within a dense timeline page. */
-export function decodeThreadMediaCursor(value: string): { cursor: string; end?: number } {
+export function decodeThreadMediaCursor(value: string): {
+  cursor: string;
+  end?: number;
+  wide?: true;
+} {
   if (value.length > 8192) throw new InvalidThreadHistoryCursorError();
   if (!value.startsWith("m.")) {
     decodeThreadHistoryCursor(value);
@@ -751,9 +763,13 @@ export function decodeThreadMediaCursor(value: string): { cursor: string; end?: 
   )
     throw new InvalidThreadHistoryCursorError();
   decodeThreadHistoryCursor(parsed.cursor);
-  return { cursor: parsed.cursor, end: parsed.end };
+  return {
+    cursor: parsed.cursor,
+    end: parsed.end,
+    ...("wide" in parsed && parsed.wide === true ? { wide: true as const } : {}),
+  };
 }
 
-export function encodeThreadMediaCursor(cursor: string, end: number): string {
-  return `m.${Buffer.from(JSON.stringify({ cursor, end }), "utf8").toString("base64url")}`;
+export function encodeThreadMediaCursor(cursor: string, end: number, wide = false): string {
+  return `m.${Buffer.from(JSON.stringify({ cursor, end, ...(wide ? { wide } : {}) }), "utf8").toString("base64url")}`;
 }

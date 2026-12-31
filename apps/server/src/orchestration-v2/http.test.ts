@@ -30,10 +30,13 @@ import {
 import { expect, it } from "@effect/vitest";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as Etag from "effect/http/Etag";
@@ -124,6 +127,7 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
   Effect.gen(function* () {
     let allowed = true;
     let owner = false;
+    let readPictures = false;
     const runtime = ProviderReplayHarness.layerWithRegistry(
       { name: "thread-transcript" },
       ProviderAdapterRegistry.layerFromAdapters([]),
@@ -180,7 +184,9 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
                           "settings:write",
                           "access:write",
                         ]
-                      : ["orchestration:read"],
+                      : readPictures
+                        ? ["orchestration:read", "orchestration:operate", "filesystem:read"]
+                        : ["orchestration:read"],
                 ),
               }),
             ),
@@ -406,8 +412,24 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
     expect(movedTranscript).not.toContain("withdrawn-reply");
     expect(movedTranscript).not.toContain("withdrawn-thought");
 
+    // An older copy of the reply may be unreadable even though the visible item is intact.
+    const sql = Context.get(services, SqlClient.SqlClient);
+    yield* sql`INSERT INTO orchestration_v2_projection_messages
+      (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES ('kept-reply', ${movedThread.id}, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{}')`;
+    owner = true;
+    const recovered = yield* read(movedThread.id, download);
+    expect(recovered.status).toBe(200);
+    expect(yield* decodeTranscript(yield* Effect.promise(() => recovered.json()))).toEqual(
+      yield* decodeTranscript(JSON.parse(movedTranscript)),
+    );
+    owner = false;
+
     // Separate thread with 12 complete user turns, including folded tool rows.
-    const pagedThread = { ...thread, id: ThreadId.make("paged-thread") };
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const pagedThread = { ...thread, id: ThreadId.make("paged-thread"), worktreePath: cwd };
     const pagedItems = Array.from(
       { length: 24 },
       (_, ordinal) =>
@@ -479,10 +501,55 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
       ).toEqual(pagedItems.map((item) => item.id));
     }
 
+    // An image header can travel with the last reply. Neither file bytes nor a link do.
+    const image = path.join(cwd, "screen.png");
+    yield* fs.writeFile(
+      image,
+      Buffer.from("89504e470d0a1a0a0000000d49484452000000b4000000a0", "hex"),
+    );
+    const messageId = MessageId.make("with-picture");
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("picture"),
+          type: "turn-item.updated",
+          threadId: pagedThread.id,
+          occurredAt: now,
+          payload: {
+            ...noticeBase,
+            id: TurnItemId.make("picture"),
+            threadId: pagedThread.id,
+            ordinal: 24,
+            type: "assistant_message",
+            messageId,
+            text: `![Screen](${image})\n\n![Gone](${image}.missing.png)`,
+            streaming: false,
+          },
+        },
+      ],
+    });
+    const sizes = Effect.fnUntraced(function* (query: string) {
+      const response = yield* readPaged(
+        `bounded?compactIds=1&compactTurnItems=1&dedupeBodies=1${query}`,
+      );
+      expect(response.status).toBe(200);
+      const snapshot = yield* decodeBoundedSnapshot(yield* Effect.promise(() => response.json()));
+      return snapshot.projection.openingImages;
+    });
+    expect(yield* sizes("&imageSizes=1")).toBeUndefined();
+    readPictures = true;
+    expect(yield* sizes("")).toBeUndefined();
+    expect(yield* sizes("&imageSizes=1")).toEqual([
+      { messageId, path: image, width: 180, height: 160 },
+    ]);
+    yield* fs.remove(image);
+    expect(yield* sizes("&imageSizes=1")).toBeUndefined();
+    readPictures = false;
+
     expect((yield* read(ThreadId.make("missing"))).status).toBe(404);
     allowed = false;
     expect((yield* read(thread.id)).status).toBe(403);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("shell HTTP selects full, legacy, and app-owned omission independently", () =>
@@ -625,6 +692,15 @@ it.effect("shell HTTP selects full, legacy, and app-owned omission independently
         contextHandoffId: null,
       },
     });
+    for (const item of items.slice(0, 2)) {
+      yield* store.apply({
+        id: EventId.make(`shell-item-${item.id}`),
+        type: "turn-item.updated",
+        threadId: thread.id,
+        occurredAt: shellFixtureOccurredAt,
+        payload: item,
+      });
+    }
     yield* store.apply({
       id: EventId.make("shell-runtime-request"),
       type: "runtime-request.updated",
@@ -698,6 +774,7 @@ it.effect("shell HTTP selects full, legacy, and app-owned omission independently
       ["", ["source-thread", "idle-delegated", "idle-native"], undefined, undefined],
       ["?omitIdleSubagents=1", ["source-thread", "idle-delegated"], true, undefined],
       ["?omitIdleSubagents=2", ["source-thread"], true, true],
+      ["?omitIdleSubagents=2&itemCountLimit=1", ["source-thread"], true, true],
     ] as const) {
       const response = yield* Effect.promise(() =>
         handler(
@@ -712,6 +789,8 @@ it.effect("shell HTTP selects full, legacy, and app-owned omission independently
       expect(body).toEqual(yield* encode(snapshot));
       expect(snapshot.threads.map(({ id }) => id)).toEqual(ids);
       expect(snapshot.threads.find(({ id }) => id === thread.id)).toMatchObject({
+        itemCount: query.includes("itemCountLimit=1") ? 1 : 2,
+        visibleItemCount: query.includes("itemCountLimit=1") ? 1 : 2,
         modelSelection: { options: [{ id: "reasoningEffort", value: "high" }] },
         pendingRuntimeRequest: { id: requestId, kind: "user_input" },
         pendingBackgroundTasks: [

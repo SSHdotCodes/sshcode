@@ -6,6 +6,7 @@ import type { UserInputQuestion } from "@t3tools/contracts";
 import { useComposerDraftStore, type ComposerThreadTarget } from "./composerDraftStore";
 import { persistUnsentText } from "./lib/storage";
 import {
+  questionDraftText,
   setPendingUserInputCustomAnswer,
   type PendingUserInputDraftAnswer,
 } from "./pendingUserInput";
@@ -97,8 +98,21 @@ export function setPendingUserInputComposerAnswer(
   question: Pick<UserInputQuestion, "id" | "initialAnswer" | "multiSelect">,
   customAnswer: string,
 ): void {
-  useComposerDraftStore.getState().setPrompt(target, customAnswer);
-  usePendingUserInputDraftStore.getState().setAnswersByRequestKey((existing) => ({
+  const composer = useComposerDraftStore.getState();
+  const card = usePendingUserInputDraftStore.getState();
+  const drafts = card.answersByRequestKey[requestKey];
+  const prompt = composer.getComposerDraft(target)?.prompt ?? "";
+  // A synced draft can arrive behind the question. Only replace the words
+  // this editor showed, or sending here would clear the other device's text.
+  const previous = drafts?.[question.id]?.customAnswer ?? "";
+  if (
+    !drafts ||
+    !prompt ||
+    prompt === previous ||
+    questionDraftText(prompt) === questionDraftText(previous)
+  )
+    composer.setPrompt(target, customAnswer);
+  card.setAnswersByRequestKey((existing) => ({
     ...existing,
     [requestKey]: {
       ...existing[requestKey],

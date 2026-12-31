@@ -32,10 +32,7 @@ import {
 } from "@t3tools/contracts/settings";
 import { safeErrorLogAttributes } from "@t3tools/client-runtime/errors";
 import { subagentsOffInSettings } from "@t3tools/client-runtime/state/agent-behavior";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { settingSaveFailure, settingSaveNotice } from "~/state/settingSaveNotice";
 import {
   filterSharedServerPatch,
   resolveAutoModelEnabled,
@@ -533,16 +530,19 @@ export function useSetAutoModelEnabled() {
           readEnvironmentScope(environmentId, AuthSettingsWriteScope)
         ) {
           void persist({ environmentId, input: { patch: { autoModelEnabled: enabled } } }).then(
-            (result) =>
-              toastCommandFailure(
-                result,
-                `Auto was not saved on ${privacyLabel(
-                  getClientSettings().screenRecordingPrivacy,
-                  "Computer",
-                  environmentId,
-                  config.environment.label,
-                )}`,
-              ),
+            (result) => {
+              if (result._tag === "Failure") {
+                toastManager.add(
+                  settingSaveNotice([
+                    {
+                      environmentId,
+                      label: config.environment.label,
+                      message: settingSaveFailure(result.cause),
+                    },
+                  ]),
+                );
+              }
+            },
           );
         }
       }
@@ -592,11 +592,26 @@ function useMergedSettings<T>(
   return useMemo(() => (selector ? selector(merged) : (merged as T)), [merged, selector]);
 }
 
+/** Reads what `selector` picks. The same settings give the same answer, also when it builds one. */
+function settingsReader<T>(selector: ((settings: ClientSettings) => T) | undefined) {
+  let seen: { readonly settings: ClientSettings; readonly picked: T } | undefined;
+  return (settings: ClientSettings): T => {
+    if (seen?.settings !== settings)
+      seen = { settings, picked: selector ? selector(settings) : (settings as T) };
+    return seen.picked;
+  };
+}
+
+/** With a selector, only a change of what it picks draws the component again. */
 export function useClientSettings<T = ClientSettings>(
   selector?: (settings: ClientSettings) => T,
 ): T {
-  const settings = useClientSettingsValue();
-  return useMemo(() => (selector ? selector(settings) : (settings as T)), [selector, settings]);
+  const read = useMemo(() => settingsReader(selector), [selector]);
+  return useSyncExternalStore(
+    subscribeClientSettings,
+    () => read(getClientSettingsSnapshot()),
+    () => read(DEFAULT_CLIENT_SETTINGS),
+  );
 }
 
 export function resolveEnvironmentIdentificationMode(input: {
@@ -901,17 +916,27 @@ export function useSharedSettingsSyncTargetIds(
   return useAtomValue(writableTargetsAtom);
 }
 
-/** The computer's name for a message, or its stand-in while names are hidden. */
+type NamedComputers = ReadonlyArray<{
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}>;
+
+/** The computer's name for a message, or its stand-in for while names are hidden. */
 function shownComputerName(
-  environments: ReadonlyArray<{ readonly environmentId: EnvironmentId; readonly label: string }>,
+  environments: NamedComputers,
   environmentId: EnvironmentId,
+  hidden: boolean,
 ): string {
   return privacyLabel(
-    getClientSettings().screenRecordingPrivacy,
+    hidden,
     "Computer",
     environmentId,
     environments.find((target) => target.environmentId === environmentId)?.label ?? environmentId,
   );
+}
+
+function namedComputer(environments: NamedComputers, environmentId: EnvironmentId) {
+  return { environmentId, label: shownComputerName(environments, environmentId, false) };
 }
 
 /**
@@ -931,14 +956,15 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
   const persistServerSettings = useCallback(
     async (request: Parameters<typeof persist>[0]) => {
       const result = await persist(request);
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const label = shownComputerName(environments, request.environmentId);
-        const error = squashAtomCommandFailure(result);
-        toastManager.add({
-          type: "error",
-          title: "Setting not saved",
-          description: `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try reconnecting and saving again."}`,
-        });
+      if (result._tag === "Failure") {
+        toastManager.add(
+          settingSaveNotice([
+            {
+              ...namedComputer(environments, request.environmentId),
+              message: settingSaveFailure(result.cause),
+            },
+          ]),
+        );
       }
       return result;
     },
@@ -955,20 +981,26 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
           readEnvironmentScope(environmentId, scope),
         );
       if (Object.keys(serverPatch).length > 0 && !canWriteServerPatch) {
+        const refused = (hidden: boolean) =>
+          `This connection lacks permission to change settings on ${environments.some((target) => target.environmentId === environmentId) ? shownComputerName(environments, environmentId, hidden) : "the selected computer"}.`;
         toastManager.add({
           type: "warning",
           title: "Setting not saved",
-          description: `This connection lacks permission to change settings on ${environments.some((target) => target.environmentId === environmentId) ? shownComputerName(environments, environmentId) : "the selected computer"}.`,
+          description: refused(false),
+          data: { whenNamesHidden: { description: refused(true) } },
         });
       }
       if (Object.keys(serverPatch).length > 0 && canWriteServerPatch) {
         const { sharedPatch, localPatch } = splitSharedServerPatch(serverPatch);
         // Dropping the write silently leaves the control looking saved.
-        const warnUnsaved = (description = PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE) =>
+        const warnUnsaved = (
+          say: (hidden: boolean) => string = () => PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
+        ) =>
           toastManager.add({
             type: "warning",
             title: "Setting not saved",
-            description,
+            description: say(false),
+            data: { whenNamesHidden: { description: say(true) } },
           });
         if (Object.keys(localPatch).length > 0) {
           if (environmentId) {
@@ -989,7 +1021,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
             targets.add(environmentId);
           }
           const writes: Array<Parameters<typeof persist>[0]> = [];
-          const deniedLabels: string[] = [];
+          const denied: EnvironmentId[] = [];
           for (const targetId of targets) {
             const target = environments.find((candidate) => candidate.environmentId === targetId);
             const targetPatch = filterSharedServerPatch(
@@ -1007,7 +1039,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
                 readEnvironmentScope(targetId, scope),
               )
             ) {
-              deniedLabels.push(shownComputerName(environments, targetId));
+              denied.push(targetId);
               continue;
             }
             writes.push({
@@ -1017,38 +1049,35 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
           }
           if (writes.length === 0) {
             warnUnsaved(
-              deniedLabels.length > 0
-                ? `This connection lacks permission to change settings on ${deniedLabels.join(", ")}.`
+              denied.length > 0
+                ? (hidden) =>
+                    `This connection lacks permission to change settings on ${denied.map((id) => shownComputerName(environments, id, hidden)).join(", ")}.`
                 : targets.size > 0
-                  ? "Update older servers to save this setting."
+                  ? () => "Update older servers to save this setting."
                   : undefined,
             );
           } else {
             void Promise.all(
               writes.map(async (request) => ({
-                label: shownComputerName(environments, request.environmentId),
+                target: request.environmentId,
                 result: await persist(request),
               })),
             ).then((outcomes) => {
-              const failures = outcomes.flatMap(({ label, result }) => {
-                if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return [];
-                const error = squashAtomCommandFailure(result);
-                return [
-                  `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try reconnecting and saving again."}`,
-                ];
-              });
+              const failures = outcomes.flatMap(({ target, result }) =>
+                result._tag === "Failure"
+                  ? [
+                      {
+                        ...namedComputer(environments, target),
+                        message: settingSaveFailure(result.cause),
+                      },
+                    ]
+                  : [],
+              );
               if (failures.length === 0) return;
-              const saved = outcomes
-                .filter(({ result }) => result._tag === "Success")
-                .map(({ label }) => label);
-              toastManager.add({
-                type: "error",
-                title: saved.length > 0 ? "Setting saved on some computers" : "Setting not saved",
-                description: [
-                  ...failures,
-                  ...(saved.length > 0 ? [`Saved on ${saved.join(", ")}.`] : []),
-                ].join("\n"),
-              });
+              const saved = outcomes.flatMap(({ target, result }) =>
+                result._tag === "Success" ? [namedComputer(environments, target)] : [],
+              );
+              toastManager.add(settingSaveNotice(failures, saved));
             });
           }
         }

@@ -151,7 +151,26 @@ export class GitHubPullRequestReadError extends Schema.TaggedError<GitHubPullReq
   },
 ) {
   override get message(): string {
-    return `GitHub returned an unreadable ${this.operation} response.`;
+    switch (this.operation) {
+      case "getPullRequestActivity":
+        return "Could not read pull request activity from GitHub.";
+      case "getReviewThreadComments":
+      case "listReviewThreadComments":
+        return "Could not read review comments from GitHub.";
+      case "getPullRequestDiff":
+      case "getPullRequestDiffFileContents":
+        return "Could not read the changes from GitHub.";
+      case "getPullRequestDetail":
+      case "getPullRequestSummary":
+      case "getPullRequestPreview":
+        return "Could not read pull request details from GitHub.";
+      case "listPullRequests":
+      case "searchPullRequests":
+      case "searchPersonalPullRequests":
+        return "Could not read the pull request list from GitHub.";
+      default:
+        return "GitHub returned a response SSHCode could not read.";
+    }
   }
 }
 

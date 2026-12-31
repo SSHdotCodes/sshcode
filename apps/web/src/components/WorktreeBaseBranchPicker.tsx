@@ -1,11 +1,9 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, VcsListRefsResult } from "@t3tools/contracts";
 import { ChevronDownIcon, GitBranchIcon } from "lucide-react";
 import { useDeferredValue, useMemo, useState } from "react";
 
 import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { usePaginatedBranches } from "../state/queries";
-import { useEnvironmentQuery } from "../state/query";
-import { vcsEnvironment } from "../state/vcs";
 import { BranchPicker, BranchPickerRefItem } from "./BranchPicker";
 import { resolveBranchTriggerLabel, sanitizeNewRefName } from "./BranchToolbar.logic";
 import { MiddleTruncate } from "./ui/middle-truncate";
@@ -15,6 +13,7 @@ import { ComboboxTrigger } from "./ui/combobox";
 /** Select a future worktree's base without changing the project's current checkout. */
 export function WorktreeBaseBranchPicker({
   environmentId,
+  baseRefs,
   cwd,
   value,
   onValueChange,
@@ -24,6 +23,7 @@ export function WorktreeBaseBranchPicker({
   id,
 }: {
   environmentId: EnvironmentId;
+  baseRefs: VcsListRefsResult | null;
   cwd: string | null;
   value: string;
   onValueChange: (branch: string) => void;
@@ -43,22 +43,15 @@ export function WorktreeBaseBranchPicker({
   const listedSelectedRef = value
     ? branches.refs.find((branch) => branch.name === value)
     : undefined;
-  const selectedRefQuery = useEnvironmentQuery(
-    cwd && value && startFromOrigin && listedSelectedRef === undefined
-      ? vcsEnvironment.listRefs({
-          environmentId,
-          input: { cwd, query: value, limit: 10 },
-        })
-      : null,
-  );
-  const selectedRef =
-    listedSelectedRef ?? selectedRefQuery.data?.refs.find((branch) => branch.name === value);
+  const selectedRef = listedSelectedRef ?? baseRefs?.refs.find((branch) => branch.name === value);
+  const hasPrimaryRemote = (branches.data ?? baseRefs)?.hasPrimaryRemote;
   const label = resolveBranchTriggerLabel({
     activeWorktreePath: null,
     effectiveEnvMode: "worktree",
     resolvedActiveBranch: value || null,
     resolvedActiveBranchIsRemote: selectedRef ? selectedRef.isRemote === true : null,
     startFromOrigin,
+    hasPrimaryRemote,
   });
   const shownLabel = usePrivacyLabel()("Branch", value, label);
   const branchByName = useMemo(
@@ -100,7 +93,11 @@ export function WorktreeBaseBranchPicker({
       isFetchingNextPage={branches.isFetchingNextPage}
       onLoadNext={branches.loadNext}
       statusText={statusText}
-      originControl={{ checked: startFromOrigin, onCheckedChange: onStartFromOriginChange }}
+      originControl={
+        hasPrimaryRemote !== false
+          ? { checked: startFromOrigin, onCheckedChange: onStartFromOriginChange }
+          : undefined
+      }
       popupProps={{ align: "start", side: "bottom", className: "flex w-80 flex-col" }}
       renderItem={(name, index) => {
         const branch = branchByName.get(name);

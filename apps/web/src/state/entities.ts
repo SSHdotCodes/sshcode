@@ -250,15 +250,21 @@ export function useThreadShell(
   );
 }
 
-/** What a chat's row holds besides the step its agent is on, and the counts and time that move with it. */
+/** A read mark can change an unread reply or dismiss a snooze wake. ChatReadMark
+ * follows every other mid-turn visit directly, independently of the list and open chat. */
+const visitAffectsDisplay = (shell: EnvironmentThreadShell) =>
+  shell.latestRun?.completedAt != null || shell.snoozedUntil != null;
+
 const apartFromProgress = (shell: EnvironmentThreadShell) => ({
   ...shell,
+  lastVisitedAt: visitAffectsDisplay(shell) ? shell.lastVisitedAt : null,
   updatedAt: null,
   itemCount: 0,
   visibleItemCount: 0,
   runtime: { ...shell.runtime, updatedAt: null },
   source: {
     ...shell.source,
+    lastVisitedAt: visitAffectsDisplay(shell) ? shell.source.lastVisitedAt : null,
     updatedAt: null,
     itemCount: 0,
     visibleItemCount: 0,
@@ -305,17 +311,24 @@ function useThreadList(
     let previous: ReadonlyArray<EnvironmentThreadShell> = [];
     let shown = previous;
     return Atom.map(list, (next) => {
-      const same =
-        previous.length === next.length &&
-        previous.every((shell, index) => {
+      // A row has already drawn its latest step. Don't send it through the list
+      // again just because another chat finished or asked a question.
+      if (previous.length !== next.length) {
+        shown = next;
+      } else {
+        let changed: EnvironmentThreadShell[] | undefined;
+        for (let index = 0; index < next.length; index++) {
+          const shell = previous[index]!;
           const current = next[index]!;
-          return (
-            shell === current ||
-            (skipProgress(shell) && skipProgress(current) && onlyProgressChanged(shell, current))
-          );
-        });
+          if (shell === current) continue;
+          if (skipProgress(shell) && skipProgress(current) && onlyProgressChanged(shell, current))
+            continue;
+          changed ??= shown.slice();
+          changed[index] = current;
+        }
+        if (changed) shown = changed;
+      }
       previous = next;
-      if (!same) shown = next;
       return shown;
     });
   }, [list, skipProgress]);
@@ -355,8 +368,8 @@ export function useSidebarRowThread(listed: EnvironmentThreadShell, separateProg
 
 /**
  * A chat's row for the open chat, which reads most of it. While an agent works, a new step alone
- * hands back the same row, with its counts and time as they last were; both move several times a
- * second. Once the chat stops, the row is exact.
+ * hands back the same row, with its counts, time and read mark as they last were.
+ * Once the chat stops, the row is exact.
  */
 export function useSteadyThreadShell(
   ref: ScopedThreadRef | null,

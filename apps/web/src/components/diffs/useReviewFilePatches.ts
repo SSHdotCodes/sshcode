@@ -29,6 +29,7 @@ interface RequestedFiles {
   readonly paths: ReadonlySet<string>;
 }
 const BATCH_SIZE = 4;
+const PREVIEW_BATCH_SIZE = 32;
 const firstBatch = (scope: string): RequestedFiles => ({
   scope,
   count: BATCH_SIZE,
@@ -97,11 +98,10 @@ export function useReviewFilePatches({
     [source?.files],
   );
   const complete = useMemo(() => completePreviewFiles(source?.diff, theme), [source?.diff, theme]);
-  const included = useMemo(() => {
+  const verified = useMemo(() => {
     const matches = new Map<number, FileDiffMetadata[]>();
     if (complete.size === 0) return matches;
     for (const [index, file] of files.entries()) {
-      if (index >= requested.count && !requested.paths.has(file.path)) continue;
       const blocks = complete.get(file.path);
       // A deletion alone could be followed by a new block just beyond the cut.
       if (
@@ -115,7 +115,16 @@ export function useReviewFilePatches({
         matches.set(index, blocks);
     }
     return matches;
-  }, [complete, files, requested]);
+  }, [complete, files]);
+  const included = useMemo(
+    () =>
+      new Map(
+        [...verified].filter(
+          ([index]) => index < requested.count || requested.paths.has(files[index]!.path),
+        ),
+      ),
+    [verified, requested, files],
+  );
   const queries = useMemo(
     () =>
       !enabled || !environmentId || !cwd || !source
@@ -137,7 +146,9 @@ export function useReviewFilePatches({
                     file: {
                       path: file.path,
                       previousPath: file.previousPath,
-                      sourceKind: source.kind,
+                      // Without a base branch, Changes compared the working tree with HEAD.
+                      // Rediscovering the branch for each file is slow and can switch bases mid-list.
+                      sourceKind: baseRef === null ? "working-tree" : source.kind,
                     },
                   },
                 },
@@ -233,13 +244,17 @@ export function useReviewFilePatches({
     () =>
       setRequested((current) => {
         const previous = current.scope === scope ? current : firstBatch(scope);
-        const count = settledFileCount + BATCH_SIZE;
+        // Fill a screen of folded headers from the patch already in hand. Stop at
+        // the first gap so later files don't move as earlier ones arrive.
+        let end = settledFileCount;
+        while (end < settledFileCount + PREVIEW_BATCH_SIZE && verified.has(end)) end++;
+        const count = Math.max(settledFileCount + BATCH_SIZE, end);
         if (count <= previous.count) return current;
         // By name too: a file an agent adds above them does not push the last ones out.
         const names = files.slice(0, count).map((file) => file.path);
         return { ...previous, count, paths: new Set([...previous.paths, ...names]) };
       }),
-    [files, scope, settledFileCount],
+    [files, scope, settledFileCount, verified],
   );
   const requestFile = useCallback(
     (path: string) =>

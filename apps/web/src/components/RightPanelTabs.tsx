@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { pullRequestHostOf, type SourceControlProviderKind } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useProjects, useServerConfigs, useThreadShells } from "~/state/entities";
@@ -59,10 +60,13 @@ import type { DesktopPreviewOverlay } from "~/previewStateStore";
 import type { RightPanelSurface } from "~/rightPanelStore";
 import { prepareOnHover } from "~/lib/prepareOnHover";
 import { cn } from "~/lib/utils";
+import { selectFromStart } from "../lib/selectFromStart";
 import { prepareDiffPanel } from "./chat/lazyPanels";
 import { prepareTerminal } from "./LazyThreadTerminalDrawer";
 import { WebsiteLetterTile } from "./WebsiteLetterTile";
 import { useClientSettings } from "~/hooks/useSettings";
+import { useCommittedRef } from "~/hooks/useCommittedRef";
+import { toastManager } from "./ui/toast";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
 import { readLocalApi } from "~/localApi";
 import { Button } from "~/components/ui/button";
@@ -391,6 +395,7 @@ function RightPanelEmptyState(props: {
   pullRequestsAvailable: boolean;
   deviceAvailable: boolean;
 }) {
+  const privateLabel = usePrivacyLabel();
   const actions = [
     {
       label: "Browser",
@@ -604,7 +609,9 @@ function RightPanelEmptyState(props: {
                           key={profile.id}
                           onClick={() => props.onAddBrowserInProfile(profile.id)}
                         >
-                          <span className="min-w-0 truncate">{profile.name}</span>
+                          <span className="min-w-0 truncate">
+                            {privateLabel("Account", profile.id, profile.name)}
+                          </span>
                         </MenuItem>
                       ))}
                     </MenuPopup>
@@ -943,10 +950,14 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
   const resolvedTheme = useResolvedTheme();
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const fileFolders = sameNameFileFolders(props.surfaces);
   const tabListRef = useRef<HTMLDivElement>(null);
+  const currentTabs = useCommittedRef(props.surfaces);
   const addSurfaceTriggerRef = useRef<HTMLButtonElement>(null);
   const [renamingDevice, setRenamingDevice] = useState<string | null>(null);
+  if (hidden && renamingDevice !== null) setRenamingDevice(null);
   const [addSurfaceMenuOpen, setAddSurfaceMenuOpen] = useState(false);
   const [tabScrollState, setTabScrollState] = useState({
     hasOverflow: false,
@@ -1098,7 +1109,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       if (surfaceIndex < 0) return;
 
       const items: ContextMenuItem<TabContextMenuAction>[] = [];
-      if (surface.kind === "device" && props.onRenameDevice)
+      if (!hidden && surface.kind === "device" && props.onRenameDevice)
         items.push({ id: "rename", label: "Rename" });
       if (surface.kind === "file" && surface.attachment === undefined) {
         items.push({ id: "copy-path", label: "Copy path" });
@@ -1144,9 +1155,21 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       );
 
       const action = await api.contextMenu.show(items, { x: event.clientX, y: event.clientY });
+      if (action === null || !tabListRef.current) return;
+      // Bulk close acts on the live tab strip. A newly opened tab or split was
+      // never part of the choice, even if a terminal tab kept its id.
+      const current = currentTabs.current;
+      if (
+        action === "close"
+          ? !current.includes(surface)
+          : action.startsWith("close-") && current !== props.surfaces
+      ) {
+        toastManager.add({ type: "info", title: "Tabs changed. Open the menu again." });
+        return;
+      }
       switch (action) {
         case "rename":
-          setRenamingDevice(surface.id);
+          if (!hidden) setRenamingDevice(surface.id);
           break;
         case "copy-path":
           if (surface.kind === "file" && surface.attachment === undefined) {
@@ -1180,11 +1203,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
         case "close-all":
           props.onCloseAllSurfaces();
           break;
-        case null:
-          break;
       }
     },
-    [props],
+    [props, hidden, currentTabs],
   );
   const handleTabMouseDown = useCallback((event: ReactMouseEvent) => {
     if (event.button !== 1) return;
@@ -1297,12 +1318,20 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
               {props.surfaces.map((surface) => {
                 const active = surface.id === props.activeSurfaceId;
                 const pending = props.pendingSurfaceIds.has(surface.id);
-                const pageTitle = surfaceTitle(
+                const rawTitle = surfaceTitle(
                   surface,
                   props.previewSessions,
                   props.terminalLabelsById,
                 );
-                const folder = fileFolders.get(surface.id);
+                const pageTitle =
+                  surface.kind === "file"
+                    ? privateLabel("File", surface.relativePath, rawTitle)
+                    : surface.kind === "preview" && rawTitle !== "Browser"
+                      ? privateLabel("Tab", surface.id, rawTitle)
+                      : surface.kind === "device" || surface.kind === "terminal"
+                        ? privateLabel("Tab", surface.id, rawTitle)
+                        : rawTitle;
+                const folder = hidden ? undefined : fileFolders.get(surface.id);
                 const previewTabId = previewTabIdOf(surface, props.previewSessions);
                 const title =
                   previewTabId && props.previewSessions[previewTabId]?.agentRecording
@@ -1379,14 +1408,14 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                         <TooltipPopup>{audio === "muted" ? "Unmute tab" : "Mute tab"}</TooltipPopup>
                       </Tooltip>
                     )}
-                    {renamingDevice === surface.id ? (
+                    {!hidden && renamingDevice === surface.id ? (
                       <input
                         aria-label="Device tab name"
                         className="w-24 min-w-0 rounded-sm bg-background px-1 outline-none ring-1 ring-inset ring-ring"
                         defaultValue={title}
                         ref={(element) => {
                           element?.focus();
-                          element?.select();
+                          if (element) selectFromStart(element);
                         }}
                         onBlur={(event) => {
                           props.onRenameDevice?.(surface.id, event.currentTarget.value);
@@ -1412,7 +1441,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                               id={active ? activeTabId : undefined}
                               data-right-panel-activate-tab
                               onDoubleClick={() => {
-                                if (surface.kind === "device" && props.onRenameDevice)
+                                if (!hidden && surface.kind === "device" && props.onRenameDevice)
                                   setRenamingDevice(surface.id);
                               }}
                               aria-current={active ? "true" : undefined}
@@ -1516,7 +1545,9 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                                 key={profile.id}
                                 onClick={() => props.onAddBrowserInProfile(profile.id)}
                               >
-                                <span className="min-w-0 truncate">{profile.name}</span>
+                                <span className="min-w-0 truncate">
+                                  {privateLabel("Account", profile.id, profile.name)}
+                                </span>
                               </MenuItem>
                             ))}
                           </MenuSubPopup>
@@ -1641,6 +1672,7 @@ function DeviceTabTooltip(props: {
   environmentId: EnvironmentId | null;
   title: string;
 }) {
+  const privateLabel = usePrivacyLabel();
   const target = props.surface.target;
   const { state } = useDeviceState(target ? props.environmentId : null);
   const device = target
@@ -1652,7 +1684,7 @@ function DeviceTabTooltip(props: {
       <span>{props.title}</span>
       {target ? (
         <span className="text-muted-foreground">
-          {host?.label ?? "Device host"} ·{" "}
+          {host ? privateLabel("Computer", host.id, host.label) : "Device host"} ·{" "}
           {device?.version ?? (target.platform === "ios" ? "iOS" : "Android")}
         </span>
       ) : null}

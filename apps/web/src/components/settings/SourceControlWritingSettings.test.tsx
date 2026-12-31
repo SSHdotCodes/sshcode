@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("../../hooks/usePrivacyMode", () => import("../../test/namesShown"));
 vi.mock("../../hooks/useSettings", () => ({
   getClientSettings: () => DEFAULT_UNIFIED_SETTINGS,
   mergeEnvironmentSettings: (settings: unknown) => settings,

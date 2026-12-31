@@ -28,16 +28,32 @@ export type HandoffTimelineRun = Pick<
 
 export type HandoffEndpoints = ReturnType<typeof resolveHandoffEndpoints>;
 
+type HandoffProvider = Pick<
+  ServerProvider,
+  "instanceId" | "driver" | "continuation" | "requiresNewThreadForModelChange"
+>;
+
+/** Accounts with a shared continuation group can resume the same native conversation. */
+export function canContinueConversation(
+  from: ProviderInstanceId,
+  to: ProviderInstanceId,
+  providers: ReadonlyArray<HandoffProvider>,
+): boolean {
+  if (from === to) return true;
+  const source = providers.find((provider) => provider.instanceId === from);
+  const target = providers.find((provider) => provider.instanceId === to);
+  return (
+    source?.continuation?.groupKey !== undefined &&
+    source.driver === target?.driver &&
+    source.continuation.groupKey === target.continuation?.groupKey
+  );
+}
+
 /** Preview the next send's handoff without adding anything to durable history. */
 export function resolvePendingHandoff(
   projection: OrchestrationV2ThreadProjection | null | undefined,
   selection: ModelSelection | null | undefined,
-  providers: ReadonlyArray<
-    Pick<
-      ServerProvider,
-      "instanceId" | "driver" | "continuation" | "requiresNewThreadForModelChange"
-    >
-  >,
+  providers: ReadonlyArray<HandoffProvider>,
 ): HandoffEndpoints | null {
   // A thread with an empty timeline has nothing to hand off. Any loaded row
   // counts: paging can leave a window of only tool rows.
@@ -46,15 +62,12 @@ export function resolvePendingHandoff(
     (run) => run.startedAt !== null && run.status !== "rolled_back",
   )?.modelSelection;
   if (from === undefined || selection == null) return null;
-  const source = providers.find((provider) => provider.instanceId === from.instanceId);
-  const target = providers.find((provider) => provider.instanceId === selection.instanceId);
   const needsHandoff =
     from.instanceId === selection.instanceId
-      ? from.model !== selection.model && target?.requiresNewThreadForModelChange === true
-      : // Accounts sharing a continuation group resume the same native thread.
-        source?.continuation?.groupKey === undefined ||
-        source.driver !== target?.driver ||
-        source.continuation.groupKey !== target.continuation?.groupKey;
+      ? from.model !== selection.model &&
+        providers.find((provider) => provider.instanceId === from.instanceId)
+          ?.requiresNewThreadForModelChange === true
+      : !canContinueConversation(from.instanceId, selection.instanceId, providers);
   return needsHandoff ? { from: [from], to: selection } : null;
 }
 

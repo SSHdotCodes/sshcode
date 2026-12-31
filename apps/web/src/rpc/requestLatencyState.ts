@@ -34,7 +34,11 @@ const untrackedRpcAckMethods = new Set<string>([
   WS_METHODS.serverUpdateProvider,
   WS_METHODS.serverUpdateServer,
 ]);
-const longRunningRpcAckMethods = new Set<string>([WS_METHODS.serverRefreshProviders]);
+const longRunningRpcAckMethods = new Set<string>([
+  WS_METHODS.serverRefreshProviders,
+  // Waits up to a minute for a tool server that never answers; its row says "Checking…" meanwhile.
+  WS_METHODS.toolsCheckMcpServer,
+]);
 
 const slowRpcAckRequestsAtom = Atom.make<ReadonlyArray<SlowRpcAckRequest>>([]).pipe(
   Atom.keepAlive,

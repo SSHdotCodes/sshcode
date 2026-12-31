@@ -197,15 +197,16 @@ it.live.each(ADAPTERS)(
       const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
         prefix: "outage-",
       });
-      const { clock, skip } = makeSkippingClock();
+      const { clock, skip, jump } = makeSkippingClock();
       const network = { up: true };
-      const { chats, failure, open, heard, lead } = yield* startWorstMoments.pipe(
-        Effect.andThen(playOutage(folder, program, network, skip)),
-        Effect.scoped,
-        Effect.provide(layerWorstMoments(folder, [program], ["offline"])),
-        Effect.provideService(InternetReach.PlayedNetwork, () => Effect.sync(() => network.up)),
-        Effect.provideService(Clock.Clock, clock),
-      );
+      const { chats, failure, open, heard, lead, completedCommands } =
+        yield* startWorstMoments.pipe(
+          Effect.andThen(playOutage(folder, program, network, { skip, jump })),
+          Effect.scoped,
+          Effect.provide(layerWorstMoments(folder, [program], ["offline"])),
+          Effect.provideService(InternetReach.PlayedNetwork, () => Effect.sync(() => network.up)),
+          Effect.provideService(Clock.Clock, clock),
+        );
       const recovered = {
         waiting: ["failed scheduled"],
         after: ["failed started", "completed started All good."],
@@ -221,6 +222,7 @@ it.live.each(ADAPTERS)(
         subagent: recovered,
       });
       assert.match(failure ?? "", /connect|fetch failed|error sending request/iu);
+      if (program === "Gemini") assert.equal(completedCommands, 1);
       assert.deepEqual(open, []);
       // Without a network each message is tried once. After it, only the three that still wait
       // go on, in the conversation that has the message already.

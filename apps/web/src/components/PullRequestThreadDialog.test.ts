@@ -38,6 +38,7 @@ vi.mock("react", async (importOriginal) => ({
   useEffect: () => {},
 }));
 vi.mock("~/state/entities", () => ({ readThreadShells: () => [] }));
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 vi.mock("@tanstack/react-router", () => ({ useRouter: () => ({ navigate: vi.fn() }) }));
 vi.mock("@tanstack/react-pacer", () => ({
   useDebouncedValue: (value: unknown) => [value, { state: { isPending: false } }],

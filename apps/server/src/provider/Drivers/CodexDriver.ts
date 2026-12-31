@@ -56,6 +56,7 @@ import { codexLaunchArgsWithSharedSkills } from "../../sharedSkills/library.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
+import { isProviderVersionTooOld } from "../ModelManifest.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
@@ -367,6 +368,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv, Path.Pat
             (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
           ),
         checkProvider,
+        isVersionTooOld: (version) => isProviderVersionTooOld("codex", version),
         signInFiles: [pathService.join(signInHome, "auth.json")],
         enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
           resolveMaintenance().pipe(

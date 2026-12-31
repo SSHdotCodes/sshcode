@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
@@ -37,6 +38,7 @@ const CHECKOUT_TIMEOUT = "15 minutes";
 const OUTPUT_TAIL_BYTES = 4096;
 const MERGE_WORKTREE_PREFIX = ".merge-task-";
 const GIT_HOOKS_OFF = ["-c", "core.hooksPath=/dev/null"] as const;
+const mergeKey = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const withNothingChanged = (message: string) =>
   /Nothing (?:changed|to merge)\.$/u.test(message) ? message : `${message} Nothing changed.`;
@@ -49,6 +51,10 @@ const withoutNothingChanged = (message: string) => message.replace(/\s*Nothing c
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const textResult = (text: string): OrchestratorMcpMergeTaskResult => ({ text });
+
+type MergeAnswer =
+  | OrchestratorMcpMergeTaskResult
+  | ((checkout: string | undefined) => OrchestratorMcpMergeTaskResult);
 
 const commandText = (stdout: string, stderr: string) =>
   [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
@@ -127,7 +133,7 @@ const make = Effect.gen(function* () {
   const mergeLocks = yield* KeyedLock.make<string>("mergeTask.repository.wait");
   /** What each merge under way is doing, for the calls that wait for it. */
   const doing = new Map<string, string>();
-  const mergeSoon = yield* AnswerSoon.make<OrchestratorMcpMergeTaskResult, OrchestratorMcpFailure>({
+  const mergeSoon = yield* AnswerSoon.make<MergeAnswer, OrchestratorMcpFailure>({
     keep: () => true,
     keepFor: "30 minutes",
   });
@@ -616,8 +622,6 @@ const make = Effect.gen(function* () {
       if (projectFileResult.code === 0 && projectFile === null) {
         return textResult("Check failed: t3.json is invalid. Nothing changed.");
       }
-      const checkout = yield* baseCheckoutFor(repositoryCwd, baseBranch);
-
       const signing = yield* runGit(repositoryCwd, [
         "config",
         "--type=bool",
@@ -641,11 +645,13 @@ const make = Effect.gen(function* () {
         } else if (several) {
           leftOut.push({ taskId: input.taskId, reason: step.reason });
         } else {
-          const resolve =
-            step.conflict && checkout !== undefined
-              ? `\nTo resolve it: ${applyTo(checkout, `merge ${quotePosix(input.taskBranch)}`)}`
-              : "";
-          return textResult(`${withNothingChanged(step.reason)}${resolve}`);
+          const reason = withNothingChanged(step.reason);
+          if (!step.conflict) return textResult(reason);
+          const command = `merge ${quotePosix(`refs/heads/${input.taskBranch}`)}`;
+          return (checkout: string | undefined) =>
+            textResult(
+              checkout === undefined ? reason : `${reason}\nRun ${applyTo(checkout, command)}`,
+            );
         }
       }
       if (merged.length === 0) return nothingToApply(leftOut);
@@ -704,13 +710,14 @@ const make = Effect.gen(function* () {
           : `Task: ${merged[0]!.taskCommit}`,
         `Merge: ${mergeCommit}`,
       ].join("\n");
-      return textResult(
-        `${
-          checkout === undefined
-            ? `The base branch ${baseBranch} is not checked out anywhere; check it out, then: git merge --ff-only ${mergeCommit}`
-            : `Validated. To apply: ${applyTo(checkout, `merge --ff-only ${mergeCommit}`)}`
-        }\n${ids}${leftOutText(leftOut)}`,
-      );
+      return (checkout: string | undefined) =>
+        textResult(
+          `${
+            checkout === undefined
+              ? `The base branch ${baseBranch} is not checked out anywhere; check it out, then: git merge --ff-only ${mergeCommit}`
+              : `Validated. To apply: ${applyTo(checkout, `merge --ff-only ${mergeCommit}`)}`
+          }\n${ids}${leftOutText(leftOut)}`,
+        );
     });
 
   const repositoryKeyOf = (repositoryCwd: string) =>
@@ -750,13 +757,18 @@ const make = Effect.gen(function* () {
         gitStdout(repositoryCwd, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]).pipe(
           Effect.orElseSucceed(() => ""),
         );
-      const key = [
+      // The answer names the skipped tasks too. Only identical requests can share it.
+      const key = mergeKey([
         callerThreadId,
-        ...together.map(({ taskId }) => taskId),
+        repositoryKey,
+        baseBranch,
+        several,
+        together.map(({ taskId, taskBranch }) => [taskId, taskBranch]),
+        leftOut,
         first.message ?? "",
-      ].join("\n");
+      ]);
       const report = (step: string) => void doing.set(key, step);
-      return yield* mergeSoon({
+      const answer = yield* mergeSoon({
         key,
         // A result for commits that are no longer the newest is worth nothing.
         version: (yield* Effect.forEach(
@@ -782,6 +794,10 @@ const make = Effect.gen(function* () {
             ),
           ),
       });
+      // The branch may move to another checkout during checks or while the answer waits for a retry.
+      return typeof answer === "function"
+        ? answer(yield* baseCheckoutFor(repositoryCwd, baseBranch))
+        : answer;
     });
 
   const readLead = (callerScope: McpInvocationScope) =>

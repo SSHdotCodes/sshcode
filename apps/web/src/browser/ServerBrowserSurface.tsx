@@ -1,5 +1,7 @@
 "use client";
 
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+
 import {
   createPreviewFramePainter,
   createPreviewStreamClient,
@@ -14,6 +16,7 @@ import {
   type PreviewStreamInput,
   type PreviewStreamMouseButton,
   type PreviewStreamPointer,
+  type PreviewStreamUnavailable,
   type PreviewStreamViewport,
   previewStreamHostSetupMessage,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
@@ -33,6 +36,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -89,6 +93,12 @@ interface PagePoint {
   readonly y: number;
   /** Page CSS px per client px. */
   readonly scale: number;
+}
+
+// Full Chrome can crop the bottom of a screencast while reporting the whole layout
+// viewport. The image still spans the page width, and a still can show its full height.
+function visiblePageHeight(canvas: HTMLCanvasElement, viewport: PreviewStreamViewport) {
+  return Math.min(viewport.height, (canvas.height * viewport.width) / canvas.width);
 }
 
 interface TouchGesture {
@@ -149,9 +159,12 @@ function offerDownload(
     anchor.download = download.fileName;
     anchor.click();
   };
+  const action = failed ? "Could not save" : "Downloaded";
+  const alias = privacyLabel(true, "File", download.fileName, download.fileName);
   const id = toastManager.add({
     type: failed ? "error" : "info",
-    title: failed ? `Could not save ${download.fileName}` : `Downloaded ${download.fileName}`,
+    title: `${action} ${download.fileName}`,
+    data: { whenNamesHidden: { title: `${action} ${alias}` } },
     description: failed ? "The computer could not be reached." : undefined,
     actionProps: {
       children: failed ? "Try again" : "Save",
@@ -215,12 +228,23 @@ export function ServerBrowserSurface(props: {
   const [control, setControl] = useState<PreviewStreamControl | null>(null);
   const findInput = useRef<HTMLInputElement | null>(null);
   const findSequence = useRef(0);
+  const pageUrl = navStatus?._tag === "Success" ? navStatus.url : null;
   const [find, setFind] = useState<{
     text: string;
+    pageUrl: string | null;
     pending?: number;
     result?: string;
   } | null>(null);
+  // Keep the words for Enter on the new page, but discard the previous page's result
+  // and any reply still on its way. Loading also invalidates a search on a reload.
+  if (find && find.pageUrl !== pageUrl) setFind({ text: find.text, pageUrl });
   const [promptText, setPromptText] = useState("");
+  const lastDialogRef = useRef<PreviewStreamControl["dialog"]>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dialogMessageId = useId();
+  const responseRef = useRef<HTMLInputElement>(null);
+  /** The keyboard was in a question or the search field when that was about to go away. */
+  const keyboardHereRef = useRef(false);
   const [fileChooser, setFileChooser] = useState<PreviewStreamFileChooser | null>(null);
   const [agentCursor, setAgentCursor] = useState<AgentCursorPlacement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -237,6 +261,7 @@ export function ServerBrowserSurface(props: {
       toastManager.add({
         type: "error",
         title: "Could not send the files to the page",
+        data: { whenNamesHidden: { description: "Error details hidden." } },
         description: cause instanceof Error ? cause.message : undefined,
       }),
     );
@@ -247,6 +272,9 @@ export function ServerBrowserSurface(props: {
   const [refusedAccess, setRefusedAccess] = useState<typeof access>(null);
   const accessDenied = access !== null && access === refusedAccess;
   const [hostSetup, setHostSetup] = useState<PreviewStreamHostSetup | null>(null);
+  const [unavailable, setUnavailable] = useState<PreviewStreamUnavailable | null>(null);
+  // The client tries again by itself unless the reason needs a person.
+  const gaveUp = unavailable !== null && !unavailable.retrying;
   const pendingMoveRef = useRef<MouseInput | null>(null);
   const pendingWheelRef = useRef<WheelInput | null>(null);
   const inputFrameRef = useRef<number | null>(null);
@@ -339,13 +367,14 @@ export function ServerBrowserSurface(props: {
       const height = canvas.height * fit;
       if (!(width > 0 && height > 0)) return null;
       const scale = viewport.width / width;
+      const pageHeight = visiblePageHeight(canvas, viewport);
       const x = (clientX - rect.left - (rect.width - width) / 2) * scale;
-      const y = (clientY - rect.top - (rect.height - height) / 2) * (viewport.height / height);
-      const inside = x >= 0 && y >= 0 && x <= viewport.width && y <= viewport.height;
+      const y = (clientY - rect.top - (rect.height - height) / 2) * (pageHeight / height);
+      const inside = x >= 0 && y >= 0 && x <= viewport.width && y <= pageHeight;
       if (!inside && !clamp) return null;
       return {
         x: Math.min(Math.max(x, 0), viewport.width),
-        y: Math.min(Math.max(y, 0), viewport.height),
+        y: Math.min(Math.max(y, 0), pageHeight),
         scale,
       };
     },
@@ -367,7 +396,7 @@ export function ServerBrowserSurface(props: {
 
   const focusInput = () => inputRef.current?.focus({ preventScroll: true });
   const openFind = () => {
-    if (!find) setFind({ text: "" });
+    if (!find) setFind({ text: "", pageUrl });
     else {
       findInput.current?.focus();
       findInput.current?.select();
@@ -386,7 +415,7 @@ export function ServerBrowserSurface(props: {
     )
       return;
     const sequence = ++findSequence.current;
-    setFind({ text: find.text, pending: sequence });
+    setFind({ text: find.text, pageUrl, pending: sequence });
     send({ type: "find", text: find.text, sequence, backwards });
   };
   const finding = find !== null;
@@ -399,11 +428,44 @@ export function ServerBrowserSurface(props: {
     if (pendingFind === undefined) return;
     const timer = setTimeout(() => {
       setFind((current) =>
-        current?.pending === pendingFind ? { text: current.text, result: "No response" } : current,
+        current?.pending === pendingFind
+          ? { text: current.text, pageUrl: current.pageUrl, result: "No response" }
+          : current,
       );
     }, 5_000);
     return () => clearTimeout(timer);
   }, [pendingFind]);
+
+  // A question blocks the page below it, so it takes the keyboard from the page and gives it
+  // back. Its field and buttons go away with it: without a new place for the keyboard, what is
+  // typed next would go to the chat's draft. Never take it from a draft or another panel.
+  const dialogOpen = control?.controller === "you" && control.dialog !== null;
+  const keepKeyboard = useCallback(() => {
+    const focused = canvasRef.current?.ownerDocument?.activeElement ?? null;
+    keyboardHereRef.current ||=
+      focused !== null &&
+      (focused === findInput.current || dialogRef.current?.contains(focused) === true);
+  }, []);
+  useLayoutEffect(() => {
+    const page = canvasRef.current;
+    const focused = page?.ownerDocument?.activeElement ?? null;
+    const lost =
+      keyboardHereRef.current &&
+      (focused === null ||
+        focused === page?.ownerDocument.body ||
+        dialogRef.current?.contains(focused) === true);
+    keyboardHereRef.current = false;
+    if (!dialogOpen) {
+      if (lost)
+        (control?.controller === "you" ? inputRef.current : page)?.focus({ preventScroll: true });
+      return;
+    }
+    if (!lost && focused !== inputRef.current && focused !== page) return;
+    const response = responseRef.current;
+    (response ?? dialogRef.current)?.focus({ preventScroll: true });
+    // A half-typed answer goes on where it was.
+    if (response && response.value === control.dialog?.defaultValue) response.select();
+  }, [control, dialogOpen]);
 
   // Keep typing out of chat and the previous page while an address loads.
   // If the user focused something else in the meantime, leave it there.
@@ -487,7 +549,7 @@ export function ServerBrowserSurface(props: {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!visible || accessDenied || hostSetup || !access || !cap || !canvas) return;
+    if (!visible || accessDenied || hostSetup || gaveUp || !access || !cap || !canvas) return;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     const painter = createPreviewFramePainter(canvas, () => {
       if (hasFrameRef.current) return;
@@ -515,8 +577,7 @@ export function ServerBrowserSurface(props: {
           else inputRef.current?.blur();
         },
         onPointer: (pointer) => {
-          const placed = placeAgentCursor(pointer, canvasRef.current, viewportRef.current);
-          if (placed) setAgentCursor(placed);
+          setAgentCursor(placeAgentCursor(pointer, canvasRef.current, viewportRef.current));
         },
         onClipboard: (text) => void copyPageText(text),
         onFind: (sequence, found) => {
@@ -524,6 +585,7 @@ export function ServerBrowserSurface(props: {
             current?.pending === sequence
               ? {
                   text: current.text,
+                  pageUrl: current.pageUrl,
                   result: found === null ? "Unavailable" : found ? "Found" : "No match",
                 }
               : current,
@@ -544,11 +606,17 @@ export function ServerBrowserSurface(props: {
           controlRef.current = next;
           setControl(next);
           controlChanged(next);
-          if (
-            next.dialog?.message !== previous?.dialog?.message ||
-            next.dialog?.defaultValue !== previous?.dialog?.defaultValue
-          )
-            setPromptText(next.dialog?.defaultValue ?? "");
+          // The stream also reconnects on resize. Only a dialog ID identifies the same
+          // question across connections. Older hosts can repeat the very same words.
+          const last = lastDialogRef.current;
+          lastDialogRef.current = next.dialog;
+          const newDialog =
+            (!previous && !next.dialog?.dialogId) ||
+            next.dialog?.dialogId !== last?.dialogId ||
+            next.dialog?.message !== last?.message ||
+            next.dialog?.defaultValue !== last?.defaultValue;
+          if (newDialog) setPromptText(next.dialog?.defaultValue ?? "");
+          if (newDialog || next.controller !== "you") keepKeyboard();
           if (next.dialog !== null) setFind(null);
           if (next.controller !== "you") {
             clearInput();
@@ -561,11 +629,14 @@ export function ServerBrowserSurface(props: {
           if (connected) return;
           setFileChooser(null);
           controlRef.current = null;
+          keepKeyboard();
           setControl(null);
           controlChanged(null);
           clearInput();
         },
         onHostSetup: setHostSetup,
+        onUnavailable: setUnavailable,
+        onGone: () => setUnavailable(null),
         onUnauthorized: () => {
           // Fresh tickets re-run this effect. Repeated refusals need an explicit retry.
           const refusals = ++unauthorizedRef.current;
@@ -587,8 +658,12 @@ export function ServerBrowserSurface(props: {
       painter.stop();
       if (refreshTimer !== null) clearTimeout(refreshTimer);
       client.stop();
+      // A replacement client never saw the old retry, so cannot clear its notice.
+      // Keep failures that stopped the stream until the person chooses Try again.
+      setUnavailable((current) => (current?.retrying ? null : current));
       if (clientRef.current === client) clientRef.current = null;
       controlRef.current = null;
+      keepKeyboard();
       setControl(null);
       // A picker is offered to one connection only; the next one gets its own offer.
       setFileChooser(null);
@@ -603,7 +678,9 @@ export function ServerBrowserSurface(props: {
     clearInput,
     environmentId,
     followSize,
+    gaveUp,
     hostSetup,
+    keepKeyboard,
     tabId,
     threadId,
     visible,
@@ -975,7 +1052,7 @@ export function ServerBrowserSurface(props: {
               autoComplete="off"
               spellCheck={false}
               value={find.text}
-              onChange={(event) => setFind({ text: event.target.value })}
+              onChange={(event) => setFind({ text: event.target.value, pageUrl })}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.nativeEvent.isComposing) {
                   event.preventDefault();
@@ -1014,6 +1091,7 @@ export function ServerBrowserSurface(props: {
       <div className="relative min-h-0 flex-1">
         <canvas
           ref={canvasRef}
+          inert={dialogOpen}
           tabIndex={-1}
           aria-label={previewStreamControlLabel(control)}
           className={cn(
@@ -1038,6 +1116,7 @@ export function ServerBrowserSurface(props: {
           scrolls the surface; 16px keeps iOS from zooming the app on focus. */}
         <textarea
           ref={inputRef}
+          inert={dialogOpen}
           aria-label="Browser page"
           aria-description="Press Shift+Escape to leave the browser page."
           autoCapitalize="off"
@@ -1102,14 +1181,29 @@ export function ServerBrowserSurface(props: {
         {control?.dialog ? (
           <div
             className="absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
+            ref={dialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-label="Browser dialog"
+            aria-describedby={dialogMessageId}
           >
-            <p className="break-words text-sm">{control.dialog.message}</p>
+            {/* The words below are the page's. The box has this app's look, so it says whose. */}
+            {control.dialog.type === "beforeunload" ? null : (
+              <p className="text-xs text-muted-foreground">
+                {control.dialog.type === "alert" ? "The page says:" : "The page asks:"}
+              </p>
+            )}
+            <p id={dialogMessageId} className="break-words text-sm">
+              {/* Chrome gives no words for a page that asks before it is left. */}
+              {control.dialog.type === "beforeunload"
+                ? "Leave this page? Changes you made may not be saved."
+                : control.dialog.message}
+            </p>
             {control.controller === "you" ? (
               <>
                 {control.dialog.type === "prompt" ? (
                   <Input
+                    ref={responseRef}
                     aria-label="Dialog response"
                     value={promptText}
                     onChange={(event) => setPromptText(event.target.value)}
@@ -1119,7 +1213,9 @@ export function ServerBrowserSurface(props: {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => send({ type: "dialog", accept: false })}
+                    onClick={() =>
+                      send({ type: "dialog", dialogId: control.dialog?.dialogId, accept: false })
+                    }
                   >
                     Dismiss
                   </Button>
@@ -1128,6 +1224,7 @@ export function ServerBrowserSurface(props: {
                     onClick={() =>
                       send({
                         type: "dialog",
+                        dialogId: control.dialog?.dialogId,
                         accept: true,
                         ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                       })
@@ -1152,6 +1249,21 @@ export function ServerBrowserSurface(props: {
           <Button variant="outline" size="sm" onClick={() => setHostSetup(null)}>
             Try again
           </Button>
+        </div>
+      ) : null}
+      {visible && unavailable && !hostSetup && !accessDenied ? (
+        <div className="visible absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
+          <p
+            role={unavailable.retrying ? "status" : "alert"}
+            className="max-w-sm text-sm text-muted-foreground"
+          >
+            {unavailable.message}
+          </p>
+          {unavailable.retrying ? null : (
+            <Button variant="outline" size="sm" onClick={() => setUnavailable(null)}>
+              Try again
+            </Button>
+          )}
         </div>
       ) : null}
       {visible && accessDenied ? (
@@ -1190,6 +1302,8 @@ function placeAgentCursor(
   viewport: PreviewStreamViewport | null,
 ): AgentCursorPlacement | null {
   if (!canvas || !viewport || canvas.width < 1 || canvas.height < 1) return null;
+  const pageHeight = visiblePageHeight(canvas, viewport);
+  if (pointer.y > pageHeight) return null;
   const box = { width: canvas.clientWidth, height: canvas.clientHeight };
   const fit = Math.min(box.width / canvas.width, box.height / canvas.height);
   const width = canvas.width * fit;
@@ -1198,6 +1312,6 @@ function placeAgentCursor(
     phase: pointer.phase,
     sequence: pointer.sequence,
     left: (box.width - width) / 2 + (pointer.x * width) / viewport.width,
-    top: (box.height - height) / 2 + (pointer.y * height) / viewport.height,
+    top: (box.height - height) / 2 + (pointer.y * height) / pageHeight,
   };
 }

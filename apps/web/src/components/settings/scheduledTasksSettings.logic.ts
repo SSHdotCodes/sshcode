@@ -2,17 +2,18 @@ import {
   scheduledMessageInstant,
   scheduledMessageLocalDateTime,
 } from "@t3tools/client-runtime/scheduled-message";
-import type {
-  EnvironmentId,
-  ProjectId,
-  ScheduledTask,
-  ScheduledTaskRunRecord,
-  ScheduledTaskSchedule,
-  ScheduledTaskUpsertSchedule,
-  ModelSelection,
-  RuntimeMode,
-  ProviderInteractionMode,
-  ServerSettings,
+import {
+  ScheduledTaskId,
+  type EnvironmentId,
+  type ProjectId,
+  type ScheduledTask,
+  type ScheduledTaskRunRecord,
+  type ScheduledTaskSchedule,
+  type ScheduledTaskUpsertSchedule,
+  type ModelSelection,
+  type RuntimeMode,
+  type ProviderInteractionMode,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
@@ -31,6 +32,9 @@ import { resolveSelectableModel } from "@t3tools/shared/model";
 import type { getCustomModelOptionsByInstance } from "../../modelSelection";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 
+import type { RepeatedMessage } from "./repeatedMessage";
+import type { SidebarThreadSummary } from "../../types";
+import { sidebarThreadAttentionLabel } from "../Sidebar.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
 import { formatClockTime, formatRelativeTime } from "../../timestampFormat";
 
@@ -47,6 +51,62 @@ export function onceLabel(
     ...(date.getFullYear() === new Date(nowMs).getFullYear() ? {} : { year: "numeric" }),
   });
   return `${day}, ${formatClockTime(date.getTime(), timestampFormat)}`;
+}
+
+/** An interval in the largest unit that divides it: "Every day", "Every 2 hours", "Every 90 min". */
+function intervalLabel(everyMs: number): string {
+  for (const [size, one, many] of [
+    [86_400_000, "day", "days"],
+    [3_600_000, "hour", "hours"],
+    [60_000, "min", "min"],
+  ] as const) {
+    const count = everyMs / size;
+    if (Number.isInteger(count))
+      return count === 1 && one !== "min" ? `Every ${one}` : `Every ${count} ${many}`;
+  }
+  return `Every ${Math.round(everyMs / 1000)} sec`;
+}
+
+/** What the chat of a task's latest run says in the chat list, as a line about that run. */
+const RUN_ATTENTION: Readonly<Record<string, string>> = {
+  Failed: "Last run failed",
+  "Needs approval": "Last run needs approval",
+  "Needs you": "Last run needs you",
+  "Plan ready": "Last run has a plan ready",
+  "Usage limit": "Last run hit a usage limit",
+};
+export function lastRunAttention(chat: SidebarThreadSummary | null): string | null {
+  return (chat && RUN_ATTENTION[sidebarThreadAttentionLabel(chat) ?? ""]) ?? null;
+}
+
+/**
+ * Tasks in the order somebody checks them: what failed, was missed or waits for an answer, then
+ * what runs next, then those waiting for a webhook, and paused ones last.
+ */
+export function scheduledTaskOrder<
+  T extends Pick<ScheduledTask, "id" | "enabled" | "lastRunStatus" | "missedRunAt" | "nextRunAt">,
+>(tasks: ReadonlyArray<T>, needsLook: (task: T) => boolean = () => false): ScheduledTaskId[] {
+  const rank = (task: T) =>
+    !task.enabled
+      ? 3
+      : task.lastRunStatus === "failed" || task.missedRunAt !== undefined || needsLook(task)
+        ? 0
+        : task.nextRunAt !== null
+          ? 1
+          : 2;
+  const due = (task: T) => (task.nextRunAt === null ? Infinity : Date.parse(task.nextRunAt));
+  return tasks
+    .map((task) => ({ id: task.id, rank: rank(task), due: due(task) }))
+    .sort((a, b) => a.rank - b.rank || (a.due === b.due ? 0 : a.due - b.due))
+    .map(({ id }) => id);
+}
+
+/** Computers whose tasks can be shown, then those that are away with nothing but a hint. */
+export function connectedFirst<T extends { readonly connection: { readonly phase: string } }>(
+  environments: ReadonlyArray<T>,
+): T[] {
+  const away = ({ connection }: T) => Number(connection.phase !== "connected");
+  return [...environments].sort((a, b) => away(a) - away(b));
 }
 
 /**
@@ -75,10 +135,7 @@ export function scheduleLabel(
       : value;
   };
   if (schedule.type === "interval") {
-    const minutes = schedule.everyMs / 60_000;
-    const every = Number.isInteger(minutes)
-      ? `Every ${minutes} min`
-      : `Every ${Math.round(schedule.everyMs / 1000)} sec`;
+    const every = intervalLabel(schedule.everyMs);
     const hours = schedule.hours?.split("-").map(clock).join("–");
     return [every, weekdays.length ? days : null, hours].filter(Boolean).join(" · ");
   }
@@ -173,6 +230,30 @@ export function scheduledRunJump(
     source: "user" as const,
     snippet: "",
   };
+}
+
+/** Runs that failed or wait for an answer stand above the rest, so forty fine ones can't hide one. */
+export function runHistoryGroups<
+  T extends Pick<ScheduledTaskRunRecord, "needs" | "dispatchStatus" | "runStatus">,
+>(runs: ReadonlyArray<T>): ReadonlyArray<{ title: string | null; runs: ReadonlyArray<T> }> {
+  const attention: T[] = [];
+  const others: T[] = [];
+  for (const run of runs)
+    (run.needs ||
+    run.runStatus === "failed" ||
+    run.dispatchStatus === "failed" ||
+    run.dispatchStatus === "interrupted"
+      ? attention
+      : others
+    ).push(run);
+  return attention.length && others.length
+    ? [
+        { title: "Failed or waiting", runs: attention },
+        { title: "Other runs", runs: others },
+      ]
+    : runs.length
+      ? [{ title: null, runs }]
+      : [];
 }
 
 export function runHistoryLabel(
@@ -273,7 +354,7 @@ export function createEmptyDraft(projectId: string, now = Date.now()): DraftStat
     ...intervalTimes(),
     timeOfDay: "09:00",
     onceAt: scheduledMessageLocalDateTime(now + 3_600_000),
-    savedRunAt: null,
+    savedRunAt: scheduledMessageInstant(now + 3_600_000, now),
     prepareWorkspace: false,
     weekdays: new Set([1, 2, 3, 4, 5]),
     projectId,
@@ -315,7 +396,7 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
     const runAt =
       draft.savedRunAt && scheduledMessageLocalDateTime(draft.savedRunAt) === draft.onceAt
         ? draft.savedRunAt
-        : scheduledMessageInstant(draft.onceAt, 0);
+        : (scheduledMessageInstant(draft.onceAt) ?? scheduledMessageInstant(draft.onceAt, 0));
     return runAt === null
       ? null
       : { type: "once", runAt, ...(draft.prepareWorkspace ? { prepareWorkspace: true } : {}) };
@@ -349,7 +430,24 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
   };
 }
 
-export function taskToDraft(task: ScheduledTask, defaultOnceAt?: string): DraftState {
+type TaskFields = Pick<
+  ScheduledTask,
+  | "id"
+  | "title"
+  | "prompt"
+  | "enabled"
+  | "schedule"
+  | "projectId"
+  | "threadId"
+  | "workspaceStrategy"
+  | "modelSelection"
+  | "accountPinned"
+  | "autoModel"
+  | "runtimeMode"
+  | "interactionMode"
+>;
+
+export function taskToDraft(task: TaskFields, defaultOnceAt?: string): DraftState {
   const schedule = task.schedule;
   const interval = schedule.type === "interval" ? schedule : undefined;
   const weekdays =
@@ -415,6 +513,20 @@ export function taskToDraft(task: ScheduledTask, defaultOnceAt?: string): DraftS
       schedule.type === "webhook" && schedule.maxDeliveryAgeMinutes != null
         ? String(schedule.maxDeliveryAgeMinutes)
         : "",
+  };
+}
+
+/** A new daily task that sends the message where it was written. */
+export function repeatedMessageDraft(message: RepeatedMessage): DraftState {
+  return {
+    ...taskToDraft({
+      ...message,
+      id: ScheduledTaskId.make("new"),
+      title: "",
+      enabled: true,
+      schedule: { type: "fixed_time", timeOfDay: message.timeOfDay },
+    }),
+    editingId: null,
   };
 }
 

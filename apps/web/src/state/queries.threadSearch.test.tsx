@@ -146,6 +146,24 @@ describe("useThreadSearch", () => {
     }
   });
 
+  it("leaves time for the computers to answer within 100 ms of a burst", () => {
+    const settled = new Set<string>();
+    const onResult = (result: ThreadSearch) => {
+      if (result.query) settled.add(result.query);
+    };
+    for (const query of ["", "l", "la", "lam", "lamp"]) {
+      act(() => vi.advanceTimersByTime(25));
+      const element = <Probe query={query} onResult={onResult} />;
+      act(() => {
+        if (renderer) renderer.update(element);
+        else renderer = create(element);
+      });
+    }
+    expect(settled.size).toBe(0);
+    act(() => vi.advanceTimersByTime(50));
+    expect([...settled]).toEqual(["lamp"]);
+  });
+
   it("searches a letter typed after a pause at once, and a burst only when it ends", () => {
     const results: ThreadSearch[] = [];
     const type = (query: string, afterMs: number) => {

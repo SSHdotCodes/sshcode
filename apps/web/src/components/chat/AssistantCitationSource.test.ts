@@ -553,6 +553,22 @@ describe("assistant citation source lifecycle", () => {
     }
   });
 
+  it("reveals an older quote directly across a gap, even only a few loaded rows away", () => {
+    const source = createSource();
+    try {
+      source.scrollNode.scrollTop = 2_000;
+      source.target.activationRef.current.acrossGap = true;
+      source.mount();
+      source.flushFrame();
+      expect(source.scrollToOffset).toHaveBeenCalledExactlyOnceWith({
+        offset: 80,
+        animated: false,
+      });
+    } finally {
+      source.cleanup();
+    }
+  });
+
   it("does not erase another highlight when its source unmounts", async () => {
     const source = createSource();
     source.mount();

@@ -114,6 +114,28 @@ describe("applyLiveProgressReport", () => {
     expect(report(T0, { update: "x" }, { pace: 1 }).progress.pace).toBeUndefined();
   });
 
+  it("keeps the current stage without learning an hour of lost connection as work", () => {
+    report(T0 + MINUTE, {
+      update: "Checking the result",
+      stages: [{ title: "Check", status: "active", minutes: 4 }],
+    });
+    beginLiveProgressWork(THREAD, T0 + HOUR, true);
+    beginLiveProgressWork(THREAD, T0 + HOUR, true);
+    expect(liveProgressFor(THREAD)).toMatchObject({
+      startedAt: T0 + HOUR,
+      etaAt: T0 + HOUR + 4 * MINUTE,
+      updates: [{ text: "Checking the result", at: T0 + MINUTE }],
+    });
+    const done = report(
+      T0 + HOUR + 3 * MINUTE,
+      {
+        stages: [{ title: "Check", status: "done" }],
+      },
+      { workStartedAt: T0 + HOUR },
+    );
+    expect(done.samples).toEqual([{ estimatedMinutes: 4, actualMinutes: 3 }]);
+  });
+
   it("starts over when the chat begins other work", () => {
     report(T0 + MINUTE, { update: "Old task" });
     beginLiveProgressWork(THREAD, T0);

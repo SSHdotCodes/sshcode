@@ -24,7 +24,7 @@ import { Input } from "../ui/input";
 import { useComposerDialogFinalFocus } from "./composerEventScope";
 
 /**
- * Saves an API key directly from the composer into the same Settings › API keys
+ * Saves an API key directly from the composer into the same Settings › Providers › API keys
  * store used by `ApiKeysSettings`. The value stays only inside this dialog's
  * state and the redacted RPC payload: it is cleared on submit, wiped in
  * `finally`, never logged or persisted, and only `onSaved(name)` leaves here.
@@ -103,7 +103,7 @@ export function AddSecretDialog(props: {
         <DialogHeader>
           <DialogTitle>Add a secret</DialogTitle>
           <DialogDescription>
-            Saved in Settings › API keys for private chats. Only{" "}
+            Saved in Settings › Providers for private chats. Only{" "}
             <span className="font-mono">{`{{NAME}}`}</span> is added to this message.
           </DialogDescription>
         </DialogHeader>
@@ -158,8 +158,10 @@ export function AddSecretDialog(props: {
             </div>
             {remote ? (
               <p role="alert" className="text-xs text-warning-foreground">
-                Save keys on the computer running SSHCode. Keys are saved only from a direct
-                connection.
+                Save keys on the computer running SSHCode.{" "}
+                {ownerAccess === "not-owner"
+                  ? "This window isn’t signed in as its owner."
+                  : "Keys are saved only from a direct connection."}
               </p>
             ) : error !== null ? (
               <p role="alert" className="text-xs text-destructive">

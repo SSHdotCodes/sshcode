@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import { act, useState } from "react";
 import { createPortal } from "react-dom";
@@ -21,8 +23,10 @@ import {
 } from "./ComposerWorkflow";
 import { exampleWorkflow } from "./workflowExamples";
 
+const ignorePick = () => {};
+
 /** A message box with its list outside of it, as the app draws them, beside another chat's box. */
-function Boxes() {
+function Boxes({ onPicked = ignorePick }: { onPicked?: () => void }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const { pending, pickerOpen } = useComposerWorkflow("left");
   return (
@@ -37,7 +41,7 @@ function Boxes() {
               environmentId={EnvironmentId.make("mac")}
               targetKey="left"
               anchor={anchor}
-              onPicked={() => {}}
+              onPicked={onPicked}
             />,
             document.body,
           )
@@ -65,6 +69,7 @@ const press = (target: Element, key: string) => {
 };
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.workflows = [{ ...exampleWorkflow("2026-11-06T17:00:00.000Z", false), name: "Opus team" }];
   state.navigate.mockReset();
@@ -101,6 +106,28 @@ it("lets Enter press the button that is focused in the list", () => {
   expect(list()).toBeNull();
 });
 
+it.each(["moved", "removed"])(
+  "keeps Enter on the workflow the pointer selected when it is %s",
+  (change) => {
+    const other = { ...exampleWorkflow("2026-11-07T17:00:00.000Z", false), name: "Other team" };
+    act(() => {
+      list()!.children[0]!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    });
+    state.workflows = change === "moved" ? [other, ...state.workflows] : [other];
+    act(() => root.render(<Boxes onPicked={vi.fn()} />));
+    expect(list()?.textContent).toContain("Other team");
+    press(box("left"), "Enter");
+    if (change === "moved") {
+      expect(container.querySelector("output")?.textContent).toBe("Opus team");
+    } else {
+      expect(container.querySelector("output")).toBeNull();
+      expect(list()).not.toBeNull();
+      act(() => list()!.querySelector("button")!.click());
+      expect(container.querySelector("output")?.textContent).toBe("Other team");
+    }
+  },
+);
+
 it("shows the workflow the arrow keys chose, also under a resting pointer", () => {
   state.workflows = Array.from({ length: 20 }, (_, index) => ({
     ...exampleWorkflow("2026-11-06T17:00:00.000Z", false),
@@ -125,4 +152,15 @@ it("shows the workflow the arrow keys chose, also under a resting pointer", () =
   expect(chosen()).toBe("Team 12");
   mouse("mousemove");
   expect(chosen()).toBe("Team 9");
+});
+
+it("shows an alias in the picker and attaches the real workflow", async () => {
+  expect(list()!.textContent).toContain("Opus team");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(list()!.textContent).not.toContain("Opus team");
+  expect(list()!.textContent).toMatch(/Task \w+/);
+  expect(press(box("left"), "Enter")).toBe(false);
+  expect(container.querySelector("output")!.textContent).toBe("Opus team");
 });

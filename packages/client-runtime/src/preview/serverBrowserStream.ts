@@ -23,6 +23,7 @@ export interface PreviewStreamControl {
   readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
   readonly generation: number;
   readonly dialog: null | {
+    readonly dialogId?: string;
     readonly type: string;
     readonly message: string;
     readonly defaultValue: string;
@@ -46,6 +47,7 @@ export const previewStreamControlLabel = (control: PreviewStreamControl | null):
 const isPreviewStreamDialog = (value: unknown): value is PreviewStreamControl["dialog"] =>
   value === null ||
   (typeof value === "object" &&
+    (!("dialogId" in value) || typeof value.dialogId === "string") &&
     "type" in value &&
     typeof value.type === "string" &&
     "message" in value &&
@@ -57,7 +59,12 @@ const isPreviewStreamDialog = (value: unknown): value is PreviewStreamControl["d
 export type PreviewStreamInput =
   | { readonly type: "takeControl" }
   | { readonly type: "releaseControl" }
-  | { readonly type: "dialog"; readonly accept: boolean; readonly promptText?: string }
+  | {
+      readonly type: "dialog";
+      readonly dialogId?: string | undefined;
+      readonly accept: boolean;
+      readonly promptText?: string;
+    }
   | { readonly type: "viewport"; readonly setting: PreviewViewportSetting }
   | {
       readonly type: "mouse";
@@ -223,6 +230,11 @@ export interface PreviewStreamTarget {
   readonly interactive?: boolean;
 }
 
+export interface PreviewStreamUnavailable {
+  readonly message: string;
+  readonly retrying: boolean;
+}
+
 export interface PreviewStreamEvents {
   /** One complete JPEG frame. */
   readonly onFrame: (jpeg: ArrayBuffer) => void;
@@ -249,6 +261,12 @@ export interface PreviewStreamEvents {
   readonly onGone?: () => void;
   /** The server's browser cannot start until its host is set up. The client has stopped. */
   readonly onHostSetup?: (setup: PreviewStreamHostSetup) => void;
+  /**
+   * Why the page did not open, in words to show. The client tries again by itself while
+   * `retrying`, else it has stopped. Null once a page is there after all. Without this
+   * callback a page that cannot open reads as a refused connection.
+   */
+  readonly onUnavailable?: (failure: PreviewStreamUnavailable | null) => void;
 }
 
 export interface PreviewStreamClient {
@@ -309,6 +327,12 @@ export function createPreviewStreamClient(
   let failures = 0;
   let control: PreviewStreamControl | null = null;
   let fileChooser: string | null = null;
+  let unavailable = false;
+  const shown = () => {
+    if (!unavailable) return;
+    unavailable = false;
+    events.onUnavailable?.(null);
+  };
 
   const connect = () => {
     if (stopped) return;
@@ -322,6 +346,7 @@ export function createPreviewStreamClient(
       if (socket !== ws) return;
       if (event.data instanceof ArrayBuffer) {
         failures = 0;
+        shown();
         ws.send(ACK_MESSAGE);
         events.onFrame(event.data);
         return;
@@ -355,8 +380,20 @@ export function createPreviewStreamClient(
         sequence,
         found,
         tabId,
+        message: reason,
+        retrying,
       } = message as Record<string, unknown>;
       if (
+        type === "unavailable" &&
+        typeof reason === "string" &&
+        typeof retrying === "boolean" &&
+        events.onUnavailable
+      ) {
+        unavailable = true;
+        // The close that follows would read as a refusal.
+        stopped = !retrying;
+        events.onUnavailable({ message: reason, retrying });
+      } else if (
         type === "fileChooser" &&
         typeof id === "string" &&
         typeof multiple === "boolean" &&
@@ -404,6 +441,7 @@ export function createPreviewStreamClient(
         });
       } else if (type === "viewport" && typeof width === "number" && typeof height === "number") {
         failures = 0;
+        shown();
         events.onViewport({ width, height });
       } else if (
         type === "probe" &&

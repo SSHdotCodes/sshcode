@@ -12,7 +12,7 @@ import { isObject } from "effect/Predicate";
 import { parse as parseToml } from "smol-toml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { InternetReach, ProviderReach } from "../provider/internetReach.ts";
+import { bypassesProxy, InternetReach, ProviderReach } from "../provider/internetReach.ts";
 import {
   isProviderAnswerCutOff,
   isProviderBusyMessage,
@@ -134,21 +134,6 @@ const targetFromUrl = (raw: string, keepScheme: boolean): string | null => {
   return `${parsed.protocol}//${host.includes(":") ? `[${host}]` : host}${port}`;
 };
 
-const bypassesProxy = (gateway: string, noProxy: string | undefined) => {
-  const url = URL.parse(gateway);
-  if (!url || !noProxy) return false;
-  const port = url.port || (url.protocol === "http:" ? 80 : 443);
-  return noProxy
-    .toLowerCase()
-    .split(/[,\s]+/u)
-    .some((entry) => {
-      if (entry === "*") return true;
-      const suffix = entry.replace(/^\*?\./u, "");
-      const host = entry.includes(":") ? `${url.hostname}:${port}` : url.hostname;
-      return host === suffix || host.endsWith(`.${suffix}`);
-    });
-};
-
 // Instance ids carry an account suffix (claudeAgent_work, codex_work, antigravity_pro).
 export function providerHost(instanceId: string) {
   if (instanceId.startsWith("claude")) return "api.anthropic.com";
@@ -255,6 +240,14 @@ export const makeProviderReachTarget = Effect.gen(function* () {
     const http = gateway?.startsWith("http:");
     const names = http ? ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] : PROXY_VARIABLES;
     const proxy = names.map(instanceEnv).find(Boolean);
+    // An account can also set it empty, so that nothing goes past the computer's proxy.
+    const accountExceptions =
+      instanceEnv("NO_PROXY") ??
+      instanceEnv("no_proxy") ??
+      (instanceVars.some(({ name, value }) => /^no_proxy$/i.test(name) && value === "")
+        ? ""
+        : undefined);
+    const noProxy = accountExceptions ?? processEnv.NO_PROXY ?? processEnv.no_proxy;
     if (gateway !== undefined) {
       const target = targetFromUrl(gateway, false);
       if (target === null) return null;
@@ -262,16 +255,33 @@ export const makeProviderReachTarget = Effect.gen(function* () {
       // Resolve the computer's proxy for custom ports here, preserving direct exceptions.
       const via = proxy ?? names.map(envValue).find(Boolean);
       if (!via) return target;
-      if (bypassesProxy(gateway, envValue("NO_PROXY") ?? envValue("no_proxy")))
-        return targetFromUrl(gateway, true);
+      if (bypassesProxy(gateway, noProxy)) return targetFromUrl(gateway, true);
       return targetFromUrl(via, true);
     }
-    if (proxy) return targetFromUrl(proxy, true);
-    if (instanceId.startsWith("codex") && instanceEnv("OPENAI_API_KEY") !== undefined)
-      return CODEX_API_HOST;
-    return providerHost(instanceId);
+    const host =
+      instanceId.startsWith("codex") && instanceEnv("OPENAI_API_KEY") !== undefined
+        ? CODEX_API_HOST
+        : providerHost(instanceId);
+    // A bare host goes through the computer's proxy choice in makeProviderProbe.
+    // Resolve an account override here, including an exception to that proxy.
+    if (proxy || accountExceptions !== undefined) {
+      const via = proxy ?? names.map(envValue).find(Boolean);
+      if (via) return bypassesProxy(host, noProxy) ? `https://${host}` : targetFromUrl(via, true);
+    }
+    return host;
   });
 });
+
+/** A fallback host is just another internet check. Only a known provider can veto a retry. */
+export const reachesProviderTarget = (
+  target: string | null,
+  internet: Effect.Effect<boolean | undefined>,
+  probe: (host: string) => Effect.Effect<boolean>,
+): Effect.Effect<boolean> => {
+  if (target === null) return Effect.succeed(true);
+  if (target !== GENERAL_HOST) return probe(target);
+  return internet.pipe(Effect.flatMap((up) => (up ? Effect.succeed(true) : probe(target))));
+};
 
 /**
  * Whether a run's provider can be reached, as far as this computer can tell. A network can block
@@ -291,13 +301,7 @@ export const makeReachesProvider = Effect.gen(function* () {
           ? undefined
           : yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
       const target = yield* resolveProviderReachTarget(instanceId, settings);
-      if (target === null) return true;
-      // The rest of the internet can be up while this host is down, and vice versa.
-      // A cut stream must wait for it too, or the usual five retries can all be spent offline.
-      if (target !== GENERAL_HOST) return yield* provider(target);
-      return yield* internet.pipe(
-        Effect.flatMap((up) => (up ? Effect.succeed(true) : provider(target))),
-      );
+      return yield* reachesProviderTarget(target, internet, provider);
     });
   };
 });

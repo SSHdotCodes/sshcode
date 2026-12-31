@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { findFolderTrouble, FreeDiskBytes } from "../app/folderTrouble.ts";
@@ -76,7 +77,10 @@ export const make = Effect.gen(function* () {
   const state = yield* DesktopState.DesktopState;
   const httpClient = yield* HttpClient.HttpClient;
   const services = yield* Effect.context<
-    FileSystem.FileSystem | Path.Path | NetService.NetService
+    | FileSystem.FileSystem
+    | Path.Path
+    | NetService.NetService
+    | ChildProcessSpawner.ChildProcessSpawner
   >();
   const freeDiskBytes = yield* FreeDiskBytes;
   const troubleRef = yield* Ref.make<DesktopServerTrouble | null>(null);

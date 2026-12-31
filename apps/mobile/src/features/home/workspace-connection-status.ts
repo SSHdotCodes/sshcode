@@ -32,7 +32,7 @@ function workspaceConnectionStatusLabel(state: WorkspaceState): string {
     return `Reconnecting to ${state.connectingEnvironments[0]!.environmentLabel}`;
   }
   if (state.connectingEnvironments.length > 1) {
-    return `Reconnecting ${state.connectingEnvironments.length} computers`;
+    return "Reconnecting…";
   }
   if (state.hasPendingShellSnapshot) {
     return state.hasLoadedShellSnapshot ? "Syncing chats…" : "Loading chats…";

@@ -113,16 +113,11 @@ export function LiveStatusRow({
     <WorkLogRow
       ref={observe}
       icon={
-        <svg
-          aria-hidden
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="currentColor"
-          className="live-status-mark shrink-0 text-foreground"
-        >
-          <path d="M12 1.5c.5 0 .9.4 1 .9l1 6.6 6.6 1c.5.1.9.5.9 1s-.4.9-.9 1l-6.6 1-1 6.6c-.1.5-.5.9-1 .9s-.9-.4-1-.9l-1-6.6-6.6-1c-.5-.1-.9-.5-.9-1s.4-.9.9-1l6.6-1 1-6.6c.1-.5.5-.9 1-.9z" />
-        </svg>
+        <span aria-hidden className="live-status-mark flex shrink-0 text-foreground">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M12 1.5c.5 0 .9.4 1 .9l1 6.6 6.6 1c.5.1.9.5.9 1s-.4.9-.9 1l-6.6 1-1 6.6c-.1.5-.5.9-1 .9s-.9-.4-1-.9l-1-6.6-6.6-1c-.5-.1-.9-.5-.9-1s.4-.9.9-1l6.6-1 1-6.6c.1-.5.5-.9 1-.9z" />
+          </svg>
+        </span>
       }
       label={
         <span className="flex items-baseline gap-2 font-sans">

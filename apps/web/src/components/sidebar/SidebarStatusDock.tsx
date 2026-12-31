@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { useAtomValue } from "@effect/atom-react";
 import {
   LIMIT_TONE_COLOR,
@@ -50,8 +51,13 @@ const RING_STROKE = 2.25;
 const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
-const ringName = (ring: StatusRing) =>
-  ring.label ?? PROVIDER_DISPLAY_NAMES[ring.limits.driver] ?? String(ring.limits.driver);
+function useRingName(ring: StatusRing) {
+  const accountName = useAccountName();
+  const { driver } = ring.limits;
+  return ring.label == null
+    ? (PROVIDER_DISPLAY_NAMES[driver] ?? String(driver))
+    : accountName(ring.key, ring.label, driver);
+}
 
 /** Only older readings behind it: newest read timestamp, or null when any reading is live. */
 function olderReadingTimestamp({ limits: { pool } }: StatusRing): number | null {
@@ -81,10 +87,11 @@ function describeWindow(window: StatusRing["limits"]["tightest"], now: number): 
 function PlanTooltip({ ring, now }: { ring: StatusRing; now: number }) {
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const asOf = olderReadingTimestamp(ring);
+  const name = useRingName(ring);
   return (
     <TooltipPopup side="top">
       <div className="flex flex-col gap-0.5 py-0.5">
-        <span className="font-medium">{ringName(ring)}</span>
+        <span className="font-medium">{name}</span>
         {asOf !== null ? (
           <span className="opacity-70">
             {formatAsOf(asOf, now, (ms) => formatClockTime(ms, timestampFormat))}
@@ -110,7 +117,7 @@ function LimitRing({ ring, now, onOpen }: PlanProps) {
   const { tightest, driver, pool } = ring.limits;
   const older = isOlderReading(ring);
   const used = usedShare(ring);
-  const name = ringName(ring);
+  const name = useRingName(ring);
   return (
     <Tooltip>
       <TooltipTrigger
@@ -178,7 +185,7 @@ function LimitBar({ ring, now, onOpen }: PlanProps) {
   const tone = spent ? "critical" : limitTone(usedShare(ring));
   // The bar fills with what is left, as on the Limits page and in the chat's details.
   const left = remainingPercent(tightest);
-  const name = ringName(ring);
+  const name = useRingName(ring);
   const resetsAt = upcomingResetAt(tightest, now);
   return (
     <Tooltip>

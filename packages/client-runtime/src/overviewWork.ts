@@ -1,5 +1,5 @@
 import type { OverviewScopedRow } from "./overviewDigest.ts";
-import { formatElapsedLabel } from "@t3tools/shared/chatControls";
+import { formatElapsedLabel, turnWait, turnWaitLabel } from "@t3tools/shared/chatControls";
 import { privacyLabel } from "./privacy.ts";
 import type {
   OrchestrationV2ThreadShell,
@@ -12,9 +12,13 @@ import * as DateTime from "effect/DateTime";
 import type { NeedsYouRow } from "./needsYou.ts";
 import { chatIsUnread } from "./state/chatOrder.ts";
 import { presentThreadShell } from "./state/models.ts";
-import { providerRetryLabel } from "./state/providerErrorPresentation.ts";
-import { reportedStepText } from "./state/sessionBoxes.ts";
-import { activeSubagentProgress, monitorReport } from "./state/threadExecution.ts";
+import { providerRetryLabel, type ClockTimeFormatter } from "./state/providerErrorPresentation.ts";
+import { pendingRequestText, reportedStepText, silentStep } from "./state/sessionBoxes.ts";
+import {
+  activeSubagentProgress,
+  monitorReport,
+  presentBackgroundWaitInThreadRow,
+} from "./state/threadExecution.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -116,6 +120,7 @@ export function overviewWork(
   working: boolean,
   now: number,
   history?: ThreadCatchUp,
+  formatClockTime?: ClockTimeFormatter,
 ) {
   const progress = working ? shell.liveProgress : undefined;
   const requestAt = shell.latestUserAuthoredMessageAt ?? shell.latestUserMessageAt;
@@ -178,24 +183,30 @@ export function overviewWork(
   const lastDone = progress?.stages.findLast((s) => s.status === "done");
   const status: string[] = [];
   if (working) {
+    // Only a snoozed chat still asks here; every other one stands under "Needs you".
+    const wait = turnWait(shell);
+    const asks = pendingRequestText(shell);
+    if (asks !== null) status.push(asks);
     if (shell.status === "failed" && shell.providerRetryAt !== undefined) {
-      status.push(providerRetryLabel(shell.providerRetryAt, now));
+      status.push(providerRetryLabel(shell.providerRetryAt, now, formatClockTime, wait));
     }
     const counts = shell.longRunningWork;
-    const agents = activeSubagentProgress(background);
+    const agents = activeSubagentProgress(background, formatClockTime);
     const children = counts?.runningSubagentCount ?? agents.running;
     if (stage) status.push(stage.title);
     if (typeof progress?.percent === "number") status.push(Math.round(progress.percent) + "%");
     if (progress?.etaAt && progress.etaAt > now)
       status.push("ETA " + formatLocalClockTime(progress.etaAt));
     if (children) {
-      if (agents.done && !agents.issues && agents.running === children) {
+      if (agents.done && !agents.issues && !agents.paused && agents.running === children) {
         status.push(agents.done + "/" + (agents.done + children) + " subagents done");
       } else {
         status.push(children === 1 ? "1 subagent running" : children + " subagents running");
-        if (agents.issues) status.push(agents.outcomes);
+        if ((agents.issues || agents.paused) && agents.outcomes) status.push(agents.outcomes);
       }
     }
+    const resting = agents.pausedLine ?? agents.heldLine;
+    if (resting) status.push(resting);
     if (monitors) {
       const only = monitors === 1 && watchers.length === 1 ? watchers[0] : undefined;
       status.push(
@@ -206,9 +217,16 @@ export function overviewWork(
             : monitors + " monitors",
       );
     }
-    if (!status.length && !updates.length && shell.currentStep?.running)
-      status.push(reportedStepText(shell.currentStep));
+    // A chat at rest until its timer or background command is done says so, like its row in the list.
+    const rest = shell.activeRunId ? null : presentBackgroundWaitInThreadRow(background);
+    if (!status.length && rest !== null) status.push(rest);
     if (!status.length && shell.blockedOnThreadWait) status.push("Waiting on another chat");
+    if (!status.length && wait !== null) status.push(turnWaitLabel(wait));
+    if (!status.length && shell.currentStep?.running) {
+      const silent = silentStep(shell, updates[0]?.at ?? 0, now);
+      if (silent !== null) status.push(silent.text + " · " + formatElapsedLabel(silent.forMs));
+      else if (!updates.length) status.push(reportedStepText(shell.currentStep));
+    }
     if (
       !status.length &&
       (shell.activityRunStatus === "starting" || shell.activityRunStatus === "preparing")
@@ -248,8 +266,9 @@ export function overviewJob(
   machine: string | null,
   history?: ThreadCatchUp,
   localLastVisitedAt?: string,
+  formatClockTime?: ClockTimeFormatter,
 ) {
-  const work = hidden ? null : overviewWork(row.shell, working, now, history);
+  const work = hidden ? null : overviewWork(row.shell, working, now, history, formatClockTime);
   const latest = work?.latest ?? null;
   const age = latest?.at ? updateAge(latest.at, now) : null;
   const visitedAt = row.shell.lastVisitedAt;

@@ -1415,6 +1415,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         {props.searchMatch &&
         !privacy &&
         (props.searchMatch.messageId !== null ||
+          props.searchMatch.matchedPullRequest ||
           props.searchMatch.matchedModel ||
           props.searchMatch.matchedHarness) ? (
           <View className="mt-0.5">

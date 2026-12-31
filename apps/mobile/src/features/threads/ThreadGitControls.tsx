@@ -13,11 +13,13 @@ import {
   type GitActionRequestInput,
   requiresDefaultBranchConfirmation,
   resolveQuickAction,
+  withReviewedPaths,
 } from "@t3tools/client-runtime/state/vcs";
 import { useNavigation } from "@react-navigation/native";
 import { NativeHeaderToolbar } from "../../native/StackHeader";
 import { useCallback, useMemo } from "react";
 import { Alert } from "react-native";
+import { useEnvironmentServerConfigValue } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
 import {
   basename,
@@ -117,9 +119,11 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
   const navigation = useNavigation();
   const openPullRequest = useOpenPullRequest();
   const environmentId = props.environmentId;
-  const canWriteSourceControl = useEnvironmentScope(
-    environmentId ? EnvironmentId.make(String(environmentId)) : null,
-    AuthSourceControlWriteScope,
+  const target = environmentId ? EnvironmentId.make(String(environmentId)) : null;
+  const canWriteSourceControl = useEnvironmentScope(target, AuthSourceControlWriteScope);
+  const canFinishEmptyMerge = useEnvironmentServerConfigValue(
+    target,
+    (config) => config?.environment.capabilities.gitEmptyMerge === true,
   );
   const threadId = props.threadId;
   const { gitStatus, gitOperationLabel, onPull, onRunAction } = props;
@@ -139,7 +143,13 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
         hint: "This workspace is not a git repository.",
       };
     }
-    const action = resolveQuickAction(gitStatus, busy, isDefaultRef, hasPrimaryRemote);
+    const action = resolveQuickAction(
+      gitStatus,
+      busy,
+      isDefaultRef,
+      hasPrimaryRemote,
+      canFinishEmptyMerge,
+    );
     return !canWriteSourceControl && (action.kind === "run_pull" || action.kind === "run_action")
       ? {
           ...action,
@@ -147,7 +157,15 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
           hint: "This connection cannot change source control.",
         }
       : action;
-  }, [busy, canWriteSourceControl, gitStatus, hasPrimaryRemote, isDefaultRef, isRepo]);
+  }, [
+    busy,
+    canFinishEmptyMerge,
+    canWriteSourceControl,
+    gitStatus,
+    hasPrimaryRemote,
+    isDefaultRef,
+    isRepo,
+  ]);
 
   const quickActionHint = quickAction.disabled
     ? (quickAction.hint ?? "This action is unavailable.")
@@ -204,7 +222,10 @@ function useThreadGitControlModel(props: ThreadGitMenuProps) {
         return;
       }
 
-      await onRunAction({ ...input, expectedBranch: branchName ?? null });
+      await onRunAction({
+        ...withReviewedPaths(input, gitStatus),
+        expectedBranch: branchName ?? null,
+      });
     },
     [
       canWriteSourceControl,

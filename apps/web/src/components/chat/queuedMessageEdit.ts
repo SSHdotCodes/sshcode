@@ -1,5 +1,4 @@
 import type { ChatAttachment } from "@t3tools/contracts";
-import { readFileAsDataUrl } from "../../lib/imageCompression";
 import {
   useComposerDraftStore,
   type ComposerThreadTarget,
@@ -7,6 +6,7 @@ import {
   type ComposerImageAttachment,
 } from "../../composerDraftStore";
 import { releaseDraftAttachments } from "../../lib/attachmentUploadQueue";
+import { serializeComposerImages } from "./composerImagePersistence";
 
 /** Staged attachments upload as soon as they are added, so a dropped edit must release them. */
 export function discardQueuedEditDraft(target: ComposerThreadTarget): void {
@@ -52,22 +52,7 @@ export async function prepareQueuedEditAttachments(input: {
 export async function persistQueuedEditImages(target: ComposerThreadTarget): Promise<void> {
   const store = useComposerDraftStore.getState();
   const images = store.getComposerDraft(target)?.images ?? [];
-  const encoded = await Promise.all(
-    images.map(async (image) => {
-      try {
-        return {
-          id: image.id,
-          name: image.name,
-          mimeType: image.mimeType,
-          sizeBytes: image.sizeBytes,
-          dataUrl: await readFileAsDataUrl(image.file),
-          ...(image.source ? { source: image.source } : {}),
-        };
-      } catch {
-        return null;
-      }
-    }),
-  );
+  const encoded = await serializeComposerImages(images, []);
   const latest = useComposerDraftStore.getState().getComposerDraft(target);
   if (!latest) return;
   const liveIds = new Set(latest.images.map((image) => image.id));
@@ -76,6 +61,6 @@ export async function persistQueuedEditImages(target: ComposerThreadTarget): Pro
       .filter((item) => liveIds.has(item.id))
       .map((item) => [item.id, item]),
   );
-  for (const item of encoded) if (item && liveIds.has(item.id)) existing.set(item.id, item);
+  for (const item of encoded) if (liveIds.has(item.id)) existing.set(item.id, item);
   await store.syncPersistedAttachments(target, [...existing.values()]);
 }

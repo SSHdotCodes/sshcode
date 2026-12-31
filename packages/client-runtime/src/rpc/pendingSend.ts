@@ -66,7 +66,7 @@ export const awaitSendSession = Effect.fn("EnvironmentRpc.awaitSendSession")(fun
   return Option.isSome(next) ? next.value : yield* unavailable("is not connected.");
 });
 
-/** Call only with an exact payload bearing a server-replayable command or message ID. */
+/** Use only for a repeatable read or an exact payload bearing a replayable command or message ID. */
 export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRecovery")(function* <
   A,
   E,
@@ -150,7 +150,7 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
   }
 });
 
-/** Replay an identified command after a dropped connection, but never queue it while offline. */
+/** Retry a read or identified command after a drop, without queuing it while offline. */
 export const sendConnectedCommand = Effect.fn("EnvironmentRpc.sendConnectedCommand")(function* <
   A,
   E,

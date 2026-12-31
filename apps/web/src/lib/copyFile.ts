@@ -3,6 +3,7 @@
  * another app. The same people may use it as "Save file": the owner of the computer the file is on.
  */
 import { savedName, writeFailure } from "@t3tools/client-runtime/file-save";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import type { AssetResource, DesktopCopyFileBridge, EnvironmentId } from "@t3tools/contracts";
 import { mediaMimeTypeFromExtension } from "@t3tools/shared/filePreview";
 
@@ -44,16 +45,24 @@ const COPY_REASONS: Readonly<Record<string, string>> = {
   not_owner: "Only the owner of this computer can copy files from it.",
 };
 
-const copyWords = (name: string): TransferWords => ({
-  running: `Copying ${name}…`,
-  done: `Copied ${name}`,
-  doneDetail: "You can paste it into Finder or another app.",
-  failed: `Could not copy ${name}`,
-  reason: (error) =>
-    (typeof error === "object" && error !== null && "reason" in error
-      ? COPY_REASONS[String(error.reason)]
-      : undefined) ?? (error instanceof Error ? error.message : "Please try again."),
-});
+const copyWords = (name: string, privacyKey = name): TransferWords => {
+  const alias = privacyLabel(true, "File", privacyKey, name);
+  return {
+    running: `Copying ${name}…`,
+    done: `Copied ${name}`,
+    doneDetail: "You can paste it into Finder or another app.",
+    failed: `Could not copy ${name}`,
+    hidden: {
+      running: `Copying ${alias}…`,
+      done: `Copied ${alias}`,
+      failed: `Could not copy ${alias}`,
+    },
+    reason: (error) =>
+      (typeof error === "object" && error !== null && "reason" in error
+        ? COPY_REASONS[String(error.reason)]
+        : undefined) ?? (error instanceof Error ? error.message : "Please try again."),
+  };
+};
 
 /** A new file on this Mac that takes the clipboard once it is whole. */
 function clipboardDestination(
@@ -115,14 +124,19 @@ export async function copyLinkedFile(file: LinkedFile): Promise<void> {
   const bridge = bridgeOf();
   if (bridge === undefined) return;
   const name = savedName(file.absolutePath);
-  const words = copyWords(name);
+  const words = copyWords(name, file.absolutePath);
   let destination: Destination;
   try {
     if (await isLocalFileSource(file.environmentId)) {
       // Its server says whether the file is there and may be handed out.
       await answered(signFile(file));
       if (await bridge.original(file.absolutePath)) {
-        toastManager.add({ type: "success", title: words.done, description: words.doneDetail });
+        toastManager.add({
+          type: "success",
+          title: words.done,
+          description: words.doneDetail,
+          ...(words.hidden ? { data: { whenNamesHidden: { title: words.hidden.done } } } : {}),
+        });
         return;
       }
     }
@@ -170,6 +184,7 @@ export async function copyKeptFile(name: string, read: () => Promise<Response>):
   const toast = toastManager.add({
     type: "loading",
     title: words.running,
+    data: words.hidden ? { whenNamesHidden: { title: words.hidden.running } } : undefined,
     onClose: () => {
       open = false;
     },
@@ -204,7 +219,12 @@ export async function copyKeptFile(name: string, read: () => Promise<Response>):
     // A newer copy or a full disk can end this transfer before the download finishes.
     void reader?.cancel().catch(() => undefined);
   }
-  const copied = { type: "success", title: words.done, description: words.doneDetail } as const;
+  const copied = {
+    type: "success",
+    title: words.done,
+    description: words.doneDetail,
+    ...(words.hidden ? { data: { whenNamesHidden: { title: words.hidden.done } } } : {}),
+  } as const;
   if (open) toastManager.update(toast, copied);
   else toastManager.add(copied);
 }

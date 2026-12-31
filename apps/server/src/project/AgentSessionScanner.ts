@@ -65,9 +65,10 @@ import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { savedCodexReply, withoutClaudeMemoryMarks } from "../provider/replyMarks.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ServerSettings from "../serverSettings.ts";
-import { isCompressedTranscript } from "../usage/usageTranscriptReader.ts";
+import { isCompressedTranscript, openRegularFileReadOnly } from "../usage/usageTranscriptReader.ts";
 import {
   isClaudeSubagentFile,
+  isListedSessionFile,
   NativeSessionIndex,
   nativeSessionChunks,
   readNativeSessionTail,
@@ -998,7 +999,7 @@ async function claudeFileWentOnElsewhere(file: {
   readonly filePath: string;
   readonly size: number;
 }) {
-  const handle = await NodeFSP.open(file.filePath, "r").catch(() => null);
+  const handle = await openRegularFileReadOnly(file.filePath);
   try {
     if (!handle) return false;
     return await claudeWentOnElsewhere(file.filePath, await readClaudeTail(handle, file.size));
@@ -1011,17 +1012,9 @@ async function claudeFileWentOnElsewhere(file: {
 
 /** Finish the first turn before deriving its prompt. Large selected records leave the title unknown. */
 async function* readNativeHead(file: NativeSessionFile): AsyncGenerator<NativeSessionHead | null> {
-  const handle = await NodeFSP.open(file.filePath, "r").catch(() => null);
+  const handle = await openRegularFileReadOnly(file.filePath);
   if (!handle) return;
-  // A terminal keeps adding to the session it runs, which leaves the start as it was listed.
-  const stillListed = async () => {
-    const now = await handle.stat();
-    return (
-      now.size >= file.size &&
-      (file.device === undefined || now.dev === file.device) &&
-      (file.inode === undefined || now.ino === file.inode)
-    );
-  };
+  const stillListed = async () => isListedSessionFile(file, await handle.stat());
   try {
     if (!(await stillListed())) return;
     const records: DecodedTranscriptRecord[] = [];

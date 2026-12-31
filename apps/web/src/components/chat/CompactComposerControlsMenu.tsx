@@ -12,6 +12,7 @@ import {
 } from "../ui/menu";
 import { ComposerControl, ComposerControlIcon } from "./ComposerControl";
 import { useComposerMenuProps } from "./composerEventScope";
+import { commonRuntimeModeNotice } from "./runtimeModeConfig";
 import { useComposerMenuState } from "./useComposerMenuState";
 
 export const CompactComposerControlsMenu = memo(function CompactComposerControlsMenu(props: {
@@ -41,6 +42,7 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
   const size = props.size ?? "sm";
   const [open, setOpen] = useComposerMenuState(props.hidden);
   const showRuntimeMode = props.showRuntimeMode ?? true;
+  const notice = commonRuntimeModeNotice(props.providerDriver);
 
   return (
     <Menu open={open} onOpenChange={setOpen}>
@@ -91,7 +93,9 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
         ) : null}
         {showRuntimeMode ? (
           <>
-            <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">Access</div>
+            <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">
+              Access{notice && <span aria-hidden> · {notice}</span>}
+            </div>
             <MenuRadioGroup
               value={props.runtimeMode}
               onValueChange={(value) => {
@@ -108,7 +112,11 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
                         {option.description}
                       </span>
                     ) : null}
-                    <span className="max-w-56 text-pretty text-muted-foreground text-xs">
+                    <span
+                      className={
+                        notice ? "sr-only" : "max-w-56 text-pretty text-muted-foreground text-xs"
+                      }
+                    >
                       {runtimeModeEnforcementLabel(props.providerDriver, option.mode)}
                     </span>
                   </span>

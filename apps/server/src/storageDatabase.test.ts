@@ -9,7 +9,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as NodeFSP from "node:fs/promises";
-import { databaseStoragePreview, reclaimDatabaseSpace } from "./storageDatabase.ts";
+import * as Sqlite from "./persistence/Sqlite.ts";
+import {
+  databaseStoragePreview,
+  reclaimDatabaseSpace,
+  reclaimIdleDatabasePages,
+} from "./storageDatabase.ts";
 
 const disk = vi.hoisted(() => {
   const ample = { bsize: 4096, bavail: 2 ** 21 };
@@ -50,6 +55,89 @@ vi.mock("node:worker_threads", async (original) => {
   }
   return { ...threads, Worker };
 });
+
+it.live("creates chat files ready to give back free pages without a full vacuum", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const mode = yield* databaseStoragePreview.pipe(
+      Effect.provide(Sqlite.layerFromPath(`${directory}/chat.sqlite`)),
+    );
+    expect(mode.report.mode).toBe("incremental");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("upgrades an older chat file only on manual reclaim, and only between runs", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const filename = `${directory}/chat.sqlite`;
+    yield* SqlClient.SqlClient.use((sql) => sql`CREATE TABLE legacy (body TEXT)`).pipe(
+      Effect.provide(NodeSqliteClient.layer({ filename })),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      expect((yield* databaseStoragePreview).report.mode).toBe("vacuum");
+      expect(yield* reclaimIdleDatabasePages).toBe(false);
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('r', 't', 0, 'codex', 'running', '2026-01-01T00:00:00Z', '{}')`;
+      const busy = yield* Effect.result(reclaimDatabaseSpace);
+      expect(busy._tag).toBe("Failure");
+      expect((yield* databaseStoragePreview).report.mode).toBe("vacuum");
+      // A note that has waited in the queue for weeks is no reason to refuse.
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'queued'`;
+      expect((yield* reclaimDatabaseSpace).mode).toBe("incremental");
+      expect(yield* sql`SELECT status FROM orchestration_v2_projection_runs`).toEqual([
+        { status: "queued" },
+      ]);
+      expect(yield* sql`PRAGMA integrity_check`).toEqual([{ integrity_check: "ok" }]);
+    }).pipe(Effect.provide(Sqlite.layerFromPath(filename)));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live("returns pages in bounded steps, stopping for a live chat or a full disk", () =>
+  Effect.gen(function* () {
+    const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const filename = `${directory}/chat.sqlite`;
+    const storage = Sqlite.layerFromPath(filename);
+    const pages = SqlClient.SqlClient.use((sql) =>
+      sql<{ freelist_count: number }>`PRAGMA freelist_count`.pipe(
+        Effect.map(([row]) => row!.freelist_count),
+      ),
+    );
+    const before = yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE history (body BLOB)`;
+      yield* sql`INSERT INTO history VALUES (zeroblob(10485760)), ('keep')`;
+      yield* sql`DELETE FROM history WHERE rowid = 1`;
+      yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+      const before = yield* pages;
+      disk.preview.mockResolvedValueOnce({ bavail: 0, bsize: 4096 });
+      expect(yield* reclaimIdleDatabasePages).toBe(false);
+      expect(yield* pages).toBe(before);
+      expect(yield* reclaimIdleDatabasePages).toBe(true);
+      const after = yield* pages;
+      expect(before - after).toBeGreaterThan(0);
+      expect(before - after).toBeLessThanOrEqual(32);
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('r', 't', 0, 'codex', 'running', '2026-01-01T00:00:00Z', '{}')`;
+      const running = yield* pages;
+      expect(yield* reclaimIdleDatabasePages).toBe(false);
+      expect(yield* pages).toBe(running);
+      return (yield* databaseStoragePreview).report.databaseBytes;
+    }).pipe(Effect.provide(storage));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      expect(yield* reclaimIdleDatabasePages).toBe(false);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'waiting'`;
+      expect(yield* reclaimIdleDatabasePages).toBe(true);
+      yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+      expect((yield* databaseStoragePreview).report.databaseBytes).toBeLessThan(before);
+      expect(yield* sql`SELECT rowid, body FROM history`).toEqual([{ rowid: 2, body: "keep" }]);
+      expect(yield* sql`PRAGMA integrity_check`).toEqual([{ integrity_check: "ok" }]);
+    }).pipe(Effect.provide(storage));
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.live.each([false, true])(
   "reclaims free pages without changing history (incremental: %s)",

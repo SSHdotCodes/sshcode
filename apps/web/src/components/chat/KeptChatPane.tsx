@@ -16,11 +16,11 @@ export const useKeptChatPaneHidden = useKeptViewHidden;
  * notifications, so a revealed view re-renders only for data that really changed.
  * Where an atom has a quieter one for hidden views, it holds that instead.
  */
-export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
+export function KeptChatPane(props: { hidden: boolean; preparing?: boolean; children: ReactNode }) {
   // The chat area around a shown chat can itself be hidden, behind Settings for example.
   const hiddenWithin = useKeptChatPaneHidden();
   const appRegistry = use(RegistryContext);
-  const [pane] = useState(() => createPaneRegistry(appRegistry));
+  const [pane] = useState(() => createPaneRegistry(appRegistry, props.preparing));
   // Layout effects run before the passive cleanups that release subscriptions.
   useLayoutEffect(() => pane.setHidden(props.hidden), [pane, props.hidden]);
   // Parent effects run after the children's, so a revealed view has subscribed
@@ -44,9 +44,20 @@ export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
  * every change, hidden or not: commands from this view await their results through it,
  * and a muted one would never settle and would block that chat's later commands.
  */
-export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
+export function createPaneRegistry(base: AtomRegistry.AtomRegistry, initiallyPreparing = false) {
   let hidden = false;
   const held = new Set<() => void>();
+  // A chat prepared on hover renders inside a hidden Activity before it ever
+  // subscribes. Hold short-lived reads there too, or each render opens the same
+  // streams again. After the first reveal the real subscriptions take over.
+  let prepared = initiallyPreparing ? new Set<Atom.Atom<unknown>>() : null;
+  const readPrepared: AtomRegistry.AtomRegistry["get"] = (atom) => {
+    if (prepared && atom.idleTTL === 0 && !prepared.has(atom) && atomWhileHidden(atom) === atom) {
+      prepared.add(atom);
+      held.add(base.mount(atom));
+    }
+    return base.get(atom);
+  };
   const hold = (atom: Atom.Atom<unknown>, release: () => void) => () => {
     if (!hidden) return release();
     const quiet = atomWhileHidden(atom);
@@ -83,6 +94,7 @@ export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
     get(target, key) {
       if (key === "subscribe") return subscribe;
       if (key === "mount") return mount;
+      if (key === "get" && hidden && prepared) return readPrepared;
       const value: unknown = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -95,6 +107,7 @@ export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
     releaseHeld() {
       for (const release of held) release();
       held.clear();
+      prepared = null;
     },
   };
 }

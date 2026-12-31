@@ -100,7 +100,9 @@ const target = new PrimaryConnectionTarget({
 function session(client: WsRpcProtocolClient): RpcSession {
   return {
     client,
-    initialConfig: Effect.never,
+    initialConfig: Effect.succeed({
+      environment: { capabilities: { gitReviewedPaths: true } },
+    } as never),
     subscribeServerConfig: (input) => client.subscribeServerConfig(input),
     ready: Effect.void,
     probe: Effect.void,
@@ -776,6 +778,7 @@ describe("vcsActionState", () => {
             actionId: successfulActionId,
             action,
             expectedBranch: "topic",
+            reviewedPaths: ["main.ts", "new/"],
             threadId,
             projectId,
           }),
@@ -793,6 +796,7 @@ describe("vcsActionState", () => {
             cwd,
             action,
             expectedBranch: "topic",
+            reviewedPaths: ["main.ts", "new/"],
             threadId,
             projectId,
           },
@@ -915,15 +919,25 @@ describe("vcsActionState", () => {
     const runThroughDrop = (input: {
       readonly closes: boolean;
       readonly resumes: boolean;
+      readonly reviewedPaths?: readonly string[];
+      readonly status?: "drop" | "slow";
       readonly ending: Stream.Stream<never, RpcClientError.RpcClientError>;
     }) =>
       Effect.gen(function* () {
         const calls = new Array<GitRunStackedActionInput>();
+        let reads = 0;
         const connection = (
           stream: Stream.Stream<GitActionProgressEvent, RpcClientError.RpcClientError>,
           closed: boolean,
         ): RpcSession => ({
           ...session({
+            [WS_METHODS.vcsRefreshStatus]: () =>
+              Effect.gen(function* () {
+                reads++;
+                if (input.status === "drop" && closed) return yield* Effect.fail(lost);
+                if (input.status === "slow") yield* Effect.sleep("12 seconds");
+                return { workingTree: { files: [{ path: reads === 1 ? "shown" : "late" }] } };
+              }),
             [WS_METHODS.gitRunStackedAction]: (sent: GitRunStackedActionInput) => {
               calls.push(sent);
               return stream;
@@ -946,21 +960,64 @@ describe("vcsActionState", () => {
           disconnect: Effect.void,
           retryNow: Effect.void,
         } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
-        const run = yield* runGitActionGuarded({ actionId: transportId, cwd, action }).pipe(
+        const run = yield* runGitActionGuarded({
+          actionId: transportId,
+          cwd,
+          action,
+          ...(input.reviewedPaths ? { reviewedPaths: input.reviewedPaths } : {}),
+        }).pipe(
           Stream.runCollect,
           Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
           Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
           Effect.exit,
           Effect.forkChild,
         );
-        yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust(input.status === "slow" ? "13 seconds" : "1 second");
         yield* SubscriptionRef.set(sessions, Option.none());
         yield* SubscriptionRef.set(
           sessions,
           Option.some(connection(Stream.make(started, finished), false)),
         );
-        return { exit: yield* Fiber.join(run), calls };
+        return { exit: yield* Fiber.join(run), calls, reads };
       });
+
+    it.effect("waits for slow status on an older computer", () =>
+      Effect.gen(function* () {
+        const { exit, calls } = yield* runThroughDrop({
+          closes: false,
+          resumes: false,
+          status: "slow",
+          reviewedPaths: ["shown"],
+          ending: Stream.empty,
+        });
+        expect(exit).toEqual(Exit.succeed([started]));
+        expect(calls).toHaveLength(1);
+      }),
+    );
+
+    it.effect.each([true, false])(
+      "checks again on the new connection before sending (still reviewed: %s)",
+      (reviewed) =>
+        Effect.gen(function* () {
+          const { exit, calls, reads } = yield* runThroughDrop({
+            closes: true,
+            resumes: false,
+            status: "drop",
+            reviewedPaths: reviewed ? ["late"] : ["shown"],
+            ending: Stream.empty,
+          });
+          expect(reads).toBe(2);
+          if (reviewed) {
+            expect(exit).toEqual(Exit.succeed([started, finished]));
+            expect(calls).toEqual([
+              { actionId: transportId, cwd, action, reviewedPaths: ["late"] },
+            ]);
+          } else {
+            expect(Exit.isFailure(exit)).toBe(true);
+            expect(calls).toEqual([]);
+          }
+        }),
+    );
 
     it.effect("asks the next connection for the same action and gets its result", () =>
       Effect.gen(function* () {
@@ -973,6 +1030,25 @@ describe("vcsActionState", () => {
           ]);
         }
       }),
+    );
+
+    it.effect(
+      "after a drop only follows the started commit, even when new files have arrived",
+      () =>
+        Effect.gen(function* () {
+          const { exit, calls, reads } = yield* runThroughDrop({
+            closes: true,
+            resumes: true,
+            ending: Stream.fail(lost),
+            reviewedPaths: ["shown"],
+          });
+          expect(exit).toEqual(Exit.succeed([started, started, finished]));
+          expect(reads).toBe(1);
+          expect(calls).toMatchObject([
+            { actionId: transportId },
+            { actionId: transportId, resume: true },
+          ]);
+        }),
     );
 
     it.effect("never sends it again to a server that would run it twice", () =>

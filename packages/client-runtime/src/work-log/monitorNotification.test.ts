@@ -6,6 +6,7 @@ import { MessageId, RunId } from "@t3tools/contracts";
 import {
   mergeMonitorUpdates,
   monitorNotificationLabel,
+  privateSubagentSummary,
   monitorNotificationParts,
   monitorUpdateContinues,
   notificationWakeStamp,
@@ -82,6 +83,16 @@ function notification(input: {
 }
 
 describe("monitorNotificationLabel", () => {
+  it("leads with the memory warning even if the shell returned success", () => {
+    const warning = "Linux closed a program of this job because memory ran out.";
+    const item = notification({
+      id: "n1",
+      outcome: "failed",
+      event: `${warning} (exited with code 0)`,
+    });
+    expect(monitorNotificationLabel(item)).toBe(`${warning} (exited with code 0) · ${description}`);
+  });
+
   it("keeps a description that has colons of its own in one piece", () => {
     expect(monitorNotificationParts(notification({ id: "n1", event: "output" }))).toEqual({
       description,
@@ -109,6 +120,15 @@ describe("monitorNotificationLabel", () => {
         notification({ id: "n1", event: "exited with code 0", outcome: "completed" }),
       ),
     ).toBe(`Finished · ${description}`);
+    expect(
+      monitorNotificationLabel(
+        notification({
+          id: "n1",
+          event: "stopped because this chat no longer has full access",
+          outcome: "failed",
+        }),
+      ),
+    ).toBe(`Stopped because this chat no longer has full access · ${description}`);
     expect(monitorNotificationLabel(notification({ id: "n1", event: "no output for 10m" }))).toBe(
       `No output for 10m · ${description}`,
     );
@@ -127,6 +147,16 @@ describe("monitorNotificationLabel", () => {
     );
     expect(label("2 of 3 delegated tasks failed")).toBe("2 of 3 subagents failed");
     expect(label('Delegated task "Review" finished')).toBe('Subagent "Review" finished');
+  });
+
+  it("leaves titles out of a report when recording, even with quotes or colons", () => {
+    const shown = (summary: string) =>
+      privateSubagentSummary(
+        notification({ id: "n1", event: "", kind: "delegated_task", summary }),
+      );
+    expect(shown('Delegated task "Fix "test" on Tuesday" finished')).toBe("Subagent finished");
+    expect(shown("2 delegated tasks stopped: Plan: start, Tests")).toBe("2 subagents stopped");
+    expect(shown("2 of 12 delegated tasks failed: One, Two")).toBe("2 of 12 subagents failed");
   });
 
   it("leaves other notifications and unknown wording as they are", () => {

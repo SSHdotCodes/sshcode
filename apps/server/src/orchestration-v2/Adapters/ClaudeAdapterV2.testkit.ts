@@ -937,6 +937,32 @@ function replayQueryRunnerError(
   });
 }
 
+/**
+ * A test has no chats of Claude's on disk, so a resumed one is asked for first. No recording has
+ * that question, and here Claude knows every chat it is asked for.
+ */
+export const asksForConversation = ({
+  settings,
+  tools,
+}: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions) =>
+  Array.isArray(tools) &&
+  tools.length === 0 &&
+  typeof settings === "object" &&
+  settings.disableAllHooks === true &&
+  Object.keys(settings).length === 1;
+export const conversationIsThere: ClaudeAdapterV2.ClaudeAgentSdkQuerySession = {
+  messages: Stream.never,
+  contextLimits: Effect.succeed({ maxTokens: 200_000, compactsAutomatically: true }),
+  offer: () => Effect.void,
+  setModel: () => Effect.void,
+  applyFlagSettings: () => Effect.void,
+  setPermissionMode: () => Effect.void,
+  stopTask: () => Effect.void,
+  backgroundTasks: () => Effect.succeed(true),
+  interrupt: Effect.void,
+  close: Effect.void,
+};
+
 function replayQueryRunnerService(
   transcript: ClaudeAgentSdkReplayTranscript,
   queryRunner: ClaudeQueryRunner,
@@ -948,7 +974,10 @@ function replayQueryRunnerService(
     });
   return ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.of({
     allocateSessionId: Effect.succeed(nativeSessionIdFor(transcript)),
-    open: (input) => replay(() => queryRunner.open(input)),
+    open: (input) =>
+      asksForConversation(input.options)
+        ? Effect.succeed(conversationIsThere)
+        : replay(() => queryRunner.open(input)),
     forkSession: (input) => replay(() => queryRunner.forkSession(input)),
     subagentLaunchToolUseId: (input) => replay(() => queryRunner.subagentLaunchToolUseId(input)),
     assertComplete: replay(() => queryRunner.assertComplete()),

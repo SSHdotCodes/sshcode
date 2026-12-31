@@ -33,6 +33,7 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
   readonly threadId: ThreadId;
   readonly cursor: string;
   readonly throughEntryId?: string | undefined;
+  readonly around?: boolean | "fork";
   readonly view?: "conversation" | "activity" | undefined;
   readonly signer: Option.Option<ManagedRelay.ManagedRelayDpopSigner["Service"]>;
   readonly remoteAuthorization?: Option.Option<
@@ -45,6 +46,9 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
     query: {
       cursor: input.cursor,
       compactIds: "1",
+      ...(input.around && input.throughEntryId !== undefined
+        ? { around: input.around === "fork" ? "2" : "1" }
+        : {}),
       ...(input.view === undefined ? {} : { view: input.view }),
       ...(input.view === "conversation" && input.throughEntryId !== undefined
         ? { includeActivityOnMiss: "1" }

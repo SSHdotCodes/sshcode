@@ -1335,3 +1335,35 @@ it("writes the workflow beta switch to the selected server instead of client pre
     { environmentId: server.environmentId, patch: { workflowsBeta: true } },
   ]);
 });
+
+it("keeps an unconfirmed write notice when a second write to the same computer is refused", async () => {
+  const plan = {
+    hasClientWrite: false,
+    clientPatch: {},
+    unavailableReason: null,
+    serverWrites: [
+      {
+        environmentId: server.environmentId,
+        label: server.label,
+        previous: DEFAULT_SERVER_SETTINGS,
+        patch: { addProjectBaseDirectory: "/one" },
+      },
+      {
+        environmentId: server.environmentId,
+        label: server.label,
+        previous: DEFAULT_SERVER_SETTINGS,
+        patch: { addProjectBaseDirectory: "/two" },
+      },
+    ],
+  };
+  const persistServer = vi
+    .fn()
+    .mockResolvedValueOnce({ _tag: "Failure" as const, cause: Cause.interrupt() })
+    .mockResolvedValueOnce({
+      _tag: "Failure" as const,
+      cause: Cause.fail(new Error("Permission denied.")),
+    });
+  const outcome = await persistScopedSettingsPatch(plan, persistServer, vi.fn());
+  // Both the unconfirmed write (message: null) and the explicit refusal must be represented.
+  expect(outcome.failedEnvironments.some((entry) => entry.message === null)).toBe(true);
+});

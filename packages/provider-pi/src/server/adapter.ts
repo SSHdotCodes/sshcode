@@ -408,7 +408,6 @@ const PI_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "
 
 interface PiStreamItemState {
   readonly nativeItemId: string;
-  readonly messageOrdinal: number;
   readonly kind: "assistant_message" | "reasoning";
   text: string;
   completed: boolean;
@@ -504,6 +503,10 @@ const STEP_TASK_TOOLS = new Set(["task_create", "task_update", "task_list"]);
 interface PiToolItem {
   readonly id: string;
   parent?: string;
+  openItem?: Extract<
+    OrchestrationV2TurnItem,
+    { type: "command_execution" | "file_change" | "dynamic_tool" }
+  >;
 }
 
 interface ActivePiTurn {
@@ -516,6 +519,7 @@ interface ActivePiTurn {
   readonly itemPosition: ReturnType<typeof makeItemPosition>;
   /** Increments on assistant `message_start` so content indexes stay unique. */
   messageOrdinal: number;
+  /** Only the current assistant message can be corrected or retried. */
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly openSubagents: Map<string, Map<string, OpenPiSubagent>>;
   readonly toolArgs: Map<string, unknown>;
@@ -531,6 +535,8 @@ interface ActivePiTurn {
   interrupted: boolean;
   /** Cancellation of the latest native run; new work can recover before settlement. */
   nativeAborted: boolean;
+  /** A length stop can still recover through automatic compaction. */
+  replyCutShort: boolean;
   /**
    * Whether any agent run activity was observed. Command-only prompts (pure
    * extension slash commands) never start an agent run and never emit
@@ -936,6 +942,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // A status snapshot can precede the tool result identifying its owner.
       let latestAsyncRuns: ReadonlyArray<unknown> = [];
       const openTools = new Map<string, ActivePiTurn>();
+      // Top-level tools closed on transport error so late updates never land on the retry turn.
+      const closedTools = new Set<string>();
       /** Step Code's to-do list, by task id. It lives as long as Step's session does. */
       const stepTasks = new Map<string, { readonly text: string; readonly status: string }>();
       const hasOutlivedOpenTools = (providerThreadId?: OrchestrationV2ProviderThread["id"]) => {
@@ -973,6 +981,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         Effect.gen(function* () {
           asyncRuns.clear();
           openTools.clear();
+          closedTools.clear();
           closed = true;
           pendingWake = null;
           if (rollbackBarrier !== null)
@@ -1133,6 +1142,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             outOfTurnExtensionErrors.length = 0;
             asyncRuns.clear();
             openTools.clear();
+            closedTools.clear();
             latestAsyncRuns = [];
             stepPlanMode = undefined;
             modelsDiscovered = false;
@@ -1539,21 +1549,24 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
         });
 
-      const streamItemId = (turn: ActivePiTurn, contentIndex: number) =>
-        `${turn.providerTurn.id}:m${turn.messageOrdinal}:c${contentIndex}`;
+      const streamItemId = (
+        turn: ActivePiTurn,
+        contentIndex: number | string,
+        kind: PiStreamItemState["kind"],
+      ) =>
+        `${turn.providerTurn.id}:m${turn.messageOrdinal}:c${contentIndex}${kind === "reasoning" ? ":thinking" : ""}`;
 
       const streamItemFor = Effect.fnUntraced(function* (
         turn: ActivePiTurn,
         kind: PiStreamItemState["kind"],
-        contentIndex: number,
+        contentIndex: number | string,
       ) {
-        const nativeItemId = streamItemId(turn, contentIndex);
+        const nativeItemId = streamItemId(turn, contentIndex, kind);
         const existing = turn.streamItems.get(nativeItemId);
         if (existing !== undefined) return existing;
         const startedAt = yield* DateTime.now;
         const item: PiStreamItemState = {
           nativeItemId,
-          messageOrdinal: turn.messageOrdinal,
           kind,
           text: "",
           completed: false,
@@ -1563,8 +1576,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           startedAt,
         };
         turn.streamItems.set(nativeItemId, item);
-        // Ordinal reserved on first delta so items appear in stream order.
-        itemOrdinal(turn, nativeItemId);
         return item;
       });
 
@@ -1586,19 +1597,61 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           { discard: true },
         );
 
+      const withdrawBlock = Effect.fnUntraced(function* (
+        turn: ActivePiTurn,
+        item: PiStreamItemState,
+      ) {
+        if (item.completed && item.publishedText === "") return;
+        item.completed = true;
+        item.text = "";
+        if (item.publishedText !== undefined) yield* emitStreamItem(turn, item, "cancelled");
+      });
+
+      // Pi's RPC message_end replaces the partial message, even after text_end.
+      // Keep the partial stream on abort or failure, where the snapshot can be empty.
+      const finishAssistantMessage = Effect.fnUntraced(function* (
+        turn: ActivePiTurn,
+        content: unknown,
+      ) {
+        if (!Array.isArray(content)) return yield* completeOpenStreamItems(turn);
+        const remaining = new Set(turn.streamItems.values());
+        let lastOrdinal = -1;
+        for (const [index, block] of content.entries()) {
+          const type = recordString(block, "type");
+          if (type !== "text" && type !== "thinking") continue;
+          if (type === "thinking" && recordField(block, "redacted") === true) continue;
+          const text = recordString(block, type);
+          if (!text?.trim()) continue;
+          const kind = type === "text" ? "assistant_message" : "reasoning";
+          let item = yield* streamItemFor(turn, kind, index);
+          // The server fixes a row's position on first publication. If a missing
+          // block came before this one, retire the old row and append in order.
+          if (itemOrdinal(turn, item.nativeItemId) < lastOrdinal) {
+            item = yield* streamItemFor(turn, kind, `final:${index}`);
+          }
+          lastOrdinal = itemOrdinal(turn, item.nativeItemId);
+          remaining.delete(item);
+          if (item.completed && item.publishedText === text) continue;
+          item.text = text;
+          item.completed = true;
+          yield* emitStreamItem(turn, item, "completed");
+        }
+        for (const item of remaining) yield* withdrawBlock(turn, item);
+      });
+
       // Pi usually ends a failed message before announcing the retry, or can retry while
       // a block of that message is still open. Only that message is written again, even if
       // an earlier tool round also had text.
       const withdrawFailedReply = Effect.fnUntraced(function* (turn: ActivePiTurn) {
-        const failedItems = [...turn.streamItems.values()].filter(
-          (item) => item.messageOrdinal === turn.messageOrdinal,
-        );
-        if (turn.failure === null && failedItems.every((item) => item.completed)) return;
-        for (const item of failedItems) {
-          item.completed = true;
-          item.text = "";
-          if (item.publishedText) yield* emitStreamItem(turn, item, "cancelled");
-        }
+        const failedItems = [...turn.streamItems.values()];
+        if (
+          !turn.replyCutShort &&
+          turn.failure === null &&
+          failedItems.every((item) => item.completed)
+        )
+          return;
+        turn.replyCutShort = false;
+        for (const item of failedItems) yield* withdrawBlock(turn, item);
       });
 
       // ── tools ─────────────────────────────────────────────
@@ -1698,6 +1751,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const toolCallId = recordString(event, "toolCallId");
         const toolName = recordString(event, "toolName") ?? "tool";
         if (toolCallId === undefined) return;
+        if (phase === "start") closedTools.delete(toolCallId);
         if (phase === "start" && !openTools.has(toolCallId) && turn.toolStartedAt.has(toolCallId)) {
           turn.toolItems.delete(toolCallId);
           turn.toolStartedAt.delete(toolCallId);
@@ -1811,18 +1865,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               recordField(recordField(resultRecord, "details"), "execution"),
               "exitCode",
             );
-          yield* emit({
-            type: "turn_item.updated",
-            driver,
-            turnItem: {
-              ...shared,
-              title: toolName,
-              type: "command_execution",
-              input: recordString(args, "command") ?? "",
-              ...(outputText.length > 0 ? { output: outputText } : {}),
-              ...(exitCode === undefined ? {} : { exitCode }),
-            },
-          });
+          const turnItem = {
+            ...shared,
+            title: toolName,
+            type: "command_execution" as const,
+            input: recordString(args, "command") ?? "",
+            ...(outputText.length > 0 ? { output: outputText } : {}),
+            ...(exitCode === undefined ? {} : { exitCode }),
+          };
+          if (completed) delete item.openItem;
+          else if (parent === undefined) item.openItem = turnItem;
+          yield* emit({ type: "turn_item.updated", driver, turnItem });
           return;
         }
         if (
@@ -1849,19 +1902,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 : stepCode && toolName === "edit_file"
                   ? recordString(args, "replace")
                   : undefined;
-            yield* emit({
-              type: "turn_item.updated",
-              driver,
-              turnItem: {
-                ...shared,
-                title: toolName,
-                type: "file_change",
-                fileName,
-                ...(diffStr === undefined ? {} : { diffStr }),
-                ...(newStr === undefined ? {} : { newStr }),
-                ...(changes === undefined ? {} : { changes }),
-              },
-            });
+            const turnItem = {
+              ...shared,
+              title: toolName,
+              type: "file_change" as const,
+              fileName,
+              ...(diffStr === undefined ? {} : { diffStr }),
+              ...(newStr === undefined ? {} : { newStr }),
+              ...(changes === undefined ? {} : { changes }),
+            };
+            if (completed) delete item.openItem;
+            else if (parent === undefined) item.openItem = turnItem;
+            yield* emit({ type: "turn_item.updated", driver, turnItem });
             return;
           }
         }
@@ -1879,20 +1931,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           isWorkspaceImagePreviewPath(readPath)
             ? readPath
             : undefined;
-        yield* emit({
-          type: "turn_item.updated",
-          driver,
-          turnItem: {
-            ...shared,
-            title: toolName,
-            type: "dynamic_tool",
-            ...mcpToolPresentation({ toolName }),
-            toolName,
-            input: args ?? {},
-            ...(output === undefined ? {} : { output }),
-            ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
-          },
-        });
+        const turnItem = {
+          ...shared,
+          title: toolName,
+          type: "dynamic_tool" as const,
+          ...mcpToolPresentation({ toolName }),
+          toolName,
+          input: args ?? {},
+          ...(output === undefined ? {} : { output }),
+          ...(viewedImagePath === undefined ? {} : { viewedImagePath }),
+        };
+        if (completed) delete item.openItem;
+        else if (parent === undefined && toolName !== "subagent") item.openItem = turnItem;
+        yield* emit({ type: "turn_item.updated", driver, turnItem });
         if (toolName === "subagent") {
           turn.usage.hasSubagents = true;
           yield* emitSubagentTasks(
@@ -2819,9 +2870,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         customAnswerFollowUps.clear();
         const turn = state.activeTurn;
         if (turn === null) return;
+        const interrupted = turn.interrupted || turn.nativeAborted;
+        if (
+          turn.replyCutShort &&
+          !interrupted &&
+          !turn.failure &&
+          !turn.rejectedPromptFailure &&
+          !processEnded
+        )
+          yield* emitExtensionOutput(`${flavor.label} reached the reply length limit.`);
         state.activeTurn = null;
         latestAsyncRuns = [];
-        const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
         if (interrupted) {
           for (const [id, owner] of openTools) if (owner === turn) openTools.delete(id);
@@ -3131,6 +3190,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           event["type"] === "tool_execution_update" || event["type"] === "tool_execution_end"
             ? recordString(event, "toolCallId")
             : undefined;
+        if (openToolCallId !== undefined && closedTools.has(openToolCallId)) {
+          if (event["type"] === "tool_execution_end") closedTools.delete(openToolCallId);
+          return;
+        }
         const openToolTurn =
           openToolCallId === undefined ? undefined : openTools.get(openToolCallId);
         const belongsToWake =
@@ -3186,6 +3249,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const role = recordString(event["message"], "role");
             if (turn !== null && role === "assistant") {
               turn.sawAgentActivity = true;
+              yield* completeOpenStreamItems(turn);
+              turn.streamItems.clear();
               turn.messageOrdinal += 1;
             }
             if (turn !== null && role === "user") {
@@ -3234,7 +3299,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const contentIndex = recordNumber(delta, "contentIndex") ?? 0;
             if (deltaType === "text_start" || deltaType === "thinking_start") {
               // A provider that reconnects mid-block starts it again; its earlier text is abandoned.
-              const restarted = turn.streamItems.get(streamItemId(turn, contentIndex));
+              const restarted = turn.streamItems.get(
+                streamItemId(
+                  turn,
+                  contentIndex,
+                  deltaType === "text_start" ? "assistant_message" : "reasoning",
+                ),
+              );
               if (restarted !== undefined && !restarted.completed) {
                 restarted.text = "";
                 if (restarted.publishedText !== undefined) restarted.publishedText = "";
@@ -3304,8 +3375,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 turn.usage.reasoningTokens =
                   (turn.usage.reasoningTokens ?? 0) + Math.min(output, reasoning);
             }
-            yield* completeOpenStreamItems(turn);
             const stopReason = recordString(message, "stopReason");
+            turn.replyCutShort = stopReason === "length";
+            yield* finishAssistantMessage(
+              turn,
+              stopReason === "error" || stopReason === "aborted"
+                ? undefined
+                : recordField(message, "content"),
+            );
             if (stopReason === "error") {
               turn.failure ??= makeProviderFailure({
                 message:
@@ -3729,6 +3806,42 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   yield* markSteerQueued(turn, messageId);
                 turn.unreadSteers.clear();
               }
+              // Pi has confirmed it is idle after settling. A foreground tool whose
+              // end was lost must not pin the process and block the network retry. Nested
+              // calls and async workflows can still report results after settlement.
+              if (settleAfterAgentActivity && turn.failure?.class === "transport_error") {
+                for (const [id, owner] of openTools) {
+                  if (owner !== turn) continue;
+                  const item = turn.toolItems.get(id);
+                  const openItem = item?.openItem;
+                  if (!item || !openItem || item.parent !== undefined) continue;
+                  openTools.delete(id);
+                  delete item.openItem;
+                  closedTools.add(id);
+                  if (closedTools.size > 64) closedTools.delete(closedTools.values().next().value!);
+                  const now = yield* DateTime.now;
+                  yield* emitItemNode(
+                    turn,
+                    item.id,
+                    "tool_call",
+                    "interrupted",
+                    openItem.startedAt ?? now,
+                    now,
+                    undefined,
+                    id,
+                  );
+                  yield* emit({
+                    type: "turn_item.updated",
+                    driver,
+                    turnItem: {
+                      ...openItem,
+                      status: "interrupted",
+                      completedAt: now,
+                      updatedAt: now,
+                    },
+                  });
+                }
+              }
               turn.settleWhenIdle = false;
               if (state === null) return;
               adoptLiveSessionFile(state, data);
@@ -3792,6 +3905,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 rollbackBarrier === null;
               asyncRuns.clear();
               openTools.clear();
+              closedTools.clear();
               if (rollbackBarrier !== null)
                 yield* Deferred.fail(
                   rollbackBarrier,
@@ -4876,6 +4990,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               toolStartedAt: new Map(),
               interrupted: false,
               nativeAborted: false,
+              replyCutShort: false,
               sawAgentActivity: false,
               adoptedWake: false,
               promptMayBeCommandOnly:

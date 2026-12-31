@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi, afterEach, beforeEach } from "vite-plus/test";
+import { Route } from "../../routes/_chat.$environmentId.$threadId";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { hoverChat } from "./chatIntent";
@@ -19,7 +20,9 @@ const data = Atom.make(Option.none<ReturnType<typeof makeThreadProjectionFixture
   Atom.keepAlive,
 );
 const reads: string[] = [];
-const detail = Atom.make((get) => ({ data: get(data) })).pipe(Atom.setIdleTTL(0));
+const detail = Atom.make((get) => ({ data: get(data), error: Option.none() })).pipe(
+  Atom.setIdleTTL(0),
+);
 const catalog = Atom.make({});
 vi.mock("../../connection/catalog", () => ({
   environmentCatalog: {
@@ -30,6 +33,7 @@ vi.mock("../../connection/catalog", () => ({
 }));
 vi.mock("../../state/entities", () => ({ readThreadShell: () => ({ source: {} }) }));
 vi.mock("../../state/threads", () => ({
+  environmentThreadShells: { threadShellAtom: () => Atom.make({ id: "one" }) },
   localKeepAliveEnvironmentIds: () => [local],
   environmentThreadDetails: {
     stateAtom: ({ threadId }: { threadId: string }) => {
@@ -39,7 +43,8 @@ vi.mock("../../state/threads", () => ({
   },
 }));
 vi.mock("../../env", () => ({ isElectron: true }));
-vi.mock("./chatOpeningImages", () => ({ prepareChatImages: async () => {} }));
+const prepareImages = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("./chatOpeningImages", () => ({ prepareChatImages: prepareImages }));
 const visible = vi.fn();
 function Pane() {
   useEffect(() => {
@@ -65,6 +70,7 @@ beforeEach(async () => {
   document.body.append(container);
   root = createRoot(container);
   reads.length = 0;
+  prepareImages.mockClear();
   visible.mockClear();
   await act(() => root.render(<Surface />));
 });
@@ -132,4 +138,44 @@ it("prepares a chat on press without restarting the hover read", async () => {
   expect(container.querySelector("input")).toBe(editor);
   await act(() => intent?.leave());
   expect(container.querySelector("input")).toBeNull();
+});
+
+function pressAndOpen(abortController = new AbortController()) {
+  const intent = hoverChat(key);
+  intent?.press();
+  const before = Route.options.beforeLoad!;
+  const opening = before({
+    params: { environmentId: "local", threadId: "one" },
+    location: { state: {} },
+    preload: false,
+    abortController,
+  } as Parameters<typeof before>[0]);
+  return { intent, opening };
+}
+
+it("hands a quick press to the route before the transcript arrives", async () => {
+  const { intent, opening } = pressAndOpen();
+  await act(async () => {
+    appAtomRegistry.set(data, Option.some(makeThreadProjectionFixture()));
+    await opening;
+  });
+  // The new route is about to render the chat. A hidden one would race it.
+  expect(prepareImages).toHaveBeenCalledOnce();
+  expect(container.querySelector("input")).toBeNull();
+  intent?.leave();
+  expect(appAtomRegistry.getNodes().has(detail)).toBe(true);
+  await vi.runAllTimersAsync();
+  expect(appAtomRegistry.getNodes().has(detail)).toBe(false);
+});
+
+it("does not build a hidden chat for a superseded click while the pointer stays put", async () => {
+  const controller = new AbortController();
+  const { intent, opening } = pressAndOpen(controller);
+  controller.abort();
+  await opening;
+  // The transcript still arrives for another reader, such as the sidebar.
+  await act(async () => appAtomRegistry.set(data, Option.some(makeThreadProjectionFixture())));
+  expect(container.querySelector("input")).toBeNull();
+  expect(prepareImages).not.toHaveBeenCalled();
+  intent?.leave();
 });

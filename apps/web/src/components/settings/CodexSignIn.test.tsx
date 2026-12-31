@@ -32,7 +32,7 @@ const h = vi.hoisted(() => {
 vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => h.hideNames }));
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => true,
-  useOwnerActionsRefused: () => false,
+  useOwnerActionsRefusal: () => null,
 }));
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinuteMs: () => 0 }));
 vi.mock("../../state/environments", () => ({

@@ -240,6 +240,16 @@ describe("isLongTimelineJump", () => {
     expect(isLongTimelineJump(makeState({ scroll: 90_000 }), 2)).toBe(true);
   });
 
+  it("skips the animation across a gap even when the rows are only two screens apart", () => {
+    const gaps = [{ rowIndex: 12 }];
+    const older = makeState({ scroll: 10_000, start: 10 });
+    const newer = makeState({ scroll: 13_000, start: 13 });
+    expect(isLongTimelineJump(older, 11, gaps)).toBe(false);
+    expect(isLongTimelineJump(older, 12, gaps)).toBe(true);
+    expect(isLongTimelineJump(newer, 12, gaps)).toBe(false);
+    expect(isLongTimelineJump(newer, 11, gaps)).toBe(true);
+  });
+
   it("treats a newly appended tail row without a measured position as jumping to the end", () => {
     expect(isLongTimelineJump(makeState({ scroll: 1_000 }), 100)).toBe(true);
     expect(isLongTimelineJump(makeState({ scroll: 98_500 }), 100)).toBe(false);

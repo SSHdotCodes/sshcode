@@ -23,6 +23,7 @@ import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope"
 import {
   ALL_ENVIRONMENTS_VALUE,
   ALL_PROJECTS_VALUE,
+  awayScopeEnvironments,
   environmentAxisValue,
   formatScopeMachineList,
   projectAxisValue,
@@ -38,6 +39,12 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/fun",
   "/settings/snap-shot",
   "/settings/connections",
+]);
+
+/** Pages that change no settings and say themselves whose chats or tasks are missing. */
+const NAMES_AWAY_COMPUTERS_ITSELF: ReadonlySet<string> = new Set([
+  "/settings/archived",
+  "/settings/scheduled-tasks",
 ]);
 
 interface SettingsScopeMenuProps {
@@ -64,16 +71,19 @@ export function SettingsScopeSentence() {
   const acrossAll = !scope.search.machine && scope.scope.kind !== "checkout";
   // "All computers" writes to the connected ones only; name them so the
   // reach of a change is visible without opening the picker.
+  const nameOf = (environment: EnvironmentPresentation) =>
+    privateLabel(
+      "Computer",
+      environment.environmentId,
+      settingsScopeEnvironmentLabel(environment, environments),
+    );
   const reachedMachines =
-    acrossAll && !scope.singleEnvironment
-      ? scope.connectedEnvironments.map((environment) =>
-          privateLabel(
-            "Computer",
-            environment.environmentId,
-            settingsScopeEnvironmentLabel(environment, environments),
-          ),
-        )
-      : null;
+    acrossAll && !scope.singleEnvironment ? scope.connectedEnvironments.map(nameOf) : null;
+  // Most changes are not sent later to a computer that is away, so name the ones left out.
+  const awayMachines =
+    reachedMachines && reachedMachines.length > 0 && !NAMES_AWAY_COMPUTERS_ITSELF.has(pathname)
+      ? awayScopeEnvironments(scope.environments).map(nameOf)
+      : [];
   const props: SettingsScopeMenuProps = {
     value: scope.search,
     singleEnvironment: scope.singleEnvironment,
@@ -95,6 +105,11 @@ export function SettingsScopeSentence() {
           <span className="min-w-0 truncate">({formatScopeMachineList(reachedMachines)})</span>
         ) : null}
       </span>
+      {awayMachines.length > 0 ? (
+        <span className="min-w-0 basis-full text-xs text-muted-foreground wrap-anywhere">
+          Not connected, so not changed now: {formatScopeMachineList(awayMachines)}
+        </span>
+      ) : null}
     </p>
   );
 }
@@ -209,7 +224,9 @@ function EnvironmentScopeMenu({
                 )}
               </span>
               {environment.connection.phase === "connected" ? null : (
-                <span className="shrink-0 text-xs text-muted-foreground">Offline</span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {environment.entry.enabled ? "Offline" : "Switched off"}
+                </span>
               )}
               <MenuRadioItemIndicator />
             </span>

@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import type { FileDiffMetadata } from "@pierre/diffs";
 
+import { receiveWindowMessage } from "../../chatWindow/windowMessages";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
 import { forgetChatPanels } from "../../lib/forgetChatPanels";
 import { FileSearchField } from "../files/FileSearchField";
 import { Menu, MenuItem } from "../ui/menu";
@@ -145,6 +148,7 @@ describe("diff tree file activation", () => {
   }
 
   beforeEach(() => {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
     targets.length = 0;
     vi.useFakeTimers();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -199,6 +203,13 @@ describe("diff tree file activation", () => {
     );
     await update({ files: files.slice(0, 2) });
     await choose("all");
+    expect(copy).toHaveBeenLastCalledWith("old file.ts\nsrc/new.ts", undefined);
+    await act(async () =>
+      receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+    );
+    copy.mockClear();
+    await choose("all");
+    // The screen shows stand-ins, a copy stays usable.
     expect(copy).toHaveBeenLastCalledWith("old file.ts\nsrc/new.ts", undefined);
   });
 

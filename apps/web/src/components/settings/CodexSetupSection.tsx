@@ -1,7 +1,7 @@
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { AuthProvidersManageScope } from "@t3tools/contracts";
-import { useEnvironmentScope, useOwnerActionsRefused } from "../../state/session";
+import { useEnvironmentScope, useOwnerActionsRefusal } from "../../state/session";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -242,9 +242,11 @@ function ManagedCodexSetup({
 }) {
   const target = { environmentId, input: { instanceId } };
   const authQuery = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
-  const setupReadError = useOwnerActionsRefused(environmentId)
-    ? "Connect ChatGPT in the SSHCode desktop app, or run `codex login` in a terminal on that computer."
-    : "Could not read Codex setup status. Reconnect and try again.";
+  const refusal = useOwnerActionsRefusal(environmentId, "that computer");
+  const setupReadError =
+    refusal === null
+      ? "Could not read Codex setup status. Reconnect and try again."
+      : `${refusal} Running \`codex login\` in a terminal there works too.`;
   const installQuery = useEnvironmentQuery(serverEnvironment.providerInstallState(target));
   const [handoff, setHandoff] = useState<{
     environmentId: EnvironmentId;

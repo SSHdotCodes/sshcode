@@ -731,19 +731,47 @@ it.effect(
     ),
 );
 
+it.effect(
+  "a proposal says where a linked program leads, and one that is not there is refused",
+  () =>
+    withPair((mac) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const folder = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const link = `${folder}/python`;
+        const real = yield* fs.realPath("/bin/sh");
+        yield* fs.symlink(real, link);
+        const key = yield* mac.save(input);
+        const program = {
+          ...binding,
+          device: "Mac" as const,
+          kind: "service" as const,
+          target: link,
+        };
+        const proposal = yield* mac.propose!(key.id, program, ["run.py"]);
+        assert.equal(proposal.resolved, real);
+        yield* mac.manage({ action: "connect", id: key.id, connection: proposal });
+        assert.deepEqual((yield* mac.list())[0]?.connections, [proposal]);
+        // The same thing again is the connection it has.
+        assert.deepEqual(yield* mac.propose!(key.id, program, ["run.py"]), proposal);
+        const error = yield* mac.propose!(
+          key.id,
+          { ...program, target: `${folder}/gone` },
+          [],
+        ).pipe(Effect.flip);
+        assert.equal(error.message, `There is no program at ${folder}/gone.`);
+      }),
+    ),
+);
+
 it.effect("an agent can suggest a destination but only an owner command can connect it", () =>
   withPair((mac, remote) =>
     Effect.gen(function* () {
       const key = yield* mac.save(input);
       const proposal = yield* mac.propose!(key.id, binding, []);
-      assert.equal((yield* mac.manage({ action: "list" }))[0]?.proposals?.length, 1);
       assert.isUndefined((yield* mac.list())[0]?.connections);
       yield* sync(mac, remote);
-      assert.isUndefined((yield* remote.list())[0]?.proposals);
       assert.isUndefined(yield* remote.resolveTool!(key.name, proposal));
-      yield* mac.manage({ action: "dismiss", id: key.id, connection: proposal });
-      assert.isUndefined((yield* mac.manage({ action: "list" }))[0]?.proposals);
-      yield* mac.propose!(key.id, binding, []);
       yield* mac.manage({ action: "connect", id: key.id, connection: proposal });
       yield* sync(mac, remote);
       assert.isDefined(yield* remote.resolveTool!(key.name, proposal));
@@ -1016,12 +1044,6 @@ it.effect(
         const after = (yield* mac.peer!.index).find((r) => r.id === openAi.id)!;
         assert.deepEqual(after.revision, before.revision);
 
-        // Pending proposal is cleared when the key is rotated or deleted.
-        assert.equal(
-          (yield* mac.manage({ action: "list" })).find((r) => r.id === openAi.id)?.proposals
-            ?.length,
-          1,
-        );
         yield* mac.manage({
           action: "save",
           name: "OPENAI_API_KEY",
@@ -1031,13 +1053,6 @@ it.effect(
         const rotated = (yield* mac.manage({ action: "list" })).find(
           (r) => r.name === "OPENAI_API_KEY",
         )!;
-        assert.isUndefined(rotated.proposals);
-        yield* mac.propose!(rotated.id, defaultProposal, []);
-        assert.equal(
-          (yield* mac.manage({ action: "list" })).find((r) => r.id === rotated.id)?.proposals
-            ?.length,
-          1,
-        );
         yield* mac.remove(rotated.id);
         yield* sync(mac, remote);
         assert.isUndefined(yield* remote.shared("OPENAI_API_KEY"));

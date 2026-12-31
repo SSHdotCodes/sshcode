@@ -1,3 +1,5 @@
+import type { ThreadSearchSegment } from "./threadSearch.ts";
+import { terminalOutputPlainText } from "./terminalOutput.ts";
 import {
   matchInlineSkills,
   formatProviderSkillDisplayName,
@@ -19,6 +21,7 @@ import {
   extractMarkdownLinkHrefs,
   extractInlineCodeSpans,
   fileLinkRange,
+  findFileLocations,
   inlineCodeFilePathCandidate,
   resolveMarkdownFileLinkTarget,
 } from "./markdownLinks.ts";
@@ -32,6 +35,7 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import {
   CHAT_MARKDOWN_REHYPE_PLUGINS,
+  rehypeFileLocations,
   CHAT_MARKDOWN_REMARK_PLUGINS,
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
 } from "./markdownPipeline.ts";
@@ -85,7 +89,8 @@ const assistantBreaksProcessor = unified()
   .use(remarkParse)
   .use(CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS)
   .use(remarkRehype, { allowDangerousHtml: true })
-  .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  .use(CHAT_MARKDOWN_REHYPE_PLUGINS)
+  .use(rehypeFileLocations);
 const userProcessor = unified()
   .use(remarkParse)
   .use(CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS)
@@ -95,17 +100,26 @@ interface TextTree {
   readonly type: string;
   readonly tagName?: string;
   readonly value?: string;
+  readonly position?: { readonly end: { readonly offset?: number | undefined } } | undefined;
   readonly properties?: {
     readonly href?: unknown;
     readonly src?: unknown;
     readonly alt?: unknown;
     readonly dataInlineCode?: unknown;
+    readonly dataFileLocation?: unknown;
   };
   readonly children?: ReadonlyArray<TextTree>;
 }
 
 function labelText(node: TextTree): string {
   return node.value ?? (node.children ?? []).map(labelText).join("");
+}
+
+/** Use only a path the author wrote in prose or code, never the resolved host path. */
+export function fileLocationAlias(filePath: string, label: string) {
+  return /[\\/]/.test(filePath) && splitFilePathPosition(filePath).line
+    ? { filePath, label }
+    : null;
 }
 
 /** Uses the renderer's Markdown transforms, without mounting folded/virtualized rows. */
@@ -115,7 +129,8 @@ function markdownThreadFindText(
   cwd?: string,
   skills: readonly InlineSkill[] = [],
   lineBreaks = false,
-): string[] {
+  streaming = false,
+): ThreadSearchSegment[] {
   // For plain messages, skip the Markdown tree only when
   // there cannot be markup, a list, an indented code block, a card or a skill chip.
   if (
@@ -139,16 +154,18 @@ function markdownThreadFindText(
     : lineBreaks
       ? assistantBreaksProcessor
       : assistantProcessor;
-  const tree = processor.runSync(processor.parse(markdown));
+  const tree = processor.runSync(processor.parse(markdown), markdown);
+  const prose = !userMessage && lineBreaks && cwd;
   const paths = [
     ...extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(markdown)),
+    ...(prose ? findFileLocations(markdown).map(({ path }) => path) : []),
     ...extractInlineCodeSpans(markdown).flatMap((span) => inlineCodeFilePathCandidate(span) ?? []),
   ].flatMap((href) => {
     const target = resolveMarkdownFileLinkTarget(href, cwd);
     return target ? [splitFilePathPosition(target).path] : [];
   });
   const parentSuffixes = buildFileLinkParentSuffixByPath(paths);
-  const segments: string[] = [];
+  const segments: ThreadSearchSegment[] = [];
   let text = "";
   const flush = () => {
     if (text.trim()) segments.push(text);
@@ -182,7 +199,9 @@ function markdownThreadFindText(
       } else if (
         node.tagName === "code" &&
         !inPre &&
-        node.properties?.dataInlineCode !== undefined
+        !(streaming && node.position?.end.offset === markdown.length) &&
+        (node.properties?.dataInlineCode !== undefined ||
+          (prose && node.properties?.dataFileLocation !== undefined))
       ) {
         candidate = inlineCodeFilePathCandidate(
           (node.children ?? []).map((child) => child.value ?? "").join(""),
@@ -203,7 +222,10 @@ function markdownThreadFindText(
           storedAttachmentName(file.path) === undefined
         )
           text += `${label} `;
-        text += fileLinkLabel(file, parentSuffixes, calledBy);
+        const shown = fileLinkLabel(file, parentSuffixes, calledBy);
+        text += shown;
+        const alias = node.tagName === "code" ? fileLocationAlias(label, shown) : null;
+        if (alias) segments.push(alias);
         return;
       }
     }
@@ -230,7 +252,7 @@ function markdownThreadFindText(
         }
         value = rendered + value.slice(cursor);
       }
-      text += inPre ? value : value.replace(/\r\n|\r|\n/g, " ");
+      text += inPre ? terminalOutputPlainText(value) : value.replace(/\r\n|\r|\n/g, " ");
     }
     const renderSkills =
       node.tagName === "code" || node.tagName === "a"
@@ -246,7 +268,10 @@ function markdownThreadFindText(
 }
 
 /** Plans render `$skill` tokens literally (no skill chips), so they are indexed as written. */
-export function searchablePlanSegments(markdown: string, cwd?: string): readonly string[] {
+export function searchablePlanSegments(
+  markdown: string,
+  cwd?: string,
+): readonly ThreadSearchSegment[] {
   return [
     proposedPlanTitle(markdown) ?? "Proposed plan",
     ...markdownThreadFindText(stripDisplayedPlanMarkdown(markdown), false, cwd, []),
@@ -257,7 +282,7 @@ export function searchableMessageSegments(
   message: Pick<OrchestrationV2ConversationMessage, "role" | "text" | "streaming" | "context">,
   cwd?: string,
   skills: readonly InlineSkill[] = [],
-): readonly string[] | null {
+): readonly ThreadSearchSegment[] | null {
   if (message.role === "user") {
     const text = message.context ? message.text : upgradeLegacyContextMessage(message.text).text;
     return markdownThreadFindText(text, true, cwd, skills);
@@ -270,5 +295,6 @@ export function searchableMessageSegments(
     skills,
     // Replies keep single line breaks as rendered, like the Claude and ChatGPT apps.
     true,
+    message.streaming,
   );
 }

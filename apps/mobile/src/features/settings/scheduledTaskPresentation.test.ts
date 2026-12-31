@@ -93,6 +93,9 @@ describe("describeScheduledTask", () => {
 
   it("says when it runs and what comes next", () => {
     expect(describeAt({})).toBe("Every 15 minutes · Next run in 10 minutes");
+    expect(describeAt({ lastRunStatus: "succeeded", lastRunHeldByBot: true })).toBe(
+      "Every 15 minutes · Next run in 10 minutes · Held while the bot was paused",
+    );
     expect(describeAt({ enabled: false })).toBe("Every 15 minutes · Paused");
     expect(describeAt({ nextRunAt: null })).toBe("Every 15 minutes · Not scheduled");
     expect(describeAt({ missedRunAt: at })).toBe(
@@ -129,6 +132,9 @@ describe("describeScheduledTask", () => {
       nextRunAt: null,
     };
     expect(describeAt({ ...once, lastRunStatus: "succeeded" })).toBe("Sent 8 AM");
+    expect(describeAt({ ...once, lastRunStatus: "succeeded", lastRunHeldByBot: true })).toBe(
+      "Held while the bot was paused · 8 AM",
+    );
     expect(describeAt(once)).toBe("Paused before it ran · 8 AM");
     expect(describeAt({ ...once, lastRunStatus: "failed" })).toBe("Once · 8 AM · Paused");
     // A one-time task sent early via Send now is already finished and shows when it was sent.

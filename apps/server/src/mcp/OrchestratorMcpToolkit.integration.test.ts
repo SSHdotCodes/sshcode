@@ -27,9 +27,7 @@ import {
   type OrchestrationV2ThreadProjection,
   OrchestratorMcpAskUserResult,
   OrchestratorMcpCreateThreadsResult,
-  OrchestratorMcpDelegateTaskResult,
   OrchestratorMcpTaskCancelResult,
-  OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
   ProjectId,
   ProviderDriverKind,
@@ -47,7 +45,13 @@ import {
   ThreadMetadataMcpUpdateResult,
   TurnItemId,
 } from "@t3tools/contracts";
-import { ThreadInterruptAnswer, ThreadListAnswer, ThreadWaitAnswer } from "./agentAnswers.ts";
+import {
+  DelegateTaskAnswer,
+  ThreadInterruptAnswer,
+  ThreadListAnswer,
+  ThreadReadAnswer,
+  ThreadWaitAnswer,
+} from "./agentAnswers.ts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -68,7 +72,10 @@ import { McpSchema, McpServer } from "effect/ai";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
-import { threadShellFromProjection } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  ProjectionStoreV2,
+  threadShellFromProjection,
+} from "../orchestration-v2/ProjectionStore.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -92,6 +99,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import { argumentDigest } from "../secrets/ToolDestination.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import { layerDeferredMcpDispatcher } from "./DeferredMcpCatalog.ts";
@@ -143,11 +151,11 @@ const queuedFollowupResult = "Queued delegated follow-up completed.";
 
 const decodeAskUserResult = Schema.decodeUnknownEffect(OrchestratorMcpAskUserResult);
 const decodeCreateThreadsResult = Schema.decodeUnknownEffect(OrchestratorMcpCreateThreadsResult);
-const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateTaskResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 const decodeTaskCancelResult = Schema.decodeUnknownEffect(OrchestratorMcpTaskCancelResult);
 const decodeThreadInterruptResult = Schema.decodeUnknownEffect(ThreadInterruptAnswer);
 const decodeThreadListResult = Schema.decodeUnknownEffect(ThreadListAnswer);
-const decodeThreadReadResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
+const decodeThreadReadResult = Schema.decodeUnknownEffect(ThreadReadAnswer);
 const decodeThreadSendResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadSendResult);
 const decodeThreadWaitResult = Schema.decodeUnknownEffect(ThreadWaitAnswer);
 const decodeThreadUpdateResultUnion = Schema.decodeUnknownEffect(ThreadMetadataMcpUpdateResult);
@@ -579,6 +587,10 @@ function scheduledTaskFromUpsert(input: ScheduledTaskUpsertInput): ScheduledTask
   };
 }
 
+const layerNoOpenCards = Layer.mock(ProjectionStoreV2)({
+  getOpenSecretRequests: Effect.succeed([]),
+});
+
 /**
  * In-memory server secret store for tests that exercise secret requests. Its
  * directory is a scoped temp dir, where `file` requests write their files.
@@ -785,7 +797,18 @@ describe("orchestrator MCP toolkit", () => {
               triggerWebhook: () => Effect.die("unused in this test"),
             }),
           );
-          const layerApiKeys = ApiKeyStore.layer.pipe(
+          const layerApiKeys = Layer.effect(
+            ApiKeyStore.ApiKeyStore,
+            Effect.map(ApiKeyStore.ApiKeyStore, (store) =>
+              ApiKeyStore.ApiKeyStore.of({
+                ...store,
+                // Only an installed app may connect programs, so this one takes any as proposed.
+                propose: (_, proposal, args) =>
+                  Effect.succeed({ ...proposal, argsDigest: argumentDigest(args) }),
+              }),
+            ),
+          ).pipe(
+            Layer.provide(ApiKeyStore.layer),
             Layer.provide(ApiKeyVault.layerMemory),
             Layer.provide(ServerConfig.layerTest(cwd, { prefix: "sshcode-api-key-mcp-" })),
             Layer.provide(NodeCrypto.layer),
@@ -819,6 +842,7 @@ describe("orchestrator MCP toolkit", () => {
             Layer.provideMerge(
               SecretRequests.layer.pipe(
                 Layer.provide(layerApiKeys),
+                Layer.provide(layerNoOpenCards),
                 Layer.provide(layerMemorySecretStore),
                 Layer.provide(layerOrchestration),
               ),
@@ -1468,7 +1492,7 @@ describe("orchestrator MCP toolkit", () => {
                 textOffset,
                 maxCharsPerItem: 50_000,
               });
-              const page: OrchestratorMcpThreadReadResult = yield* decodeThreadReadResult(
+              const page: typeof ThreadReadAnswer.Type = yield* decodeThreadReadResult(
                 pageCall.structuredContent,
               ).pipe(Effect.orDie);
               expect(page.items).toHaveLength(1);
@@ -1906,9 +1930,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(scheduleCall.isError).toBe(false);
             expect(scheduleCall.structuredContent).toMatchObject({
               // Defaults to binding the calling thread.
-              boundThreadId: parentThreadId,
-              projectId,
-              enabled: true,
+              thisChat: true,
               schedule: { type: "interval", everyMs: 60_000 },
               // Title is derived from the prompt when omitted.
               title: "wake up in this thread and say hello",
@@ -1920,6 +1942,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(storedAfterCreate[0]).toMatchObject({
               threadId: parentThreadId,
               projectId,
+              enabled: true,
               createdBy: "agent",
               creationSource: "mcp",
               // Inherits the parent thread's model selection.
@@ -1930,7 +1953,7 @@ describe("orchestrator MCP toolkit", () => {
             const scheduledListCall = yield* invoke("list_scheduled_tasks", {});
             expect(scheduledListCall.isError).toBe(false);
             expect(scheduledListCall.structuredContent).toMatchObject({
-              tasks: [{ scheduledTaskId, boundThreadId: parentThreadId }],
+              tasks: [{ scheduledTaskId, thisChat: true }],
             });
             expect(
               (scheduledListCall.structuredContent as { tasks: object[] }).tasks[0],
@@ -2008,7 +2031,7 @@ describe("orchestrator MCP toolkit", () => {
             expect(serializedScheduleCall.isError).toBe(false);
             expect(serializedScheduleCall.structuredContent).toMatchObject({
               schedule: { type: "interval", everyMs: 3_600_000 },
-              boundThreadId: parentThreadId,
+              thisChat: true,
             });
             const serializedScheduledTaskId = (
               serializedScheduleCall.structuredContent as { scheduledTaskId: string }
@@ -2267,6 +2290,33 @@ describe("orchestrator MCP toolkit", () => {
                 yield* orchestrator.getThreadProjection(parentThreadId),
               ]),
             ).not.toContain("obviously-fake-platform-value");
+
+            // A saved key for one program: one card per request, and a changed command replaces it.
+            const connectKey = (...args: string[]) =>
+              invoke("prepare_api_key", {
+                name: "FAKE_PLATFORM_API_KEY",
+                connect: { target: "/opt/tools/python", args: ["/work/run_probe.py", ...args] },
+              });
+            const connectCards = Effect.map(
+              orchestrator.getThreadProjection(parentThreadId),
+              ({ turnItems }) =>
+                turnItems.flatMap((item) =>
+                  item.type === "secret_request" && item.apiKey?.connect
+                    ? [{ status: item.secretStatus, args: item.apiKey.connect.args.slice(1) }]
+                    : [],
+                ),
+            );
+            for (const _ of ["first", "again"])
+              expect((yield* connectKey("--fast")).structuredContent).toEqual({
+                status: "asked",
+                note: expect.stringContaining("Let run_probe.py use your Fake Platform key?"),
+              });
+            expect(yield* connectCards).toEqual([{ status: "pending", args: ["--fast"] }]);
+            yield* connectKey("--slow");
+            expect(yield* connectCards).toEqual([
+              { status: "cancelled", args: ["--fast"] },
+              { status: "pending", args: ["--slow"] },
+            ]);
 
             const fs = yield* FileSystem.FileSystem.pipe(Effect.provide(NodeServices.layer));
             yield* fs.writeFileString(`${cwd}/clip.mov`, "movie");
@@ -4314,14 +4364,17 @@ describe("orchestrator MCP toolkit", () => {
               runId: legacyChildRun.id,
               reason: "Terminalize after the parent Stop barrier.",
             });
-            yield* waitForProjection(orchestrator, legacyChildThreadId, (projection) =>
-              projection.runs.some((run) => run.status === "interrupted"),
+            // The parent hears of the child's end in a step of its own, a moment later.
+            const told = yield* waitForProjection(
+              orchestrator,
+              parentThreadId,
+              (projection) =>
+                projection.subagents.find((task) => task.id === legacyTask.id)?.completionDelivery
+                  ?.state !== "disposed",
             );
             expect(
-              (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
-                (task) => task.id === legacyTask.id,
-              )?.completionDelivery,
-            ).toMatchObject({ state: "disposed" });
+              told.subagents.find((task) => task.id === legacyTask.id)?.completionDelivery,
+            ).toMatchObject({ state: "pending", withNextTurn: true });
             yield* expectOffersToStay(0);
 
             // Same command against a terminal task whose finalize already
@@ -5573,6 +5626,7 @@ describe("orchestrator MCP toolkit", () => {
           Layer.provideMerge(
             SecretRequests.layer.pipe(
               Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ gate: undefined })),
+              Layer.provide(layerNoOpenCards),
               Layer.provide(layerMemorySecretStore),
               Layer.provide(layerOrchestration),
             ),
@@ -5818,6 +5872,16 @@ describe("orchestrator MCP toolkit", () => {
             hasPendingChildRuns: true,
           });
           expect(pendingStatus.latestTerminalSummary).toBeUndefined();
+
+          for (const followup of [runningFollowup, queuedFollowup]) {
+            const response = yield* invoke("task_status", { taskId: followup.taskId });
+            const status = yield* decodeDelegateTaskResult(response.structuredContent).pipe(
+              Effect.orDie,
+            );
+            expect(status.status).toBe(followup === runningFollowup ? "running" : "queued");
+            expect(status.latestTerminalStatus).toBeUndefined();
+            expect(status.latestTerminalSummary).toBeUndefined();
+          }
 
           const finalSequence = yield* orchestrator.getThreadEventSequence(delegatedChildThreadId);
           const interruptCall = yield* invoke("t3_thread_interrupt", {

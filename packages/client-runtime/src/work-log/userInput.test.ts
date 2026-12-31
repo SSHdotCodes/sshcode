@@ -49,3 +49,9 @@ it("previews a linked answer by name before and after its question card loads", 
   );
   expect(getQuestionAnswerText(saved.answers.scope)).toBe(`Files, ${note}`);
 });
+
+it("shows a one-line answer without the marks of bold and code", () => {
+  const saved = answer({ answers: { scope: "Use **vermilion** for `main`, 2 ** 8 stays" } });
+  expect(getQuestionAnswerPreview(saved)).toBe("Use vermilion for main, 2 ** 8 stays");
+  expect(getQuestionAnswerPreview("Which one?\nUse **vermilion**")).toBe("Use vermilion");
+});

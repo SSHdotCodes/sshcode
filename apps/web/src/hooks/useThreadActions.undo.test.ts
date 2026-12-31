@@ -22,7 +22,10 @@ const commands = vi.hoisted(() => ({
 }));
 const router = vi.hoisted(() => ({
   navigate: vi.fn(async () => {}),
-  state: { matches: [{ params: {} as Record<string, string> }] },
+  state: {
+    matches: [{ params: {} as Record<string, string> }],
+    location: { state: {} as Record<string, unknown> },
+  },
 }));
 vi.mock("../state/use-atom-query-runner", () => ({ useAtomQueryRunner: () => vi.fn() }));
 vi.mock("../state/session", async (original) => ({
@@ -145,6 +148,7 @@ beforeEach(() => {
   newChat.mockClear();
   useSplitChatStore.setState({ split: null });
   router.state.matches[0]!.params = {};
+  router.state.location.state = {};
   threadShell.pinnedAt = null;
   threadShell.archivedAt = null;
   threadShell.unsettledAt = null;
@@ -210,6 +214,15 @@ describe("where archiving the open chat leads", () => {
     expect(router.navigate).not.toHaveBeenCalled();
   });
 
+  it("tells the server which monitors the person agreed to stop, if any", async () => {
+    await useThreadActions().archiveThread(target, { stopsMonitors: ["monitor:1"] });
+    await useThreadActions().archiveThread(target, { stopsMonitors: [] });
+    expect(commands.archive.mock.calls.map(([call]) => call.input)).toEqual([
+      { threadId: target.threadId, stopsMonitors: ["monitor:1"] },
+      { threadId: target.threadId },
+    ]);
+  });
+
   it("leads to the chat beside it in split view", async () => {
     open(target);
     useSplitChatStore.getState().openBeside(target, beside);
@@ -258,6 +271,22 @@ describe("archive Undo", () => {
     await currentUndo()();
     await useThreadActions().archiveThread(target);
     expect(commands.archive).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns to the same result list on Undo after advancing", async () => {
+    const next = { ...target, threadId: ThreadId.make("next") };
+    const lead = { ...target, threadId: ThreadId.make("lead") };
+    const walk = { subagentResults: [target, next], subagentLead: lead };
+    router.state.matches[0]!.params = { ...target };
+    router.state.location.state = walk;
+    await useThreadActions().archiveThread(target);
+    expect(router.navigate).toHaveBeenCalledWith(expect.objectContaining({ params: next }));
+    router.state.matches[0]!.params = { ...next };
+    router.state.location.state = {};
+    await currentUndo()();
+    expect(router.navigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ params: target, state: expect.objectContaining(walk) }),
+    );
   });
 
   it("unarchives and returns to the thread when archiving left it", async () => {

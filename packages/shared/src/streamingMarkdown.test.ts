@@ -51,6 +51,13 @@ describe("settleStreamingMarkdown", () => {
     expect(flashes(text, settleStreamingMarkdown)).toEqual([]);
   });
 
+  it.each(["```", "~~~"])("leaves the last code line alone as %s closes", (mark) => {
+    const closed = mark + "txt\n**literal\n" + mark;
+    expect(settleStreamingMarkdown(closed)).toBe(closed);
+    expect(settleStreamingMarkdown(closed + "\n#")).toBe(closed + "\n");
+    expect(settleStreamingMarkdown(closed + "\n**Next")).toBe(closed + "\n**Next**");
+  });
+
   it("never shows a fence as text", () => {
     const text = "Run:\n```bash\npnpm test\n```\n\n````md\n```ts\nx\n```\n````\nEnd.";
     for (let end = 1; end <= text.length; end++) {
@@ -75,6 +82,7 @@ describe("settleStreamingMarkdown", () => {
     ["run ``a`b`", "run ``a`b``"],
     ["**run `pnpm", "**run `pnpm`**"],
     ["see [the docs](https://exam", "see the docs"],
+    ["see [the report](/Users/me/My Project/Q3 new rep", "see the report"],
     ["see [the **new** do", "see the **new** do"],
     ["![chart](/tmp/cha", ""],
     ["noted[^1", "noted"],
@@ -97,6 +105,7 @@ describe("settleStreamingMarkdown", () => {
     "about ~50 to ~60",
     "from $5 to $10",
     "arr[0] and arr[1",
+    "the [first](one of those that",
     "window.__state is set",
     "see https://example.com/__a/**b for more",
     "with $a_1 *b* c_2$ and more",

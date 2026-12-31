@@ -168,6 +168,43 @@ describe("boundedThreadSnapshotLoader", () => {
     );
   });
 
+  it.effect(
+    "carries requested picture sizes through a compact opening with a record ID table",
+    () => {
+      const urls: string[] = [];
+      const snapshot = boundedBody(true);
+      const openingImages = [
+        { messageId: "reply", path: "/repo/chart.png", width: 80, height: 120 },
+      ];
+      const response = encodeBoundedJson({
+        ...decodeBoundedJson({
+          ...snapshot,
+          projection: { ...snapshot.projection, openingImages },
+        }),
+        idTable: true,
+      });
+      const fetchFn = ((input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return Promise.resolve(Response.json(response));
+      }) satisfies typeof fetch;
+      return Effect.gen(function* () {
+        const loader = yield* ThreadSnapshotLoader.ThreadSnapshotLoader;
+        const result = yield* loader.load(PREPARED, THREAD_ID);
+        expect(new URL(urls[0]!).searchParams.get("imageSizes")).toBe("1");
+        expect(result._tag).toBe("present");
+        if (result._tag !== "present") return;
+        expect(result.snapshot.projection.openingImages).toEqual(openingImages);
+      }).pipe(
+        Effect.provide(
+          Layer.provide(
+            BoundedThreadSnapshotHttp.layerWithOptions({ imageSizes: true }),
+            RpcHttp.layerRemoteHttpClient(fetchFn),
+          ),
+        ),
+      );
+    },
+  );
+
   it.effect("requests just the latest user turn for Models helpers", () => {
     const urls: string[] = [];
     const fetchFn = ((input: RequestInfo | URL) => {

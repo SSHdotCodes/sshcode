@@ -44,4 +44,15 @@ describe("formatWorkspaceRelativePath", () => {
       "//tmp/project/probe.txt",
     );
   });
+
+  it("does not prepend the workspace label to home-relative or other-drive full paths", () => {
+    expect(formatWorkspaceRelativePath("~/notes.md:10", "/work")).toBe("~/notes.md:10");
+    expect(formatWorkspaceRelativePath("~/notes.md:10", "/Users/alice/project")).toBe(
+      "~/notes.md:10",
+    );
+    expect(formatWorkspaceRelativePath("C:\\other\\file.ts:4", "/work")).toBe("C:/other/file.ts:4");
+    expect(formatWorkspaceRelativePath("D:/other/file.ts", "C:/Users/mike/project")).toBe(
+      "D:/other/file.ts",
+    );
+  });
 });

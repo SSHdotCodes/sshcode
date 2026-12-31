@@ -245,6 +245,20 @@ it.layer(layerTest)("AgentSessionScanner", (it) => {
             expect(selected.cwd).toBe("/old-folder");
             const expired = yield* scanner.selectNative("not-a-session").pipe(Effect.flip);
             expect(expired.reason).toBe("expired");
+            const fs = yield* FileSystem.FileSystem;
+            const picked = path.join(codexHomePath, "sessions", "new.jsonl");
+            const show = scanner.previewNative({ sessionKey: sessions[0]!.sessionKey });
+            const extra = encodeTranscriptRecord({
+              type: "event_msg",
+              payload: { type: "user_message", message: "Next prompt" },
+            });
+            yield* fs.writeFileString(picked, `\n${extra}\n`, { flag: "a" });
+            expect((yield* show).messages.at(-1)?.text).toBe("Next prompt");
+            // The terminal can rotate a file while the picker is open.
+            const other = path.join(codexHomePath, "sessions", "old.jsonl");
+            yield* fs.writeFileString(other, `\n${extra}\n`, { flag: "a" });
+            yield* fs.rename(other, picked);
+            expect((yield* Effect.flip(show)).reason).toBe("changed");
           }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
         }),
     );

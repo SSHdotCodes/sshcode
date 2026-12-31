@@ -1,13 +1,11 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import {
   activeProviderFailure,
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import {
-  formatOutOfCredit,
-  formatProviderResetTime,
-  signedOutByRun,
-} from "@t3tools/client-runtime/providerHealth";
+import { formatProviderResetTime, signedOutByRun } from "@t3tools/client-runtime/providerHealth";
+import { expiredPlanNotice } from "./expiredPlanNotice";
 import { memo } from "react";
 import { InfoIcon, XIcon } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
@@ -15,7 +13,7 @@ import { Button, InlineButton } from "../ui/button";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { ExpandableText } from "../settings/ExpandableText";
-import { isProviderCheckPending } from "../settings/providerStatus";
+import { isAntigravitySignInUnchecked, isProviderCheckPending } from "../settings/providerStatus";
 
 /** Unsupported and broken versions fail mid-turn, so they warn even when ready. */
 function getIncompatibleVersion(status: ServerProvider) {
@@ -85,16 +83,7 @@ export function getProviderStatusBannerKey(
   if (signedOut) return [status.instanceId, "signed_out", signedOut.occurredAt].join("\u0000");
   // The first snapshot reports installed: false until the program answers.
   if (status.status === "ready" || isProviderCheckPending(status)) return null;
-  // Antigravity checks saved credentials when a session starts. Its local
-  // health check leaves auth unknown after a restart, which is not a failure.
-  if (
-    status.driver === "antigravity" &&
-    status.installed &&
-    status.status === "warning" &&
-    status.auth.status === "unknown"
-  ) {
-    return null;
-  }
+  if (isAntigravitySignInUnchecked(status)) return null;
   return [status.instanceId, status.status, status.auth.status, status.message ?? ""].join(
     "\u0000",
   );
@@ -166,12 +155,17 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
   model?: string | undefined;
   status: ServerProvider | null;
 }) {
+  const accountName = useAccountName();
   const now = Date.parse(`${useNowMinute()}Z`);
   if (!status || getProviderStatusBannerKey(status, { showRecentFailure, model, now }) === null) {
     return null;
   }
 
-  const providerName = status.displayName?.trim() || formatProviderDriverKindLabel(status.driver);
+  const providerName = accountName(
+    status.instanceId,
+    status.displayName?.trim() || formatProviderDriverKindLabel(status.driver),
+    status.driver,
+  );
   const isUnauthenticated = status.status === "error" && status.auth.status === "unauthenticated";
   const setupLabel = !setUpInWelcome
     ? "Open provider setup"
@@ -182,7 +176,8 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
   const limitHit = incompatible ? null : getUsageLimitHit(status, showRecentFailure, now, model);
   const signedOut = incompatible || limitHit ? null : getSignedOut(status, showRecentFailure);
   const title = limitHit?.outOfCredit
-    ? formatOutOfCredit(limitHit, now)
+    ? (expiredPlanNotice(limitHit.message) ??
+      `Out of credit since ${formatProviderResetTime(limitHit.occurredAt, now)}`)
     : isUnauthenticated || signedOut
       ? `${providerName} is signed out`
       : incompatible
@@ -196,12 +191,11 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
             : status.status === "warning"
               ? `${providerName} may not work`
               : `${providerName} is not working`;
-  const message = limitHit?.outOfCredit
-    ? ""
-    : (incompatible?.message ??
-      limitHit?.message ??
-      signedOut?.message.replace(/^Signed out\. /u, "") ??
-      getProviderStatusMessage(status));
+  const message =
+    incompatible?.message ??
+    limitHit?.message ??
+    signedOut?.message.replace(/^Signed out\. /u, "") ??
+    getProviderStatusMessage(status);
   const isWarning =
     incompatible?.status !== "broken" &&
     (status.status === "warning" || incompatible !== null || limitHit !== null);

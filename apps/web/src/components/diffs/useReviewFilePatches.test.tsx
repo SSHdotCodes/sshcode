@@ -18,10 +18,14 @@ vi.mock("~/state/review", () => ({
   reviewEnvironment: {
     diffFilePatch: (() => {
       const family = Atom.family((key: string) => {
-        const { path } = JSON.parse(key).input.request.file as { path: string };
+        const { path, sourceKind } = JSON.parse(key).input.request.file as {
+          path: string;
+          sourceKind: ReviewDiffPreviewSource["kind"];
+        };
         const read = Effect.promise(async () => {
           server.reads.push(path);
-          const diff = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,1 +1,2 @@\n first\n+${server.lines[path] ?? "added"}\n`;
+          const line = server.lines[`${sourceKind}:${path}`] ?? server.lines[path] ?? "added";
+          const diff = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,1 +1,2 @@\n first\n+${line}\n`;
           return { diff: server.patch ?? diff, truncated: false };
         });
         return Atom.make(read).pipe(Atom.setIdleTTL(60_000));
@@ -67,7 +71,7 @@ function Panel() {
     environmentId: EnvironmentId.make("computer"),
     cwd: "/work",
     source: shown.source,
-    baseRef: null,
+    baseRef: shown.source.baseRef,
     ignoreWhitespace: false,
     theme: "light",
     revision: shown.revision,
@@ -99,6 +103,37 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   vi.unstubAllGlobals();
+});
+
+it("keeps reading Changes against HEAD until a new preview names a branch", async () => {
+  const next = preview({}, ["f000"]);
+  const source = { ...next.source, kind: "branch-range" as const };
+  // A comparison branch appeared after the preview fell back to uncommitted edits.
+  server.lines["working-tree:f000"] = "local edit";
+  server.lines["branch-range:f000"] = "branch change";
+  await show({ ...next, source: { ...source, baseRef: null } });
+  expect(addedLine("f000")).toContain("local edit");
+  await show({ ...next, source: { ...source, baseRef: "main" } });
+  expect(addedLine("f000")).toContain("branch change");
+});
+
+it("fills the next screen from the preview in one step without fetching the cut file", async () => {
+  const next = preview({});
+  const complete = paths
+    .slice(0, 25)
+    .map(
+      (path) =>
+        `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n first\n+preview\n`,
+    );
+  const diff = complete.join("") + "diff --git a/f025 b/f025\n--- a/f025\n";
+  await show({ ...next, source: { ...next.source, diff } });
+  await act(async () => hook.loadNextFiles());
+  expect(addedLine("f024")).toContain("preview");
+  expect(hook.settledFileCount).toBe(25);
+  expect(server.reads).toEqual([]);
+  await act(async () => hook.loadNextFiles());
+  expect(addedLine("f025")).toContain("added");
+  expect(server.reads.toSorted()).toEqual(paths.slice(25, 29));
 });
 
 it("uses complete files in a shortened preview and fetches the cut file and the rest", async () => {

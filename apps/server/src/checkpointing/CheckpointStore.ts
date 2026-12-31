@@ -31,7 +31,7 @@ export interface CaptureCheckpointInput {
   readonly skipUnreadable?: boolean;
 }
 
-export interface MissingCheckpointRefsInput {
+export interface CheckpointRefsInput {
   readonly cwd: string;
   readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
 }
@@ -51,17 +51,13 @@ export interface DiffCheckpointsInput {
   readonly format?: "patch" | "numstat";
   /** Limits the diff to these exact paths. An empty list yields an empty diff. */
   readonly filePaths?: ReadonlyArray<string>;
+  readonly fullContext?: boolean;
 }
 
-export interface ListAuthoredPathsInput {
+export interface CheckpointPairInput {
   readonly cwd: string;
   readonly fromCheckpointRef: CheckpointRef;
   readonly toCheckpointRef: CheckpointRef;
-}
-
-export interface DeleteCheckpointRefsInput {
-  readonly cwd: string;
-  readonly checkpointRefs: ReadonlyArray<CheckpointRef>;
 }
 
 /** Service tag for checkpoint persistence and restore operations. */
@@ -87,7 +83,7 @@ export class CheckpointStore extends Context.Service<
 
     /** Which of these checkpoint refs do not exist, asked in one step. */
     readonly missingCheckpointRefs: (
-      input: MissingCheckpointRefsInput,
+      input: CheckpointRefsInput,
     ) => Effect.Effect<ReadonlyArray<CheckpointRef>, CheckpointStoreError>;
 
     /**
@@ -97,6 +93,14 @@ export class CheckpointStore extends Context.Service<
     readonly fromAnotherFolder: (
       input: Omit<RestoreCheckpointInput, "fallbackToHead">,
     ) => Effect.Effect<boolean, CheckpointStoreError>;
+
+    /** A null folder means an older checkpoint without a location. Missing refs have no entry. */
+    readonly checkpointFolders: (
+      input: CheckpointRefsInput,
+    ) => Effect.Effect<
+      ReadonlyMap<string, { readonly folder: string; readonly worktree: string } | null>,
+      CheckpointStoreError
+    >;
 
     /**
      * Restore workspace and staging state to a checkpoint.
@@ -127,7 +131,7 @@ export class CheckpointStore extends Context.Service<
      * Then every changed path belongs to the turn.
      */
     readonly listAuthoredPaths: (
-      input: ListAuthoredPathsInput,
+      input: CheckpointPairInput,
     ) => Effect.Effect<ReadonlySet<string> | null, CheckpointStoreError>;
 
     /**
@@ -136,7 +140,7 @@ export class CheckpointStore extends Context.Service<
      * Best-effort delete: missing refs are tolerated.
      */
     readonly deleteCheckpointRefs: (
-      input: DeleteCheckpointRefsInput,
+      input: CheckpointRefsInput,
     ) => Effect.Effect<void, CheckpointStoreError>;
   }
 >()("t3/checkpointing/CheckpointStore") {}
@@ -186,6 +190,13 @@ export const make = Effect.gen(function* () {
     return yield* checkpoints.fromAnotherFolder(input);
   });
 
+  const checkpointFolders: CheckpointStore["Service"]["checkpointFolders"] = Effect.fn(
+    "checkpointFolders",
+  )(function* (input) {
+    const checkpoints = yield* resolveCheckpoints("CheckpointStore.checkpointFolders", input.cwd);
+    return yield* checkpoints.checkpointFolders(input);
+  });
+
   const missingCheckpointRefs: CheckpointStore["Service"]["missingCheckpointRefs"] = Effect.fn(
     "missingCheckpointRefs",
   )(function* (input) {
@@ -233,6 +244,7 @@ export const make = Effect.gen(function* () {
     hasCheckpointRef,
     missingCheckpointRefs,
     fromAnotherFolder,
+    checkpointFolders,
     restoreCheckpoint,
     diffCheckpoints,
     listAuthoredPaths,

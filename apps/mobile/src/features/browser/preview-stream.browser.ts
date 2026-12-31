@@ -333,6 +333,10 @@ export function start(configuration: PreviewStreamConfiguration) {
         onGone: () => post({ type: "gone" }),
         onPopup: (popupTabId) => post({ type: "popup", tabId: popupTabId }),
         onHostSetup: (setup) => post({ type: "hostSetup", ...setup }),
+        onUnavailable: (failure) => {
+          if (failure && !failure.retrying)
+            post({ type: "status", status: "error", detail: failure.message });
+        },
       },
       openSocket,
     );

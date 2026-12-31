@@ -7,10 +7,14 @@ import { expect, it, vi } from "vite-plus/test";
 
 const answers = vi.hoisted(() => new Map<string, unknown>());
 const privacy = vi.hoisted(() => ({ hidden: false }));
+const studio = vi.hoisted(() => ({ phase: "connected", checking: false }));
 vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => privacy.hidden }));
 vi.mock("../../state/environments", async (original) => ({
   ...(await original<typeof import("../../state/environments")>()),
-  useEnvironment: (id: string) => ({ label: id === "here" ? "Desk" : "Studio" }),
+  useEnvironment: (id: string) =>
+    id === "here"
+      ? { label: "Desk", connection: { phase: "connected" } }
+      : { label: "Studio", connection: studio },
 }));
 vi.mock("../../state/entities", async (original) => ({
   ...(await original<typeof import("../../state/entities")>()),
@@ -79,6 +83,105 @@ it.each(["failed", "no-progress"] as const)(
     }
   },
 );
+
+it.each([1, 8])(
+  "says that the computer of a chat at work is away, among %d rows",
+  async (count) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const longRunningWork = { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 3 };
+    const now = Date.now();
+    const rows = Array.from({ length: count }, (_, index) => ({
+      environmentId: EnvironmentId.make("away"),
+      at: now - 5 * 60_000,
+      detail: null,
+      shell: { id: ThreadId.make("chat-" + index), title: "Import", longRunningWork } as never,
+    }));
+    const show = (title: "In progress" | "Recently finished") =>
+      act(async () =>
+        root.render(
+          <OverviewDigestSection
+            title={title}
+            rows={rows}
+            now={now}
+            since={null}
+            opened={0}
+            namesComputers
+          />,
+        ),
+      );
+    const row = () => container.querySelector("li")!.textContent;
+    const expectAway = (label: string) => {
+      expect(row()).toContain(label);
+      expect(row()).not.toContain("3 subagents running");
+      expect(row()).not.toContain("5m");
+    };
+    try {
+      await show("In progress");
+      expect(row()).toContain("3 subagents running");
+      expect(row()).toContain("5m");
+      expect(row()).not.toContain("Reconnecting");
+      expect(row()).not.toContain("Checking connection…");
+      studio.checking = true;
+      await show("Recently finished");
+      expect(row()).not.toContain("Checking connection…");
+      await show("In progress");
+      expectAway("Checking connection…");
+      studio.checking = false;
+      studio.phase = "reconnecting";
+      await show("Recently finished");
+      expect(row()).not.toContain("Reconnecting");
+      await show("In progress");
+      expectAway("Reconnecting");
+      studio.phase = "offline";
+      await show("In progress");
+      expectAway("Offline");
+      studio.phase = "connected";
+      await show("In progress");
+      expect(row()).toContain("3 subagents running");
+      expect(row()).toContain("5m");
+      expect(row()).not.toContain("Offline");
+    } finally {
+      studio.phase = "connected";
+      studio.checking = false;
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("ages new results from the corrected clock when Overview opened an hour ahead", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const now = Date.parse("2026-12-31T12:30:00Z");
+  const row = {
+    environmentId: EnvironmentId.make("here"),
+    at: now - 2 * 60_000,
+    detail: null,
+    shell: { id: ThreadId.make("chat"), title: "Check export" } as never,
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <OverviewDigestSection
+          title="Recently finished"
+          rows={[row]}
+          now={now}
+          since={null}
+          opened={now + 3_600_000}
+          namesComputers={false}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("2m ago");
+    expect(container.textContent).not.toContain("1h");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("tells same-named chats apart on two computers without expanding their updates", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

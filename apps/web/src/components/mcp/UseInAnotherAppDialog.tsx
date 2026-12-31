@@ -1,3 +1,5 @@
+import { copyHiddenField } from "../../lib/copyHiddenField";
+import { useMcpAppName } from "./useMcpAppName";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { environmentMcpUrl } from "@t3tools/client-runtime/connection";
@@ -128,6 +130,8 @@ function Wizard({
   const [error, setError] = useState<string | null>(null);
   const [signInWindow, setSignInWindow] = useState<McpApprovalPreference | null>(null);
   const [approvedSignIn, setApprovedSignIn] = useState<OutsideAgentSignIn | null>(null);
+  const accountName = useMcpAppName();
+  const approvedApp = approvedSignIn && accountName(approvedSignIn.id, approvedSignIn.clientName);
   const [connectionTimedOut, setConnectionTimedOut] = useState(false);
   const canReadAccess = useEnvironmentScope(environmentId, AuthAccessReadScope);
   const authAccess = useEnvironmentQuery(
@@ -250,10 +254,10 @@ function Wizard({
             {connected || !canReadAccess ? <CheckIcon className="size-8 text-primary" /> : null}
             <h3 className="text-lg font-medium">
               {connected
-                ? `Connected to ${approvedSignIn.clientName}`
+                ? `Connected to ${approvedApp}`
                 : canReadAccess
-                  ? `Waiting for ${approvedSignIn.clientName}…`
-                  : `Allowed ${approvedSignIn.clientName}`}
+                  ? `Waiting for ${approvedApp}…`
+                  : `Allowed ${approvedApp}`}
             </h3>
           </section>
         ) : step === 0 ? (
@@ -521,11 +525,13 @@ function openLink(url: string) {
         type: "error",
         title: "Could not open the link",
         description: error instanceof Error ? error.message : url,
+        data: { whenNamesHidden: { description: "Error details hidden." } },
       }),
     );
 }
 
-function Handoff({ app, mcpUrl }: { readonly app: McpApp; readonly mcpUrl: string }) {
+export function Handoff({ app, mcpUrl }: { readonly app: McpApp; readonly mcpUrl: string }) {
+  const site = usePrivacyLabel()("Site", mcpUrl, mcpUrl);
   const action = mcpHandoffAction(app, mcpUrl);
   const handOff = async () => {
     if (!action) return;
@@ -546,22 +552,39 @@ function Handoff({ app, mcpUrl }: { readonly app: McpApp; readonly mcpUrl: strin
     openLink(action.link);
   };
   if (app.handoff.kind === "commands")
-    return <CopyRow label="Command" value={app.handoff.command(mcpUrl)} />;
+    return (
+      <CopyRow
+        label="Command"
+        value={app.handoff.command(mcpUrl)}
+        shown={app.handoff.command(site)}
+      />
+    );
   return (
     <div className="space-y-3">
       {app.handoff.kind === "copy-url" ? (
-        <code className="block break-all rounded-lg border border-border bg-muted/50 px-3 py-2 text-sm">
-          {mcpUrl}
+        <code
+          onCopy={copyHiddenField(site !== mcpUrl, mcpUrl)}
+          className="block break-all rounded-lg border border-border bg-muted/50 px-3 py-2 text-sm"
+        >
+          {site}
         </code>
       ) : (
-        <CopyRow label="URL" value={mcpUrl} />
+        <CopyRow label="URL" value={mcpUrl} shown={site} />
       )}
       {action ? <Button onClick={() => void handOff()}>{action.label}</Button> : null}
     </div>
   );
 }
 
-function CopyRow({ label, value }: { readonly label: string; readonly value: string }) {
+function CopyRow({
+  label,
+  value,
+  shown,
+}: {
+  readonly label: string;
+  readonly value: string;
+  readonly shown: string;
+}) {
   const { copyToClipboard, isCopied } = useCopyToClipboard({
     timeout: 1500,
     target: label,
@@ -570,7 +593,12 @@ function CopyRow({ label, value }: { readonly label: string; readonly value: str
   });
   return (
     <div className="flex min-w-0 items-start gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
-      <code className="min-w-0 flex-1 break-all text-sm">{value}</code>
+      <code
+        className="min-w-0 flex-1 break-all text-sm"
+        onCopy={copyHiddenField(shown !== value, value)}
+      >
+        {shown}
+      </code>
       <Button
         size="icon-xs"
         variant="ghost"

@@ -182,6 +182,38 @@ describe("threadUsageRows", () => {
       details: ["qa-balanced 2 runs · 12.5K tokens"],
     });
 
+    // Subagents on another computer have their transcripts there: no total may look complete.
+    const twoComputers = threadUsageRows(
+      {
+        ...multiRun,
+        allTime: {
+          ...emptyTotals,
+          tokens: { ...emptyTotals.tokens, outputTokens: 20_000 },
+          costUsd: 4.2,
+        },
+        subagentsElsewhere: 5,
+      },
+      ThreadId.make("t-1"),
+      () => "12:00 PM",
+    );
+    expect(twoComputers.map((row) => `${row.label} ${row.value}`)).toEqual([
+      "Tokens 20K +",
+      "Cost $4.20 +",
+      "Subagents 2 runs · 12.5K tokens +",
+    ]);
+    for (const row of twoComputers)
+      expect(row.details).toContain("5 subagents ran on another computer and are not counted.");
+    const [onlyElsewhere] = threadUsageRows(
+      { ...singleRun, subagentRuns: 0, subagents: [], subagentsElsewhere: 1 },
+      ThreadId.make("t-1"),
+      () => "12:00 PM",
+    );
+    expect(onlyElsewhere).toMatchObject({
+      label: "Subagents",
+      value: "1 elsewhere",
+      details: ["1 subagent ran on another computer and is not counted."],
+    });
+
     const [compactRow] = threadUsageRows(
       {
         ...singleRun,

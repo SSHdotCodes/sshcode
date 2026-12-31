@@ -397,6 +397,36 @@ describe("runProcess", () => {
     }),
   );
 
+  it.effect.each(["write", "finish"] as const)(
+    "handles a successful exit while stdin is waiting for %s",
+    (phase) =>
+      Effect.gen(function* () {
+        const waiting = yield* Deferred.make<void>();
+        const stall = Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never));
+        const stdin =
+          phase === "write"
+            ? Sink.forEach(() => stall)
+            : Sink.drain.pipe(Sink.mapEffect(() => stall));
+        const spawner = makeSpawner(() =>
+          Effect.succeed(
+            makeHandle({
+              stdin,
+              exitCode: Deferred.await(waiting).pipe(Effect.as(ChildProcessSpawner.ExitCode(0))),
+            }),
+          ),
+        );
+        const run = runWith(spawner)({ command: "fake", args: [], stdin: "payload" });
+        if (phase === "write") {
+          expect(yield* Effect.flip(run)).toMatchObject({
+            _tag: "ProcessStdinError",
+            stdinBytes: 7,
+          });
+        } else {
+          expect((yield* run).code).toBe(0);
+        }
+      }),
+  );
+
   // More input than a pipe holds, so writing it fails once the program is gone.
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "says why a program ended that did not read all its input",

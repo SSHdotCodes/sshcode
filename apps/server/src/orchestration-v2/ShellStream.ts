@@ -2,6 +2,7 @@ import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
 import type {
   ApplicationStoredEvent,
   OrchestrationProjectShell,
+  OrchestrationV2ArchivedShellSnapshot,
   OrchestrationV2ArchivedShellStreamItem,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
@@ -35,6 +36,7 @@ import * as Stream from "effect/Stream";
 import * as NodeCrypto from "node:crypto";
 
 import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
+import { shouldYieldSnapshot } from "./mapSnapshotRows.ts";
 
 /** Build the regular navigation shell without duplicating the archive dataset. */
 export function buildActiveShellSnapshot(input: {
@@ -448,6 +450,32 @@ export function shellStreamItemFromEnrichmentRefresh(input: {
 }
 
 type ShellSnapshotItem = Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }>;
+
+const encodeArchiveRow = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+// Active chats constantly advance the shared sequence. Compare the ordered archive rows
+// themselves, including decorations, and always send current projects and the new sequence.
+export const archiveForClient = Effect.fnUntraced(function* (
+  snapshot: OrchestrationV2ArchivedShellSnapshot,
+  knownThreadsDigest: string | null | undefined,
+) {
+  if (knownThreadsDigest === undefined) return snapshot;
+  const hash = NodeCrypto.createHash("sha256").update(String(snapshot.schemaVersion));
+  let start = performance.now();
+  for (const [index, row] of snapshot.threads.entries()) {
+    hash.update(encodeArchiveRow(row));
+    if (shouldYieldSnapshot(index + 1, start)) {
+      yield* Effect.yieldNow;
+      start = performance.now();
+    }
+  }
+  const threadsDigest = hash.digest("hex");
+  return {
+    ...snapshot,
+    threadsDigest,
+    threads: threadsDigest === knownThreadsDigest ? [] : snapshot.threads,
+  };
+});
 
 /**
  * Stable digest of resolved project repository identities so caught-up shell resumes can

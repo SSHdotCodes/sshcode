@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { useRef, useState } from "react";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { randomUUID } from "../../lib/utils";
 import { useThreadShells } from "../../state/entities";
 import { useEnvironmentScope } from "../../state/session";
@@ -53,7 +54,11 @@ export function OverviewActionCard({
   const mayOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const command = overviewActionCommand(offer, target?.shell, local != null);
   const allowed = command?.type === "open" || mayOperate;
-  const copy = overviewActionCopy(offer, done);
+  const label = usePrivacyLabel();
+  const copy = overviewActionCopy(
+    { ...offer, title: label("Chat", offer.threadId, offer.title) },
+    done,
+  );
 
   const confirm = async () => {
     if (!allowed || command === null || pending.current || done) return;

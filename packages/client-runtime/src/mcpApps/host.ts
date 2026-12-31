@@ -529,17 +529,19 @@ function uriFileName(uri: string): string | undefined {
   }
 }
 
+/** Path separators, reserved characters, controls, bidi marks, and unpaired surrogates. */
+const UNSAFE_DOWNLOAD_NAME_CHAR =
+  // oxlint-disable-next-line no-control-regex -- control characters are what this removes.
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\\/:*?"<>|\ud800-\udfff]/gu;
+
 /** The file name an app gave a download, or the last part of its URI. */
 function downloadName(uri: unknown, name: unknown): string {
   const raw =
     typeof name === "string" && name.trim() !== ""
       ? name
       : ((typeof uri === "string" ? uriFileName(uri) : undefined) ?? "download");
-  // Path separators, reserved characters, and control characters.
-  const safe = Array.from(raw, (char) =>
-    /[\\/:*?"<>|]/.test(char) || char.charCodeAt(0) < 32 ? "-" : char,
-  ).join("");
-  return safe.slice(0, MAX_DOWNLOAD_NAME) || "download";
+  const safe = raw.replace(UNSAFE_DOWNLOAD_NAME_CHAR, "-").trim().slice(0, MAX_DOWNLOAD_NAME);
+  return /^[._ -]*$/.test(safe) ? "download" : safe;
 }
 
 /** `ui/download-file` contents: MCP embedded resources and resource links. */

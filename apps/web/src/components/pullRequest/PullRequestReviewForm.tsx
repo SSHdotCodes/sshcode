@@ -110,10 +110,11 @@ export function PullRequestReviewForm({
     choice !== null &&
     choice.value !== "comment" &&
     (choice.headSha !== headSha || choice.baseBranch !== baseBranch);
-  const selectedVerdict =
-    needsChoice && offered.length > 1
-      ? undefined
-      : (offered.find((verdict) => verdict.value === choice?.value) ?? offered[0]);
+  const selectedVerdict = needsChoice
+    ? undefined
+    : choice === null
+      ? offered[0]
+      : offered.find((verdict) => verdict.value === choice.value);
 
   // Line numbers count in the commit they were read in, so comments written before a push are sent
   // for that commit and the host carries them over. An approval is about what is there now.
@@ -137,12 +138,17 @@ export function PullRequestReviewForm({
     onPendingChange(true);
     // Approving the next push is another approval, not the one whose answer was lost.
     const words = [environmentId, reference, review, verdict.value === "approve" ? commit : null];
+    // An edit can happen in a reopened form and end with the very same words.
+    let edited = false;
+    const stopWatching = usePullRequestReviewStore.subscribe((current, previous) => {
+      if (current.summaries[reviewKey] !== previous.summaries[reviewKey]) edited = true;
+    });
     const result = await sendOnce(words, (clientRequestId) =>
       submitReview({
         environmentId,
         input: { ...reference, clientRequestId, ...(commit ? { headSha: commit } : {}), ...review },
       }),
-    );
+    ).finally(stopWatching);
     onPendingChange(false);
     if (result._tag === "Failure") {
       // The draft is kept: whatever went wrong, retyping the review is not the answer.
@@ -158,7 +164,7 @@ export function PullRequestReviewForm({
       reviewKey,
       submittedComments.map((comment) => comment.id),
     );
-    clearSummary(reviewKey, submittedBody);
+    if (!edited) clearSummary(reviewKey, submittedBody);
     setChoice(null);
     toastManager.add({ type: "success", title: verdict.sent });
     onSubmitted();
@@ -206,7 +212,7 @@ export function PullRequestReviewForm({
         }}
       />
       <div className="mt-2 flex justify-end gap-2">
-        {offered.length > 1 ? (
+        {offered.length > 1 || selectedVerdict === undefined ? (
           <Select
             value={selectedVerdict?.value ?? null}
             disabled={pending}

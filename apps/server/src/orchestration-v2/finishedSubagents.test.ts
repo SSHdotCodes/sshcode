@@ -13,7 +13,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { readFinishedSubagents, readRemoteFinishedIds } from "./finishedSubagents.ts";
+import { readFinishedChatIds, readFinishedSubagents } from "./finishedSubagents.ts";
 
 const encodeSubagent = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2SubagentJson));
 const lead = ThreadId.make("lead");
@@ -72,6 +72,10 @@ it.effect("reads every finished subagent of a lead, also the ones on the other c
     yield* record("on tower", "there", 2, remote);
     yield* record("woken again", "here", 3, { result: "second answer" });
     yield* record("gone", "deleted", 4);
+    yield* record("also gone", "deleted", 7);
+    yield* chat("archived");
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = '2026-12-25T01:00:00.000Z' WHERE thread_id = 'archived'`;
+    yield* record("still readable", "archived", 10);
     yield* record("cleaned up", "no longer kept", 5);
     yield* record("works", "busy", 6, { status: "running", result: null });
     yield* record("works on tower", "busy there", 7, { ...remote, status: "running" });
@@ -101,6 +105,7 @@ it.effect("reads every finished subagent of a lead, also the ones on the other c
         ["on tower", "there"],
         ["woken again", "here"],
         ["a team", "team there"],
+        ["still readable", "archived"],
         ["after", "clock"],
       ],
     );
@@ -110,6 +115,8 @@ it.effect("reads every finished subagent of a lead, also the ones on the other c
     assert.isTrue(
       found.every(({ prompt, result }) => prompt.length <= 400 && (result?.length ?? 0) <= 400),
     );
-    assert.sameMembers([...(yield* readRemoteFinishedIds(sql, lead))], ["there", "team there"]);
+    const ids = yield* readFinishedChatIds(sql, lead);
+    assert.sameMembers([...ids.remoteFinishedIds], ["there", "team there"]);
+    assert.sameMembers([...ids.deletedFinishedIds], ["deleted", "no longer kept"]);
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

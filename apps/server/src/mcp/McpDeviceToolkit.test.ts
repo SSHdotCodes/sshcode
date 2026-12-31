@@ -27,6 +27,7 @@ import type * as DeviceHost from "../device/DeviceHost.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { agentDeviceReminder } from "./toolkits/device/handlers.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -191,6 +192,98 @@ it.effect("registers the device tools and returns the screenshot as image conten
       expect(denied.isError).toBe(true);
     }),
   ).pipe(Effect.provide(layerTest), Effect.provideService(HostProcess.Platform, "darwin")),
+);
+
+it.effect("lists devices without what is usual, and explains agent-device once an hour", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const call = (name: string, arguments_: Record<string, unknown> = {}) =>
+        server.callTool({ name, arguments: arguments_ }).pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.map((result) => result.structuredContent),
+        );
+      const phone = { id: "UDID-1", name: "iPhone 17 Pro", version: "iOS 27.0", booted: true };
+      expect(yield* call("device_list")).toEqual({
+        hostStatuses: { local: { status: "ready" } },
+        hosts: [{ id: "local", label: "This machine", platforms: state.hosts[0]!.platforms }],
+        devices: [
+          phone,
+          { id: "UDID-3", name: "Pixel", version: "Android 16", hostId: "lab", physical: true },
+          { id: "emulator-5554", platform: "android", name: "Medium_Phone", version: "36" },
+        ],
+        open: [{ deviceId: "UDID-1" }, { hostId: "lab", deviceId: "UDID-3" }],
+      });
+
+      const open = () => call("device_open", { platform: "ios" });
+      const first = yield* open();
+      expect(first).toMatchObject({
+        device: phone,
+        agentDevice: { targetArgs: expect.arrayContaining(["--udid", "UDID-1", "--session"]) },
+        quickStart: expect.stringContaining("snapshot -i"),
+      });
+      // What pins a command to the device comes with every open.
+      const { quickStart: _guide, ...pinned } = first as Record<string, unknown>;
+      expect(yield* open()).toEqual({ ...pinned, quickStart: agentDeviceReminder });
+      yield* TestClock.adjust("61 minutes");
+      expect(yield* open()).toEqual(first);
+    }),
+  ).pipe(
+    Effect.provide(
+      McpHttpServer.layerDeviceToolkit.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(
+          Layer.mock(DeviceService.DeviceService)({
+            listSoon: Effect.succeed({
+              ...state,
+              devices: [
+                device,
+                {
+                  hostId: "lab",
+                  id: "UDID-3",
+                  platform: "android",
+                  name: "Pixel",
+                  version: "Android 16",
+                  booted: false,
+                  physical: true,
+                },
+                {
+                  hostId: "local",
+                  id: "emulator-5554",
+                  platform: "android",
+                  name: "Medium_Phone",
+                  version: "36",
+                  booted: false,
+                  physical: false,
+                },
+              ],
+              sessions: [
+                { hostId: "local", deviceId: "UDID-1", platform: "ios" as const },
+                { hostId: "lab", deviceId: "UDID-3", platform: "android" as const },
+              ].map((session) => ({ ...session, threadId, openedAt: "2026-09-08T00:00:00.000Z" })),
+            }),
+            state: Effect.succeed(state),
+            listHost: () => Effect.succeed(state),
+            agentTarget: () => Effect.succeed(["--config", "/host.json", "--session", "s"]),
+            agentCli: Effect.succeed("/cli"),
+            open: (input) =>
+              Effect.succeed({
+                threadId: input.threadId,
+                hostId: "local",
+                deviceId: input.deviceId,
+                platform: input.platform,
+                openedAt: "2026-09-08T00:00:00.000Z",
+              }),
+          }),
+        ),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-words-" })),
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Effect.provideService(HostProcess.Platform, "darwin"),
+  ),
 );
 
 it.effect("screenshots an emulator by the name it was opened with", () =>
@@ -501,13 +594,11 @@ it.effect("a slow screenshot or shutdown answers in time, and the next call join
   }).pipe(Effect.scoped),
 );
 
-/** Second by second, and with a moment of real time for the hub's answer to be read. */
+/** Advance in steps so each simulated hub response can start the next request. */
 const later = (seconds: number) =>
   Effect.gen(function* () {
     for (let second = 0; second < seconds; second++) yield* TestClock.adjust("1 second");
-    yield* TestClock.withLive(Effect.sleep("5 millis"));
     yield* TestClock.adjust(0);
-    yield* TestClock.withLive(Effect.sleep("5 millis"));
   });
 
 /** The real service over a hub that answers its device list as late as Apple's simulator service. */
@@ -515,11 +606,13 @@ const busyHub = Effect.gen(function* () {
   let listTakes: Duration.Input = 0;
   let refuses = false;
   let failure: string | undefined;
+  let simctlList = () => ({ stdout: "", stderr: "", code: 1 });
+  let boots = 0;
   const ready = {
     nodePath: process.execPath,
     hub: { origin: "http://hub.test", token: Redacted.make("hub-token") },
     agentDevice: { baseUrl: "http://agent.test", token: "test", entryPath: "/agent-device" },
-    run: () => Effect.succeed({ stdout: "", stderr: "", code: 1 }),
+    run: () => Effect.sync(simctlList),
     helpers: { serveSimAxSettings: null, serveSimCli: null },
   };
   const host: DeviceHost.DeviceHost["Service"] = {
@@ -534,6 +627,7 @@ const busyHub = Effect.gen(function* () {
   };
   const http = HttpClient.make((request) =>
     Effect.suspend(() => {
+      if (request.url.endsWith("/api/devices/boot")) boots++;
       const listing = request.url.endsWith("/api/devices");
       const answer = HttpClientResponse.fromWeb(
         request,
@@ -579,12 +673,12 @@ const busyHub = Effect.gen(function* () {
     );
   return {
     service,
-    /** What the agent reads `after` this long, or nothing. */
+    call,
+    /** Freeze the clock at the deadline while real work (writing the launcher) finishes. */
     ask: (name: string, args: Record<string, unknown>, afterSeconds: number) =>
       Effect.gen(function* () {
         const fiber = yield* call(name, args).pipe(Effect.forkChild({ startImmediately: true }));
         yield* later(afterSeconds);
-        if (fiber.pollUnsafe() === undefined) return undefined;
         const result = yield* Fiber.join(fiber);
         return result.isError === true
           ? (result.content[0] as { readonly text: string }).text
@@ -592,9 +686,67 @@ const busyHub = Effect.gen(function* () {
       }),
     listTakes: (duration: Duration.Input) => void (listTakes = duration),
     refuseLists: () => void (refuses = true),
+    simctl: (list: typeof simctlList) => void (simctlList = list),
+    boots: () => boots,
     failLists: (message: string) => void (failure = message),
   };
 });
+
+it.effect(
+  "device_open finds a newly created simulator missing on the first read without repeating the boot",
+  () =>
+    Effect.gen(function* () {
+      const hub = yield* busyHub;
+      const deviceId = "11111111-2222-3333-4444-555555555555";
+      let reads = 0;
+      hub.simctl(() => {
+        reads++;
+        // The hub only knows an older phone. simctl misses the new one immediately
+        // after creation and is busy when open checks again before boot.
+        if (reads === 3) return { stdout: "", stderr: "", code: 1 };
+        const simulator = {
+          udid: deviceId,
+          name: "New phone",
+          isAvailable: true,
+          state: hub.boots() === 0 ? "Shutdown" : "Booted",
+        };
+        return {
+          stdout: JSON.stringify({
+            devices: {
+              "com.apple.CoreSimulator.SimRuntime.iOS-27-0": reads === 1 ? [] : [simulator],
+            },
+          }),
+          stderr: "",
+          code: 0,
+        };
+      });
+      expect((yield* hub.call("device_open", { deviceId })).structuredContent).toMatchObject({
+        device: { id: deviceId, booted: true },
+      });
+      expect(hub.boots()).toBe(1);
+      expect((yield* hub.service.state).sessions).toMatchObject([{ deviceId }]);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("device_open distinguishes a failed simulator lookup from a missing id", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    const deviceId = "11111111-2222-3333-4444-555555555555";
+    const failed = yield* hub.call("device_open", { deviceId });
+    expect(failed.content).toEqual([
+      { type: "text", text: "Could not list simulators. Call device_open again in a minute." },
+    ]);
+    hub.simctl(() => ({ code: 0, stdout: '{"devices":{}}', stderr: "" }));
+    const missing = yield* hub.call("device_open", { deviceId });
+    expect(missing.content).toEqual([
+      {
+        type: "text",
+        text: `No device ${deviceId} on host local. Call device_list for current ids.`,
+      },
+    ]);
+    expect(hub.boots()).toBe(0);
+  }).pipe(Effect.scoped),
+);
 
 it.effect("device_open waits for a busy simulator service instead of saying 'no device'", () =>
   Effect.gen(function* () {
@@ -622,10 +774,15 @@ it.effect("device_open says why the list failed, not that the device is missing"
     expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 45)).toBe(
       "The simulator service is busy. It goes on; call device_open again to wait for it.",
     );
-    yield* hub.ask("device_open", { deviceId: "UDID-1" }, 44);
+    const waiting = yield* hub
+      .call("device_open", { deviceId: "UDID-1" })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* later(44);
+    expect(waiting.pollUnsafe()).toBeUndefined();
     expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 10)).toBe(
       "The simulator service is busy. Call device_open again in a minute.",
     );
+    yield* Fiber.join(waiting);
     hub.listTakes(0);
     hub.refuseLists();
     expect(yield* hub.ask("device_open", { platform: "ios" }, 0)).toBe(

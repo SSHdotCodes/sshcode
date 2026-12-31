@@ -1236,8 +1236,9 @@ html:not(.dark) [data-session-avatar] {
 /* ---- The list's working glow: one quiet light for every working row ----------------------
    The same for every chat (the theme's working blue, at the row's right), so in the list
    color and motion only ever say what a chat is doing. Its breath is opacity only, so the
-   compositor runs it; it holds still with the auras (hidden window, row off screen), and
-   reduced motion keeps it still. */
+   compositor runs it; it holds still with the auras in a hidden window, and reduced motion
+   keeps it still. Off screen it has no animation: a paused one keeps its drawing layers, which
+   cost the main thread time in every frame, so typing got slower with each working chat. */
 
 [data-row-glow] {
   --row-glow: var(--info);
@@ -1288,9 +1289,12 @@ html:not(.dark) [data-row-glow] {
   }
 }
 
-:root[data-aura-paused] [data-row-glow],
-[data-row-glow][data-aura-offscreen] {
+:root[data-aura-paused] [data-row-glow] {
   animation-play-state: paused;
+}
+
+[data-row-glow][data-aura-offscreen] {
+  animation: none;
 }
 
 @keyframes row-glow-breathe {

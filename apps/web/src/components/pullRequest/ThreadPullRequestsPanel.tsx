@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { ProjectId, ScopedThreadRef, ThreadPullRequestLink } from "@t3tools/contracts";
 import {
   sourceControlClients,
@@ -108,6 +109,9 @@ function LinkRow({
   );
   const { link, depth, stack } = line;
   const snapshot = link.snapshot;
+  const label = usePrivacyLabel();
+  const repository = label("Project", link.repository, link.repository);
+  const host = label("Site", link.host, link.host);
   const open = snapshot === null || snapshot.state === "open";
   const watching = link.watch !== undefined;
   // A link carries no host summary, so the host's own definition says what it can do.
@@ -157,7 +161,7 @@ function LinkRow({
           state={snapshot.state}
           isDraft={snapshot.isDraft}
           mergeability={snapshot.mergeability}
-          baseBranch={snapshot.baseBranch}
+          baseBranch={label("Branch", snapshot.baseBranch, snapshot.baseBranch)}
         />
       )}
       <a
@@ -176,7 +180,7 @@ function LinkRow({
               </TooltipPopup>
             </Tooltip>
           }
-          title={snapshot?.title ?? link.repository}
+          title={snapshot ? label("PR", link.url, snapshot.title) : repository}
           signals={
             open ? (
               <>
@@ -240,15 +244,15 @@ function LinkRow({
                       end, which a tail cut would hide. */}
                   <Tooltip>
                     <TooltipTrigger render={<span className="flex min-w-0 max-w-32 font-mono" />}>
-                      <MiddleTruncate value={link.repository} showTitle={false} />
+                      <MiddleTruncate value={repository} showTitle={false} />
                     </TooltipTrigger>
-                    <TooltipPopup>{link.repository}</TooltipPopup>
+                    <TooltipPopup>{repository}</TooltipPopup>
                   </Tooltip>
                   <PullRequestRowBranches head={snapshot.headBranch} base={snapshot.baseBranch} />
                 </>
               ) : (
                 <span className="truncate font-mono">
-                  {link.host}/{link.repository}
+                  {host}/{repository}
                 </span>
               )}
             </>

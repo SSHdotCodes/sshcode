@@ -1,4 +1,7 @@
-import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
+import {
+  agentExit,
+  providerErrorPresentation,
+} from "@t3tools/client-runtime/state/provider-error-presentation";
 import { botActivityLabel, isShowCardTool } from "@t3tools/client-runtime/state/bots";
 import type {
   ThreadPendingApproval,
@@ -327,7 +330,7 @@ export interface ThreadFeedLatestRun {
 
 export type ThreadFeedRunTiming = Pick<
   OrchestrationV2Run,
-  "id" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+  "id" | "status" | "startedAt" | "workStartedAt" | "completedAt" | "restartContinuationOfRunId"
 > &
   Partial<Pick<OrchestrationV2Run, "userMessageId">>;
 
@@ -628,6 +631,22 @@ function isTurnEndingError(item: OrchestrationV2TurnItem): boolean {
   return (
     item.type === "error" && (item.status === "failed" || item.failure.code === TURN_STOPPED_CODE)
   );
+}
+
+/** Keep the exit status in Error details. A retry or a more specific explanation takes precedence. */
+export function agentExitLabel(item: Extract<OrchestrationV2TurnItem, { type: "error" }>) {
+  if (
+    item.status !== "failed" ||
+    item.automaticProviderRetry ||
+    item.retry ||
+    item.failure.code === TURN_STOPPED_CODE
+  )
+    return null;
+  const { message, summary } = item.failure;
+  if ((item.title && item.title !== "Provider error") || (summary && !summary.startsWith(message)))
+    return null;
+  const exit = agentExit(message);
+  return exit && `${exit} Check what it finished, then try again.`;
 }
 
 function itemLifecycleStatus(item: OrchestrationV2TurnItem): WorkLogToolLifecycleStatus {
@@ -972,8 +991,9 @@ export function toFeedActivity(
 ): ThreadFeedActivity {
   const item = row.item;
   const toolPresentation = itemToolPresentation(item);
-  const summary = itemSummary(item, toolPresentation);
-  const detail = item.type === "notification" ? null : itemPreview(item);
+  const exit = item.type === "error" ? agentExitLabel(item) : null;
+  const summary = exit ?? itemSummary(item, toolPresentation);
+  const detail = exit || item.type === "notification" ? null : itemPreview(item);
   const createdAt = DateTime.formatIso(item.startedAt ?? item.updatedAt);
   const workEntry = toWorkLogEntry(item, createdAt, summary, detail);
   const readPaths =
@@ -1387,12 +1407,14 @@ function deriveThreadFeedRunFolds(
     const ownRunId =
       entry.type === "message" && entry.message.role === "assistant"
         ? (entry.message.runId ?? runlessKey)
-        : entry.type === "activity-group" ||
+        : (entry.type === "activity-group" && !isContextHandoffActivityGroup(entry)) ||
             entry.type === "agent-card" ||
             entry.type === "html-render" ||
             entry.type === "mcp-app"
           ? (entry.runId ?? runlessKey)
           : null;
+    // A handoff stands between two turns and is the work of neither. In a forked chat, whose earlier
+    // turns have no times of their own, it would count the wait until the next message.
     if (!ownRunId) continue;
     // Resuming a subagent moves its item to the resuming run, but the item
     // keeps its place in the turn that started it. It folds with that turn,
@@ -1456,7 +1478,6 @@ function deriveThreadFeedRunFolds(
                 (activity) =>
                   activity.prominent ||
                   activity.projectedItem.item.type === "notification" ||
-                  activity.projectedItem.item.type === "handoff" ||
                   // A child still working outlives its settled launching run;
                   // its group stays visible while any member is live.
                   isLiveSubagentTurnItem(activity.projectedItem.item) ||
@@ -1504,7 +1525,8 @@ function deriveThreadFeedRunFolds(
           : lastEntry.createdAt;
     const runDurationMs =
       run?.startedAt != null && run.completedAt != null
-        ? DateTime.toEpochMillis(run.completedAt) - DateTime.toEpochMillis(run.startedAt)
+        ? DateTime.toEpochMillis(run.completedAt) -
+          DateTime.toEpochMillis(run.workStartedAt ?? run.startedAt)
         : null;
     const elapsedMs =
       runDurationMs !== null && Number.isFinite(runDurationMs) && runDurationMs >= 0

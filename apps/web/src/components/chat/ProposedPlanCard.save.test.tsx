@@ -4,6 +4,8 @@ import {
   ProjectWriteFileError,
   type ProjectWriteFileInput,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
@@ -11,6 +13,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 /** The project's folder. */
+const added = vi.hoisted(() => vi.fn());
 const files = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("../ChatMarkdown", () => ({ default: () => null }));
@@ -24,10 +27,11 @@ vi.mock("../ui/menu", () => ({
 }));
 vi.mock("../ui/toast", () => ({
   stackedThreadToast: (toast: unknown) => toast,
-  toastManager: { add: () => "", close: () => {} },
+  toastManager: { add: added, close: () => {} },
 }));
 vi.mock("~/state/projects", () => ({ projectEnvironment: { writeFile: {} } }));
-vi.mock("~/state/session", () => ({
+vi.mock("~/state/session", async (original) => ({
+  ...(await original<typeof import("~/state/session")>()),
   readEnvironmentScope: () => true,
   useEnvironmentScope: () => true,
 }));
@@ -56,6 +60,7 @@ const press = async (name: string) => {
 
 it("asks before a saved plan replaces a file in the project", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
   const show = (planMarkdown: string) =>
@@ -95,8 +100,44 @@ it("asks before a saved plan replaces a file in the project", async () => {
   await enter();
   expect(files.get(name!)).toContain("my own notes");
 
+  expect(path().value).toBe(name);
+  expect(path().placeholder).toBe(name);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("/repo");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(path().readOnly).toBe(true);
+  expect(path().value).toMatch(/^File \w+$/);
+  expect(path().placeholder).not.toBe(name);
+  expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("/repo");
+  const setData = vi.fn();
+  const copy = new Event("copy", { bubbles: true, cancelable: true });
+  Object.defineProperty(copy, "clipboardData", { value: { setData } });
+  path().dispatchEvent(copy);
+  expect(setData).toHaveBeenCalledWith("text/plain", name);
+  // Nobody can agree to replace a file they cannot see.
+  const replace = () =>
+    [...document.querySelectorAll("button")].find((each) => each.textContent === "Replace")!;
+  expect(replace().disabled).toBe(true);
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+    "Turn off screen recording privacy",
+  );
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
+  expect(replace().disabled).toBe(false);
   await press("Replace");
   expect(files.get(name!)).toContain("Second idea");
+  expect(files.size).toBe(1);
+  expect(added).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      description: name,
+      data: { whenNamesHidden: { description: expect.stringMatching(/^File \w+$/) } },
+    }),
+  );
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
   await show("# Release\n\nThird idea");
   await press("Save to workspace");
   await enter({ isComposing: true });

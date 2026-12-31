@@ -19,7 +19,7 @@ import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 
 const { live, newThread, prepareThread, refresh, refreshStack, runCommand, Wrapper, Trigger } =
   vi.hoisted(() => ({
-    live: { refresh: () => {} },
+    live: { hidden: false, refresh: () => {} },
     refreshStack: vi.fn(),
     runCommand: vi.fn(),
     newThread: vi.fn(),
@@ -54,7 +54,7 @@ vi.mock("~/state/environments", () => ({
 vi.mock("~/hooks/useSettings", () => ({
   useEnvironmentSettings: () => undefined,
   useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
-    select(DEFAULT_CLIENT_SETTINGS),
+    select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: live.hidden }),
   useClientSettingsHydrated: () => true,
 }));
 vi.mock("~/hooks/useLiveRefresh", () => ({
@@ -258,6 +258,7 @@ let refreshError: string | null = null;
 let renderer: ReactTestRenderer;
 
 beforeEach(() => {
+  live.hidden = false;
   currentDetail = detail;
   refreshError = null;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -369,6 +370,20 @@ describe.each([
       .findAllByType("button")
       .filter((node) => node.props["aria-label"] === "Check out");
     expect(checkout).toHaveLength(thread === stackThread ? 0 : 1);
+  });
+
+  it("keeps the repository, subject and branches out of the header while recording", async () => {
+    live.hidden = true;
+    await act(async () => render());
+    const words = renderer.root
+      .findAll((node) => typeof node.type === "string")
+      .flatMap((node) => node.children.filter((child) => typeof child === "string"))
+      .join(" ");
+    expect(words).not.toContain(detail.title);
+    expect(words).not.toContain(detail.repository);
+    expect(words).not.toContain(detail.headBranch);
+    expect(words).toMatch(/PR [a-z0-9]{7}/);
+    expect(words).toMatch(/Branch [a-z0-9]{7}/);
   });
 
   it.each(actions)("%s writes to the correct composer", async (action) => {

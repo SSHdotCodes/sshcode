@@ -1,4 +1,5 @@
 import {
+  isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   type MessageId,
   type NodeId,
@@ -9,6 +10,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2Subagent,
   type ProviderTurnId,
+  type RunId,
 } from "@t3tools/contracts";
 import { providerAccountFailureReason } from "@t3tools/provider-core/server/failure";
 import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
@@ -20,22 +22,53 @@ import { seenLineForLead } from "./SubagentSeen.ts";
 import { taskReference } from "./taskReference.ts";
 
 /**
+ * Whether `runId` told only that this subagent was being stopped, and it had finished its work
+ * after all: its computer was away, or the Stop came a moment late. Its result is still news.
+ */
+export const heardOnlyOfStop = (
+  task: Pick<OrchestrationV2Subagent, "id" | "status" | "completionDelivery">,
+  runId: RunId,
+  stops?: ReadonlyArray<NodeId>,
+) =>
+  task.status === "completed" &&
+  task.completionDelivery?.state === "pending" &&
+  (task.completionDelivery.observedByRunId === runId || stops?.includes(task.id) === true);
+
+/**
  * A turn can start before the terminal listener releases the preceding wake's claim, or before
  * it marks what the preceding turn carried as read.
  */
 export function resultsForNextTurn(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "subagents">,
 ) {
-  const told = new Set(
+  const told = Map.groupBy(
     projection.runs.flatMap((run) =>
-      run.status === "completed" ? (run.carriedTaskIds ?? []) : [],
+      run.status === "completed"
+        ? (run.carriedTaskIds ?? []).map((taskId) => ({ taskId, run }))
+        : [],
     ),
+    ({ taskId }) => taskId,
   );
-  const candidates = projection.subagents.filter(
-    (task) =>
-      !told.has(task.id) &&
-      (task.completionDelivery?.withNextTurn || task.completionDelivery?.state === "claimed"),
-  );
+  const candidates = projection.subagents.flatMap((task) => {
+    if (
+      told
+        .get(task.id)
+        ?.some(({ run }) => !heardOnlyOfStop(task, run.id, run.carriedStopTaskIds)) ||
+      !(task.completionDelivery?.withNextTurn || task.completionDelivery?.state === "claimed")
+    )
+      return [];
+    // Only a Stop marks one that has not ended yet, and it is still landing there.
+    return isOrchestrationV2WorkActive(task.status)
+      ? [
+          {
+            ...task,
+            stopping: true,
+            status: "interrupted" as const,
+            result: "Stopped before it reported.",
+          },
+        ]
+      : [task];
+  });
   if (!candidates.some((task) => task.completionDelivery?.state === "claimed")) return candidates;
   const failedInputs = new Set(
     projection.runs
@@ -110,6 +143,17 @@ export function clipCompletionWake(
   continuation: (offset: number) => string,
   maxBytes: number = MAX_WAKE_BYTES,
 ): string {
+  return clipReport(header, report, maxBytes, (omitted, offset) =>
+    continuationHintLine(omitted, continuation(offset)),
+  );
+}
+
+function clipReport(
+  header: string,
+  report: string,
+  maxBytes: number,
+  hint: (omitted: number, offset: number) => string,
+): string {
   const text = header + report;
   const reportBytes = Buffer.byteLength(report);
   if (reportBytes === 0 || (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes)) {
@@ -119,17 +163,21 @@ export function clipCompletionWake(
   const maxOffset = Math.min(report.length, Math.max(0, maxBytes - headerBytes));
   const reportRoom = Math.max(
     0,
-    maxBytes -
-      headerBytes -
-      Buffer.byteLength(continuationHintLine(reportBytes, continuation(maxOffset))),
+    maxBytes - headerBytes - Buffer.byteLength(hint(reportBytes, maxOffset)),
   );
   const { read } =
     reportRoom > 0 ? new TextEncoder().encodeInto(report, new Uint8Array(reportRoom)) : { read: 0 };
   // task_status pages in UTF-16 code units while the wake cap is in UTF-8 bytes.
   const offset = read;
   const omitted = reportBytes - Buffer.byteLength(report.slice(0, offset));
-  return continuationHintLine(omitted, continuation(offset)) + header + report.slice(0, offset);
+  return hint(omitted, offset) + header + report.slice(0, offset);
 }
+
+const SHARED_READ =
+  "For reports marked next, continue with task_status({taskId:<id>,summaryOffset:<next>}).\n\n";
+const SHARED_STATUS_READ = "task_status({taskId:<id>})";
+const MIN_EXCERPT_BYTES = 24;
+const sharedHint = (omitted: number, offset: number) => `… ${omitted} B omitted, next ${offset}\n`;
 
 /** Fairly allocates a byte surplus across desired extra budgets (progressive water-filling). */
 function distributeWaterFill(desired: ReadonlyArray<number>, total: number): Array<number> {
@@ -176,6 +224,10 @@ type WakeEntry =
   | {
       readonly kind: "fixed";
       readonly reference: string;
+      readonly urgent: boolean;
+      /** How to read it, with `<id>` for `readId`, so that many can share one line. */
+      readonly sharedRead: string;
+      readonly readId: string;
       readonly usesTaskOffsetZero: false;
       readonly fullText: string;
       readonly fullBytes: number;
@@ -189,6 +241,9 @@ type WakeEntry =
   | {
       readonly kind: "task";
       readonly reference: string;
+      readonly urgent: boolean;
+      readonly sharedRead: string;
+      readonly readId: string;
       readonly usesTaskOffsetZero: boolean;
       readonly header: string;
       readonly report: string;
@@ -314,6 +369,9 @@ export function delegatedCompletionWakeDetail(
       return {
         kind: "fixed",
         reference,
+        urgent: false,
+        sharedRead: SHARED_STATUS_READ,
+        readId: reference,
         usesTaskOffsetZero: false,
         fullText,
         fullBytes,
@@ -327,7 +385,11 @@ export function delegatedCompletionWakeDetail(
     }
     const board = boardNote?.(task.threadId, task.id) ?? "";
     const name = subagentName(task);
-    const header = `${name} ${wakeReasonForTask(task)} (${task.providerInstanceId}/${task.model ?? "default"})${startedByUserNote(task)}${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
+    const heading = `${name} ${wakeReasonForTask(task)} (${task.providerInstanceId}/${task.model ?? "default"})${startedByUserNote(task)}\n`;
+    const header =
+      heading +
+      (task.seen === undefined ? "" : `${seenLineForLead(task.seen)}\n`) +
+      (board === "" ? "" : `${board}\n`);
     const report = task.result ?? `No result text. Read ${read}.`;
     const continuation = (offset: number) =>
       childChat == null && task.result != null ? taskRead(offset) : read;
@@ -342,16 +404,36 @@ export function delegatedCompletionWakeDetail(
       task.result != null && reportBytes > 0
         ? `${name} ${wakeReasonForTask(task)} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
         : `${name} ${wakeReasonForTask(task)}. Read ${read}.`;
-    const compactText = Buffer.byteLength(compactCandidate) < minBytes ? compactCandidate : minText;
+    // The board and checks may be what filled the wake. Keep a short answer
+    // instead of spending more bytes asking the lead to fetch it, unless a failed
+    // check would then go untold beside an answer that sounds fine.
+    const candidateBytes = Buffer.byteLength(compactCandidate);
+    const compactText =
+      candidateBytes >= minBytes
+        ? minText
+        : minText === fullText &&
+            task.seen?.check?.passed !== false &&
+            Buffer.byteLength(heading) + reportBytes <= candidateBytes
+          ? heading + report
+          : compactCandidate;
     const compactBytes = Buffer.byteLength(compactText);
     const minimalCandidate = `${reference} ${minimalWakeReasonForTask(task)}: ${continuation(0)}`;
     const minimalText =
       Buffer.byteLength(minimalCandidate) < compactBytes ? minimalCandidate : compactText;
     const minimalBytes = Buffer.byteLength(minimalText);
+    const usesTaskOffsetZero = childChat == null && task.result != null && reportBytes > 0;
     return {
       kind: "task",
       reference,
-      usesTaskOffsetZero: childChat == null && task.result != null && reportBytes > 0,
+      urgent: task.status === "failed" || task.status === "waiting",
+      sharedRead:
+        childChat != null
+          ? "t3_thread_read({threadId:<id>})"
+          : usesTaskOffsetZero
+            ? "task_status({taskId:<id>,summaryOffset:0})"
+            : SHARED_STATUS_READ,
+      readId: childChat ?? reference,
+      usesTaskOffsetZero,
       header,
       report,
       continuation,
@@ -368,24 +450,39 @@ export function delegatedCompletionWakeDetail(
 
   const maxTotalBytes = entries.length === 1 ? MAX_WAKE_BYTES : MAX_COMBINED_WAKE_BYTES;
   const doubleSep = 2 * (entries.length - 1);
-  const sumMinBytes = entries.reduce((sum, entry) => sum + entry.minBytes, 0);
+  // A hundred repeated tool calls can displace every report and even failed checks.
+  // Share the call only if that buys at least a few words per report. User-started
+  // tasks still need their individual chat links.
+  const shareCall = entries.reduce((sum, entry) => sum + entry.minBytes, doubleSep) > maxTotalBytes;
+  const prefix = shareCall ? SHARED_READ : "";
+  const reserves = entries.map((entry) => {
+    if (!shareCall || !entry.usesTaskOffsetZero) return entry.minBytes;
+    const headerBytes = Buffer.byteLength(entry.header);
+    const hint = sharedHint(entry.fullBytes - headerBytes, entry.report.length);
+    return Math.min(entry.fullBytes, headerBytes + Buffer.byteLength(hint) + MIN_EXCERPT_BYTES);
+  });
+  const reserved = reserves.reduce(
+    (sum, bytes) => sum + bytes,
+    doubleSep + Buffer.byteLength(prefix),
+  );
 
   // Tier 0: reserve every child's mandatory header + continuation first, then water-fill reports.
-  if (sumMinBytes + doubleSep <= maxTotalBytes) {
-    const surplus = maxTotalBytes - doubleSep - sumMinBytes;
-    const extraDesired = entries.map((entry) =>
-      Math.max(0, Math.min(entry.fullBytes, MAX_WAKE_BYTES) - entry.minBytes),
+  if (reserved <= maxTotalBytes) {
+    const extraDesired = entries.map((entry, index) =>
+      Math.max(0, Math.min(entry.fullBytes, MAX_WAKE_BYTES) - reserves[index]!),
     );
-    const extraAllocated = distributeWaterFill(extraDesired, surplus);
-    return entries
+    const extraAllocated = distributeWaterFill(extraDesired, maxTotalBytes - reserved);
+    const reports = entries
       .map((entry, index) => {
         if (entry.kind === "fixed") return entry.fullText;
-        const budget = entry.minBytes + extraAllocated[index]!;
-        return budget >= entry.fullBytes
-          ? entry.fullText
+        const budget = reserves[index]! + extraAllocated[index]!;
+        if (budget >= entry.fullBytes) return entry.fullText;
+        return shareCall && entry.usesTaskOffsetZero
+          ? clipReport(entry.header, entry.report, budget, sharedHint)
           : clipCompletionWake(entry.header, entry.report, entry.continuation, budget);
       })
       .join("\n\n");
+    return prefix + reports;
   }
 
   // Tier 1: full headers exceed the combined cap even at zero excerpt; compact overflow children
@@ -394,7 +491,15 @@ export function delegatedCompletionWakeDetail(
   if (sumCompactBytes + doubleSep <= maxTotalBytes) {
     const rendered = entries.map((entry) => entry.compactText);
     let used = sumCompactBytes + doubleSep;
-    for (let i = 0; i < entries.length; i++) {
+    // A report can say its tests passed even when SSHCode saw a failure.
+    // Spend the remaining room on that evidence first, keeping the original order.
+    const failedChecks: number[] = [];
+    const others: number[] = [];
+    for (const [index, id] of uniqueTaskIds.entries()) {
+      if (tasksById.get(id)?.seen?.check?.passed === false) failedChecks.push(index);
+      else others.push(index);
+    }
+    for (const i of [...failedChecks, ...others]) {
       const entry = entries[i]!;
       const delta = entry.minBytes - entry.compactBytes;
       if (used + delta <= maxTotalBytes) {
@@ -422,33 +527,36 @@ export function delegatedCompletionWakeDetail(
     return rendered.join("\n");
   }
 
-  // Tier 3: extreme fan-out; group agent-started summaryOffset:0 continuations onto one line.
+  // Tier 3: extreme fan-out; those read the same way share one line. One that failed or needs an
+  // answer gets its own line first, then the others from the front, while room remains.
   const kept: string[] = [];
-  const grouped: WakeEntry[] = [];
+  const grouped = [
+    ...entries.filter((entry) => entry.urgent),
+    ...entries.filter((entry) => !entry.urgent),
+  ];
   const build = () => {
-    const lines = [...kept];
-    if (grouped.length > 0) {
-      lines.push(
-        `Additional subagents (continue with task_status({taskId:<id>,summaryOffset:0})): ${grouped.map((entry) => entry.reference).join(", ")}.`,
-      );
+    const shared = new Map<string, string[]>();
+    for (const { sharedRead, readId } of grouped) {
+      const ids = shared.get(sharedRead);
+      if (ids) ids.push(readId);
+      else shared.set(sharedRead, [readId]);
     }
-    return lines.join("\n");
+    return [
+      ...kept,
+      ...Array.from(
+        shared,
+        ([read, ids]) => `Additional subagents (continue with ${read}): ${ids.join(", ")}.`,
+      ),
+    ].join("\n");
   };
-  for (const entry of entries) {
-    if (entry.usesTaskOffsetZero) grouped.push(entry);
-    else kept.push(entry.minimalText);
-  }
-  // Upgrade grouped children back to individual lines from the front while room remains.
-  let promoted = 0;
   while (grouped.length > 0) {
     const entry = grouped.shift()!;
-    kept.splice(promoted, 0, entry.minimalText);
+    kept.push(entry.minimalText);
     if (Buffer.byteLength(build()) > maxTotalBytes) {
-      kept.splice(promoted, 1);
+      kept.pop();
       grouped.unshift(entry);
       break;
     }
-    promoted++;
   }
   return build();
 }

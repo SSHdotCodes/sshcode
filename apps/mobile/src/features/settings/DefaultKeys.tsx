@@ -330,7 +330,7 @@ function KeySheet({
                 ))}
                 {!choices.length ? (
                   <Text className="text-sm text-foreground-muted">
-                    No eligible keys. Paste a key or manage existing keys on Mac.
+                    No saved key fits here. Paste a new one.
                   </Text>
                 ) : null}
               </View>

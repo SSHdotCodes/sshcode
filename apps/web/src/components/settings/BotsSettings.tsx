@@ -1,3 +1,5 @@
+import { displayBot } from "../bots/botName";
+import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import {
   BOTS_NOTE,
   BOTS_TITLE,
@@ -38,6 +40,7 @@ const selectBotsEnabled = (settings: UnifiedSettings) => botsSettings(settings).
 /** Settings > Bots: the switch, and the bots of each selected computer where it is on. */
 export function BotsSettings() {
   const { environment, connectedEnvironments, targets } = useSettingsScope();
+  const computers = usePrivateComputers(connectedEnvironments);
   const enabled = useScopedSettings(selectBotsEnabled);
   // Each computer has its own bots, so only the switch itself is compared.
   const mixed = targets.some((target) => botsSettings(target.settings).enabled !== enabled);
@@ -49,7 +52,7 @@ export function BotsSettings() {
   if (!serverSupportsBots(environment.serverConfig)) {
     return <SettingsPageContainer>Update this server to use bots.</SettingsPageContainer>;
   }
-  const withBots = connectedEnvironments.filter(
+  const withBots = computers.filter(
     (entry) =>
       serverSupportsBots(entry.serverConfig) &&
       targets.some(
@@ -137,7 +140,7 @@ function BotListRow(props: {
   readonly runtime: Parameters<typeof useBotPresence>[2];
   readonly canEdit: boolean;
 }) {
-  const { bot } = props;
+  const bot = displayBot(props.bot, usePrivacyLabel());
   const presence = useBotPresence(props.environmentId, bot, props.runtime);
   return (
     <div className="flex items-center gap-3 px-3 py-2.5 sm:px-4">

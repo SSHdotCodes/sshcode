@@ -1,5 +1,11 @@
 "use client";
 
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { keyNameLabel, keySiteLabel } from "@t3tools/client-runtime/secret-request";
+import { isFullPath } from "@t3tools/shared/path";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { useAccountName } from "../../hooks/useAccountName";
+
 import { sanitizeDiagnosticText } from "@t3tools/shared/secretText";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
@@ -76,6 +82,7 @@ import {
   getProviderVersionAdvisoryPresentation,
   PROVIDER_STATUS_STYLES,
   getProviderSummary,
+  providerLimitNote,
   providerStatusKey,
   getProviderVersionLabel,
   type ProviderStatusKey,
@@ -362,6 +369,12 @@ async function confirmLosingValue(
   );
 }
 
+function variableValue(hidden: boolean, value: string) {
+  if (!hidden || !value || /^(?:true|false|yes|no|on|off|\d+)$/i.test(value)) return value;
+  if (/^https?:\/\//i.test(value)) return keySiteLabel(true, value);
+  return privacyLabel(true, isFullPath(value) ? "File" : "Tag", value, value);
+}
+
 function ProviderEnvironmentFieldRow(props: {
   readonly field: ProviderEnvironmentField;
   readonly variable: ProviderInstanceEnvironmentVariable | undefined;
@@ -369,8 +382,10 @@ function ProviderEnvironmentFieldRow(props: {
   readonly onCommit: (field: ProviderEnvironmentField, value: string) => void;
   readonly onRemove: (field: ProviderEnvironmentField) => void;
 }) {
+  const hidden = usePrivacyMode();
   const inputId = `${props.idPrefix}-environment-${props.field.name}`;
   const value = props.variable?.valueRedacted ? "" : (props.variable?.value ?? "");
+  const shownValue = variableValue(hidden, value);
   // The provider can change elsewhere while the question is open.
   const removeNow = useStableCallback(() => props.onRemove(props.field));
   const remove = async () => {
@@ -389,7 +404,10 @@ function ProviderEnvironmentFieldRow(props: {
               size="sm"
               className="min-w-0 flex-1"
               autoComplete="off"
-              value={value}
+              key={hidden ? "hidden" : "visible"}
+              readOnly={shownValue !== value}
+              onCopy={copyHiddenField(shownValue !== value, value)}
+              value={shownValue}
               onCommit={(next) => props.onCommit(props.field, next)}
               placeholder={props.field.placeholder}
               spellCheck={false}
@@ -431,6 +449,7 @@ function SharedKeyPicker(props: {
   readonly onSelect: (sharedKey: SharedKeyId | undefined) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const hidden = usePrivacyMode();
   const choose = (sharedKey: SharedKeyId | undefined) => {
     setOpen(false);
     if (sharedKey !== props.selected) props.onSelect(sharedKey);
@@ -470,7 +489,7 @@ function SharedKeyPicker(props: {
               <CheckIcon
                 className={cn("size-3", props.selected === id ? "opacity-100" : "opacity-0")}
               />
-              {key.label}
+              {keyNameLabel(hidden, key.label, id)}
             </button>
           ))}
           <button
@@ -501,6 +520,7 @@ export function ProviderEnvironmentSection(props: {
   /** Names that have a field of their own on the page. */
   readonly reservedNames?: ReadonlySet<string> | undefined;
 }) {
+  const hidden = usePrivacyMode();
   const sharedKeyEntries = Object.entries(props.sharedKeys ?? {}).toSorted(([, a], [, b]) =>
     a.label.localeCompare(b.label),
   );
@@ -576,7 +596,7 @@ export function ProviderEnvironmentSection(props: {
   const linkVariable = async (linked: EnvironmentDraftRow, sharedKey: SharedKeyId | undefined) => {
     // A linked variable is redacted too, but its value stays with the shared key.
     const ownValue = linked.sharedKey === undefined ? linked : undefined;
-    const name = linked.storedName ?? linked.name;
+    const name = keyNameLabel(hidden, linked.storedName ?? linked.name);
     if (!(await confirmLosingValue(`Use a shared key for ${name}?`, ownValue))) return;
     changeRows((current) =>
       current.map((row): EnvironmentDraftRow => {
@@ -588,7 +608,12 @@ export function ProviderEnvironmentSection(props: {
   };
 
   const removeVariable = async (removed: EnvironmentDraftRow) => {
-    if (!(await confirmLosingValue(`Remove ${removed.storedName ?? removed.name}?`, removed)))
+    if (
+      !(await confirmLosingValue(
+        `Remove ${keyNameLabel(hidden, removed.storedName ?? removed.name)}?`,
+        removed,
+      ))
+    )
       return;
     changeRows((current) => current.filter((row) => row.id !== removed.id));
   };
@@ -619,104 +644,115 @@ export function ProviderEnvironmentSection(props: {
     >
       {rows.length > 0 ? (
         <div className="mt-3 min-w-0 space-y-2 pb-2">
-          {rows.map((variable, index) => (
-            <div key={variable.id} className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <DraftInput
-                size="sm"
-                font="mono"
-                className="w-full min-w-0 sm:w-44 sm:shrink-0"
-                value={variable.name}
-                onCommit={(name) => updateVariable(variable.id, { name: name.trim() })}
-                placeholder="VARIABLE_NAME"
-                spellCheck={false}
-                aria-label={`Environment variable name ${index + 1}`}
-              />
-              <span className="hidden text-xs text-muted-foreground sm:inline" aria-hidden>
-                =
-              </span>
-              {variable.sharedKey !== undefined ? (
-                <span
-                  className={cn(
-                    "inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 truncate rounded-md border border-dashed px-2 text-xs",
-                    props.sharedKeys?.[variable.sharedKey]
-                      ? "text-muted-foreground"
-                      : "border-destructive/50 text-destructive",
-                  )}
-                >
-                  <KeyRoundIcon className="size-3 shrink-0" aria-hidden />
-                  {props.sharedKeys?.[variable.sharedKey]
-                    ? `Shared: ${props.sharedKeys[variable.sharedKey]?.label}`
-                    : "Shared key was removed"}
-                </span>
-              ) : variable.sensitive ? (
-                <SecretInput
-                  size="sm"
-                  font="mono"
-                  className="min-w-0 flex-1"
-                  value={variable.valueRedacted ? "" : variable.value}
-                  onCommit={(value) => updateVariable(variable.id, { value })}
-                  placeholder="value"
-                  configured={variable.valueRedacted === true && !needsValueAgain(variable)}
-                  spellCheck={false}
-                  aria-label={`Environment variable value ${index + 1}`}
-                />
-              ) : (
+          {rows.map((variable, index) => {
+            const name = variable.name ? keyNameLabel(hidden, variable.name) : "";
+            const value = variableValue(hidden, variable.valueRedacted ? "" : variable.value);
+            const shared = variable.sharedKey && props.sharedKeys?.[variable.sharedKey];
+            return (
+              <div key={variable.id} className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <DraftInput
                   size="sm"
                   font="mono"
-                  className="min-w-0 flex-1"
-                  value={variable.valueRedacted ? "" : variable.value}
-                  onCommit={(value) => updateVariable(variable.id, { value })}
-                  autoComplete="off"
-                  placeholder="value"
+                  className="w-full min-w-0 sm:w-44 sm:shrink-0"
+                  key={hidden ? "hidden" : "visible"}
+                  readOnly={name !== variable.name}
+                  onCopy={copyHiddenField(name !== variable.name, variable.name)}
+                  value={name}
+                  onCommit={(name) => updateVariable(variable.id, { name: name.trim() })}
+                  placeholder="VARIABLE_NAME"
                   spellCheck={false}
-                  aria-label={`Environment variable value ${index + 1}`}
+                  aria-label={`Environment variable name ${index + 1}`}
                 />
-              )}
-              {sharedKeyEntries.length > 0 || variable.sharedKey !== undefined ? (
-                <SharedKeyPicker
-                  entries={sharedKeyEntries}
-                  selected={variable.sharedKey}
-                  label={variable.name || String(index + 1)}
-                  onSelect={(sharedKey) => void linkVariable(variable, sharedKey)}
-                />
-              ) : null}
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      type="button"
-                      size="icon-micro"
-                      variant="ghost-muted"
-                      disabled={variable.sharedKey !== undefined}
-                      onClick={() =>
-                        updateVariable(variable.id, { sensitive: !variable.sensitive })
-                      }
-                      aria-pressed={variable.sensitive}
-                      aria-label={`Mark environment variable ${variable.name || index + 1} as sensitive`}
-                    >
-                      <MorphIcon
-                        className="size-3"
-                        icon={variable.sensitive ? LockGlyph : LockOpen}
-                      />
-                    </Button>
-                  }
-                />
-                <TooltipPopup side="top">
-                  {variable.sensitive ? "Sensitive, stored separately" : "Plain text"}
-                </TooltipPopup>
-              </Tooltip>
-              <Button
-                type="button"
-                size="icon-micro"
-                variant="ghost-destructive"
-                onClick={() => void removeVariable(variable)}
-                aria-label={`Remove environment variable ${variable.name || index + 1}`}
-              >
-                <XIcon className="size-3" />
-              </Button>
-            </div>
-          ))}
+                <span className="hidden text-xs text-muted-foreground sm:inline" aria-hidden>
+                  =
+                </span>
+                {variable.sharedKey !== undefined ? (
+                  <span
+                    className={cn(
+                      "inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 truncate rounded-md border border-dashed px-2 text-xs",
+                      props.sharedKeys?.[variable.sharedKey]
+                        ? "text-muted-foreground"
+                        : "border-destructive/50 text-destructive",
+                    )}
+                  >
+                    <KeyRoundIcon className="size-3 shrink-0" aria-hidden />
+                    {shared
+                      ? `Shared: ${keyNameLabel(hidden, shared.label, variable.sharedKey)}`
+                      : "Shared key was removed"}
+                  </span>
+                ) : variable.sensitive ? (
+                  <SecretInput
+                    size="sm"
+                    font="mono"
+                    className="min-w-0 flex-1"
+                    value={variable.valueRedacted ? "" : variable.value}
+                    onCommit={(value) => updateVariable(variable.id, { value })}
+                    placeholder="value"
+                    configured={variable.valueRedacted === true && !needsValueAgain(variable)}
+                    spellCheck={false}
+                    aria-label={`Environment variable value ${index + 1}`}
+                  />
+                ) : (
+                  <DraftInput
+                    size="sm"
+                    font="mono"
+                    className="min-w-0 flex-1"
+                    key={hidden ? "private-value" : "public-value"}
+                    readOnly={!!value && value !== variable.value}
+                    onCopy={copyHiddenField(!!value && value !== variable.value, variable.value)}
+                    value={value}
+                    onCommit={(value) => updateVariable(variable.id, { value })}
+                    autoComplete="off"
+                    placeholder="value"
+                    spellCheck={false}
+                    aria-label={`Environment variable value ${index + 1}`}
+                  />
+                )}
+                {sharedKeyEntries.length > 0 || variable.sharedKey !== undefined ? (
+                  <SharedKeyPicker
+                    entries={sharedKeyEntries}
+                    selected={variable.sharedKey}
+                    label={name || String(index + 1)}
+                    onSelect={(sharedKey) => void linkVariable(variable, sharedKey)}
+                  />
+                ) : null}
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="icon-micro"
+                        variant="ghost-muted"
+                        disabled={variable.sharedKey !== undefined}
+                        onClick={() =>
+                          updateVariable(variable.id, { sensitive: !variable.sensitive })
+                        }
+                        aria-pressed={variable.sensitive}
+                        aria-label={`Mark environment variable ${name || index + 1} as sensitive`}
+                      >
+                        <MorphIcon
+                          className="size-3"
+                          icon={variable.sensitive ? LockGlyph : LockOpen}
+                        />
+                      </Button>
+                    }
+                  />
+                  <TooltipPopup side="top">
+                    {variable.sensitive ? "Sensitive, stored separately" : "Plain text"}
+                  </TooltipPopup>
+                </Tooltip>
+                <Button
+                  type="button"
+                  size="icon-micro"
+                  variant="ghost-destructive"
+                  onClick={() => void removeVariable(variable)}
+                  aria-label={`Remove environment variable ${name || index + 1}`}
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              </div>
+            );
+          })}
           {rows.some(hasUnusableName) ? (
             <p role="alert" className="text-xs text-destructive">
               Not saved yet. A name needs letters, digits or _ and can't start with a digit.
@@ -724,7 +760,8 @@ export function ProviderEnvironmentSection(props: {
           ) : null}
           {usedTwice !== undefined ? (
             <p role="alert" className="text-xs text-destructive">
-              Not saved yet. {usedTwice} is already in use, so change that one or use another name.
+              Not saved yet. {keyNameLabel(hidden, usedTwice)} is already in use, so change that one
+              or use another name.
             </p>
           ) : null}
           {rows.some(needsValueAgain) ? (
@@ -1016,6 +1053,11 @@ export function ProviderInstanceCard({
             "Under Provider credentials, choose Manage sign-ins and enter the ModelScope token.",
         }
       : getProviderSummary(liveProvider && { ...liveProvider, enabled: true }, nowMs);
+  // Signed in and still no use until the reset: the list has to tell such an account apart.
+  const limitNote =
+    enabled && statusKey === "ready" ? providerLimitNote(liveProvider, nowMs) : null;
+  const hideNames = usePrivacyMode();
+  const accountName = useAccountName();
   const authEmail = liveProvider?.auth.email?.trim();
   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
   const authLabel =
@@ -1053,8 +1095,9 @@ export function ProviderInstanceCard({
       ? onInstallRecommended
       : onRunUpdate;
   const urlAuthAction = liveProvider?.auth.action;
-  const displayName =
-    instance.displayName?.trim() || driverOption?.label || String(instance.driver);
+  const displayName = instance.displayName?.trim()
+    ? accountName(instanceId, instance.displayName.trim(), instance.driver)
+    : driverOption?.label || String(instance.driver);
   const accentColor = normalizeProviderAccentColor(instance.accentColor);
   const { copyToClipboard } = useCopyToClipboard<{ providerName: string }>({
     onCopy: ({ providerName }) => {
@@ -1210,8 +1253,14 @@ export function ProviderInstanceCard({
 
   // Healthy and disabled rows read fine from their text; only trouble gets a dot.
   const statusDotNode =
-    statusKey === "warning" || statusKey === "error" ? (
-      <span className={cn("size-1.5 shrink-0 rounded-full", statusStyle.dot)} aria-hidden />
+    statusKey === "warning" || statusKey === "error" || limitNote ? (
+      <span
+        className={cn(
+          "size-1.5 shrink-0 rounded-full",
+          limitNote ? PROVIDER_STATUS_STYLES.warning.dot : statusStyle.dot,
+        )}
+        aria-hidden
+      />
     ) : null;
   const needsAttention = statusKey === "warning" || statusKey === "error";
   const statusDiagnostic = hasCompatibilityWarning && needsAttention ? summary.detail : null;
@@ -1229,27 +1278,33 @@ export function ProviderInstanceCard({
   const statusBadge = (
     <ProviderStatusDiagnostic detail={statusDiagnostic}>
       <Badge
-        variant={statusStyle.badge}
+        variant={limitNote?.wholeAccount ? "warning" : statusStyle.badge}
         size="sm"
         tabIndex={statusDiagnostic ? 0 : undefined}
         className="shrink-0"
       >
-        {showsAccount ? "Signed in" : summary.headline}
+        {limitNote?.wholeAccount ? "Limit reached" : showsAccount ? "Signed in" : summary.headline}
       </Badge>
     </ProviderStatusDiagnostic>
   );
   const editorStatusNode =
     isAuthenticated && authEmail ? (
       <>
-        <ProviderAuthEmail email={authEmail} />
+        <ProviderAuthEmail
+          key={hideNames ? "hidden" : "visible"}
+          email={accountName(instanceId, authEmail)}
+        />
         {/* These wrap under a long address, so each reads as its own line without a leading dot. */}
-        {authLabel ? <span>{authLabel}</span> : null}
+        {authLabel && !hideNames ? <span>{authLabel}</span> : null}
+        {limitNote ? <span>{limitNote.text}</span> : null}
         {inlineStatusDetail ? (
           <span className="min-w-0 [overflow-wrap:anywhere]">{inlineStatusDetail}</span>
         ) : null}
       </>
-    ) : inlineStatusDetail ? (
-      <span className="min-w-0 [overflow-wrap:anywhere]">{inlineStatusDetail}</span>
+    ) : inlineStatusDetail || limitNote ? (
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        {[limitNote?.text, inlineStatusDetail].filter(Boolean).join(" · ")}
+      </span>
     ) : null;
   const versionAdvisoryNode = versionAdvisory ? (
     <Popover>
@@ -1420,7 +1475,7 @@ export function ProviderInstanceCard({
                   `Updating · ${updateProgress}`
                 ) : (
                   <>
-                    {"plan" in summary ? summary.plan : summary.headline}
+                    {limitNote?.text ?? ("plan" in summary ? summary.plan : summary.headline)}
                     {/* Keep failure reasons in the list. Setup instructions live in the editor. */}
                     {needsAttention && !isUnconfiguredModelScope && inlineStatusDetail
                       ? ` · ${inlineStatusDetail}`
@@ -1579,7 +1634,15 @@ export function ProviderInstanceCard({
                 id={`provider-instance-${instanceId}-display-name`}
                 size="sm"
                 className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
-                value={instance.displayName ?? ""}
+                key={hideNames ? "private" : "public"}
+                readOnly={hideNames && !!instance.displayName}
+                onCopy={copyHiddenField(
+                  hideNames && !!instance.displayName,
+                  instance.displayName ?? "",
+                )}
+                value={
+                  hideNames && instance.displayName ? displayName : (instance.displayName ?? "")
+                }
                 onCommit={updateDisplayName}
                 placeholder={driverOption?.label ?? "Instance label"}
                 spellCheck={false}

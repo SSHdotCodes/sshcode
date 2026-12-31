@@ -230,7 +230,7 @@ const SILENT_COMPACTION_MIN_PREVIOUS_TOKENS = 20_000;
 const SILENT_SESSION_PROMPTS_WITHOUT_READING = 20;
 
 /**
- * Coalescing window for streamed text. A text segment's first chunk and its
+ * Coalescing window for streamed text. The opening chunk, first paragraph and
  * close emit at once; a later chunk schedules one full-text snapshot this long
  * after it, and the chunks inside the window share it instead of each emitting
  * the whole reply, which grew with the square of the reply length. The flush
@@ -545,6 +545,7 @@ type AcpPromptOutcomeCheck = (
 ) => Effect.Effect<OrchestrationV2ProviderFailure | "completed" | undefined>;
 
 export interface AcpAdapterV2Flavor {
+  readonly keepsShellCommands?: boolean;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   readonly mcpDiscoveryInstructions?: (catalog: string) => string;
   readonly supportsMcpDiscovery?: (
@@ -649,6 +650,8 @@ export interface AcpAdapterV2Flavor {
   readonly useElicitationFieldTitleAsQuestion?: boolean;
   /** Every form field's title is its question, its description only adds to it. */
   readonly elicitationFieldTitleIsQuestion?: boolean;
+  /** Kimi Code joins the questions in the form message, one per numbered field. */
+  readonly elicitationQuestionsInMessage?: boolean;
   readonly withRuntimeStartup?: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
   readonly makeRuntime: (
     input: AcpAdapterV2RuntimeInput,
@@ -985,7 +988,9 @@ export interface AcpAdapterV2Flavor {
     update: Extract<EffectAcpSchema.SessionUpdate, { sessionUpdate: "usage_update" }>,
   ) => EffectAcpSchema.Usage | undefined;
   /** Enable only when this agent has verified per-turn PromptResponse.usage counters. */
-  readonly reportsPerTurnPromptUsage?: boolean;
+  readonly reportsPerTurnPromptUsage?:
+    | boolean
+    | ((agent: EffectAcpSchema.InitializeResponse["agentInfo"]) => boolean);
   /** Normalizes provider-specific PromptResponse.usage before summing into TurnTokenUsage. */
   readonly normalizePromptUsage?: (usage: EffectAcpSchema.Usage) => EffectAcpSchema.Usage;
   /**
@@ -2133,8 +2138,9 @@ interface ActiveTextSegment {
   filter?: AcpAssistantTextFilter;
   // The running node and first text have been emitted.
   emitted: boolean;
-  // Text changed since the last emission; a delayed flush is scheduled.
-  dirty: boolean;
+  sentParagraph?: true;
+  // An immediate emission retires the timer even when more text arrives before it fires.
+  pendingFlush?: symbol | undefined;
 }
 
 interface ActiveTextStream {
@@ -2349,6 +2355,7 @@ interface ActiveAcpTurn {
   completedPreSteerStep: boolean;
   /** The failed prompt has returned and the replacement has yet to dispatch. */
   preparingPromptResend: boolean;
+  readonly reportsPerTurnPromptUsage: boolean;
   promptUsage: EffectAcpSchema.Usage | undefined;
   turnTokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined;
   readonly generation: GenerationMeter;
@@ -2793,12 +2800,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             environment: {},
           }),
         );
-        // The bridge credential unsets ride underneath, so a session without a
-        // credential scope still removes the ambient one.
+        // A session without a credential scope still removes the ambient bridge credential.
         const processEnvironment = (bridge?: NodeJS.ProcessEnv) => ({
+          ...tempEnvironment,
           ...BRIDGE_CREDENTIAL_STRIP_ENV,
           ...bridge,
-          ...tempEnvironment,
         });
         // Re-read the current session for terminals without registering command servers.
         const readTerminalEnvironment = (threadId: ThreadId | null) =>
@@ -4085,31 +4091,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const instructionBlocksFor = (sessionId: string) =>
           instructionBlocksBySession.get(sessionId) ?? [];
         /**
-         * Emits the stream's current segment. A `flushOf` call is a delayed
-         * flush: it emits only while that segment is still current and has
-         * unsent text. The permit keeps a flush from landing after the
-         * segment's completed snapshot.
+         * Emits the stream's current segment. A delayed flush emits only
+         * while that segment still owns its timer. The permit keeps a
+         * flush from landing after the segment's completed snapshot.
          */
         const emitTextSegment = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           kind: "user" | "assistant" | "reasoning",
           status: "running" | "completed" | "cancelled",
-          flushOf?: ActiveTextSegment,
+          flush?: symbol,
           snapshotOf?: ActiveTextSegment,
         ) {
           const stream = textStreamFor(context, kind);
           const segment = snapshotOf ?? stream.current;
           if (segment === null) return;
-          if (flushOf !== undefined && (segment !== flushOf || !segment.dirty)) return;
+          if (flush !== undefined && segment.pendingFlush !== flush) return;
           // The node carries no text, so it changes only when the segment
           // opens and when it completes.
           const completed = status !== "running";
           const emitsNode = completed || !segment.emitted;
           segment.emitted = true;
-          segment.dirty = false;
-          // Read the text in the same step that clears `dirty`. Chunks keep
-          // appending while this emission yields; each one marks the segment
-          // dirty again and reaches the next flush or the close.
+          segment.pendingFlush = undefined;
+          // Read before yielding so later chunks start their own batch.
           const text = status === "cancelled" ? "" : segment.text;
           const cutText = segment.filter?.cutText;
           const now = yield* ProviderAdapter.utcNow;
@@ -4282,27 +4285,38 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         }, textEmissionPermit.withPermit);
 
-        /**
-         * Publishes a text change. A segment's first text emits at once so
-         * live output starts immediately; later changes coalesce into one
-         * snapshot per ACP_TEXT_FLUSH_INTERVAL. Closing the segment emits its
-         * final text and makes a pending flush a no-op.
-         */
-        const publishTextSegment = Effect.fnUntraced(function* (
+        // The first chunk can be a single word. Send the first paragraph as soon
+        // as it closes so the server's Markdown filter can release it immediately.
+        const publishTextSegment = (
           context: ActiveAcpTurn,
           kind: "user" | "assistant" | "reasoning",
-        ) {
-          const segment = textStreamFor(context, kind).current;
-          if (segment === null) return;
-          if (!segment.emitted) return yield* emitTextSegment(context, kind, "running");
-          if (segment.dirty) return;
-          segment.dirty = true;
-          yield* emitTextSegment(context, kind, "running", segment).pipe(
+          segment: ActiveTextSegment,
+          text: string,
+          change: "append" | "snapshot" | "filtered",
+        ) => {
+          // A filter releases a growing prefix. Check only what just became visible.
+          const from = change === "filtered" ? Math.max(0, segment.text.length - 1) : 0;
+          const paragraph =
+            kind !== "user" &&
+            !segment.sentParagraph &&
+            (text.includes("\n\n", from) ||
+              (change === "append" && text.startsWith("\n") && segment.text.endsWith("\n")));
+          segment.text = change === "append" ? segment.text + text : text;
+          if (paragraph) {
+            segment.sentParagraph = true;
+            segment.pendingFlush = undefined;
+          }
+          if (!segment.emitted || paragraph) return emitTextSegment(context, kind, "running");
+          if (segment.pendingFlush !== undefined) return Effect.void;
+          const flush = Symbol();
+          segment.pendingFlush = flush;
+          return emitTextSegment(context, kind, "running", flush).pipe(
             Effect.delay(ACP_TEXT_FLUSH_INTERVAL),
             // Runs up to its sleep right here, which spares the fiber a wake-up of its own.
             Effect.forkIn(sessionScope, { startImmediately: true }),
+            Effect.asVoid,
           );
-        });
+        };
 
         const requestFramingStop = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
           const cut = context.assistantFramingCut;
@@ -4583,9 +4597,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }
                     : {}),
                   emitted: false,
-                  dirty: false,
                 }
-              : { ...closed, emitted: false, dirty: false };
+              : { ...closed, emitted: false, pendingFlush: undefined };
           if (closed === undefined) stream.nextSegment += 1;
           stream.current = segment;
           return segment;
@@ -4622,10 +4635,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* emitTextSegment(context, "assistant", "running");
             if (!replace) yield* noteSuppressedOutput(context);
           } else {
-            if (visible !== segment.text) {
-              segment.text = visible;
-              yield* publishTextSegment(context, "assistant");
-            }
+            if (visible !== segment.text)
+              yield* publishTextSegment(
+                context,
+                "assistant",
+                segment,
+                visible,
+                replace ? "snapshot" : "filtered",
+              );
             yield* scheduleHeldTextRelease(context, filter);
           }
         });
@@ -4677,11 +4694,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           if (segment.filter !== undefined)
             yield* updateAssistantText(context, segment, text, false);
-          else {
-            segment.text += text;
-            // Already waiting for its next flush, which reads the text then.
-            if (!segment.emitted || !segment.dirty) yield* publishTextSegment(context, kind);
-          }
+          else yield* publishTextSegment(context, kind, segment, text, "append");
         });
 
         const replaceText = Effect.fnUntraced(function* (
@@ -4724,10 +4737,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (text.length > 0) segment.snapshot = true;
           if (segment.filter !== undefined)
             yield* updateAssistantText(context, segment, text, true);
-          else {
-            segment.text = text;
-            yield* publishTextSegment(context, kind);
-          }
+          else yield* publishTextSegment(context, kind, segment, text, "snapshot");
         });
 
         const emitSubagentAssistant = Effect.fnUntraced(function* (
@@ -6999,6 +7009,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* emitTool(turn, tool, undefined, background?.sessionScoped ?? true);
             if (
               flavor.wakeOnBackgroundCommandEnd &&
+              // A disconnected prompt has its own retry. Only an actual new reply
+              // should wake it again, never the command's receipt alone.
+              turn.finalizedStatus !== "failed" &&
               active === null &&
               (tool.status === "completed" || tool.status === "failed")
             ) {
@@ -8219,6 +8232,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             nextUsedTokens >= previousUsedTokens * SILENT_COMPACTION_DROP_RATIO
           )
             return;
+          if (turn !== null && !turn.finalized && !(yield* Ref.get(stoppedRunQuarantine))) {
+            // Antigravity and Devin condense their own history without a word. Show it in the
+            // chat like any other compaction, which also resends the instructions.
+            yield* reportCompaction({
+              sessionId,
+              status: "completed",
+              beforeTokens: previousUsedTokens,
+              afterTokens: nextUsedTokens,
+            });
+            return;
+          }
           yield* Ref.update(compactionMarkers, (current) =>
             new Map(current).set(sessionId, Symbol()),
           );
@@ -8545,6 +8569,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
             }
           }
+          // A foreground tool closed when its prompt disconnected can still report its
+          // local result while the chat waits for reconnect (`context === null`). Route
+          // that update back to the failed turn so it never wakes a spurious continuation
+          // or replays into the retry turn.
+          if (
+            (context === null || context.finalized) &&
+            update.sessionUpdate === "tool_call_update" &&
+            !(yield* Ref.get(stoppedRunQuarantine)) &&
+            !backgroundCommands.has(update.toolCallId) &&
+            !subagentToolTurns.has(update.toolCallId) &&
+            !settledPersistentTasks.has(update.toolCallId)
+          ) {
+            const endedTool = earlierTool(notification.sessionId, update.toolCallId);
+            if (endedTool === null) return;
+            if (
+              endedTool !== undefined &&
+              endedTool.owner.endedBackgroundToolStatus.has(update.toolCallId)
+            ) {
+              for (const event of parseSessionUpdateEvent(notification).events) {
+                if (event._tag !== "ToolCallUpdated") continue;
+                yield* emitTool(endedTool.owner, event.toolCall, undefined, true);
+              }
+              return;
+            }
+          }
           let lateTool =
             context !== null &&
             !context.finalized &&
@@ -8581,8 +8630,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return;
           }
           if (
-            flavor.reportsPerTurnPromptUsage === true &&
-            context !== null &&
+            context?.reportsPerTurnPromptUsage &&
             !context.finalized &&
             context.nativeThreadId === notification.sessionId &&
             !sessionUpdateIsReplay(notification)
@@ -8733,10 +8781,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (!keepStored) context.contextUsage = stateEvent.usage;
                 if (!context.finalized && !keepStored) {
                   if (update.sessionUpdate === "usage_update" && flavor.extractStepUsage) {
-                    context.promptUsage = addAcpUsage(
-                      context.promptUsage,
-                      flavor.extractStepUsage(update),
-                    );
+                    const step = flavor.extractStepUsage(update);
+                    context.promptUsage = addAcpUsage(context.promptUsage, step);
+                    // Devin reports a completed inference even for a step with only
+                    // tool calls. Its next new output can now take the follow-up.
+                    if (step && steerWaitsForNextReply && context.pendingPromptSteers.size)
+                      context.completedPreSteerStep = true;
                   }
                   yield* reportTurnUsage(context, stateEvent.usage);
                 }
@@ -9574,18 +9624,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ),
                   ),
                 ),
-                Effect.ensuring(
-                  runRuntimeCallbackAtGeneration(
-                    generation,
-                    Effect.gen(function* () {
-                      yield* Ref.update(pendingRuntimeRequests, (current) => {
-                        const updated = new Map(current);
-                        updated.delete(String(requestId));
-                        return updated;
-                      });
-                    }),
-                  ).pipe(Effect.asVoid),
-                ),
+                Effect.ensuring(releaseRuntimeRequest(generation, requestId)),
               );
             }),
             Effect.mapError(
@@ -9662,6 +9701,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             { concurrency: 1, discard: true },
           );
         });
+
+        // The protocol can interrupt a request before reporting process exit. A settled
+        // decision is just removed. An unanswered one still needs its cancellation event.
+        const releaseRuntimeRequest = (generation: number, requestId: RuntimeRequestId) =>
+          runRuntimeCallbackAtGeneration(
+            generation,
+            Effect.gen(function* () {
+              const pending = (yield* Ref.get(pendingRuntimeRequests)).get(String(requestId));
+              if (pending) yield* cancelRuntimeRequests([pending]);
+            }),
+          ).pipe(Effect.asVoid);
 
         /** Closes the card of a call the agent gave up on: Hermes fails one nobody answers in time. */
         const cancelRequestsOfFailedCall = Effect.fnUntraced(function* ({
@@ -10719,18 +10769,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               } = admitted.value.pending;
               const parsedPermission = parsePermissionRequest(params);
               const decision = yield* Deferred.await(pendingDecision).pipe(
-                Effect.ensuring(
-                  runRuntimeCallbackAtGeneration(
-                    handlerGeneration,
-                    Effect.gen(function* () {
-                      yield* Ref.update(pendingRuntimeRequests, (current) => {
-                        const updated = new Map(current);
-                        updated.delete(String(requestId));
-                        return updated;
-                      });
-                    }),
-                  ).pipe(Effect.asVoid),
-                ),
+                Effect.ensuring(releaseRuntimeRequest(handlerGeneration, requestId)),
               );
               const optionId =
                 decision === "cancel" ? undefined : selectPermissionOptionId(answerable, decision);
@@ -10859,6 +10898,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 allowOther: unknownRecord(params._meta)?.["cognition.ai/allowOther"] === true,
                 useFieldTitleAsQuestion: flavor.useElicitationFieldTitleAsQuestion === true,
                 fieldTitleIsQuestion: flavor.elicitationFieldTitleIsQuestion === true,
+                questionsInMessage: flavor.elicitationQuestionsInMessage === true,
                 toolInput:
                   "toolCallId" in params && typeof params.toolCallId === "string"
                     ? (yield* Ref.get(activeTurn))?.tools.get(params.toolCallId)?.data.rawInput
@@ -12137,20 +12177,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const terminalizeOpenForegroundTools = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           status: "completed" | "failed" = "completed",
-          options?: { readonly unstartedOnly: boolean },
+          rpcFailure?: OrchestrationV2ProviderFailure,
         ) {
           for (const [key, tool] of context.tools) {
             if (key !== tool.toolCallId) continue;
             // A compaction is the agent's answer to the prompt itself, so it ends with it.
             if (
-              options?.unstartedOnly &&
+              rpcFailure !== undefined &&
               tool.status !== "pending" &&
-              !tool.toolCallId.startsWith("acp-compaction:")
+              !tool.toolCallId.startsWith("acp-compaction:") &&
+              (rpcFailure.class !== "transport_error" ||
+                isPromptBackgroundTool(tool) ||
+                isBackgroundCommand?.(tool))
             )
               continue;
             if (status === "completed" && isBackgroundCommand?.(tool)) continue;
             if (!acpCompletedTurnShouldTerminalizeTool(tool, flavor)) continue;
-            if (context.finalized) context.endedBackgroundToolStatus.set(key, status);
+            if (context.finalized || rpcFailure?.class === "transport_error")
+              context.endedBackgroundToolStatus.set(key, status);
             yield* emitTool(context, tool, status);
           }
         });
@@ -12177,7 +12221,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             Effect.gen(function* () {
               yield* Ref.update(continuationGeneration, (value) => value + 1);
               yield* Ref.set(stoppedRunQuarantine, true);
-              const listed = currentListedWork();
+              // An exit retires the generation first, and its commands are gone all the same.
+              const listed = listedWork;
               listedWork = undefined;
               if (listed) yield* refreshListedTerminals(listed.sessionId);
               yield* Ref.set(wakeBuffer, []);
@@ -12267,15 +12312,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               );
             }
           }
-          if (settledStatus === "completed" && isBackgroundCommand !== undefined) {
+          // A command can finish locally while the failed prompt waits for the internet.
+          // Its turn's subscription closes on failure, so route the result through the session.
+          const disconnected =
+            settledStatus === "failed" && failure?.class === "transport_error" && !broken;
+          if (
+            (settledStatus === "completed" || disconnected) &&
+            isBackgroundCommand !== undefined
+          ) {
             lastToolTurn = context;
             for (const [id, tool] of context.tools) {
               if (
                 id === tool.toolCallId &&
                 !backgroundCommands.has(id) &&
+                (!disconnected || !context.endedBackgroundToolStatus.has(id)) &&
                 isBackgroundCommand(tool)
               ) {
-                backgroundCommands.set(id, { turn: context, sessionScoped: false });
+                backgroundCommands.set(id, { turn: context, sessionScoped: disconnected });
               }
             }
           }
@@ -12560,7 +12613,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         settleRuntimeTermination = Effect.fnUntraced(function* (error) {
-          pendingWirePrompts.clear();
+          // Nothing else can reach this process. Fail answers in flight and withdraw
+          // its unanswered cards while the run still receives events.
+          yield* quarantineNativeTransportAtGeneration(yield* Ref.get(runtimeCallbackGeneration));
+          yield* advanceRuntimeCallbackGeneration;
+          yield* cancelPendingRuntimeRequests();
           const context = yield* Ref.get(activeTurn);
           if (context !== null && !context.finalized) {
             yield* terminalizeOpenRunOwnedItems(context, {
@@ -13200,6 +13257,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(fullDelivery || previousInstructionState === undefined
               ? {}
               : { previousState: previousInstructionState }),
+            historyCondensed:
+              compactionMarker !== undefined ||
+              (persisted?.sessionId === sessionId && persisted.compacted === true),
           });
           const inlineMedia = yield* inlineMediaForSession(
             sessionId,
@@ -13627,7 +13687,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                 }
                 if (
-                  flavor.reportsPerTurnPromptUsage === true &&
+                  context.reportsPerTurnPromptUsage &&
                   !context.finalized &&
                   result.usage != null
                 ) {
@@ -13768,22 +13828,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     return;
                   }
                   const error = Cause.squash(cause);
+                  const failure = context.interrupted
+                    ? undefined
+                    : (flavor.promptFailure?.(error, {
+                        freshSessionAttempted,
+                        replyText: context.assistant.current?.text ?? context.steerReply?.text,
+                      }) ?? acpPromptFailure(error));
                   if (!context.interrupted) {
-                    // An agent replying with an RPC error can still finish a tool it started.
-                    yield* terminalizeOpenForegroundTools(context, "failed", {
-                      unstartedOnly: isAcpRequestError(error),
-                    });
-                    if (!isAcpRequestError(error)) leaveSteersUnread(context);
+                    // An RPC error normally leaves started tools alone. When the connection
+                    // broke, close foreground rows and keep their owner for any late result.
+                    const rpc = isAcpRequestError(error);
+                    yield* terminalizeOpenForegroundTools(
+                      context,
+                      "failed",
+                      rpc ? failure : undefined,
+                    );
+                    if (!rpc) leaveSteersUnread(context);
                   }
                   yield* finalizeTurn(
                     context,
                     context.interrupted ? "interrupted" : "failed",
-                    context.interrupted
-                      ? undefined
-                      : (flavor.promptFailure?.(error, {
-                          freshSessionAttempted,
-                          replyText: context.assistant.current?.text ?? context.steerReply?.text,
-                        }) ?? acpPromptFailure(error)),
+                    failure,
                   ).pipe(
                     Effect.andThen(
                       Effect.logWarning("orchestration-v2.acp-prompt-failed", {
@@ -14057,6 +14122,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               preparingPromptResend: false,
+              reportsPerTurnPromptUsage:
+                typeof flavor.reportsPerTurnPromptUsage === "function"
+                  ? flavor.reportsPerTurnPromptUsage(sessionSetup?.initializeResult.agentInfo)
+                  : flavor.reportsPerTurnPromptUsage === true,
               promptUsage: undefined,
               turnTokenUsage: undefined,
               generation: makeGenerationMeter(startedAt),
@@ -14664,6 +14733,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             Ref.getUnsafe(advertisedCommandNames).get(sessionId),
           canResumeAfterRelease: canLoadSession || canResumeSession,
           scopeUnit: Effect.sync(() => runtime.scopeUnit),
+          ...(flavor.keepsShellCommands ? { keepsShellCommands: true } : {}),
           // A loaded row can outlive the process or a failed session configuration.
           // Re-activate it in resumeThread so the caller can recover before sending.
           canReuseLoadedThread: (thread) =>
@@ -14982,7 +15052,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               turn.pendingPromptSteers.set(messageId, {
                 dispatched,
                 pending: false,
-                awaitingAcceptance: flavor.steerWaitsForNextReply === true,
+                awaitingAcceptance: steerWaitsForNextReply,
               });
             }
             // An agent at rest opens a turn of its own to answer, so this run waits for its end.
@@ -15450,6 +15520,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }),
               ),
             ),
+          ...(canLoadSession && (driver === "antigravity" || driver === "grok")
+            ? {
+                hasRestartPrompt: ({ providerThread, text }) =>
+                  sessionRuntime.readThreadSnapshot({ providerThread }).pipe(
+                    Effect.map(({ messages }) => {
+                      // A second restart can leave a continuation after the request.
+                      // Look through the unanswered user messages, skipping the instructions.
+                      for (let i = messages.length - 1; i >= 0; i--) {
+                        const message = messages[i]!;
+                        if (message.role !== "user") break;
+                        const start = message.text.indexOf("<user_request>");
+                        if (message.text.slice(Math.max(0, start)).includes(text)) return true;
+                      }
+                      return false;
+                    }),
+                  ),
+              }
+            : {}),
           readThreadSnapshot: Effect.fn("AcpAdapterV2.readThreadSnapshot")(
             function* (snapshotInput) {
               return yield* runtimeTransitionPermit.withPermit(
@@ -15468,7 +15556,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       detail: `Cannot read ACP provider thread ${snapshotInput.providerThread.id} while turn ${runningTurn.providerTurnId} is active`,
                     });
                   }
-                  if (partial || (yield* Ref.get(activeSessionId)) !== sessionId) {
+                  // A fast session/resume did not replay any history.
+                  if (
+                    partial ||
+                    (canLoadSession && resumedBeforeFirstPrompt === sessionId) ||
+                    (yield* Ref.get(activeSessionId)) !== sessionId
+                  ) {
                     if (!capabilities.threads.canReadThreadSnapshot) {
                       return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                         driver,

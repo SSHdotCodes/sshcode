@@ -21,6 +21,11 @@ import { useRecoveredQueuedEdits } from "../components/chat/recoveredQueuedEdits
 import { backUpRewind } from "../components/chat/rewindBackup";
 import { useDiffCommentDrafts, type DiffCommentDraft } from "../components/diffs/diffCommentDrafts";
 import {
+  fileCommentDraftKey,
+  useFileCommentDrafts,
+  type FileCommentDraft,
+} from "../components/files/fileCommentDrafts";
+import {
   pullRequestReviewKey,
   usePullRequestReviewStore,
 } from "../components/pullRequest/pullRequestReviewStore";
@@ -47,6 +52,7 @@ const kept = () => [
   ...Object.keys(useComposerDraftStore.getState().draftsByThreadKey),
   ...Object.keys(usePendingUserInputDraftStore.getState().answersByRequestKey),
   ...Object.keys(useDiffCommentDrafts.getState().byScope),
+  ...Object.keys(useFileCommentDrafts.getState().byFile),
   ...Object.keys(usePullRequestReviewStore.getState().summaries),
   ...Object.keys(useRecoveredQueuedEdits.getState().entries).map((key) => `saved ${key}`),
   ...Object.keys(localStorage).filter((key) => key.startsWith("t3code:rewinding-message:")),
@@ -82,9 +88,15 @@ const writeInChat = (chat: typeof gone) => {
     ...existing,
     [questionDraftKey(environmentId, threadId, "request")]: {},
   }));
-  useDiffCommentDrafts
+  useDiffCommentDrafts.getState().setDraft(`${key}:branch`, {
+    text: "half a thought",
+    file: { fileDiff: null },
+  } as DiffCommentDraft);
+  useFileCommentDrafts
     .getState()
-    .setDraft(`${key}:branch`, { text: "half a thought" } as DiffCommentDraft);
+    .setDraft(fileCommentDraftKey(chat!, environmentId, "/work", "a.ts"), {
+      entry: { id: "comment", text: "half a thought" },
+    } as FileCommentDraft);
 };
 const writeInProject = (project: string) => {
   write(keptTextTarget(`pull-request-comment:${mac}:${reviewOf(project)}`));
@@ -95,6 +107,7 @@ beforeEach(() => {
   useComposerDraftStore.setState({ draftsByThreadKey: {} });
   usePendingUserInputDraftStore.setState({ answersByRequestKey: {} });
   useDiffCommentDrafts.setState({ byScope: {} });
+  useFileCommentDrafts.setState({ byFile: {} });
   usePullRequestReviewStore.setState({ drafts: {}, summaries: {} });
   useRecoveredQueuedEdits.setState({ entries: {} });
   localStorage.clear();
@@ -106,7 +119,7 @@ it("drops the texts of the deleted chat only", () => {
   writeInProject("project");
   const others = kept();
   writeInChat(gone);
-  expect(kept()).toHaveLength(others.length + 11);
+  expect(kept()).toHaveLength(others.length + 12);
   forgetUnsentTextsOfChat(gone!);
   expect(kept().toSorted()).toEqual(others.toSorted());
 });

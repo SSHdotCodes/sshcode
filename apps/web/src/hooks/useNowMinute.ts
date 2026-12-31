@@ -1,11 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { onClockResume } from "../lib/onClockResume";
 
-/** Minute-quantized UI clock ("YYYY-MM-DDTHH:MM"). One module-level timer
+/** Minute-quantized UI clock in milliseconds. One module-level timer
     feeds every consumer through useSyncExternalStore. */
 
-function currentMinute(): string {
-  return new Date().toISOString().slice(0, 16);
+function currentMinute(): number {
+  return Math.floor(Date.now() / 60_000) * 60_000;
 }
 
 let nowMinute = currentMinute();
@@ -53,7 +53,7 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-function getSnapshot(): string {
+function getSnapshot(): number {
   // With no timer running (no subscribers yet — e.g. the first render after
   // a full unmount), the stored minute may be stale; re-read it so a fresh
   // mount renders the current minute instead of waiting for the first tick.
@@ -66,18 +66,23 @@ function getSnapshot(): string {
 }
 
 export function useNowMinute(): string {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return new Date(useNowMinuteMs()).toISOString().slice(0, 16);
 }
 
-export function useNowMinuteMs(): number {
-  return Date.parse(`${useNowMinute()}:00.000Z`);
+const idle = () => 0;
+const skip = () => () => {};
+
+/** Returns zero without subscribing when there is no time-dependent content. */
+export function useNowMinuteMs(enabled = true): number {
+  const read = enabled ? getSnapshot : idle;
+  return useSyncExternalStore(enabled ? subscribe : skip, read, read);
 }
 
 /** Subscribe to a display value that changes less often than the minute. */
 export function useNowMinuteValue<T extends string | number | boolean>(
   select: (nowMs: number) => T,
 ): T {
-  const snapshot = () => select(Date.parse(`${getSnapshot()}:00.000Z`));
+  const snapshot = () => select(getSnapshot());
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 

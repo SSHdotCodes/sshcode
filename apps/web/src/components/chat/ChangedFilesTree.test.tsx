@@ -1,8 +1,10 @@
 import { RunId } from "@t3tools/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { ChangedFilesTree } from "./ChangedFilesTree";
+
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
 
 describe("ChangedFilesTree", () => {
   it("renders a branch point after a compacted prefix collapsed when collapse-all is active", () => {

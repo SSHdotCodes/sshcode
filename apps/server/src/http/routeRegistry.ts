@@ -1079,6 +1079,9 @@ export const OTHER_LISTENER_ENTRIES: ReadonlyArray<RouteEntry> = [
   controlEntry("localPair", ["POST"], "/local/pair"),
   controlEntry("localConnectSession", ["POST"], "/local/connect-session"),
   controlEntry("localActivity", ["GET"], "/local/activity"),
+  controlEntry("localRestartReview", ["GET"], "/local/restart-review"),
+  controlEntry("localPlannedRestart", ["POST"], "/local/planned-restart"),
+  controlEntry("localKeyChat", ["POST"], "/local/key-chat"),
 ];
 
 const entriesByRegistration = new Map<string, ReadonlyArray<RouteEntry>>();

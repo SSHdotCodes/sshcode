@@ -11,6 +11,8 @@ describe("confirmButtonLabel", () => {
     expect(confirmButtonLabel("Rotate this webhook URL?")).toBe("Rotate");
     expect(confirmButtonLabel("Allow figma to run Export?")).toBe("Allow");
     expect(confirmButtonLabel("Close browser while the agent is using it?")).toBe("Close");
+    expect(confirmButtonLabel("Switch to “main”?")).toBe("Switch");
+    expect(confirmButtonLabel("Check out the pull request here?")).toBe("Check out");
   });
 
   it("keeps Confirm when no clear verb leads, or the verb is Cancel", () => {

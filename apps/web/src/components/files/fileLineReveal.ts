@@ -1,3 +1,15 @@
+/** Like the viewer, count lines ending in LF and any final line without one. */
+export function fileLineCount(contents: string): number {
+  let count = 0;
+  for (let start = 0; start < contents.length;) {
+    count++;
+    const end = contents.indexOf("\n", start);
+    if (end === -1) break;
+    start = end + 1;
+  }
+  return count;
+}
+
 interface LineGeometry {
   readonly top: number;
   readonly height: number;

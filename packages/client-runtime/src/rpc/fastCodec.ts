@@ -413,9 +413,12 @@ function compileUnion(ast: SchemaAST.Union, compile: Compile): Dec | null {
   };
 }
 
-const astCache = new WeakMap<SchemaAST.AST, Dec | null>();
+const decoderCache = new WeakMap<SchemaAST.AST, Dec | null>();
 
-function compileAstRoot(root: SchemaAST.AST): Dec | null {
+function compileAstRoot(root: SchemaAST.AST, encoding = false): Dec | null {
+  // A flipped schema may share nodes with its decoder. Don't publish the
+  // encoder's extra fallbacks to other callers.
+  const astCache = encoding ? new WeakMap<SchemaAST.AST, Dec | null>() : decoderCache;
   const cached = astCache.get(root);
   if (cached !== undefined) return cached;
   const local = new Map<SchemaAST.AST, Dec>();
@@ -424,7 +427,14 @@ function compileAstRoot(root: SchemaAST.AST): Dec | null {
   const compileNode: Compile = (ast) => {
     const prev = astCache.get(ast) ?? local.get(ast);
     if (prev !== undefined) return prev;
-    if ((ast as { readonly encodingChecks?: SchemaAST.Checks }).encodingChecks) return null;
+    const encodingChecks = (ast as { readonly encodingChecks?: SchemaAST.Checks }).encodingChecks;
+    if (encodingChecks || (encoding && ast._tag === "Objects" && ast.indexSignatures.length)) {
+      // Encoding checks run before conversion. Dynamic keys can have their own
+      // checks too. Use the schema itself for these fields of a flipped codec.
+      if (!encoding || mayAcceptMissing(ast)) return null;
+      const parse = SchemaParser.decodeUnknownEffect(Schema.make(ast) as Schema.Codec<unknown>);
+      return (v) => (v === MISSING ? MISSING : runSync(parse(v, OPTS)));
+    }
     const links = ast.encoding;
     if (links?.length === 1 && isPlain(links[0]!.to, "String")) {
       const tx = links[0]!.transformation;
@@ -518,6 +528,18 @@ export function compileFastJsonDecoder<S extends Schema.Top>(
   return compiled
     ? (compiled as (input: unknown) => S["Type"] | typeof FAST_DECODE_FAILED)
     : undefined;
+}
+
+/** Try a batch with the RPC codec in reverse. The caller encodes the whole
+ * response normally on failure, keeping the original issue and row number. */
+export function makeFastBatchEncoder(codec: Schema.Top) {
+  let compiled: Dec | null | undefined;
+  return (batch: unknown): unknown => {
+    if (compiled === undefined) compiled = compileAstRoot(SchemaAST.flip(codec.ast), true);
+    if (!compiled) return undefined;
+    const result = compiled(batch);
+    return result === FAIL || result === MISSING ? undefined : result;
+  };
 }
 
 /** Reads JSON with the compiled decoder, and whatever that refuses with the schema itself. */

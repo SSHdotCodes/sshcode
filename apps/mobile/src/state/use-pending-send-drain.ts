@@ -112,6 +112,7 @@ export function usePendingSendDrain(): void {
                     threadId: send.threadId,
                     requestId: send.requestId,
                     answers: send.answers,
+                    ...(send.requireUnarchived ? { requireUnarchived: true } : {}),
                     ...(send.attachmentsByQuestionId
                       ? { attachmentsByQuestionId: send.attachmentsByQuestionId }
                       : {}),

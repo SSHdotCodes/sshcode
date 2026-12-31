@@ -1,4 +1,5 @@
 import { matchesCsvMimeType } from "./delimitedPreview.ts";
+import { decodeFileText } from "./fileText.ts";
 import { fileMimeType, videoMimeType } from "./video.ts";
 
 const ICON_EXTENSION_BY_MIME_TYPE: Readonly<Record<string, string>> = {
@@ -64,7 +65,7 @@ export function filePreviewKind(file: {
     if (media?.startsWith("video/")) return "video";
     if (audioMimeTypeFromExtension(extension) !== null) return "audio";
     if (
-      /^\.(txt|log|json|jsonc|jsonl|ndjson|yaml|yml|toml|ini|conf|config|env|csv|tsv|xml|css|scss|sass|less|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi|rb|go|rs|swift|kt|kts|java|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|vue|svelte|r|lua|ex|exs|erl|hs|clj|dart|diff|patch|lock|properties|gradle)$/.test(
+      /^\.(txt|log|json|jsonc|jsonl|ndjson|ipynb|yaml|yml|toml|ini|conf|config|env|csv|tsv|xml|css|scss|sass|less|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi|rb|go|rs|swift|kt|kts|java|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|vue|svelte|r|lua|ex|exs|erl|hs|clj|dart|diff|patch|lock|properties|gradle)$/.test(
         extension,
       ) ||
       /^(dockerfile|tiltfile|caddyfile|(?:gnu)?makefile|gemfile|pipfile|podfile|rakefile|license|readme|\.gitignore|\.gitattributes|\.editorconfig|\.env)(\.|$)/i.test(
@@ -89,17 +90,10 @@ export const FILE_TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 /** Reject binary data rather than displaying replacement characters as a document. */
 export function decodeFilePreviewText(bytes: Uint8Array, truncated = false) {
   const bounded = bytes.subarray(0, FILE_TEXT_PREVIEW_MAX_BYTES);
-  if (bounded.some((byte) => byte === 0))
-    throw new Error("This file contains binary data and cannot be shown as text.");
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  try {
-    return {
-      text: decoder.decode(bounded, { stream: truncated || bytes.length > bounded.length }),
-      truncated: truncated || bytes.length > bounded.length,
-    };
-  } catch {
-    throw new Error("This file is not UTF-8 text. Open it in another app to view its contents.");
-  }
+  const cut = truncated || bytes.length > bounded.length;
+  const file = decodeFileText(bounded, cut);
+  if (!file) throw new Error("This file contains binary data and cannot be shown as text.");
+  return { text: file.text, truncated: cut };
 }
 
 export const WORKSPACE_BROWSER_PREVIEW_EXTENSIONS = [".htm", ".html", ".pdf"] as const;

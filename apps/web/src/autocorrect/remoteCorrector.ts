@@ -13,10 +13,15 @@ export interface RemoteCorrector {
     request: AutocorrectRequest,
     signal?: AbortSignal,
   ) => Promise<AutocorrectFix | "skipped" | null>;
+  /** Called with every letter typed. Loads the model when it is not, ahead of the first word. */
+  readonly typing: () => void;
   readonly learnWord: (word: string) => void;
   readonly learnWords: (words: readonly string[]) => void;
   readonly setPersonalWords: (words: ReadonlyMap<string, number>) => void;
 }
+
+/** The model stays loaded for minutes, so its worker need not hear of every letter. */
+const TYPING_EVERY_MS = 30_000;
 
 /** Starts the corrector in its worker; resolves once it can answer. */
 export function startRemoteCorrector(
@@ -25,6 +30,7 @@ export function startRemoteCorrector(
   const worker = createWorker();
   const waiting = new Map<number, (answer: AutocorrectFix | "skipped" | null) => void>();
   let nextId = 1;
+  let toldTypingAt = -Infinity;
   const post = (message: AutocorrectHostRequest) =>
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Dedicated Worker.postMessage does not accept a targetOrigin string.
     worker.postMessage(JSON.stringify(message));
@@ -52,6 +58,12 @@ export function startRemoteCorrector(
         signal?.addEventListener("abort", cancel);
         post({ type: "correct", id, request });
       }),
+    typing: () => {
+      const now = performance.now();
+      if (now - toldTypingAt < TYPING_EVERY_MS) return;
+      toldTypingAt = now;
+      post({ type: "typing" });
+    },
     learnWord: (word) => learnWords([word]),
     learnWords,
     setPersonalWords: (words) => post({ type: "personal-words", words: [...words] }),

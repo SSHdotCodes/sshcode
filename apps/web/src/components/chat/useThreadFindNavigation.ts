@@ -33,6 +33,7 @@ export function useThreadFindNavigation({
   historyControls?:
     | {
         readonly hasMoreHistory: boolean;
+        readonly historyCursor?: string | null | undefined;
         readonly loading: boolean;
         readonly error: string | null;
         readonly unavailableEntryId?: string | undefined;
@@ -122,7 +123,7 @@ export function useThreadFindNavigation({
       return;
     }
     if (!historyControls?.hasMoreHistory) return;
-    const cursor = entries[0]?.id ?? "first";
+    const cursor = historyControls.historyCursor ?? entries[0]?.id ?? "first";
     if (request.pages.has(cursor)) return;
     request.pages.add(cursor);
 

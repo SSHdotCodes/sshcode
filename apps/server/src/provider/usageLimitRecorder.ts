@@ -16,7 +16,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as Stream from "effect/Stream";
 
 export const USAGE_LIMIT_RECORDING_MAX_BYTES = 4 * 1024 * 1024;
 /**
@@ -194,18 +193,45 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
     );
   const now = yield* Clock.currentTimeMillis;
   yield* fs.makeDirectory(path.dirname(input.filePath), { recursive: true });
-  const exists = yield* fs.exists(input.filePath);
-  // Read at most the cap even if an older version left a larger archive.
-  const size = exists ? Number((yield* fs.stat(input.filePath)).size) : 0;
-  const tail = exists
-    ? yield* fs
-        .stream(input.filePath, {
-          offset: Math.max(0, size - maxBytes),
-          bytesToRead: maxBytes,
-        })
-        .pipe(Stream.decodeText(), Stream.mkString)
-    : "";
-  const raw = size > maxBytes ? tail.slice(tail.indexOf("\n") + 1) : tail;
+  // Open once instead of checking existence first so concurrent starts cannot
+  // fail between `exists`, `stat`, and reading the tail.
+  const { exists, size, tail } = yield* Effect.scoped(
+    fs.open(input.filePath, { flag: "r" }).pipe(
+      Effect.flatMap((file) =>
+        Effect.gen(function* () {
+          const info = yield* file.stat;
+          const fileSize = Number(info.size);
+          // Include the preceding byte. If it is a newline, the whole first
+          // reading fits and the only thing to discard is that newline.
+          const toRead = Math.min(fileSize, maxBytes + 1);
+          if (toRead === 0) return { exists: true, size: fileSize, tail: "" };
+          const offset = fileSize - toRead;
+          yield* file.seek(BigInt(offset), "start");
+          const buffer = new Uint8Array(toRead);
+          let read = 0;
+          while (read < toRead) {
+            const chunk = yield* file.read(buffer.subarray(read));
+            if (Number(chunk) === 0) break;
+            read += Number(chunk);
+          }
+          return {
+            exists: true,
+            size: fileSize,
+            tail: new TextDecoder().decode(buffer.subarray(0, read)),
+          };
+        }),
+      ),
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed({ exists: false, size: 0, tail: "" }),
+      ),
+    ),
+  );
+  let raw = tail;
+  if (size > maxBytes) {
+    const newline = tail.indexOf("\n");
+    raw = newline === -1 ? "" : tail.slice(newline + 1);
+  }
   let rows = readUsageLimitRecordings(raw)
     .filter((row) => Date.parse(row.checkedAt) >= now - MAX_AGE_MS)
     .map((row) => ({ row, text: `${encodeLine(row)}\n`, at: Date.parse(row.checkedAt) }));
@@ -235,6 +261,7 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
     const reading = lastReadingOf(row);
     if (reading.at >= (lastReadings.get(key)?.at ?? 0)) lastReadings.set(key, reading);
   }
+  let unfinishedAppend = false;
   const append = Effect.fn("usageLimitRecorder.append")(function* (
     instanceId: ProviderInstanceId,
     driver: ProviderDriverKind,
@@ -291,12 +318,20 @@ export const makeUsageLimitRecorder = Effect.fn("makeUsageLimitRecorder")(functi
       bytes = keptBytes;
       oldestAt = rows.reduce((oldest, row) => Math.min(oldest, row.at), Number.POSITIVE_INFINITY);
     } else {
-      yield* fs.writeFileString(input.filePath, incoming, { flag: "a", mode: 0o600 });
+      // A failed append can leave half a row. Appending to that fragment would
+      // also lose the next successful reading when the archive is read again.
+      if (unfinishedAppend) {
+        yield* rewrite(rows.map((row) => row.text).join("") + incoming);
+      } else {
+        unfinishedAppend = true;
+        yield* fs.writeFileString(input.filePath, incoming, { flag: "a", mode: 0o600 });
+      }
       rows.push(...additions);
       for (const { row } of additions) indexWeek(row);
       bytes += incomingBytes;
       oldestAt = Math.min(oldestAt, checkedAt);
     }
+    unfinishedAppend = false;
     for (const row of additions) lastReadings.set(row.key, row.reading);
   });
   /** Readings saved before the plan and workspace were part of the name still count. */

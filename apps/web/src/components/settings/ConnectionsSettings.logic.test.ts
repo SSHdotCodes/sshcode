@@ -248,6 +248,20 @@ describe("savedBackendStatus", () => {
     ).toEqual({ text: `Connection failed: ${refusal}`, tone: "error" });
   });
 
+  it("reports a silent connection without hiding an identity refusal", () => {
+    const connection = { phase: "connected", checking: true, error: null, traceId: null } as const;
+    expect(savedBackendStatus({ entry, connection }, "Direct link")).toEqual({
+      text: "Checking connection…",
+      tone: "muted",
+    });
+    expect(
+      savedBackendStatus({ entry, connection: { ...connection, identityWarning: refusal } }),
+    ).toEqual({
+      text: `Checking connection… · ${refusal}`,
+      tone: "error",
+    });
+  });
+
   it("keeps another route's identity refusal on show while connected", () => {
     expect(
       savedBackendStatus({

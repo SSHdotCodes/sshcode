@@ -1,5 +1,7 @@
+import { usePullRequestNames } from "./pullRequestNames";
 import { useRouter } from "@tanstack/react-router";
-import { usePrivateComputers } from "~/hooks/usePrivacyMode";
+import { usePrivacyMode, usePrivacyLabel, usePrivateComputers } from "~/hooks/usePrivacyMode";
+import { beforeBranchChange } from "~/lib/branchChangeQuestion";
 import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { parseChangeRequestUrl } from "@t3tools/shared/changeRequestUrl";
 import { useAtomValue } from "@effect/atom-react";
@@ -773,6 +775,9 @@ export function PullRequestDetailPanel({
           },
     [activity, canWriteSourceControl, coreDetail],
   );
+  const hidden = usePrivacyMode();
+  const privateLabel = usePrivacyLabel();
+  const names = usePullRequestNames(detail);
   const handoffSummary = detail ?? sharedSummary;
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { copyToClipboard: copyReference } = useCopyToClipboard<string>({
@@ -819,15 +824,17 @@ export function PullRequestDetailPanel({
     detail?.author && repositoryUrl !== null
       ? hostClient.authorProfileUrl(detail.author.login, repositoryUrl)
       : null;
-  const checkoutCommand = handoffSummary
-    ? pullRequestCheckoutCommand(
-        handoffSummary.provider,
-        handoffSummary.number,
-        handoffSummary.headBranch,
-        detail?.headRepositoryNameWithOwner,
-        changeRequestRepositoryUrl(handoffSummary.url),
-      )
-    : loadingPullRequestCheckoutCommand(reference, repositoryIdentity);
+  const checkoutCommand = hidden
+    ? null
+    : handoffSummary
+      ? pullRequestCheckoutCommand(
+          handoffSummary.provider,
+          handoffSummary.number,
+          handoffSummary.headBranch,
+          detail?.headRepositoryNameWithOwner,
+          changeRequestRepositoryUrl(handoffSummary.url),
+        )
+      : loadingPullRequestCheckoutCommand(reference, repositoryIdentity);
   const onCheckoutCommandError = useCallback((error: Error) => {
     toastManager.add({
       type: "error",
@@ -1550,7 +1557,16 @@ export function PullRequestDetailPanel({
 
   const startCheckout = (mode: "worktree" | "local") => {
     if (!handoffSummary) return;
-    void startHandoff(`checkout:${mode}`, null, mode);
+    const start = () => void startHandoff(`checkout:${mode}`, null, mode);
+    if (mode === "worktree" || checkoutRoot === null) return start();
+    void beforeBranchChange(
+      {
+        environmentId: actingEnvironmentId,
+        folder: checkoutRoot,
+        title: "Check out the pull request here?",
+      },
+      start,
+    );
   };
 
   /** One finding, handed over on its own — the surfaces that show findings call this. */
@@ -1724,10 +1740,11 @@ export function PullRequestDetailPanel({
   );
   const confirmDeleteBranch = async () => {
     if (detail === null) return;
+    const repository = detail.headRepositoryNameWithOwner ?? detail.repository;
     const confirmed = await readLocalApi()?.dialogs.confirm(
       [
-        `Delete branch ${detail.headBranch}?`,
-        `This deletes ${detail.headBranch} from ${detail.headRepositoryNameWithOwner ?? detail.repository}. Local branches and worktrees are not changed.`,
+        `Delete branch ${names.head}?`,
+        `This deletes ${names.head} from ${privateLabel("Project", repository, repository)}. Local branches and worktrees are not changed.`,
       ].join("\n"),
       { variant: "destructive" },
     );
@@ -1927,17 +1944,17 @@ export function PullRequestDetailPanel({
                           onClick={() => void readLocalApi()?.shell.openExternal(repositoryUrl)}
                           className="min-w-0 cursor-pointer truncate text-left font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                         >
-                          {detail.repository}
+                          {names.repository}
                         </button>
                       ) : (
                         <span className="min-w-0 truncate font-medium text-muted-foreground">
-                          {detail.repository}
+                          {names.repository}
                         </span>
                       )
                     }
                   />
                   <TooltipPopup side="top">
-                    {repositoryUrl ? `Open ${detail.repository} repository` : detail.repository}
+                    {repositoryUrl ? `Open ${names.repository} repository` : names.repository}
                   </TooltipPopup>
                 </Tooltip>
                 <Tooltip>
@@ -2027,11 +2044,11 @@ export function PullRequestDetailPanel({
                   <TooltipTrigger
                     render={
                       <span className="min-w-0 truncate font-medium text-foreground">
-                        {detail.title}
+                        {names.title}
                       </span>
                     }
                   />
-                  <TooltipPopup side="top">{detail.title}</TooltipPopup>
+                  <TooltipPopup side="top">{names.title}</TooltipPopup>
                 </Tooltip>
               </>
             ) : null}
@@ -2547,9 +2564,7 @@ export function PullRequestDetailPanel({
                               : "Delete branch"}
                           </span>
                           <span className="truncate text-xs text-muted-foreground">
-                            {environmentConnected
-                              ? detail.headBranch
-                              : "Reconnect to delete this branch"}
+                            {environmentConnected ? names.head : "Reconnect to delete this branch"}
                           </span>
                         </span>
                       </MenuItem>
@@ -2611,7 +2626,7 @@ export function PullRequestDetailPanel({
                         out. Up to date, the name keeps its plain tooltip. */}
                     {freshness ? (
                       <PullRequestBaseFreshnessWarning
-                        baseBranch={detail.baseBranch}
+                        baseBranch={names.base}
                         freshness={freshness}
                         pending={actionPending}
                         onUpdate={(method) => void perform("update-branch", undefined, method)}
@@ -2625,7 +2640,7 @@ export function PullRequestDetailPanel({
                           />
                         ) : null}
                         <code className="flex min-w-0">
-                          <MiddleTruncate value={detail.baseBranch} showTitle={false} />
+                          <MiddleTruncate value={names.base} showTitle={false} />
                         </code>
                       </PullRequestBaseFreshnessWarning>
                     ) : (
@@ -2640,15 +2655,13 @@ export function PullRequestDetailPanel({
                                 />
                               ) : null}
                               <code className="flex min-w-0">
-                                <MiddleTruncate value={detail.baseBranch} showTitle={false} />
+                                <MiddleTruncate value={names.base} showTitle={false} />
                               </code>
                             </span>
                           }
                         />
                         <TooltipPopup side="top">
-                          {isStackedPullRequest
-                            ? `Stacked on ${detail.baseBranch}`
-                            : detail.baseBranch}
+                          {isStackedPullRequest ? `Stacked on ${names.base}` : names.base}
                         </TooltipPopup>
                       </Tooltip>
                     )}
@@ -2660,11 +2673,11 @@ export function PullRequestDetailPanel({
                       <TooltipTrigger
                         render={
                           <code className="flex min-w-0 flex-1">
-                            <MiddleTruncate value={detail.headBranch} showTitle={false} />
+                            <MiddleTruncate value={names.head} showTitle={false} />
                           </code>
                         }
                       />
-                      <TooltipPopup side="top">{detail.headBranch}</TooltipPopup>
+                      <TooltipPopup side="top">{names.head}</TooltipPopup>
                     </Tooltip>
                   </span>
                   <span className="ml-auto inline-flex shrink-0 items-center justify-end gap-2 text-2xs">
@@ -2713,19 +2726,19 @@ export function PullRequestDetailPanel({
             {detail ? (
               <PullRequestDetailHeaderBody
                 title={
-                  titleDraft === null ? (
+                  titleDraft === null || hidden ? (
                     <PullRequestDetailTitleRow className="group gap-1">
                       <Tooltip>
                         <TooltipTrigger
                           render={
                             <h1 className="min-w-0 flex-1 line-clamp-2 text-base leading-snug font-semibold wrap-anywhere [@media(max-height:30rem)]:line-clamp-1">
-                              {detail.title}
+                              {names.title}
                             </h1>
                           }
                         />
-                        <TooltipPopup side="top">{detail.title}</TooltipPopup>
+                        <TooltipPopup side="top">{names.title}</TooltipPopup>
                       </Tooltip>
-                      {canEditPullRequestChangeRequest(detail) ? (
+                      {!hidden && canEditPullRequestChangeRequest(detail) ? (
                         <PullRequestEditButton
                           aria-label="Edit title"
                           onClick={() => writeTitle(detail.title, detail.title)}
@@ -2813,7 +2826,7 @@ export function PullRequestDetailPanel({
                         out. Up to date, the name keeps its plain tooltip. */
                   freshness ? (
                     <PullRequestBaseFreshnessWarning
-                      baseBranch={detail.baseBranch}
+                      baseBranch={names.base}
                       freshness={freshness}
                       pending={actionPending}
                       onUpdate={(method) => void perform("update-branch", undefined, method)}
@@ -2826,7 +2839,7 @@ export function PullRequestDetailPanel({
                         />
                       ) : null}
                       <code className="flex min-w-0">
-                        <MiddleTruncate value={detail.baseBranch} showTitle={false} />
+                        <MiddleTruncate value={names.base} showTitle={false} />
                       </code>
                     </PullRequestBaseFreshnessWarning>
                   ) : (
@@ -2841,15 +2854,13 @@ export function PullRequestDetailPanel({
                               />
                             ) : null}
                             <code className="flex min-w-0">
-                              <MiddleTruncate value={detail.baseBranch} showTitle={false} />
+                              <MiddleTruncate value={names.base} showTitle={false} />
                             </code>
                           </span>
                         }
                       />
                       <TooltipPopup side="top">
-                        {isStackedPullRequest
-                          ? `Stacked on ${detail.baseBranch}`
-                          : detail.baseBranch}
+                        {isStackedPullRequest ? `Stacked on ${names.base}` : names.base}
                       </TooltipPopup>
                     </Tooltip>
                   )
@@ -2858,6 +2869,7 @@ export function PullRequestDetailPanel({
                   <PullRequestCopyableCode
                     key={detail.headBranch}
                     value={detail.headBranch}
+                    shown={names.head}
                     target="branch name"
                     copyLabel="Copy pull request branch"
                     copiedLabel="Branch name copied"

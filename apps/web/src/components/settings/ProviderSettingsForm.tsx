@@ -1,5 +1,6 @@
 "use client";
 
+import { copyHiddenField } from "~/lib/copyHiddenField";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -10,6 +11,7 @@ import {
   type ProviderSettingsFormOption,
   type ProviderSettingsFormSchemaAnnotation,
 } from "@t3tools/contracts";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { isFullPath } from "@t3tools/shared/path";
 import { PlusIcon, XIcon } from "lucide-react";
 
@@ -228,6 +230,8 @@ function ProviderCommandArguments({
       ? configured.filter((argument): argument is string => typeof argument === "string")
       : [];
   }, [value]);
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const [rows, setRows] = useState(() => args.map(makeCommandArgumentDraftRow));
   const rowsRef = useRef(rows);
   const previousArgsRef = useRef(args);
@@ -281,7 +285,14 @@ function ProviderCommandArguments({
               <DraftInput
                 size="sm"
                 font="mono"
-                value={argument.value}
+                key={hidden ? "hidden" : "visible"}
+                readOnly={hidden && isFullPath(argument.value)}
+                onCopy={copyHiddenField(hidden && isFullPath(argument.value), argument.value)}
+                value={
+                  isFullPath(argument.value)
+                    ? privateLabel("File", argument.value, argument.value)
+                    : argument.value
+                }
                 onCommit={(next) =>
                   updateArguments(
                     rowsRef.current.map((current) =>
@@ -435,6 +446,8 @@ function ProviderSettingsFieldRow({
   onChange,
   onRefusedCountChange,
 }: ProviderSettingsFieldRowProps) {
+  const hidden = usePrivacyMode();
+  const privateLabel = usePrivacyLabel();
   const inputId = `${idPrefix}-${field.key}`;
   // An add dialog owns its drafts. Closing it discards them.
   const [refusedText, setRefusedText] = useRefusedText(inputId, onRefusedCountChange !== undefined);
@@ -455,6 +468,16 @@ function ProviderSettingsFieldRow({
   ) : null;
 
   if (variant === "settings") {
+    const text = refusedText ?? readProviderConfigString(value, field.key);
+    const hidePath = hidden && !!text && (field.folder || isFullPath(text));
+    // An address, or a project at the provider. Never one everybody is offered as the example.
+    const hideSite =
+      hidden &&
+      !!text &&
+      !hidePath &&
+      text !== field.placeholder &&
+      (/^\w+:\/\/|^[\w-]+(?:\.[\w-]+)+(?::\d+)?$/.test(text) || /project/i.test(field.key));
+    const hideText = hidePath || hideSite;
     const descriptionId = field.description ? `${inputId}-description` : undefined;
     const control =
       field.control === "switch" ? (
@@ -499,7 +522,9 @@ function ProviderSettingsFieldRow({
         />
       ) : (
         <DraftInput
-          key={inputId}
+          key={hideText ? inputId + "-hidden" : inputId}
+          readOnly={hideText}
+          onCopy={copyHiddenField(hideText, text)}
           id={inputId}
           aria-describedby={descriptionId}
           size="sm"
@@ -507,7 +532,11 @@ function ProviderSettingsFieldRow({
           type={field.control === "password" ? "password" : undefined}
           autoComplete={field.control === "password" ? "off" : undefined}
           // A refused text stays to be corrected, not typed again.
-          value={refusedText ?? readProviderConfigString(value, field.key)}
+          value={
+            hideText
+              ? privateLabel(hideSite ? "Site" : field.folder ? "Folder" : "File", text, text)
+              : text
+          }
           placeholder={field.placeholder}
           aria-invalid={refused || undefined}
           onCommit={(next) => {

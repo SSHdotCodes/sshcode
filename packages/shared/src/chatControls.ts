@@ -101,8 +101,9 @@ function runningCodexSleepMs(step: OrchestrationV2ThreadShell["currentStep"]): n
   return match[2] === "ms" ? amount : amount * 1000;
 }
 
-/** A running turn that only waits; see `turnWait`. */
+/** A turn waiting on a step or a connection. */
 export interface TurnWait {
+  readonly connection?: true;
   /** The chat's running subagents: what the turn waits on. 0 when that isn't known. */
   readonly subagents: number;
   /** When a timed wait runs out, epoch ms. A sleep can end sooner, never later. */
@@ -112,7 +113,7 @@ export interface TurnWait {
 }
 
 /**
- * A running turn that is only waiting, so chat lists show it calm instead of working. Null while
+ * A chat waiting for a connection or a turn that is only waiting on a step. Null while
  * it needs the user, and as soon as it does anything else.
  *
  * Servers that send `turnWait` decide it over everything the turn has in progress (sleeps, waits
@@ -131,7 +132,10 @@ export function turnWait(
     | "turnWait"
   >,
 ): TurnWait | null {
-  if (shell.activityRunStatus !== "running" || shell.pendingRuntimeRequest !== null) return null;
+  if (shell.pendingRuntimeRequest !== null) return null;
+  const connection = shell.turnWait?.connection === true;
+  if (connection ? shell.activityRunStatus != null : shell.activityRunStatus !== "running")
+    return null;
   if (shell.turnWait !== undefined) {
     if (shell.turnWait === null) return null;
     const at = (value: string | undefined) => {
@@ -139,6 +143,7 @@ export function turnWait(
       return Number.isFinite(ms) ? ms : null;
     };
     return {
+      ...(connection ? { connection: true as const } : {}),
       subagents: shell.turnWait.subagents ?? 0,
       endsAtMs: at(shell.turnWait.until),
       sinceMs: at(shell.turnWait.since),
@@ -158,6 +163,7 @@ export function turnWait(
 
 /** "Waiting on 2 subagents", "Waiting on 1 subagent", or "Waiting" when the count is unknown. */
 export function turnWaitLabel(wait: TurnWait): string {
+  if (wait.connection) return "Waiting for connection";
   return wait.subagents > 0
     ? `Waiting on ${wait.subagents} ${wait.subagents === 1 ? "subagent" : "subagents"}`
     : "Waiting";

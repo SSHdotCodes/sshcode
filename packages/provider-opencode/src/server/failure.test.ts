@@ -1,6 +1,47 @@
 import { expect, it } from "vite-plus/test";
 import { classifyProviderFailure } from "@t3tools/provider-core/server/failure";
-import { openCodeProviderFailure } from "./failure.ts";
+import { openCode2ProviderFailure, openCodeProviderFailure } from "./failure.ts";
+
+it("uses the absolute reset after a relative wait in both OpenCode error formats", () => {
+  const message = "Your 5-hour limit is used up. It resets in 2h 18m (2027-01-02T03:04:05+02:00).";
+  const failures = [
+    openCode2ProviderFailure({ type: "provider.rate-limit", status: 429, message }),
+    openCodeProviderFailure({ code: "APIError", statusCode: 429, message }),
+  ];
+  for (const failure of failures) {
+    expect(failure.class).toBe("usage_limit");
+    expect(failure.resetAt).toBe("2027-01-02T01:04:05.000Z");
+  }
+  for (const other of [
+    "It resets in 2h 18m (2027-01-02T03:04:05).",
+    "It resets in 2h 18m. Last attempt (2027-01-02T03:04:05Z).",
+  ]) {
+    expect(
+      openCodeProviderFailure({ code: "provider.rate-limit", message: other }).resetAt,
+    ).toBeUndefined();
+  }
+});
+
+it.each([
+  ["provider.quota", "not JSON"],
+  ["provider.quota", '{"status":"rejected","resetsAt":1800000000000}'],
+  ["provider.quota", '{"status":"allowed","resetsAt":1800000000}'],
+  ["provider.budget-limit", '{"metadata":{"resetsAt":"2027-01-01T00:00:00"}}'],
+  [
+    "provider.model-budget-limit",
+    '{"error":{"details":[{"reason":"other","metadata":{"resetsAt":"2027-01-01T00:00:00Z"}}]}}',
+  ],
+])("ignores unrelated or unusable reset data on %s", (type, body) => {
+  const failure = openCode2ProviderFailure({
+    type,
+    message: "Quota reached.",
+    status: 429,
+    response: { body },
+  });
+  expect(failure.class).toBe("usage_limit");
+  expect(failure.resetAt).toBeUndefined();
+  expect(failure.message).toBe("Quota reached.");
+});
 
 it.each([
   ["APIError", "Insufficient credits", "billing_error"],

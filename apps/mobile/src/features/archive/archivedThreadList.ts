@@ -42,14 +42,6 @@ function archiveTimestamp(thread: EnvironmentThreadShell): number {
   return Number.isNaN(timestamp) ? 0 : timestamp;
 }
 
-function matchesTerms(values: ReadonlyArray<string | null>, terms: ReadonlyArray<string>): boolean {
-  if (terms.length === 0) return true;
-  const haystack = foldSearchText(
-    values.filter((value): value is string => value !== null).join(" "),
-  );
-  return terms.every((term) => haystack.includes(term));
-}
-
 export function buildArchivedThreadGroups(input: {
   readonly snapshots: ReadonlyArray<ArchivedSnapshotEntry>;
   readonly environmentLabels: Readonly<Record<string, string>>;
@@ -85,13 +77,17 @@ export function buildArchivedThreadGroups(input: {
     );
     for (const project of [...projects, removedProject(entry.environmentId)]) {
       const projectThreads = threadsByProjectId.get(project.id) ?? [];
-      const groupMatches = matchesTerms(
-        [project.title, project.workspaceRoot, environmentLabel],
-        terms,
-      );
-      const matchingThreads = groupMatches
-        ? projectThreads
-        : projectThreads.filter((thread) => matchesTerms([thread.title, thread.branch], terms));
+      // A search can name both a computer or project and a chat within it.
+      const groupText = terms.length
+        ? foldSearchText([project.title, project.workspaceRoot, environmentLabel].join(" "))
+        : "";
+      const remaining = terms.filter((term) => !groupText.includes(term));
+      const matchingThreads = remaining.length
+        ? projectThreads.filter((thread) => {
+            const text = foldSearchText([thread.title, thread.branch].join(" "));
+            return remaining.every((term) => text.includes(term));
+          })
+        : projectThreads;
 
       if (matchingThreads.length === 0) {
         continue;

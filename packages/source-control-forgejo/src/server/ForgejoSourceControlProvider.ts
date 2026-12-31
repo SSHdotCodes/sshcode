@@ -449,8 +449,8 @@ export const make = Effect.gen(function* () {
             cwd: input.cwd,
             args:
               existing.exitCode === 0
-                ? ["checkout", branch]
-                : ["checkout", "-b", branch, "FETCH_HEAD"],
+                ? ["checkout", "--no-overwrite-ignore", branch]
+                : ["checkout", "--no-overwrite-ignore", "-b", branch, "FETCH_HEAD"],
           });
         } else
           yield* cli.execute({

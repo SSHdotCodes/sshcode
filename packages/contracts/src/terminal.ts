@@ -107,6 +107,8 @@ export type TerminalObserveInput = Schema.Codec.Encoded<typeof TerminalObserveIn
 export const TERMINAL_WRITE_MAX_LENGTH = 65_536;
 export const TerminalWriteInput = Schema.Struct({
   ...TerminalSessionInput.fields,
+  /** Reject input for a shell that has since been replaced in this tab. */
+  expectedShellId: Schema.optional(TrimmedNonEmptyStringSchema),
   /** A generated reply belongs to the shell that asked, even if the tab has been reused. */
   replyToShellId: Schema.optional(TrimmedNonEmptyStringSchema),
   data: Schema.String.check(Schema.isNonEmpty()).check(
@@ -139,6 +141,8 @@ export type TerminalRestartInput = typeof TerminalRestartInput.Type;
 export const TerminalCloseInput = Schema.Struct({
   ...TerminalThreadInput.fields,
   terminalId: Schema.optional(TerminalIdSchema),
+  /** Close only the shell the user confirmed or the client observed exiting. */
+  expectedShellId: Schema.optional(TrimmedNonEmptyStringSchema),
   deleteHistory: Schema.optional(Schema.Boolean),
 });
 export type TerminalCloseInput = typeof TerminalCloseInput.Type;
@@ -172,6 +176,7 @@ export const TerminalSummary = Schema.Struct({
   worktreePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
   status: TerminalSessionStatus,
   pid: Schema.NullOr(Schema.Int.check(Schema.isGreaterThan(0))),
+  shellId: Schema.optional(Schema.String),
   exitCode: Schema.NullOr(Schema.Int),
   exitSignal: Schema.NullOr(Schema.Int),
   hasRunningSubprocess: Schema.Boolean,

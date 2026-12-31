@@ -7,6 +7,7 @@ import type { HttpClient } from "effect/http";
 import { Atom } from "effect/reactivity";
 
 import { applyCommandOutputFrame, EMPTY_COMMAND_OUTPUT } from "./commandOutput.ts";
+import { restoreArchivedThreads } from "./archivedThreads.ts";
 
 import {
   createEnvironmentRpcCommand,
@@ -86,6 +87,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
           ),
       }),
     },
+    turnNotebook: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:turn-notebook",
+      tag: ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
+    }),
     turnDiff: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:turn-diff",
       tag: ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
@@ -186,6 +191,12 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:archived-shell-snapshot",
       tag: ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
       refreshTrigger: ({ environmentId }) => options.archiveChangesAtom?.(environmentId),
+      execute: (_input, _emit, previous) => {
+        const held = Option.getOrUndefined(previous);
+        return request(ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot, {
+          knownThreadsDigest: held?.threadsDigest ?? null,
+        }).pipe(Effect.map((snapshot) => restoreArchivedThreads(held, snapshot)));
+      },
     }),
     // Read right before deleting a worktree, so never served from cache.
     worktreeThreadIds: createEnvironmentRpcQueryAtomFamily(runtime, {

@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import type { SnapShotSource } from "@t3tools/contracts";
 import { ImageIcon, TextIcon } from "lucide-react";
 import { Suspense } from "react";
@@ -26,6 +27,7 @@ export function SnapShotAccessibilityData({
   className?: string;
 }) {
   const resolvedTheme = useResolvedTheme();
+  if (usePrivacyMode()) return <p>Accessibility data hidden.</p>;
   const content =
     details.format === "json" ? (
       <RenderErrorBoundary fallback={details.content}>
@@ -140,6 +142,7 @@ export function SnapShotAttachmentDetails({
   source: SnapShotSource;
   className?: string;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <div
       className={cn(
@@ -160,7 +163,9 @@ export function SnapShotAttachmentDetails({
           <SnapShotContentsButton source={source} className="pointer-events-auto" />
         </div>
         <div className="truncate text-3xs leading-3.5 text-white/70">
-          {source.windowTitle || "Captured window"}
+          {source.windowTitle
+            ? privateLabel("Tab", source.windowTitle, source.windowTitle)
+            : "Captured window"}
         </div>
       </div>
     </div>

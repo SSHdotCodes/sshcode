@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import {
   MonitorError,
@@ -6,6 +7,16 @@ import {
   type OrchestrationV2Notification,
   ThreadId,
 } from "@t3tools/contracts";
+import {
+  mergeProviderInstanceEnvironment,
+  restartJobsEnabled,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  AgentScope,
+  type AgentJob,
+  type AgentScopeCommand,
+  JobMemory,
+} from "@t3tools/shared/AgentScope";
 import { plainLogLine } from "@t3tools/shared/logLine";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -37,7 +48,11 @@ import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { publishAppMonitors } from "./appMonitorCounts.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 import * as ErrorLoop from "./ErrorLoop.ts";
-import { markJobLogDelivered, sweepCompletedJobLogs } from "./CompletedJobLogs.ts";
+import {
+  markJobLogDelivered,
+  sweepCompletedJobLogs,
+  sweepJobRequests,
+} from "./CompletedJobLogs.ts";
 import * as WakeMatcher from "./WakeMatcher.ts";
 
 import * as ServerConfig from "../config.ts";
@@ -79,10 +94,21 @@ export interface StartedMonitor {
   readonly logPath?: string;
   /** Nothing was started: its `clientRequestId` names a monitor whose result was told already. */
   readonly ended?: true;
+  /** A previous start reserved the key but there is no live receipt to follow. */
+  readonly untracked?: true;
 }
 
-/** How a thread whose monitors outlived a restart can take them back. */
+/** How a thread whose monitors outlived a restart can take them back; `denied`: no full access. */
 export type MonitorRecoveryAccess = "ok" | "denied" | "gone" | "retry";
+/** Clients know this event by name (`monitorNotification.ts`) and show it as the row's label. */
+const NO_FULL_ACCESS = "stopped because this chat no longer has full access";
+
+const withMemoryWarning = (summary: string, loss: "shared" | "job" | undefined) =>
+  loss === "job"
+    ? `Linux closed a program of this job because memory ran out. (${summary})`
+    : loss === "shared"
+      ? `Linux closed a program because memory ran out, possibly in another job. (${summary})`
+      : summary;
 
 /**
  * A private journal in the state dir adopts durable jobs without relaunching,
@@ -105,10 +131,24 @@ export class MonitorService extends Context.Service<
     readonly recover: (
       access: (threadId: ThreadId) => Effect.Effect<MonitorRecoveryAccess>,
     ) => Effect.Effect<void>;
+    /**
+     * Takes on a command an agent started itself, right before a planned restart ends the agent.
+     * From then on it is like any durable job. The next server follows it.
+     */
+    readonly adopt?: (
+      input: AgentJob & {
+        readonly threadId: ThreadId;
+        readonly command: string;
+      },
+    ) => Effect.Effect<string, MonitorError>;
     readonly stop: (threadId: ThreadId, monitorId: string) => Effect.Effect<boolean, MonitorError>;
     /** Cancels delivery too: user Stop must never wake the thread again. */
     readonly stopThread: (threadId: ThreadId) => Effect.Effect<void>;
     readonly list: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<MonitorInfo>>;
+    /** Of every chat. */
+    readonly listAll?: Effect.Effect<ReadonlyArray<MonitorInfo>>;
+    /** The command line of a durable job or restartable watcher. Never shown to a client. */
+    readonly commandOf?: (monitorId: string) => string | undefined;
     readonly stream: (threadId: ThreadId) => Stream.Stream<ReadonlyArray<MonitorInfo>>;
     readonly events: Stream.Stream<MonitorEvent>;
     readonly hasOpenWork: (threadId: ThreadId) => boolean;
@@ -120,6 +160,8 @@ export class MonitorService extends Context.Service<
   }
 >()("t3/monitors/MonitorService") {}
 
+const MAX_WATCHERS = 8;
+const MAX_JOBS = 64;
 const MAX_TEXT = 8_000;
 const MAX_LINES = 50;
 /** Lines kept from the start of a longer batch. The rest go to its end, where the result is. */
@@ -174,6 +216,8 @@ const MonitorJournalEntry = Schema.Struct({
     Schema.Struct({ lastEventAt: Schema.String, lastEventSummary: Schema.String }),
   ),
   job: Schema.optional(DurableJobProcess.DurableJob),
+  watcherMemory: Schema.optionalKey(JobMemory),
+  memoryLoss: Schema.optionalKey(Schema.Literals(["shared", "job"])),
   /** The command of a watcher that ends with its server, unless that one is killed. */
   shell: Schema.optional(ProcessGroup),
   wakeOn: Schema.optional(Schema.Union([Schema.String, Schema.Literal(false)])),
@@ -181,6 +225,7 @@ const MonitorJournalEntry = Schema.Struct({
   fingerprint: Schema.optional(Schema.String),
   generation: Schema.optional(Schema.Number),
   stopRequested: Schema.optional(Schema.Boolean),
+  adoptedFrom: Schema.optional(Schema.Array(Schema.String)),
   expectMinutes: Schema.optional(Schema.Number),
   /** The overdue wake went out; a restart never repeats it. */
   overdue: Schema.optional(Schema.Boolean),
@@ -245,6 +290,15 @@ const encodeJournal = Schema.encodeSync(MonitorJournalFile);
 
 const requestPart = (part: string) => `${part.length}:${part}`;
 
+const JobReservation = Schema.fromJsonString(
+  Schema.Struct({
+    monitorId: Schema.String.check(Schema.isPattern(/^monitor:[a-f0-9-]{36}$/)),
+  }),
+);
+const decodeReservation = Schema.decodeUnknownEffect(JobReservation);
+const encodeReservation = Schema.encodeSync(JobReservation);
+const isMonitorError = Schema.is(MonitorError);
+
 // Old durable receipts included the provider session between the thread and request id.
 const restoreReceipt = (entry: MonitorJournalEntry): MonitorJournalEntry => {
   if (entry.job === undefined || entry.requestKey === undefined) return entry;
@@ -269,6 +323,27 @@ const lineHash = (line: string) => {
 /** Time since `then`, also when the computer's clock was set back past it: held output goes out. */
 const sinceMs = (then: number, now: number) => (now < then ? Infinity : now - then);
 
+/** Milliseconds since the computer started. They pass while it sleeps, when process timers can
+ * stand still, and they don't jump when its clock is corrected. */
+export const HostUptime = Context.Reference<Effect.Effect<number>>("t3/monitors/HostUptime", {
+  defaultValue: () => Effect.sync(() => NodeOS.uptime() * 1_000),
+});
+
+// Only the saved start tells how long a job ran before a restart. From then on a clock that
+// is set ahead or back must not end a job early or late. Sleep shows within a minute.
+const waitForDeadline = Effect.fnUntraced(function* (startedAt: number, duration: number) {
+  const uptime = yield* HostUptime;
+  const before = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt);
+  const from = yield* uptime;
+  let elapsed = before;
+  while (elapsed < duration) {
+    const wait = Math.min(60_000, duration - elapsed);
+    yield* Effect.sleep(wait);
+    elapsed = Math.max(elapsed + wait, before + (yield* uptime) - from);
+  }
+  return elapsed;
+});
+
 const formatQuiet = (ms: number) =>
   ms >= 3_600_000
     ? `${Math.round(ms / 360_000) / 10} h`
@@ -289,6 +364,17 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
+  // What a command starts with: the login environment, without what configures this server.
+  const commandEnvironment = yield* mergeProviderInstanceEnvironment(undefined, environment);
+  const agentScope = yield* AgentScope;
+  const checkMemory = (memory: JobMemory | undefined) =>
+    memory && agentScope.jobOom
+      ? agentScope
+          .jobOom(memory)
+          .pipe(
+            Effect.timeoutOrElse({ duration: "1 second", orElse: () => Effect.succeed(undefined) }),
+          )
+      : Effect.succeed(undefined);
   const crypto = yield* Crypto.Crypto;
   const serviceScope = yield* Scope.Scope;
   const roster = yield* SubscriptionRef.make<ReadonlyArray<MonitorInfo>>([]);
@@ -387,6 +473,62 @@ const make = Effect.gen(function* () {
       ? pathService.join(stateDir, "monitors.json")
       : undefined;
   const journal = new Map<string, MonitorJournalEntry>();
+  const reserveRequests = restartJobsEnabled(environment, platform);
+  let reservationsPresent = reserveRequests ? true : undefined;
+  // Spend the key before spawning anything. Only the live journal can authorize
+  // adoption. A reservation alone (even a torn one) must never authorize a second attempt.
+  // `giveBack` is for a start that failed before its command could run.
+  const checkJobRequest = (dir: string, requestKey: string, monitorId: string, reserve: boolean) =>
+    Effect.gen(function* () {
+      if (Option.isNone(fileSystem)) return yield* new MonitorError({ reason: "storage" });
+      const fs = fileSystem.value;
+      const directory = pathService.join(dir, "job-requests");
+      // A server with the experiment off only checks for an earlier installation once.
+      reservationsPresent ??= yield* fs.exists(directory);
+      if (!reservationsPresent) return {};
+      const key = Hex.encode(yield* crypto.digest("SHA-256", new TextEncoder().encode(requestKey)));
+      const path = pathService.join(directory, key);
+      if (reserve) {
+        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+        const mine = yield* fs.open(path, { flag: "wx", mode: 0o600 }).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "AlreadyExists",
+            () => Effect.undefined,
+          ),
+        );
+        if (mine !== undefined) {
+          const giveBack = fs.remove(path, { force: true }).pipe(Effect.ignoreCause);
+          // A full disk leaves the new file behind, empty.
+          yield* mine
+            .writeAll(new TextEncoder().encode(encodeReservation({ monitorId })))
+            .pipe(Effect.onError(() => giveBack));
+          return { giveBack };
+        }
+      }
+      // Turning the experiment off must not make an old retry a new command.
+      const saved = yield* fs.readFileString(path).pipe(
+        Effect.catchIf(
+          (error) => !reserve && error.reason._tag === "NotFound",
+          () => Effect.undefined,
+        ),
+      );
+      if (saved === undefined) return {};
+      const { monitorId: earlier } = yield* decodeReservation(saved);
+      // Also when the retry words it differently: it needs to hear about the earlier run.
+      return {
+        prior: {
+          monitorId: earlier,
+          logPath: pathService.join(dir, "jobs", earlier.replace(":", "-"), "output.log"),
+          untracked: true as const,
+        },
+      };
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout("5 seconds"),
+      Effect.mapError((cause) =>
+        isMonitorError(cause) ? cause : new MonitorError({ reason: "storage", cause }),
+      ),
+    );
   const journalLock = yield* Semaphore.make(1);
   /** Something changed after the last save that worked began. */
   let unsaved = false;
@@ -553,6 +695,9 @@ const make = Effect.gen(function* () {
               [...running.values()].some((entry) => protects(entry.info.logPath, directory)),
           }),
         );
+        yield* Effect.tryPromise(() =>
+          sweepJobRequests(pathService.join(stateDir, "job-requests"), now),
+        );
       }),
     )
     .pipe(
@@ -575,6 +720,7 @@ const make = Effect.gen(function* () {
     ...(saved.job === undefined
       ? { restartable: saved.restartable, silenceMs: saved.silenceMs }
       : { durable: true, logPath: saved.job.logPath }),
+    ...(saved.adoptedFrom === undefined ? {} : { adoptedFrom: saved.adoptedFrom }),
   });
   const publishRoster = () =>
     Effect.suspend(() => {
@@ -623,7 +769,23 @@ const make = Effect.gen(function* () {
       const info = savedMonitorInfo(saved);
       const stop = yield* Deferred.make<EndReason>();
       const done = yield* Deferred.make<void, MonitorError>();
-      const shutdown = yield* Effect.cached(jobs.stop(saved.job));
+      // Both the follower and the caller can win the race to stop a running job. Save the
+      // intent in their shared shutdown so a restart during TERM retries only the stop.
+      const shutdown = yield* Effect.cached(
+        Effect.gen(function* () {
+          if (yield* Deferred.isDone(stop)) {
+            const latest = journal.get(saved.monitorId);
+            if (latest)
+              // Before the signal, but a disk that hangs must not keep the job running.
+              yield* journalPut({ ...latest, stopRequested: true }).pipe(
+                Effect.forkIn(serviceScope, { startImmediately: true }),
+                Effect.flatMap(Fiber.await),
+                Effect.timeoutOption("250 millis"),
+              );
+          }
+          yield* jobs.stop(saved.job);
+        }),
+      );
       const generation = generations.get(saved.threadId) ?? saved.generation ?? 0;
       generations.set(saved.threadId, generation);
       running.set(saved.monitorId, { info, stop, done, generation, cwd: saved.cwd, shutdown });
@@ -634,10 +796,12 @@ const make = Effect.gen(function* () {
         retryJobIo(
           Effect.suspend(() => {
             // Acknowledgments may arrive while this follower reads the log.
-            const pendingMatches = journal.get(saved.monitorId)?.pendingMatches ?? [];
+            const latest = journal.get(saved.monitorId);
+            const pendingMatches = latest?.pendingMatches ?? [];
             return journalPut(
               {
                 ...entry,
+                ...(latest?.stopRequested ? { stopRequested: true } : {}),
                 pendingMatches:
                   detail === undefined || pendingMatches.at(-1)?.sequence === entry.sequence
                     ? pendingMatches
@@ -726,10 +890,8 @@ const make = Effect.gen(function* () {
           const list = errors.snapshot();
           return list.length === 0 ? entry : { ...entry, errors: list };
         };
-        const overdueAt =
-          saved.expectMinutes === undefined
-            ? undefined
-            : saved.startedAt + ErrorLoop.overdueAfterMs(saved.expectMinutes);
+        const { expectMinutes, timeoutMs } = saved;
+        let overdueAfter: number | undefined;
         const flushMatches = Effect.gen(function* () {
           const detail = lines.join("\n") + (omitted > 0 ? `\n[${omitted} more in the log]` : "");
           const next = withErrors({
@@ -769,6 +931,11 @@ const make = Effect.gen(function* () {
             ),
           );
         const follow = Effect.gen(function* () {
+          if (expectMinutes !== undefined && current.overdue !== true)
+            yield* waitForDeadline(saved.startedAt, ErrorLoop.overdueAfterMs(expectMinutes)).pipe(
+              Effect.tap((ranMs) => Effect.sync(() => (overdueAfter = ranMs))),
+              Effect.forkScoped({ startImmediately: true }),
+            );
           let match =
             typeof saved.wakeOn !== "string"
               ? undefined
@@ -820,12 +987,17 @@ const make = Effect.gen(function* () {
             if (read.exitCode === undefined) {
               const loop = errors.take(now);
               if (loop !== undefined) yield* notice(ErrorLoop.loopSummary(loop));
-              if (overdueAt !== undefined && current.overdue !== true && now >= overdueAt) {
+              if (
+                expectMinutes !== undefined &&
+                overdueAfter !== undefined &&
+                current.overdue !== true &&
+                (timeoutMs === null || overdueAfter < timeoutMs)
+              ) {
                 const tail = yield* jobs.tail(cursor).pipe(Effect.orElseSucceed(() => ""));
                 yield* notice(
                   ErrorLoop.overdueSummary({
-                    ranMs: now - saved.startedAt,
-                    expectMinutes: saved.expectMinutes!,
+                    ranMs: overdueAfter,
+                    expectMinutes,
                     lastLine: ErrorLoop.lastOutputLine(tail),
                   }),
                   { overdue: true },
@@ -844,13 +1016,11 @@ const make = Effect.gen(function* () {
             yield* Effect.sleep("1 second");
           }
         }).pipe(Effect.scoped);
-        const { timeoutMs } = saved;
         const timedOut =
           timeoutMs === null
             ? Effect.never
             : Effect.gen(function* () {
-                const now = yield* Clock.currentTimeMillis;
-                yield* Effect.sleep(Math.max(0, saved.startedAt + timeoutMs - now));
+                yield* waitForDeadline(saved.startedAt, timeoutMs);
                 // It may have ended by itself while no server was there to see it.
                 const exitCode = yield* jobs.read(current.job).pipe(
                   Effect.timeout("5 seconds"),
@@ -866,6 +1036,17 @@ const make = Effect.gen(function* () {
             timedOut,
           ),
         );
+        // The supervisor keeps memory.events alive. Save a positive finding before
+        // reaping it so a crash between cleanup and delivery cannot erase it.
+        const loss =
+          current.memoryLoss ??
+          ("reason" in result && result.reason === "stopped"
+            ? undefined
+            : yield* checkMemory(current.job.memory));
+        if (loss && !current.memoryLoss) {
+          current = { ...current, memoryLoss: loss };
+          yield* save(current);
+        }
         yield* shutdown;
         const tail = yield* jobs
           .tail(current.job)
@@ -874,19 +1055,25 @@ const make = Effect.gen(function* () {
           );
         // Matches still waiting for their turn come with the end.
         const held = lines.filter((line) => !tail.includes(line));
-        if (!("reason" in result) && result.exitCode === undefined) yield* recordDied(saved);
-        yield* emit(
+        const adopted = saved.job.adopted === true;
+        if (!adopted && !("reason" in result) && result.exitCode === undefined)
+          yield* recordDied(saved);
+        const summary =
           "reason" in result
             ? result.reason === "stopped"
               ? "stopped"
               : "timed out"
             : result.exitCode !== undefined
               ? `exited with code ${result.exitCode}`
-              : "process disappeared without an exit receipt",
+              : adopted
+                ? "ended (exit code unknown)"
+                : "process disappeared without an exit receipt";
+        yield* emit(
+          withMemoryWarning(summary, loss),
           [`Log: ${current.job.logPath}`, tail, ...held].join("\n"),
           "reason" in result && result.reason === "stopped"
             ? "cancelled"
-            : "exitCode" in result && result.exitCode === 0
+            : loss !== "job" && "exitCode" in result && (result.exitCode === 0 || adopted)
               ? "completed"
               : "failed",
         );
@@ -1036,28 +1223,51 @@ const make = Effect.gen(function* () {
             requestKey === undefined || fingerprint === undefined
               ? undefined
               : { requestKey, fingerprint };
-          if (
-            [...running.values()].filter((entry) => entry.info.threadId === input.threadId).length +
-              [...recoverable.values()].filter(
-                (entry) =>
-                  entry.threadId === input.threadId && entry.monitorId !== input.resume?.monitorId,
-              ).length >=
-            8
-          ) {
-            return yield* new MonitorError({ reason: "limit" });
+          // Eight is for watchers, which wake the agent. Jobs are its work: only a loop starts 64.
+          const durable = input.durable === true;
+          const alike =
+            [...running.values()].filter(
+              ({ info }) => info.threadId === input.threadId && (info.durable === true) === durable,
+            ).length +
+            [...recoverable.values()].filter(
+              (entry) =>
+                entry.threadId === input.threadId &&
+                (entry.job !== undefined) === durable &&
+                entry.monitorId !== input.resume?.monitorId,
+            ).length;
+          if (alike >= (durable ? MAX_JOBS : MAX_WATCHERS)) {
+            return yield* new MonitorError({ reason: "limit", ...(durable ? { durable } : {}) });
           }
           const monitorId =
             input.resume?.monitorId ??
             `monitor:${yield* crypto.randomUUIDv4().pipe(Effect.mapError((cause) => new MonitorError({ reason: "spawn", cause })))}`;
+          // A retry can lose the durable option. Check the original chat-wide key even when
+          // the retry would normally be scoped to one provider session.
+          let giveBackKey: Effect.Effect<void> = Effect.void;
+          if (input.clientRequestId !== undefined && stateDir && journalPath) {
+            const { prior, giveBack } = yield* checkJobRequest(
+              stateDir,
+              requestPart(input.threadId) + requestPart(input.clientRequestId),
+              monitorId,
+              reserveRequests && input.durable === true,
+            );
+            // A job that still runs is followed by its exact request only, as above.
+            if (prior && (running.has(prior.monitorId) || recoverable.has(prior.monitorId)))
+              return yield* new MonitorError({ reason: "invalid-request" });
+            if (prior) return prior;
+            if (giveBack) giveBackKey = giveBack;
+          }
           if (input.durable === true) {
             if (stateDir === undefined || journalPath === undefined) {
               return yield* new MonitorError({ reason: "spawn" });
             }
-            const job = yield* jobs.start({
-              directory: pathService.join(stateDir, "jobs", monitorId.replace(":", "-")),
-              command: input.command,
-              cwd: input.cwd,
-            });
+            const job = yield* jobs
+              .start({
+                directory: pathService.join(stateDir, "jobs", monitorId.replace(":", "-")),
+                command: input.command,
+                cwd: input.cwd,
+              })
+              .pipe(Effect.onError(() => giveBackKey));
             const saved = {
               monitorId,
               threadId: input.threadId,
@@ -1078,10 +1288,17 @@ const make = Effect.gen(function* () {
               ...receipt,
             };
             yield* journalPut(saved, true).pipe(
-              Effect.andThen(jobs.release(job)),
+              Effect.andThen(
+                Effect.suspend(() => {
+                  // From here on the command may run, whatever `release` answers.
+                  giveBackKey = Effect.void;
+                  return jobs.release(job);
+                }),
+              ),
               Effect.onError(() =>
                 jobs.stop(job).pipe(
                   Effect.andThen(journalRemove(monitorId)),
+                  Effect.andThen(Effect.suspend(() => giveBackKey)),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Could not clean up a failed durable start", cause),
                   ),
@@ -1103,18 +1320,26 @@ const make = Effect.gen(function* () {
               ? (environment.ComSpec ?? "cmd.exe")
               : (environment.SHELL ?? "/bin/sh");
           // The server prepares the login environment at boot. A login shell also applies the
-          // user's shell setup; terminals inherit the same complete environment.
+          // user's shell setup; terminals start from the same environment.
           const shellArgs =
             platform === "win32" ? ["/d", "/s", "/c", input.command] : ["-l", "-c", input.command];
           // Agents start monitors, so they get the agents' lower priority on macOS.
-          const launch =
-            platform === "darwin"
-              ? darwinAgentCommand(shell, shellArgs, input.threadId)
-              : { command: shell, args: shellArgs };
+          const launch: AgentScopeCommand =
+            platform === "linux"
+              ? yield* agentScope.wrap({
+                  command: shell,
+                  args: shellArgs,
+                  name: "monitor",
+                  threadId: input.threadId,
+                  env: { PYTHONUNBUFFERED: "1", ...commandEnvironment },
+                })
+              : platform === "darwin"
+                ? darwinAgentCommand(shell, shellArgs, input.threadId)
+                : { command: shell, args: shellArgs };
           const command = ChildProcess.make(launch.command, launch.args, {
             cwd: input.cwd,
             // Python watcher scripts print each line as it happens, not at exit.
-            env: { PYTHONUNBUFFERED: "1", ...environment },
+            env: { PYTHONUNBUFFERED: "1", ...commandEnvironment },
             extendEnv: true,
             stdin: "ignore",
             stdout: "pipe",
@@ -1146,11 +1371,6 @@ const make = Effect.gen(function* () {
             restartable: input.restartable ?? false,
             silenceMs: input.silenceMs ?? null,
           };
-          // A relaunched monitor keeps its original deadline.
-          const remainingMs =
-            info.timeoutMs === null
-              ? null
-              : Math.max(0, info.timeoutMs - ((yield* Clock.currentTimeMillis) - info.startedAt));
           const expectMinutes = input.expectMinutes;
           // Watchers that already wake on all output get one wake per error line.
           const errors = ErrorLoop.makeDetector({
@@ -1177,6 +1397,7 @@ const make = Effect.gen(function* () {
             persistent: info.persistent,
             restartable: info.restartable === true,
             silenceMs: info.silenceMs ?? null,
+            ...(launch.jobMemory ? { watcherMemory: launch.jobMemory } : {}),
             ...(watcherShell === undefined ? {} : { shell: watcherShell }),
             ...(input.wakeOn === undefined ? {} : { wakeOn: input.wakeOn }),
             ...(info.restartable === true ? receipt : undefined),
@@ -1579,13 +1800,15 @@ const make = Effect.gen(function* () {
                 : yield* Effect.forkScoped(
                     Effect.gen(function* () {
                       // Relaunches keep startedAt, so the deadline survives a restart.
-                      const dueAt = info.startedAt + ErrorLoop.overdueAfterMs(expectMinutes);
-                      yield* Effect.sleep(Math.max(0, dueAt - (yield* Clock.currentTimeMillis)));
-                      if (exited) return;
+                      const ranMs = yield* waitForDeadline(
+                        info.startedAt,
+                        ErrorLoop.overdueAfterMs(expectMinutes),
+                      );
+                      if (exited || (info.timeoutMs !== null && ranMs >= info.timeoutMs)) return;
                       overdue = true;
                       yield* emit(
                         ErrorLoop.overdueSummary({
-                          ranMs: (yield* Clock.currentTimeMillis) - info.startedAt,
+                          ranMs,
                           expectMinutes,
                           lastLine: ErrorLoop.lastOutputLine(output),
                         }),
@@ -1597,9 +1820,11 @@ const make = Effect.gen(function* () {
                   );
             const stopped = Deferred.await(stop).pipe(Effect.map((reason) => ({ reason })));
             const deadline =
-              remainingMs === null
+              info.timeoutMs === null
                 ? Effect.never
-                : Effect.sleep(remainingMs).pipe(Effect.as({ reason: "timeout" as const }));
+                : waitForDeadline(info.startedAt, info.timeoutMs).pipe(
+                    Effect.as({ reason: "timeout" as const }),
+                  );
             const result = yield* Effect.raceFirst(
               child.exitCode.pipe(
                 Effect.map((code) => ({ code: Number(code) })),
@@ -1611,6 +1836,12 @@ const make = Effect.gen(function* () {
             yield* Fiber.interrupt(flushFiber);
             if (silenceFiber !== undefined) yield* Fiber.interrupt(silenceFiber);
             if (overdueFiber !== undefined) yield* Fiber.interrupt(overdueFiber);
+            const memory =
+              launch.jobMemory && !("reason" in result && result.reason === "stopped")
+                ? yield* Effect.forkChild(checkMemory(launch.jobMemory), {
+                    startImmediately: true,
+                  })
+                : undefined;
             // Scope release kills the process group, including descendants left holding pipes
             // after their shell exited. The platform spawner escalates to SIGKILL.
             yield* Scope.close(childScope, Exit.void);
@@ -1629,9 +1860,13 @@ const make = Effect.gen(function* () {
                 : output.includes(matchedOutput)
                   ? output
                   : `${matchedOutput}\n${output}`;
+            const checked = memory ? yield* Fiber.join(memory) : undefined;
             const termination = (yield* Deferred.isDone(stop))
               ? { reason: yield* Deferred.await(stop) }
               : result;
+            // It can be stopped while the check runs; then that is why it ended.
+            const loss =
+              "reason" in termination && termination.reason === "stopped" ? undefined : checked;
             const signal =
               "error" in termination
                 ? /signal: '([^']+)'/.exec(String(termination.error.reason.cause))?.[1]
@@ -1647,7 +1882,7 @@ const make = Effect.gen(function* () {
                     ? `exited on signal ${signal}`
                     : "process failed";
             yield* emit(
-              summary,
+              withMemoryWarning(summary, loss),
               [
                 finalOutput,
                 input.wakeOn === undefined && stderr.length > 0 ? `Stderr tail:\n${stderr}` : "",
@@ -1656,7 +1891,7 @@ const make = Effect.gen(function* () {
                 .join("\n"),
               "reason" in termination && termination.reason === "stopped"
                 ? "cancelled"
-                : "code" in termination && termination.code === 0
+                : loss !== "job" && "code" in termination && termination.code === 0
                   ? "completed"
                   : "failed",
             );
@@ -1685,6 +1920,75 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+
+  const left = agentScope.left ?? Effect.succeed([]);
+  const adopt = (input: Parameters<NonNullable<MonitorService["Service"]["adopt"]>>[0]) =>
+    Effect.gen(function* () {
+      if (journalUnavailable || stateDir === undefined || journalPath === undefined)
+        return yield* new MonitorError({ reason: "storage" });
+      const monitorId = `monitor:${yield* crypto
+        .randomUUIDv4()
+        .pipe(Effect.mapError((cause) => new MonitorError({ reason: "adopt", cause })))}`;
+      const job = yield* jobs.adopt({
+        directory: pathService.join(stateDir, "jobs", monitorId.replace(":", "-")),
+        pid: input.pid,
+        startTime: input.startTime,
+        output: input.output,
+      });
+      // If the scope already owns this job across restarts, follow it even while
+      // the monitor journal retries a failed save.
+      const recorded = (yield* left).find(
+        (owner) =>
+          owner.threadId === input.threadId &&
+          owner.adopting?.some(
+            ({ pid, startTime }) => pid === input.pid && startTime === input.startTime,
+          ),
+      );
+      const saved: MonitorJournalEntry = {
+        monitorId,
+        threadId: input.threadId,
+        command: input.command,
+        description: input.description.slice(0, MAX_DESCRIPTION_LENGTH),
+        cwd: input.cwd,
+        startedAt: input.startedAt,
+        timeoutMs: null,
+        persistent: true,
+        restartable: false,
+        silenceMs: null,
+        sequence: 0,
+        delivered: [],
+        job: recorded?.jobMemory ? { ...job, memory: recorded.jobMemory } : job,
+        generation: generations.get(input.threadId) ?? 0,
+        adoptedFrom: input.adoptedFrom,
+      };
+      yield* journalPut(saved, !recorded).pipe(
+        Effect.onError(() => Effect.sync(() => journal.delete(monitorId))),
+      );
+      recoverable.set(monitorId, saved);
+      yield* publishRoster();
+      return monitorId;
+    }).pipe(lock.withPermit);
+
+  // A killed server may have saved the scope but only some of its jobs. Complete the
+  // handoff before restart reconciliation tells the agent which commands stopped.
+  for (const owner of yield* left) {
+    for (const pending of owner.adopting ?? []) {
+      if (
+        [...journal.values()].some(
+          ({ threadId, job }) =>
+            threadId === owner.threadId &&
+            job?.pid === pending.pid &&
+            job.startTime.endsWith(`:${pending.startTime}`),
+        )
+      )
+        continue;
+      yield* adopt({ ...pending, threadId: ThreadId.make(owner.threadId), command: "" }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not finish adopting an agent's command", { error }),
+        ),
+      );
+    }
+  }
 
   // Claim saved receipts under the admission lock. Recovery may already be checking access.
   const requestSavedStop = (saved: MonitorJournalEntry) => {
@@ -1818,16 +2122,28 @@ const make = Effect.gen(function* () {
             if (allowed === "gone" || stopped || (allowed === "denied" && !saved.completion)) {
               yield* jobs.stop(saved.job);
               if (recoverable.get(saved.monitorId) !== saved) return;
+              if (allowed === "denied" && !stopped) {
+                const completion = {
+                  summary: NO_FULL_ACCESS,
+                  detail: `Log: ${saved.job.logPath}`,
+                  outcome: "failed" as const,
+                };
+                const terminal = { ...saved, sequence: saved.sequence + 1, completion };
+                // Saved until the chat has it, as any other result.
+                yield* journalPut(terminal, true);
+                recoverable.delete(saved.monitorId);
+                yield* publishRoster();
+                yield* publishWatcherEvent(
+                  terminal,
+                  completion.summary,
+                  completion.detail,
+                  completion.outcome,
+                );
+                return;
+              }
               recoverable.delete(saved.monitorId);
               yield* publishRoster();
               yield* journalRemove(saved.monitorId);
-              if (allowed === "denied" && !stopped)
-                yield* publishWatcherEvent(
-                  { ...saved, sequence: saved.sequence + 1 },
-                  "stopped",
-                  "This thread no longer allows shell monitors.",
-                  "failed",
-                );
               yield* notifySettled(saved.threadId);
               return;
             }
@@ -1838,7 +2154,8 @@ const make = Effect.gen(function* () {
                   (generations.get(saved.threadId) ?? 0) !== (saved.generation ?? 0)
                 )
                   return;
-                if (saved.completion === undefined) yield* jobs.release(saved.job!);
+                if (saved.completion === undefined && !saved.job!.adopted)
+                  yield* jobs.release(saved.job!);
                 yield* followDurable({ ...saved, job: saved.job! });
               }),
             );
@@ -1889,13 +2206,19 @@ const make = Effect.gen(function* () {
             );
             if (relaunched !== "failed") return;
           }
-          const summary = expired
+          const denied = saved.restartable && allowed === "denied";
+          const status = expired
             ? "ended: the server restarted, and its time limit passed while it was down"
-            : "ended: the server restarted before it reported a result";
+            : denied
+              ? NO_FULL_ACCESS
+              : "ended: the server restarted before it reported a result";
+          const summary = denied
+            ? status
+            : withMemoryWarning(status, yield* checkMemory(saved.watcherMemory));
           const detail = expired
             ? "Check the job's state yourself."
-            : saved.restartable && allowed === "denied"
-              ? "It was not relaunched because this thread no longer allows shell monitors. Check the job's state yourself."
+            : denied
+              ? "Check the job's state yourself."
               : saved.restartable
                 ? "Relaunching it failed. Check the job's state and start it again if you still need it."
                 : "Check the job's state and start it again if you still need it; restartable:true relaunches a read-only wait by itself.";
@@ -2001,9 +2324,12 @@ const make = Effect.gen(function* () {
 
   return MonitorService.of({
     start,
+    adopt,
     recover,
     stop,
     stopThread,
+    listAll: SubscriptionRef.get(roster),
+    commandOf: (monitorId) => journal.get(monitorId)?.command,
     list: (threadId) =>
       SubscriptionRef.get(roster).pipe(
         Effect.map((entries) => entries.filter((entry) => entry.threadId === threadId)),

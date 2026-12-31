@@ -7,6 +7,16 @@ import {
 } from "./scheduledTaskHistory.ts";
 
 describe("scheduledTaskRunResult", () => {
+  it("shows what still needs an answer even if the agent already finished", () => {
+    const done = { dispatchStatus: "dispatched", runStatus: "completed" } as const;
+    expect(scheduledTaskRunResult({ ...done, needs: "input" })).toBe("Needs you");
+    expect(scheduledTaskRunResult({ ...done, needs: "approval" })).toBe("Needs approval");
+  });
+  it("does not promise a separate answer to a routine the bot got as part of a note", () => {
+    expect(
+      scheduledTaskRunResult({ dispatchStatus: "dispatched", runStatus: null, heldByBot: true }),
+    ).toBe("Held while the bot was paused");
+  });
   it("says whether the run went out and how the agent finished", () => {
     expect(scheduledTaskRunResult({ dispatchStatus: "dispatched", runStatus: "completed" })).toBe(
       "Sent · completed",

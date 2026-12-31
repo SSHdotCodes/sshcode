@@ -128,7 +128,7 @@ function gitSubtitle(section: ReviewDiffPreviewSource): string | null {
   if (section.baseRef) {
     return `${section.baseRef} ... ${section.headRef ?? "HEAD"}`;
   }
-  return "Base branch unavailable";
+  return "No other branch to compare with";
 }
 
 /** Without its line ending. A kept `\r` counts as a second, empty line where the row is drawn. */

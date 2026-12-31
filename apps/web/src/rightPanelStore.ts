@@ -160,6 +160,8 @@ interface RightPanelStoreState {
   openBrowser: (ref: ScopedThreadRef, tabId: string | null) => void;
   /** Opens a file, at a line or at a heading of a Markdown file. */
   openFile: (ref: ScopedThreadRef, relativePath: string, place?: number | string) => void;
+  /** Takes the tabs of a renamed file, or of the files in a renamed folder, to the new path. */
+  moveFile: (ref: ScopedThreadRef, from: string, to: string) => void;
   openAttachment: (ref: ScopedThreadRef, attachment: ChatFileAttachment) => void;
   openPullRequest: (
     ref: ScopedThreadRef,
@@ -810,6 +812,31 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                     entry.id === surface.id ? surface : entry,
                   )
                 : [...withoutStandaloneExplorer, surface],
+            };
+          }),
+        ),
+      moveFile: (ref, from, to) =>
+        set((state) =>
+          updateThread(state, scopedThreadKey(ref), (current) => {
+            const moved = new Map<string, RightPanelSurface>();
+            for (const surface of current.surfaces) {
+              if (surface.kind !== "file" || surface.attachment) continue;
+              const { relativePath } = surface;
+              if (relativePath !== from && !relativePath.startsWith(`${from}/`)) continue;
+              const path = to + relativePath.slice(from.length);
+              moved.set(surface.id, { ...surface, id: `file:${path}`, relativePath: path });
+            }
+            if (moved.size === 0) return current;
+            // A tab may still show a file that had the new name before.
+            const taken = new Set([...moved.values()].map((surface) => surface.id));
+            return {
+              ...current,
+              activeSurfaceId:
+                moved.get(current.activeSurfaceId ?? "")?.id ?? current.activeSurfaceId,
+              surfaces: current.surfaces.flatMap((surface) => {
+                const next = moved.get(surface.id);
+                return next ? [next] : taken.has(surface.id) ? [] : [surface];
+              }),
             };
           }),
         ),

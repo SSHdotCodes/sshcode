@@ -348,6 +348,7 @@ function observeDelivery(state: string, files: readonly string[], changed: () =>
   let watcher: NodeFS.FSWatcher | undefined;
   let closed = false;
   const start = directory(state)
+    .then((dir) => NodeFSP.realpath(dir))
     .then((dir) => {
       if (closed) return;
       watcher = NodeFS.watch(dir, { persistent: false }, (_event, name) => {
@@ -493,19 +494,27 @@ export class BrowserPeer {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     let pendingPeer = false;
-    const changed = () => {
+    let pendingLocal = false;
+    const schedule = () => {
       if (closed || timer) return;
       timer = setTimeout(() => {
         timer = undefined;
-        if (pendingPeer) void refresh(true);
-        else void this.update(profile, port, true);
+        const peer = pendingPeer;
+        const local = pendingLocal;
         pendingPeer = false;
+        pendingLocal = false;
+        if (peer) void refresh(local);
+        else if (local) void this.update(profile, port, true);
       }, 350);
       timer.unref();
     };
+    const changed = () => {
+      pendingLocal = true;
+      schedule();
+    };
     const delivery = observeDelivery(this.state, [incoming, "api-key-enroll.bin"], () => {
       pendingPeer = true;
-      changed();
+      schedule();
     });
     let seen: string | undefined;
     let refreshing: Promise<void> = Promise.resolve();
@@ -520,25 +529,28 @@ export class BrowserPeer {
     };
     const initial = delivery.start.then(() => refresh());
     // With a delivery waiting, revocation must win the race to the first
-    // request. A new, empty mailbox need not wait on a slow credential store.
-    const ready = directory(this.state)
-      .then((dir) => NodeFSP.lstat(NodePath.join(dir, incoming)))
-      .then(
-        () => initial,
-        (error) => {
-          if (!missing(error)) return initial;
-          return new Promise<void>((resolve) => {
-            const limit = setTimeout(() => {
-              if (!pendingPeer) resolve();
-            }, 180);
-            limit.unref();
-            void initial.finally(() => {
-              clearTimeout(limit);
-              resolve();
+    // request. A new, empty mailbox need not wait on a slow credential store,
+    // but the directory watch is always attached before `ready` resolves.
+    const ready = delivery.start.then(() =>
+      directory(this.state)
+        .then((dir) => NodeFSP.lstat(NodePath.join(dir, incoming)))
+        .then(
+          () => initial,
+          (error) => {
+            if (!missing(error)) return initial;
+            return new Promise<void>((resolve) => {
+              const limit = setTimeout(() => {
+                if (!pendingPeer) resolve();
+              }, 180);
+              limit.unref();
+              void initial.finally(() => {
+                clearTimeout(limit);
+                resolve();
+              });
             });
-          });
-        },
-      );
+          },
+        ),
+    );
     return {
       ready,
       changed,

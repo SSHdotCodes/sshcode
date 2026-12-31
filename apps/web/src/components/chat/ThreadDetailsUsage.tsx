@@ -274,7 +274,7 @@ export function ThreadDetailsUsage({
             label={account ?? "Limits"}
             fill={null}
             tone={null}
-            value="Unavailable"
+            value={account === null ? "Unavailable" : "Limits unavailable"}
             fold={limitsFold}
             tooltip={<span className="text-foreground">{notice}</span>}
           />
@@ -529,6 +529,8 @@ function UsageRow({
   return (
     <Tooltip>
       <TooltipTrigger
+        // Without a fold the details are all a click can ask for, so they stay.
+        closeOnClick={fold !== undefined}
         render={
           fold ? (
             <button

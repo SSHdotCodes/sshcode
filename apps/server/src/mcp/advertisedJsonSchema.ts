@@ -444,6 +444,15 @@ const stripSchemaAnnotations = (value: Json): Json => {
           )
         : stripSchemaAnnotations(child);
   }
+  // An output flag such as heldByBot allows just true. Its enum already
+  // excludes strings, numbers, and null as well as the opposite boolean.
+  if (
+    result.type === "boolean" &&
+    Array.isArray(result.enum) &&
+    result.enum.length === 1 &&
+    typeof result.enum[0] === "boolean"
+  )
+    delete result.type;
   return result;
 };
 

@@ -10,6 +10,8 @@ import type { AutocorrectBackendStatus, AutocorrectFix, AutocorrectRequest } fro
 export type AutocorrectHostRequest =
   | { readonly type: "correct"; readonly id: number; readonly request: AutocorrectRequest }
   | { readonly type: "cancel"; readonly id: number }
+  /** Somebody types: a host that waited to load its model does so now. */
+  | { readonly type: "typing" }
   /** Words the user undid a fix for: never change them again. */
   | { readonly type: "learn"; readonly words: readonly string[] }
   /** The owner's own words, word -> count, replacing the previous set. */

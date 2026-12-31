@@ -24,6 +24,10 @@ import { grokSignInFailureMessage, makeGrokAuth } from "./auth.ts";
 import { GrokDriver } from "./driver.ts";
 
 const owner = "grok-signin-test";
+const hasLoginPrompt = (state: ProviderAuthState) =>
+  state.phase === "waiting" &&
+  state.interaction?.type === "terminal" &&
+  state.interaction.output.includes("Grok account sign-in");
 const LOGIN_FAILURE_LINE =
   "Sign-in failed. Open https://account.example.test/help?token=secret for details.";
 
@@ -86,7 +90,6 @@ const writeFakeGrok = (input: {
         process.exit(0);
       }
       writeFileSync(${JSON.stringify(input.pidLogPath)}, String(process.pid));
-      console.log("Grok account sign-in");
       process.stdin.once("data", (chunk) => {
         appendFileSync(${JSON.stringify(input.inputLogPath)}, chunk.toString());
         mkdirSync(home, { recursive: true });
@@ -94,6 +97,7 @@ const writeFakeGrok = (input: {
         process.stdout.write("Signed in.\\n", () => process.exit(0));
       });
       process.stdin.resume();
+      console.log("Grok account sign-in");
     `,
   });
 
@@ -340,12 +344,7 @@ it.layer(NodeServices.layer)("Grok sign-in", (it) => {
       const run = yield* setupAuthProgram({ mode: "success" });
       const waiting = yield* run.waitFor((state) => state.phase === "waiting");
       expect(waiting.interaction).toMatchObject({ type: "terminal" });
-      yield* run.waitFor(
-        (state) =>
-          state.phase === "waiting" &&
-          state.interaction?.type === "terminal" &&
-          state.interaction.output.includes("Grok account sign-in"),
-      );
+      if (!hasLoginPrompt(waiting)) yield* run.waitFor(hasLoginPrompt);
       const pid = Number((yield* fs.readFileString(run.pidLogPath)).trim());
       expect(Number.isInteger(pid)).toBe(true);
       yield* run.auth.cancel(owner, run.started.flowId!);
@@ -414,8 +413,16 @@ it.layer(driverLayer)("Grok driver sign-in", (it) => {
           yield* Queue.take(updates);
           const started = yield* instance.auth!.start(owner);
           const waitFor = (matches: (state: ProviderAuthState) => boolean) =>
-            Queue.take(updates).pipe(Effect.repeat({ until: matches }));
-          const waiting = yield* waitFor((state) => state.phase === "waiting");
+            Queue.take(updates).pipe(
+              Effect.repeat({
+                until: (state) =>
+                  state.phase === "failed" || state.phase === "cancelled" || matches(state),
+              }),
+            );
+          // The empty terminal is published before the CLI starts reading input.
+          // A PTY can discard an answer sent during its initial setup.
+          const waiting = yield* waitFor(hasLoginPrompt);
+          expect(waiting.phase, waiting.message ?? undefined).toBe("waiting");
           expect(waiting.interaction).toMatchObject({ type: "terminal" });
           yield* instance.auth!.respond!(owner, {
             instanceId: instance.instanceId,
@@ -424,6 +431,7 @@ it.layer(driverLayer)("Grok driver sign-in", (it) => {
             response: { type: "terminal", data: "yes\r" },
           });
           const succeeded = yield* waitFor((state) => state.phase === "succeeded");
+          expect(succeeded.phase, succeeded.message ?? undefined).toBe("succeeded");
           expect(succeeded.interaction).toBeNull();
           expect(yield* fs.exists(path.join(expectedHome, "auth.json"))).toBe(true);
           const snapshot = yield* instance.snapshot.getSnapshot;

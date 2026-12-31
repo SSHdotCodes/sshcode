@@ -1603,6 +1603,107 @@ describe("CursorAdapterV2", () => {
       ),
   );
 
+  it.effect("keeps commands and their output apart when Cursor reuses a call id", () =>
+    Effect.gen(function* () {
+      const shell = (modelCallId: string, command: string) => ({
+        type: "tool-call-started" as const,
+        modelCallId,
+        callId: "tool",
+        toolCall: { type: "shell" as const, args: { command } },
+      });
+      const first = shell("one", "pwd");
+      const second = shell("two", "ls");
+      const events = yield* eventsOfTurn([
+        first,
+        { type: "shell-output-delta", event: { case: "stdout", value: { data: "here" } } },
+        second,
+        { type: "shell-output-delta", event: { case: "stdout", value: { data: "file" } } },
+        { ...first, type: "tool-call-completed" },
+        { ...second, type: "tool-call-completed" },
+        first, // Replayed after both completions.
+      ] as unknown as ReadonlyArray<InteractionUpdate>);
+      const rows = new Map<string, [string, string, string | undefined]>();
+      for (const event of events) {
+        if (event.type !== "turn_item.updated" || event.turnItem.type !== "command_execution")
+          continue;
+        const item = event.turnItem;
+        assert.equal(item.nativeItemRef?.nativeId, "tool");
+        rows.set(item.id, [item.input, item.status, item.output]);
+      }
+      assert.deepEqual(
+        [...rows.values()],
+        [
+          ["pwd", "completed", "here"],
+          ["ls", "completed", "file"],
+        ],
+      );
+      assert.deepEqual(
+        events.flatMap((event) => (event.type === "command_output.delta" ? [event.itemId] : [])),
+        [...rows.keys()],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
+  it.effect("separates plans, tasks and nested tools when a new Cursor step reuses ids", () =>
+    Effect.gen(function* () {
+      const calls = ["one", "two"].flatMap((modelCallId) => [
+        {
+          type: "tool-call-completed",
+          modelCallId,
+          callId: "plan",
+          toolCall: {
+            type: "createPlan",
+            args: { plan: modelCallId },
+            result: { status: "success", value: {} },
+          },
+        },
+        {
+          type: "tool-call-completed",
+          modelCallId,
+          callId: "task",
+          toolCall: {
+            type: "task",
+            args: { description: modelCallId, prompt: modelCallId },
+            result: {
+              status: "success",
+              value: {
+                conversationSteps: ["a", "b"].map((path) => ({
+                  toolCall: {
+                    readToolCall: { args: { path }, result: { success: { content: "text" } } },
+                  },
+                })),
+              },
+            },
+          },
+        },
+      ]);
+      const events = yield* eventsOfTurn(calls as unknown as ReadonlyArray<InteractionUpdate>);
+      const plans = events.flatMap((e) => (e.type === "plan.updated" ? [e.plan.id] : []));
+      const tasks = events.flatMap((e) => (e.type === "subagent.updated" ? [e.subagent] : []));
+      const reads = events.flatMap((e) =>
+        e.type === "turn_item.updated" &&
+        e.turnItem.type === "dynamic_tool" &&
+        e.turnItem.toolName === "Read"
+          ? [e.turnItem.id]
+          : [],
+      );
+      assert.equal(new Set(plans).size, 2);
+      assert.equal(new Set(tasks.map((t) => t.childThreadId)).size, 2);
+      assert.equal(new Set(tasks.map((t) => t.id)).size, 2);
+      assert.equal(new Set(reads).size, 4);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
   it.effect("passes on a running command's output in the shape the Cursor SDK sends it", () =>
     Effect.gen(function* () {
       const shell = { type: "shell", args: { command: "make" } };

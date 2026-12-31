@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import {
   isModifierPairShortcut,
   type DesktopCaptureConfigApplied,
@@ -71,15 +72,23 @@ export function CaptureShortcutConfig({
     },
   });
   const actionBusy = busy || recorder.recording;
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const path = preview?.path ?? state.shortcutConfigPath;
+  const shownPath = path
+    ? label("File", path, path)
+    : niri
+      ? "~/.config/niri/config.kdl"
+      : "~/.config/hypr/hyprland.conf";
   const diff = useMemo(
     () =>
       preview && changed
         ? parseDiffFromFile(
-            { name: preview.path, contents: preview.before },
-            { name: preview.path, contents: preview.after },
+            { name: shownPath, contents: preview.before },
+            { name: shownPath, contents: preview.after },
           )
         : null,
-    [preview, changed],
+    [preview, changed, shownPath],
   );
   const begin = (phase: "reading" | "writing") => {
     setWorking(phase);
@@ -252,7 +261,7 @@ export function CaptureShortcutConfig({
       <details className="text-xs text-muted-foreground">
         <summary className="cursor-pointer">Advanced</summary>
         <div className="mt-3 space-y-3">
-          {error?.detail || result?.warning ? (
+          {!hidden && (error?.detail || result?.warning) ? (
             <div className="space-y-1">
               <p className="font-medium text-foreground">Troubleshooting</p>
               <p className="break-words">{error?.detail ?? result?.warning}</p>
@@ -260,14 +269,13 @@ export function CaptureShortcutConfig({
           ) : null}
           <div className="space-y-1">
             <p className="font-medium text-foreground">Settings file</p>
-            <p className="break-all font-mono">
-              {preview?.path ??
-                state.shortcutConfigPath ??
-                (niri ? "~/.config/niri/config.kdl" : "~/.config/hypr/hyprland.conf")}
-            </p>
+            <p className="break-all font-mono">{shownPath}</p>
             {niri ? <p>SSHCode also reads any files included by this file.</p> : null}
             {preview && preview.resolvedPath !== preview.path ? (
-              <p className="break-all">Linked to {preview.resolvedPath}. The link will be kept.</p>
+              <p className="break-all">
+                Linked to {label("File", preview.resolvedPath, preview.resolvedPath)}. The link will
+                be kept.
+              </p>
             ) : null}
           </div>
           <div className="flex flex-wrap gap-2">
@@ -304,7 +312,11 @@ export function CaptureShortcutConfig({
               ? "A custom --config or NIRI_CONFIG can change its location."
               : "On Omarchy, use your own bindings file, not its defaults."}
           </p>
-          {result?.backupPath ? <p className="break-all">Backup: {result.backupPath}</p> : null}
+          {result?.backupPath ? (
+            <p className="break-all">
+              Backup: {label("File", result.backupPath, result.backupPath)}
+            </p>
+          ) : null}
           <p className="font-medium text-foreground">Manual setup</p>
           <p>
             {niri

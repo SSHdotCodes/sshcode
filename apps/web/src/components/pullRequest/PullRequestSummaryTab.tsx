@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -148,9 +149,10 @@ function CommentLocation({
   comment: PullRequestComment;
   thread: PullRequestReviewThread | undefined;
 }) {
+  const privateLabel = usePrivacyLabel();
   const path = thread?.path ?? comment.path;
   if (!path) return null;
-  const label = `${path}${thread?.line ? `:${thread.line}` : ""}`;
+  const label = `${privateLabel("File", path, path)}${thread?.line ? `:${thread.line}` : ""}`;
   return (
     <div className="mt-2 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
       <Tooltip>
@@ -461,6 +463,7 @@ export function PullRequestSummaryTab({
     pullRequestReviewOutcome(comment.reviewState) === "dismissed";
   const isBot = (comment: PullRequestComment) =>
     comment.author?.isBot === true || comment.author?.login.endsWith("[bot]") === true;
+  const privateLabel = usePrivacyLabel();
   const filteredComments = detail.comments.filter(
     (comment) =>
       (commentFilter.bots || !isBot(comment)) && (commentFilter.resolved || !isFinished(comment)),
@@ -732,10 +735,13 @@ export function PullRequestSummaryTab({
                 <span className="flex items-center -space-x-1">
                   {reviewerEntries.map((entry) => {
                     const login = entry.actor?.login ?? "ghost";
-                    const named =
+                    const named = privateLabel(
+                      "Person",
+                      login.toLowerCase(),
                       entry.actor?.name && entry.actor.name !== login
                         ? `${entry.actor.name} (@${login})`
-                        : login;
+                        : login,
+                    );
                     return (
                       <Tooltip key={entry.key}>
                         {/* A verdict rides the face that earned it rather than a row of its own:

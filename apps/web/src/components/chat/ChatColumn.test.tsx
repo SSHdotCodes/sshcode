@@ -1,17 +1,32 @@
 // @vitest-environment jsdom
-import { act, useRef } from "react";
+import { act, useEffect, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { ChatColumn } from "./ChatColumn";
 
 let root: Root;
 let container: HTMLDivElement;
-function Layout({ maximized, showInput = true }: { maximized: boolean; showInput?: boolean }) {
+function Terminal() {
+  const input = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => input.current?.focus(), []);
+  return <textarea ref={input} />;
+}
+
+function Layout({
+  maximized,
+  showInput = true,
+  terminal = false,
+}: {
+  maximized: boolean;
+  showInput?: boolean;
+  terminal?: boolean;
+}) {
   const panelRef = useRef<HTMLDivElement>(null);
   return (
     <>
       <ChatColumn maximized={maximized} panelRef={panelRef}>
         {showInput ? <input aria-label="Composer" /> : null}
+        {terminal ? <Terminal /> : null}
       </ChatColumn>
       <div ref={panelRef} tabIndex={-1}>
         <div data-active-tab="true">
@@ -47,6 +62,14 @@ it("makes the collapsed chat inert, focuses the panel, and restores the composer
     false,
   );
   expect(document.activeElement).toBe(composer);
+});
+
+it("leaves focus in the terminal that restored the chat", () => {
+  act(() => root.render(<Layout maximized={false} />));
+  container.querySelector("input")!.focus();
+  act(() => root.render(<Layout maximized />));
+  act(() => root.render(<Layout maximized={false} terminal />));
+  expect(document.activeElement).toBe(container.querySelector("textarea"));
 });
 
 it("can restore focus when the original control was removed while maximized", () => {

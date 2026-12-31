@@ -175,10 +175,12 @@
   overflow-y: auto;
   padding-block: 164px 28px;
   scrollbar-width: thin;
-  container-type: inline-size;
+  container-type: size;
 }
 .overlay > :global(.chat-composer-lane) {
-  margin-block: auto;
+  /* Center the space for the composer and two rows of cards. The heading and
+     input stay put as activity arrives. Extra rows still scroll into view. */
+  margin-block: max(0px, 50cqh - 20rem) auto;
 }
 .frame {
   container-type: inline-size;
@@ -718,6 +720,11 @@
   color: var(--home-muted);
   font-variant-numeric: tabular-nums;
 }
+@container (max-width: 650px) {
+  .setup-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @container (max-width: 540px) {
   .dashboard {
     grid-template-columns: 1fr;
@@ -731,8 +738,7 @@
     grid-column: 1;
     grid-row: auto;
   }
-  .now-list,
-  .setup-list {
+  .now-list {
     grid-template-columns: minmax(0, 1fr);
   }
   .card {

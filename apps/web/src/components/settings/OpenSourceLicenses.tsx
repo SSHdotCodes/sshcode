@@ -1,5 +1,5 @@
 import { ChevronRightIcon, ExternalLinkIcon, SearchIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import {
   decodeThirdPartyLicenseManifest,
@@ -11,7 +11,6 @@ import {
 } from "@t3tools/shared/thirdPartyLicenses";
 
 import { Button } from "../ui/button";
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { SettingsPageContainer, SettingsSection } from "./settingsLayout";
@@ -21,6 +20,7 @@ type LicenseManifestState =
   | { readonly status: "error" }
   | { readonly status: "ready"; readonly manifest: ThirdPartyLicenseManifest };
 
+let loadedManifest: ThirdPartyLicenseManifest | undefined;
 let licenseManifestPromise: Promise<ThirdPartyLicenseManifest> | undefined;
 
 async function fetchLicenseManifest(): Promise<ThirdPartyLicenseManifest> {
@@ -35,7 +35,8 @@ async function fetchLicenseManifest(): Promise<ThirdPartyLicenseManifest> {
         `The license manifest request failed with status ${String(response.status)}.`,
       );
     }
-    return decodeThirdPartyLicenseManifest((await response.json()) as unknown);
+    loadedManifest = decodeThirdPartyLicenseManifest((await response.json()) as unknown);
+    return loadedManifest;
   } catch (error) {
     if (signal.aborted) {
       throw new Error("The license manifest took too long to load.", { cause: error });
@@ -52,68 +53,84 @@ function loadLicenseManifest(): Promise<ThirdPartyLicenseManifest> {
   return licenseManifestPromise;
 }
 
-function LicenseNoticeRow({
+// The list can have hundreds of notices. Only the old and new selection need to redraw.
+const LicenseNoticeRow = memo(function LicenseNoticeRow({
   entry,
   open,
-  onOpenChange,
+  onSelect,
 }: {
   readonly entry: ThirdPartyLicenseEntry;
   readonly open: boolean;
-  readonly onOpenChange: (open: boolean) => void;
+  readonly onSelect: (entry: ThirdPartyLicenseEntry | null) => void;
 }) {
+  const panelId = useId();
   return (
-    <Collapsible open={open} onOpenChange={onOpenChange}>
-      <article
-        // Closed notices are a single row. Reserve its height offscreen, leaving the
-        // expanded notice at its measured height even after scrolling away.
+    <article
+      // Closed notices are a single row. Reserve its height offscreen, leaving the
+      // expanded notice at its measured height even after scrolling away.
+      className={
+        open
+          ? undefined
+          : "[content-visibility:auto] [contain-intrinsic-block-size:2.5rem] sm:[contain-intrinsic-block-size:2.25rem]"
+      }
+    >
+      <div className="flex min-h-10 items-center hover:bg-muted/35 sm:min-h-9">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={() => onSelect(open ? null : entry)}
+          className="group flex cursor-pointer min-h-10 min-w-0 flex-1 items-center gap-2.5 px-3 text-left sm:min-h-9 sm:px-4"
+        >
+          <ChevronRightIcon
+            aria-hidden
+            className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-aria-expanded:rotate-90"
+          />
+          <span className="flex min-w-0 flex-1 items-baseline gap-2">
+            <span className="truncate font-medium text-foreground">{entry.name}</span>
+            {entry.version ? (
+              <code className="shrink-0 text-xs text-muted-foreground">{entry.version}</code>
+            ) : null}
+          </span>
+          <span className="max-w-[42%] shrink-0 truncate text-xs text-muted-foreground">
+            {entry.license} · {formatLicenseBundles(entry.bundles)}
+          </span>
+        </button>
+        {entry.sourceUrl ? (
+          <Button
+            aria-label={`View project source for ${entry.name}`}
+            className="me-3 shrink-0 sm:me-4"
+            render={<a href={entry.sourceUrl} rel="noreferrer noopener" target="_blank" />}
+            size="icon-micro"
+            title="Project source"
+            variant="ghost-muted"
+          >
+            <ExternalLinkIcon aria-hidden className="size-3" />
+          </Button>
+        ) : null}
+      </div>
+      {/* Transition from a closed row, never on mount when a search restores an open row. */}
+      <div
+        id={panelId}
         className={
           open
-            ? undefined
-            : "[content-visibility:auto] [contain-intrinsic-block-size:2.5rem] sm:[contain-intrinsic-block-size:2.25rem]"
+            ? "grid grid-rows-[1fr] motion-safe:transition-[grid-template-rows,opacity] motion-safe:duration-160 motion-safe:ease-motion"
+            : "grid grid-rows-[0fr] opacity-0"
         }
       >
-        <div className="flex min-h-10 items-center hover:bg-muted/35 sm:min-h-9">
-          <CollapsibleTrigger className="group flex min-h-10 min-w-0 flex-1 items-center gap-2.5 px-3 text-left sm:min-h-9 sm:px-4">
-            <ChevronRightIcon
-              aria-hidden
-              className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 group-data-panel-open:rotate-90"
-            />
-            <span className="flex min-w-0 flex-1 items-baseline gap-2">
-              <span className="truncate font-medium text-foreground">{entry.name}</span>
-              {entry.version ? (
-                <code className="shrink-0 text-xs text-muted-foreground">{entry.version}</code>
-              ) : null}
-            </span>
-            <span className="max-w-[42%] shrink-0 truncate text-xs text-muted-foreground">
-              {entry.license} · {formatLicenseBundles(entry.bundles)}
-            </span>
-          </CollapsibleTrigger>
-          {entry.sourceUrl ? (
-            <Button
-              aria-label={`View project source for ${entry.name}`}
-              className="me-3 shrink-0 sm:me-4"
-              render={<a href={entry.sourceUrl} rel="noreferrer noopener" target="_blank" />}
-              size="icon-micro"
-              title="Project source"
-              variant="ghost-muted"
-            >
-              <ExternalLinkIcon aria-hidden className="size-3" />
-            </Button>
-          ) : null}
-        </div>
-        <CollapsiblePanel>
-          {open ? (
+        {open ? (
+          <div className="overflow-hidden">
             <div className="px-9 pt-1 pb-4 sm:px-10">
               <pre className="max-w-[76ch] whitespace-pre-wrap break-words font-mono text-xs/5 text-foreground/80">
                 {entry.noticeText}
               </pre>
             </div>
-          ) : null}
-        </CollapsiblePanel>
-      </article>
-    </Collapsible>
+          </div>
+        ) : null}
+      </div>
+    </article>
   );
-}
+});
 
 function LicenseCount({
   filteredCount,
@@ -215,15 +232,16 @@ function LicenseManifestError({ onRetry }: { onRetry: () => void }) {
 }
 
 export function OpenSourceLicensesPanel() {
-  const [state, setState] = useState<LicenseManifestState>({ status: "loading" });
+  const [state, setState] = useState<LicenseManifestState>(() =>
+    loadedManifest ? { status: "ready", manifest: loadedManifest } : { status: "loading" },
+  );
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
-  const [openEntryKey, setOpenEntryKey] = useState<string | null>(null);
-  const [requestVersion, setRequestVersion] = useState(0);
+  const [openEntry, setOpenEntry] = useState<ThirdPartyLicenseEntry | null>(null);
 
   useEffect(() => {
+    if (state.status !== "loading") return;
     let cancelled = false;
-    setState({ status: "loading" });
     void loadLicenseManifest().then(
       (manifest) => {
         if (!cancelled) setState({ status: "ready", manifest });
@@ -235,14 +253,14 @@ export function OpenSourceLicensesPanel() {
     return () => {
       cancelled = true;
     };
-  }, [requestVersion]);
+  }, [state.status]);
 
   const entries = state.status === "ready" ? state.manifest.entries : [];
   const filteredEntries = useMemo(
     () => filterThirdPartyLicenseEntries(entries, query),
     [entries, query],
   );
-  const retry = useCallback(() => setRequestVersion((value) => value + 1), []);
+  const retry = useCallback(() => setState({ status: "loading" }), []);
 
   return (
     <SettingsPageContainer>
@@ -264,17 +282,14 @@ export function OpenSourceLicensesPanel() {
         {state.status === "ready" ? (
           <div className="text-base sm:text-sm">
             {filteredEntries.length > 0 ? (
-              filteredEntries.map((entry) => {
-                const entryKey = thirdPartyLicenseEntryKey(entry);
-                return (
-                  <LicenseNoticeRow
-                    key={entryKey}
-                    entry={entry}
-                    open={openEntryKey === entryKey}
-                    onOpenChange={(open) => setOpenEntryKey(open ? entryKey : null)}
-                  />
-                );
-              })
+              filteredEntries.map((entry) => (
+                <LicenseNoticeRow
+                  key={thirdPartyLicenseEntryKey(entry)}
+                  entry={entry}
+                  open={openEntry === entry}
+                  onSelect={setOpenEntry}
+                />
+              ))
             ) : (
               <p className="px-3 py-8 text-center text-sm/6 text-muted-foreground sm:px-4">
                 No licenses match that search.

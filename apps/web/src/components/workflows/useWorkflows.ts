@@ -29,6 +29,8 @@ export type WorkflowResult<A> =
       readonly message: string;
       readonly issues: ReadonlyArray<WorkflowIssue>;
       readonly interrupted: boolean;
+      /** The computer holds another copy than the one this was made from. Nothing was stored. */
+      readonly changed?: true;
     };
 
 function toResult<A, E>(result: AtomCommandResult<A, E>, fallback: string): WorkflowResult<A> {
@@ -42,7 +44,9 @@ function toResult<A, E>(result: AtomCommandResult<A, E>, fallback: string): Work
       ? (cause.issues as WorkflowIssue[])
       : [];
   const message = cause instanceof Error && cause.message.trim() ? cause.message : fallback;
-  return { ok: false, message, issues, interrupted: false };
+  const changed =
+    typeof cause === "object" && cause !== null && "changed" in cause && cause.changed === true;
+  return { ok: false, message, issues, interrupted: false, ...(changed ? { changed } : {}) };
 }
 
 const EMPTY_STATE: WorkflowsState = { version: 1, workflows: [], runs: [] };

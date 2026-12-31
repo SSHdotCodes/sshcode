@@ -89,6 +89,8 @@ const startScoped = Effect.fnUntraced(function* (input: {
   readonly deviceManagement?: Parameters<typeof makeHandler>[2];
   readonly localActivity?: Parameters<typeof makeHandler>[3];
   readonly localAuth?: Parameters<typeof makeHandler>[4];
+  readonly restartReview?: Parameters<typeof makeHandler>[5];
+  readonly keyChat?: Parameters<typeof makeHandler>[6];
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -160,6 +162,8 @@ const startScoped = Effect.fnUntraced(function* (input: {
         input.deviceManagement,
         input.localActivity,
         input.localAuth,
+        input.restartReview,
+        input.keyChat,
       ),
     )
     .pipe(Effect.provideService(HttpMiddleware.TracerDisabledWhen, () => true));

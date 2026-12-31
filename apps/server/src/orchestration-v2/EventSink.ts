@@ -277,6 +277,11 @@ export interface CancelUnsettledEffects {
  * SERVICE DEFINITION
  */
 export interface EventSinkV2Shape {
+  /** A live provider turn can be ahead of its first database write. */
+  readonly setUnrecordedTurnInterrupt: (
+    attemptId: RunAttemptId,
+    interrupt: Effect.Effect<void> | undefined,
+  ) => Effect.Effect<void>;
   /** Whether the thread may be linked; without an id, whether any thread may be. */
   readonly mayHaveThreadLink: (threadId?: ThreadId) => Effect.Effect<boolean>;
   readonly write: (input: {
@@ -2849,6 +2854,8 @@ const layerBase: Layer.Layer<
       ];
     });
 
+    const sinkScope = yield* Effect.scope;
+    const unrecordedTurns = new Map<RunAttemptId, Effect.Effect<void>>();
     const interruptStartedTurn = Effect.fnUntraced(function* (
       command: { readonly commandId: CommandId; readonly threadId: ThreadId },
       attemptId: RunAttemptId,
@@ -3084,6 +3091,14 @@ const layerBase: Layer.Layer<
         }),
         (result) =>
           Effect.gen(function* () {
+            // While the provider's first write waits for storage, the transaction
+            // above cannot find a turn to enqueue an interrupt for. Signal its
+            // live owner only once Stop commits, without holding up the writer.
+            const stopped = input.cancelUnsettledEffects?.stoppedAttemptId;
+            if (result.committed && stopped !== undefined && result.interrupts === 0) {
+              const interrupt = unrecordedTurns.get(stopped);
+              if (interrupt) yield* Effect.forkIn(interrupt, sinkScope, { startImmediately: true });
+            }
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds, input.threadId);
             if (result.interrupts > 0) yield* effectOutbox.notifyAvailable(result.interrupts);
             if (result.committed) yield* publishStoredEvents(result.storedEvents);
@@ -3296,6 +3311,11 @@ const layerBase: Layer.Layer<
     };
 
     return EventSinkV2.of({
+      setUnrecordedTurnInterrupt: (attemptId, interrupt) =>
+        Effect.sync(() => {
+          if (interrupt) unrecordedTurns.set(attemptId, interrupt);
+          else unrecordedTurns.delete(attemptId);
+        }),
       stopWaitingForStorage: Deferred.succeed(stopping, undefined).pipe(Effect.asVoid),
       mayHaveThreadLink: (threadId) =>
         Effect.sync(() =>

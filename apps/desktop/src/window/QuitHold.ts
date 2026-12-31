@@ -36,6 +36,7 @@ export interface QuitShortcutOptions {
   readonly getMode: () => Promise<QuitConfirmationMode>;
   readonly notify: (event: QuitShortcutHintEvent) => void;
   readonly concealWindow: () => void;
+  readonly quitQuestionOpen?: () => boolean;
   readonly quit: () => void;
 }
 
@@ -152,6 +153,12 @@ export function makeQuitShortcutHandler(
 
     event.preventDefault();
 
+    // Do not arm a second hold over the question. It can end after Keep working.
+    if (options.quitQuestionOpen?.()) {
+      lastPressAt = 0;
+      release();
+      return;
+    }
     if (input.isAutoRepeat) {
       if (mode === "hold" && armed && Date.now() - heldSince >= QUIT_HOLD_DURATION_MS) {
         armed = false;

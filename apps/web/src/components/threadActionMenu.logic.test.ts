@@ -4,6 +4,7 @@ import {
   buildDraftActionMenuItems,
   buildThreadActionMenuItems,
   type ThreadActionMenuState,
+  monitorsToStop,
 } from "./threadActionMenu.logic";
 
 const baseState: ThreadActionMenuState = {
@@ -275,15 +276,51 @@ describe("buildThreadActionMenuItems", () => {
     ).toContain("archive");
   });
 
-  it("warns that archiving stops the chat’s monitors even when the agent has finished", () => {
-    const archive = (monitorCount: number) =>
-      buildThreadActionMenuItems({ ...baseState, monitorCount }).find(
-        (item) => item.id === "archive",
-      );
+  it("counts subagents whose automatic restart Archive will cancel, even with no running work", () => {
+    const paused = {
+      kind: "subagent" as const,
+      taskId: "waiting",
+      usageLimitPause: { resetAt: "2026-12-28T13:30:00.000Z", planName: "Plan" },
+    };
+    const archive = (state: ThreadActionMenuState) =>
+      buildThreadActionMenuItems(state).find((item) => item.id === "archive")?.label;
+    expect(archive({ ...baseState, pendingBackgroundTasks: [paused] })).toBe(
+      "Archive and stop 1 subagent",
+    );
+    expect(
+      archive({
+        ...baseState,
+        longRunningWork: { monitorCount: 1, runningSubagentCount: 1 },
+        pendingBackgroundTasks: [paused, { kind: "subagent", taskId: "working" }],
+      }),
+    ).toBe("Archive and stop 2 subagents and 1 monitor");
+  });
+
+  it("warns that archiving stops the chat’s subagents and monitors even when the agent has finished", () => {
+    const archive = (monitorCount: number, runningSubagentCount = 0) =>
+      buildThreadActionMenuItems({
+        ...baseState,
+        longRunningWork: { monitorCount, runningSubagentCount },
+      }).find((item) => item.id === "archive");
     expect(archive(0)?.label).toBe("Archive");
     expect(archive(1)?.label).toBe("Archive and stop 1 monitor");
     expect(archive(2)?.label).toBe("Archive and stop 2 monitors");
+    expect(archive(0, 1)?.label).toBe("Archive and stop 1 subagent");
+    expect(archive(1, 12)?.label).toBe("Archive and stop 12 subagents and 1 monitor");
     expect(archive(2)?.disabled).toBeFalsy();
+  });
+
+  it("names the app's own monitors to the server, not the ones an agent program runs", () => {
+    expect(
+      monitorsToStop({
+        pendingBackgroundTasks: [
+          { taskId: "app-monitor:monitor:1" },
+          { taskId: "native-watch" },
+          { taskId: "app-monitor:monitor:2" },
+        ],
+      }),
+    ).toEqual(["monitor:1", "monitor:2"]);
+    expect(monitorsToStop({})).toEqual([]);
   });
 
   it("disables archive while the thread is running", () => {
@@ -291,6 +328,7 @@ describe("buildThreadActionMenuItems", () => {
       (item) => item.id === "archive",
     );
     expect(archiveItem?.disabled).toBe(true);
+    expect(archiveItem?.sublabel).toBe("Press Stop in the chat first.");
   });
 });
 

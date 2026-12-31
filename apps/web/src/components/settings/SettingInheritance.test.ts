@@ -131,4 +131,22 @@ describe("settingInheritanceLayers", () => {
       ["Current checkout", false],
     ]);
   });
+
+  it("shows a stored value in the words of its menu", () => {
+    const target = {
+      environmentId,
+      label: "Laptop",
+      projectId: null,
+      ...resolveProjectSettings(DEFAULT_SERVER_SETTINGS, null),
+    };
+    const builtIn = (key: keyof typeof DEFAULT_SERVER_SETTINGS) =>
+      settingInheritanceLayers(target, DEFAULT_SERVER_SETTINGS, key).at(-1)?.value;
+    expect(builtIn("responseStreamingMode")).toBe("Show finished paragraphs");
+    expect(builtIn("branchNamingMode")).toBe("Static prefix");
+    expect(builtIn("defaultRuntimeMode")).toBe("Auto");
+    expect(builtIn("backgroundActivity")).toBe("Balanced");
+    expect(builtIn("addProjectBaseDirectory")).toBe("~/");
+    expect(builtIn("worktreesDirectory")).toBe("Default");
+    expect(builtIn("branchNameInstructions")).toBe("None");
+  });
 });

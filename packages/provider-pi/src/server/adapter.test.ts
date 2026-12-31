@@ -3762,6 +3762,134 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each([false, true])(
+    "a lost connection leaves only background calls running (nested=%s)",
+    (nested) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        const command = {
+          toolName: "bash",
+          toolCallId: "check",
+          args: { command: "check" },
+          ...(nested ? { parentToolCallId: "parent" } : {}),
+        };
+        yield* fake.emit({ ...command, type: "tool_execution_start" });
+        yield* fake.emit({
+          ...command,
+          type: "tool_execution_update",
+          partialResult: { content: [{ type: "text", text: "already built" }] },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", stopReason: "error", errorMessage: "Connection error." },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const statuses: string[] = [];
+        const terminal = yield* takeEvent((event) => {
+          if (event.type === "turn_item.updated" && event.turnItem.type === "command_execution") {
+            statuses.push(event.turnItem.status);
+            if (event.turnItem.status === "interrupted")
+              assert.equal(event.turnItem.output, "already built");
+          }
+          return event.type === "turn.terminal";
+        });
+        if (terminal.type !== "turn.terminal" || terminal.status !== "failed")
+          return assert.fail("Expected a failed prompt");
+        assert.equal(terminal.childTurnsContinue === true, nested);
+        assert.equal(yield* runtime.hasPendingBackgroundWork!, nested);
+        assert.deepEqual(
+          statuses,
+          nested ? ["running", "running"] : ["running", "running", "interrupted"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "closes non-command foreground tools on transport error and keeps late results out of the retry turn",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolName: "read",
+          toolCallId: "read-1",
+          args: { path: "README.md" },
+        });
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolName: "bash",
+          toolCallId: "cmd-1",
+          args: { command: "sleep 10" },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", stopReason: "error", errorMessage: "Connection error." },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const closed: Record<string, string[]> = {};
+        const terminal = yield* takeEvent((event) => {
+          if (event.type === "turn_item.updated" && event.turnItem.nativeItemRef) {
+            const id = event.turnItem.title ?? event.turnItem.type;
+            (closed[id] ??= []).push(event.turnItem.status);
+          }
+          return event.type === "turn.terminal";
+        });
+        if (terminal.type !== "turn.terminal" || terminal.status !== "failed")
+          return assert.fail("Expected a failed prompt");
+        assert.equal(terminal.childTurnsContinue === true, false);
+        assert.equal(yield* runtime.hasPendingBackgroundWork!, false);
+        assert.deepEqual(closed["read"], ["running", "interrupted"]);
+        assert.deepEqual(closed["bash"], ["running", "interrupted"]);
+
+        // Start the retry turn; a late result for Turn 1's interrupted tools must not land in Turn 2.
+        const retryRun = RunId.make(`run:${THREAD_ID}:2`);
+        yield* startTurn(runtime, providerThread, "default", [], "Continue", undefined, 2);
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolName: "bash",
+          toolCallId: "cmd-1",
+          result: { content: [{ type: "text", text: "late output from turn 1" }] },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "Continued." }] },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const retryToolItems: Array<{ runId: string | null; title: string | null }> = [];
+        yield* takeEvent((event) => {
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === retryRun &&
+            (event.turnItem.type === "command_execution" || event.turnItem.type === "dynamic_tool")
+          ) {
+            retryToolItems.push({ runId: event.turnItem.runId, title: event.turnItem.title });
+          }
+          return event.type === "turn.terminal";
+        });
+        assert.deepEqual(retryToolItems, []);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("settles nested tool calls that finish after their turn settles", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -4177,6 +4305,93 @@ describe("PiAdapterV2", () => {
       const started = yield* Fiber.join(starting);
       assert.equal(started._tag, "Success");
       assert.equal((yield* fake.takeRequest("prompt"))["message"], "Hello pi");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("uses Pi's final message to correct and fill in streamed blocks exactly once", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      const start = () => fake.emit({ type: "message_start", message: { role: "assistant" } });
+      const update = (contentIndex: number, event: Record<string, unknown>) =>
+        fake.emit({ type: "message_update", assistantMessageEvent: { contentIndex, ...event } });
+      yield* start();
+      yield* update(0, { type: "text_end", content: "Checking." });
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "toolUse",
+          content: [
+            { type: "text", text: "Checking." },
+            { type: "toolCall", id: "a", name: "read", arguments: {} },
+          ],
+        },
+      });
+      yield* start();
+      yield* update(0, { type: "thinking_delta", delta: "Considering" });
+      yield* update(1, { type: "text_end", content: "The draft." });
+      yield* update(2, { type: "text_delta", delta: "More" });
+      yield* update(4, { type: "text_end", content: "After." });
+      yield* update(5, { type: "text_delta", delta: "Withdrawn" });
+      // A restarted stream can end with no replacement delta or text_end.
+      yield* update(6, { type: "text_delta", delta: "Old draft" });
+      yield* update(6, { type: "text_start" });
+      // Pi 1.12 docs/json.md: message_end.message replaces the partial message.
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            { type: "thinking", thinking: "Considered." },
+            { type: "text", text: "The answer." },
+            { type: "text", text: "More detail." },
+            { type: "text", text: "Last line." },
+            { type: "text", text: "After." },
+            { type: "thinking", thinking: "", redacted: true },
+          ],
+        },
+      });
+      yield* fake.emit({ type: "agent_settled", aborted: false });
+      const messages = new Map<string, string>();
+      const reasoning = new Map<string, string>();
+      const rows = new Map<string, { text: string; ordinal: number }>();
+      const written: string[] = [];
+      while (true) {
+        const event = yield* takeEvent(() => true);
+        if (event.type === "turn.terminal") {
+          assert.equal(event.status, "completed");
+          break;
+        }
+        if (event.type === "message.updated") {
+          messages.set(event.message.id, event.message.text);
+          if (!event.message.streaming) written.push(event.message.text);
+        }
+        if (event.type === "turn_item.updated" && event.turnItem.type === "reasoning")
+          reasoning.set(event.turnItem.id, event.turnItem.text);
+        if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+          rows.set(event.turnItem.id, event.turnItem);
+      }
+      const expected = ["Checking.", "The answer.", "More detail.", "Last line.", "After."];
+      assert.deepEqual([...messages.values()].filter(Boolean), expected);
+      assert.deepEqual(
+        [...rows.values()]
+          .sort((a, b) => a.ordinal - b.ordinal)
+          .map((r) => r.text)
+          .filter(Boolean),
+        expected,
+      );
+      assert.deepEqual([...reasoning.values()], ["Considered."]);
+      assert.equal(written.filter((text) => text === "Checking.").length, 1);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -8365,6 +8580,67 @@ describe("PiAdapterV2", () => {
         { attempt: 2, maxAttempts: null, retryDelayMs: 4_670 },
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([false, true])(
+    "flags a cut-off Pi answer only if compaction didn't replace it (recovered: %s)",
+    (recovered) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        yield* startTurn(runtime, providerThread);
+        yield* fake.takeRequest("prompt");
+        const reply = (text: string, stopReason: string) =>
+          Effect.gen(function* () {
+            yield* fake.emit({ type: "agent_start" });
+            yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+            yield* fake.emit({
+              type: "message_update",
+              assistantMessageEvent: { type: "text_end", contentIndex: 0, content: text },
+            });
+            yield* fake.emit({
+              type: "message_end",
+              message: {
+                role: "assistant",
+                stopReason,
+                content: [{ type: "text", text }],
+              },
+            });
+          });
+        yield* reply("It was", "length");
+        if (recovered) {
+          yield* fake.emit({ type: "compaction_start", reason: "overflow" });
+          yield* fake.emit({
+            type: "compaction_end",
+            reason: "overflow",
+            result: { summary: "Shorter" },
+            willRetry: true,
+          });
+          yield* reply("It was fixed.", "stop");
+        }
+        yield* fake.emit({ type: "agent_settled", aborted: false });
+        const messages = new Map<string, string>();
+        const notices: string[] = [];
+        while (true) {
+          const event = yield* takeEvent(() => true);
+          if (event.type === "turn.terminal") {
+            assert.equal(event.status, "completed");
+            break;
+          }
+          if (event.type === "message.updated") messages.set(event.message.id, event.message.text);
+          if (event.type === "turn_item.updated" && event.turnItem.type === "system_notice")
+            notices.push(event.turnItem.message);
+        }
+        assert.deepEqual([...messages.values()].filter(Boolean), [
+          recovered ? "It was fixed." : "It was",
+        ]);
+        assert.deepEqual(notices, recovered ? [] : ["Pi reached the reply length limit."]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect.each(["pi", "stepCode", "pi after compaction", "pi without message_end"])(

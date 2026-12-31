@@ -1,3 +1,5 @@
+import { usePullRequestNames } from "./pullRequestNames";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { PullRequestAction } from "@t3tools/contracts";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { SearchIcon } from "lucide-react";
@@ -121,6 +123,8 @@ function PullRequestRowImpl({
   sweeping?: boolean;
   onCloseSweepStart?: (entry: EnvironmentPullRequestEntry, event: PointerEvent) => void;
 }) {
+  const names = usePullRequestNames(entry);
+  const host = usePrivacyLabel()("Site", entry.host, entry.host);
   const { Icon, providerName } = getSourceControlPresentationForKind(entry.provider);
   return (
     <div
@@ -147,7 +151,7 @@ function PullRequestRowImpl({
           state={entry.state}
           isDraft={entry.isDraft}
           mergeability={entry.mergeability}
-          baseBranch={entry.baseBranch}
+          baseBranch={names.base}
           // On the title line rather than between the lines, as main aligns it.
           className="mt-0.75 self-start"
         />
@@ -158,7 +162,7 @@ function PullRequestRowImpl({
             <button
               type="button"
               aria-current={selected ? "true" : undefined}
-              aria-label={`${entry.host}/${entry.repository} #${entry.number} ${entry.title}`}
+              aria-label={`${host}/${names.repository} #${entry.number} ${names.title}`}
               className={cn(
                 PULL_REQUEST_ROW_NUMBER_CLASS,
                 "cursor-pointer focus-visible:outline-none",
@@ -176,7 +180,7 @@ function PullRequestRowImpl({
               #{entry.number}
             </button>
           }
-          title={entry.title}
+          title={names.title}
           signals={
             <>
               {entry.checksState === undefined ? null : (
@@ -256,7 +260,7 @@ function PullRequestRowImpl({
                 className="min-w-3.5 max-w-40"
                 labelClassName="sr-only @xs/pr-row-meta:not-sr-only @xs/pr-row-meta:truncate"
               />
-              {showProjectTitle ? <span className="truncate">{entry.repository}</span> : null}
+              {showProjectTitle ? <span className="truncate">{names.repository}</span> : null}
               {environmentLabel ? (
                 <span className="min-w-0 max-w-32 truncate">{environmentLabel}</span>
               ) : null}

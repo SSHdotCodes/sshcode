@@ -40,6 +40,66 @@ const layerTest = OrchestrationEventStore.layer.pipe(
 const layer = it.layer(layerTest);
 
 layer("OrchestrationEventStore", (it) => {
+  it.effect("replays a tool start missing its input and the result that followed", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:missing-input");
+      const tool = {
+        id: TurnItemId.make("tool:missing-input"),
+        type: "dynamic_tool",
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        title: "Lookup",
+        toolName: "lookup",
+        startedAt: now,
+        updatedAt: now,
+      } as const;
+      yield* store.appendAgentEvents({
+        events: [
+          {
+            id: EventId.make("event:missing-input"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...tool, input: undefined, status: "running", completedAt: null },
+          },
+          {
+            id: EventId.make("event:with-input"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...tool,
+              input: null,
+              output: "found",
+              status: "completed",
+              completedAt: now,
+            },
+          },
+        ],
+      });
+      const replayed = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect);
+      assert.deepEqual(
+        replayed.map(
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "dynamic_tool" && [event.payload.input, event.payload.output],
+        ),
+        [
+          [{}, undefined],
+          [null, "found"],
+        ],
+      );
+    }),
+  );
+
   it.effect("retains only shell metadata from oversized replay and live application events", () =>
     Effect.scoped(
       Effect.gen(function* () {

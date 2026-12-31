@@ -10,7 +10,6 @@ import {
   EnvironmentId,
   IsoDateTime,
   MessageId,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -44,6 +43,7 @@ import * as DebugLog from "../debug/DebugLog.ts";
 import { DeviceService } from "../device/DeviceService.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
+import { DelegateTaskAnswer } from "../mcp/agentAnswers.ts";
 import {
   agentToolDiscoveryCatalog,
   agentToolListForScope,
@@ -101,7 +101,7 @@ import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 
-const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 
 /**
  * Any text or field name belonging to the Link feature (linked chats / remote links / folder tool).

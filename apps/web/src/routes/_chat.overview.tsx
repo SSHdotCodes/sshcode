@@ -168,8 +168,9 @@ function OverviewConversation({
         attention.rows,
         Math.min(since ?? now, now - OVERVIEW_INITIAL_LOOKBACK_MS),
         now,
+        connected,
       ),
-    [attention.rows, now, shells, since],
+    [attention.rows, connected, now, shells, since],
   );
   const { current } = overviewAttention(attention.rows, now);
   // One answer for every section, so a computer is named on all its rows or none.
@@ -357,7 +358,7 @@ function OverviewConversation({
       </div>
       {!hidden ? (
         // The list above keeps a scrollbar's width free on both sides; so does this.
-        <div className="px-(--app-scrollbar-width)">
+        <div className="px-(--app-scrollbar-width)" data-page-message-box>
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-2 px-6 pb-5 pt-3">
             {/* Keep the draft mounted through a sign-in change. */}
             {unavailable === null ? null : (

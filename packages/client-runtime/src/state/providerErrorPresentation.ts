@@ -1,24 +1,70 @@
 import {
+  PROVIDER_DISPLAY_NAMES,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
-import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+import { turnWaitLabel, type TurnWait } from "@t3tools/shared/chatControls";
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
+
+import { AGENT_TOKEN_HARNESS_LABELS } from "./agentBehavior.ts";
+
+export type ClockTimeFormatter = (at: number) => string;
+
+const viewerClock = localDateTimeFormatter(undefined, {
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+/** Hours and minutes on the viewer's own clock, in the locale the device already uses. */
+export function formatViewerClockTime(at: number): string {
+  return viewerClock.format(at);
+}
+
+const AGENT_NAMES = new Set([
+  ...Object.values(PROVIDER_DISPLAY_NAMES),
+  ...Object.values(AGENT_TOKEN_HARNESS_LABELS),
+  "The agent",
+]);
+
+/** How an agent's own program ended, without its exit code or signal. Null for other messages. */
+export function agentExit(message: string): string | null {
+  const exit =
+    /^([\w -]{1,24}?)(?: process)? (?:was killed by signal \w+|exited unexpectedly(?: with code \d+)?|stopped unexpectedly \(out of memory\))\.$/u.exec(
+      message,
+    ) ??
+    // What every agent that has no name of its own in the message says: Cursor, Grok, Antigravity.
+    /^(The agent)'s program stopped unexpectedly(?: after signal \w+| with code \d+)?\. Try again to go on\.$/u.exec(
+      message,
+    );
+  // A build or a test an agent talks about ends with these words too.
+  if (!exit || !AGENT_NAMES.has(exit[1]!)) return null;
+  return `${exit[1]} ${
+    message.endsWith("(out of memory).") ? "ran out of memory" : "stopped unexpectedly"
+  }.`;
+}
 
 /** A scheduled attempt can be waiting for connectivity after its due time. */
-export function providerRetryLabel(at: string, now?: number) {
+export function providerRetryLabel(
+  at: string,
+  now?: number,
+  formatClockTime: ClockTimeFormatter = formatViewerClockTime,
+  wait?: TurnWait | null,
+) {
+  if (wait?.connection) return turnWaitLabel(wait);
   const retryAt = Date.parse(at);
   return now !== undefined && retryAt > now
-    ? "Trying again at " + formatLocalClockTime(retryAt)
+    ? "Trying again at " + formatClockTime(retryAt)
     : "Trying again";
 }
 
 /** What a provider error row says: its retries while they run, or what stopped the turn. */
 export function providerErrorPresentation(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+  formatClockTime?: ClockTimeFormatter,
 ): { readonly label: string; readonly detail: string } {
-  const automatic = automaticProviderRetryPresentation(item);
+  const automatic = automaticProviderRetryPresentation(item, formatClockTime);
   if (automatic !== null) return automatic;
   // Older Codex rows counted network-wait notifications past the retry limit.
   if (
@@ -79,9 +125,10 @@ export function providerFailureLabel(
  */
 export function providerFailureText(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+  formatClockTime?: ClockTimeFormatter,
 ): string | null {
   const { failure } = item;
-  if (failure.summary === undefined) return providerErrorPresentation(item).detail;
+  if (failure.summary === undefined) return providerErrorPresentation(item, formatClockTime).detail;
   if (
     item.title?.trim() &&
     (failure.class === "billing_error" ||
@@ -89,8 +136,10 @@ export function providerFailureText(
       failure.class === "permission_error")
   )
     return null;
-  return providerErrorPresentation({ ...item, failure: { ...failure, message: failure.summary } })
-    .detail;
+  return providerErrorPresentation(
+    { ...item, failure: { ...failure, message: failure.summary } },
+    formatClockTime,
+  ).detail;
 }
 
 /** The agent's own error text, unless what the row already says holds all of it. */

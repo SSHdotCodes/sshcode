@@ -354,11 +354,29 @@ it.effect("conflict changes nothing", () =>
     const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
     assert.equal(
       result.text,
-      `Merge conflict in: file.txt. Nothing changed.\nTo resolve it: git -C '${repo}' merge 'task/one'`,
+      `Merge conflict in: file.txt. Nothing changed.\nRun git -C '${repo}' merge 'refs/heads/task/one'`,
     );
     assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), before);
     assert.isTrue(NodeFS.existsSync(worktree));
     assert.isTrue(noTempMergeWorktrees(repo));
+  }),
+);
+
+it.effect("the conflict command merges the task branch even when a tag has its name", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const tip = gitSync(worktree, ["rev-parse", "HEAD"]);
+    gitSync(repo, ["tag", "task/one"]);
+    NodeFS.writeFileSync(NodePath.join(repo, "file.txt"), "different\n");
+    gitSync(repo, ["commit", "-am", "edit the same line"]);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    const command = result.text.match(/git -C .+$/u)?.[0];
+    assert.isDefined(command);
+    const pasted = NodeChildProcess.spawnSync("/bin/sh", ["-c", command!], { cwd: repo });
+    assert.equal(pasted.status, 1);
+    assert.equal(gitSync(repo, ["rev-parse", "MERGE_HEAD"]), tip);
+    assert.equal(gitSync(repo, ["diff", "--name-only", "--diff-filter=U"]), "file.txt");
   }),
 );
 
@@ -446,6 +464,29 @@ it.effect("several tasks merge in one call, checked once, and the rest are named
   }),
 );
 
+it.effect("overlapping merges name only the skipped tasks from their own call", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const ready = taskDetails("task/one", makeTask(repo));
+    const answers = yield* Effect.gen(function* () {
+      const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+      return yield* Effect.forEach(
+        ["draft", "index"],
+        (id) =>
+          service.mergeSeveral(scopeFor(leadId), {}, [
+            { taskId: NodeId.make("one"), task: Result.succeed(ready) },
+            { taskId: NodeId.make(id), task: Result.succeed({ ...ready, status: "running" }) },
+          ]),
+        { concurrency: 2 },
+      );
+    }).pipe(Effect.provide(serviceLayer(repo)));
+    assert.include(answers[0]!.text, "Left out:\ndraft:");
+    assert.notInclude(answers[0]!.text, "index:");
+    assert.include(answers[1]!.text, "Left out:\nindex:");
+    assert.notInclude(answers[1]!.text, "draft:");
+  }),
+);
+
 it.effect("failing check changes nothing and leaves the task worktree", () =>
   Effect.gen(function* () {
     const repo = makeRepo(["echo final-output; exit 7"]);
@@ -487,6 +528,25 @@ it.effect("running task is refused", () =>
     const worktree = makeTask(repo);
     const exit = yield* Effect.exit(mergeWith(repo, taskDetails("task/one", worktree, "running")));
     assert.isTrue(exit._tag === "Failure" && String(exit.cause).includes("still running"));
+  }),
+);
+
+it.effect("the apply command follows a base branch moved to another checkout during checks", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo([
+      'git -C "$T3CODE_PROJECT_ROOT" switch -c other && git -C "$T3CODE_PROJECT_ROOT" worktree add "$T3CODE_PROJECT_ROOT/target" main',
+    ]);
+    const original = gitSync(repo, ["rev-parse", "HEAD"]);
+    const worktree = makeTask(repo);
+    const result = yield* mergeWith(repo, taskDetails("task/one", worktree));
+    assert.match(result.text, /^Validated\. To apply: /u);
+    const command = result.text.split("\n")[0]!.replace(/^Validated\. To apply: /u, "");
+    NodeChildProcess.execFileSync("/bin/sh", ["-c", command], { cwd: repo });
+    assert.equal(gitSync(repo, ["rev-parse", "other"]), original);
+    assert.equal(
+      gitSync(repo, ["rev-parse", "main"]),
+      gitSync(repo, ["rev-parse", "refs/t3/merge-task/task-1"]),
+    );
   }),
 );
 

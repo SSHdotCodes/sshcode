@@ -1,3 +1,5 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { useAccountName } from "~/hooks/useAccountName";
 import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
@@ -63,6 +65,8 @@ export function SubagentTooltipContent(props: {
     ...props,
     modelOptions: (props.modelSelection ?? props.childThread?.modelSelection)?.options,
   });
+  const labelName = usePrivacyLabel();
+  const accountName = useAccountName();
   const preview = subagentDetailPreview(props);
   const model = props.model?.trim();
   const modelSlug = props.provider
@@ -118,6 +122,11 @@ export function SubagentTooltipContent(props: {
   const driver = props.provider?.driver ?? props.driver;
   const entries = deriveProviderInstanceEntries(props.providers ?? []);
   const entry = entries.find((candidate) => candidate.instanceId === props.provider?.instanceId);
+  const account = entry
+    ? accountName(entry.instanceId, entry.displayName, props.provider?.driver)
+    : props.provider?.displayName != null
+      ? accountName(props.provider.instanceId, props.provider.displayName, props.provider.driver)
+      : driver;
   const showInstanceBadge = entry !== undefined && shouldShowInstanceBadge(entry, entries);
   const working = ["running", "in_progress", "pending", "waiting"].includes(props.status);
   const failed = ["failed", "error"].includes(props.status);
@@ -135,7 +144,7 @@ export function SubagentTooltipContent(props: {
           <ProviderInstanceIcon
             model={providerModel ?? model ?? childSelection?.model}
             driverKind={driver}
-            displayName={entry?.displayName ?? props.provider?.displayName ?? driver}
+            displayName={account ?? driver}
             accentColor={entry?.accentColor}
             acpRegistryIconUrl={props.provider?.iconUrl}
             // Same treatment as the sidebar card: accent dot, account in the label.
@@ -147,7 +156,7 @@ export function SubagentTooltipContent(props: {
         )}
         <span className="inline-flex min-w-0 items-center gap-1 text-foreground/75">
           <span className="min-w-0 truncate">
-            {showInstanceBadge ? `${modelLabel} · ${entry.displayName}` : modelLabel}
+            {showInstanceBadge ? `${modelLabel} · ${account}` : modelLabel}
           </span>
           {effort || speed?.speedIcon ? (
             <span className="inline-flex shrink-0 items-center gap-1">
@@ -190,14 +199,22 @@ export function SubagentTooltipContent(props: {
           <div key={label} className="flex min-w-0 items-center gap-2">
             <Icon aria-hidden className="size-3 shrink-0" />
             <span className="sr-only">{label}</span>
-            <MiddleTruncate value={value} className="flex" showTitle={false} />
+            <MiddleTruncate
+              value={labelName(
+                label === "Project" ? "Project" : label === "Branch" ? "Branch" : "Folder",
+                label === "Project" ? (props.childProject?.id ?? value) : value,
+                value,
+              )}
+              className="flex"
+              showTitle={false}
+            />
           </div>
         );
       })}
       {preview ? (
-        <div className="flex min-w-0 items-center gap-2">
-          <TerminalIcon aria-hidden className="size-3 shrink-0" />
-          <MiddleTruncate value={preview} className="flex" showTitle={false} />
+        <div className="flex min-w-0 items-start gap-2">
+          <TerminalIcon aria-hidden className="mt-0.5 size-3 shrink-0" />
+          <span className="line-clamp-2 min-w-0 wrap-break-word">{preview}</span>
         </div>
       ) : null}
     </ThreadHoverCard>

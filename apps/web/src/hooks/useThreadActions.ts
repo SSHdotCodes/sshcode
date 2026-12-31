@@ -29,7 +29,7 @@ import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
-import { useRouter } from "@tanstack/react-router";
+import { type HistoryState, useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo, useRef } from "react";
 
 import { finishBeforeClosing, isChatWindow } from "../chatWindow/chatWindowRole";
@@ -68,6 +68,7 @@ import {
 import { useUiStateStore } from "../uiStateStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
+import { keepResultWalk, planResultAdvance } from "../subagentResults";
 import { splitNeighbor, useSplitChatStore } from "../splitChatStore";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
 import {
@@ -413,11 +414,21 @@ export function useThreadActions() {
   );
 
   const unarchiveThread = useCallback(
-    async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
+    async (
+      target: ScopedThreadRef,
+      opts: {
+        navigate?: boolean;
+        expectedArchivedAt?: string | null;
+        resultWalk?: HistoryState;
+      } = {},
+    ) => {
       ThreadUndo.invalidate("archive", scopedThreadKey(target));
       const result = await unarchiveThreadMutation({
         environmentId: target.environmentId,
-        input: { threadId: target.threadId },
+        input: {
+          threadId: target.threadId,
+          ...(opts.expectedArchivedAt ? { expectedArchivedAt: opts.expectedArchivedAt } : {}),
+        },
       });
       if (result._tag === "Failure") {
         return result;
@@ -428,6 +439,7 @@ export function useThreadActions() {
           router.navigate({
             to: "/$environmentId/$threadId",
             params: buildThreadRouteParams(target),
+            ...(opts.resultWalk ? { state: opts.resultWalk } : {}),
           }),
         );
       }
@@ -463,7 +475,10 @@ export function useThreadActions() {
   );
 
   const archiveThread = useCallback(
-    async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
+    async (
+      target: ScopedThreadRef,
+      opts: { onArchived?: () => void; stopsMonitors?: ReadonlyArray<string> } = {},
+    ) => {
       const resolved = resolveThreadTarget(target);
       if (!resolved) return AsyncResult.success(undefined);
       const { thread, threadRef } = resolved;
@@ -482,7 +497,13 @@ export function useThreadActions() {
       if (archivingThreadKeys.has(threadKey)) return AsyncResult.success(undefined);
 
       const currentRouteThreadRef = getCurrentRouteThreadRef();
-      // A chat's own window has no next chat to go to: it keeps showing the archived one.
+      const advance = isStillOpen(threadRef)
+        ? planResultAdvance(router, threadRef, "archive")
+        : undefined;
+      const resultWalk = advance
+        ? keepResultWalk(threadRef)(router.state.location.state)
+        : undefined;
+      // Outside a walk a chat's own window keeps showing the archived chat.
       const shouldNavigateToDraft =
         !isChatWindow() &&
         currentRouteThreadRef?.threadId === threadRef.threadId &&
@@ -494,7 +515,10 @@ export function useThreadActions() {
       archivingThreadKeys.add(threadKey);
       const archiveResult = await archiveThreadMutation({
         environmentId: threadRef.environmentId,
-        input: { threadId: threadRef.threadId },
+        input: {
+          threadId: threadRef.threadId,
+          ...(opts.stopsMonitors?.length ? { stopsMonitors: opts.stopsMonitors } : {}),
+        },
       }).finally(() => archivingThreadKeys.delete(threadKey));
       if (archiveResult._tag === "Failure") {
         action.finish();
@@ -512,7 +536,10 @@ export function useThreadActions() {
         offlineComputer: () => offlineComputer(threadRef),
         // Undo also brings the reader back when archiving moved them to a draft.
         undo: async () => {
-          const unarchived = await unarchiveThread(threadRef, { navigate: shouldNavigateToDraft });
+          const unarchived = await unarchiveThread(threadRef, {
+            navigate: shouldNavigateToDraft,
+            ...(resultWalk ? { resultWalk } : {}),
+          });
           if (unarchived._tag === "Failure") return unarchived;
           const result = await resumePullRequestWatches(threadRef, pullRequests);
           if (beside === null) return result;
@@ -533,6 +560,10 @@ export function useThreadActions() {
         failureTitle: "Could not undo archive",
       });
 
+      if (advance && isStillOpen(threadRef)) {
+        const moved = await settlePromise(advance);
+        return moved._tag === "Failure" ? moved : archiveResult;
+      }
       if (shouldNavigateToDraft && isStillOpen(threadRef)) {
         const navigationResult = await settlePromise<unknown>(() =>
           beside === null
@@ -576,6 +607,18 @@ export function useThreadActions() {
     ) => {
       const permissionFailure = threadOperationFailure(target);
       if (permissionFailure) return permissionFailure;
+      const planDelete = (leaving?: ReadonlySet<ThreadId>) =>
+        isStillOpen(target)
+          ? planResultAdvance(
+              router,
+              target,
+              "delete",
+              (row) =>
+                (row.environmentId === target.environmentId && leaving?.has(row.threadId)) ||
+                opts.leavingThreadKeys?.has(scopedThreadKey(row)) ||
+                opts.deletedThreadKeys?.has(scopedThreadKey(row)) === true,
+            )
+          : undefined;
       const forgetWordsOf = (ref: ScopedThreadRef) => {
         releaseComposerDraftUploads(ref);
         clearComposerDraftForThread(ref);
@@ -586,6 +629,7 @@ export function useThreadActions() {
         (opts.archivedThread ? { thread: opts.archivedThread, threadRef: target } : null);
       if (!resolved) {
         // Thread not in main store — dispatch delete directly.
+        const advance = planDelete();
         const result = await deleteThreadMutation({
           environmentId: target.environmentId,
           input: { threadId: target.threadId },
@@ -594,10 +638,19 @@ export function useThreadActions() {
           refreshArchivedThreadsForEnvironment(target.environmentId);
           forgetWordsOf(target);
           clearThreadPreviewState(target);
+          if (advance && isStillOpen(target)) await navigateAfterThreadDeletion(advance);
         }
         return result;
       }
       const { thread, threadRef } = resolved;
+      // The chat list can still hold this app's own guess of the time, so the computer compares.
+      const expectedArchivedAt = opts.archivedThread?.archivedAt;
+      if (expectedArchivedAt && !thread.archivedAt) {
+        refreshArchivedThreadsForEnvironment(threadRef.environmentId);
+        return AsyncResult.failure(
+          Cause.fail(new Error("This chat changed. Check the archive and try again.")),
+        );
+      }
       const threads = readEnvironmentThreadRefs(threadRef.environmentId).flatMap((ref) => {
         const shell = readThreadShell(ref);
         return shell === null ? [] : [shell];
@@ -756,7 +809,9 @@ export function useThreadActions() {
         discardWorktreeChanges = uncommitted !== null && uncommitted > 0;
       }
 
-      if (thread.runtime !== null) {
+      // Deletion already ends the session. An unguarded stop sent first could
+      // interrupt a chat that has since come back from the archive.
+      if (!expectedArchivedAt && thread.runtime !== null) {
         await stopThreadSession({
           environmentId: threadRef.environmentId,
           input: { threadId: threadRef.threadId },
@@ -768,10 +823,8 @@ export function useThreadActions() {
         ...deletedIds,
         ...idsHere(opts.leavingThreadKeys),
       ]);
-      const currentRouteThreadRef = getCurrentRouteThreadRef();
-      const shouldNavigateToFallback =
-        currentRouteThreadRef?.threadId === threadRef.threadId &&
-        currentRouteThreadRef.environmentId === threadRef.environmentId;
+      const shouldNavigateToFallback = isStillOpen(threadRef);
+      const advance = planDelete(leaving);
       const fallbackThreadId = getFallbackThreadIdAfterDelete({
         threads,
         deletedThreadId: threadRef.threadId,
@@ -783,10 +836,14 @@ export function useThreadActions() {
       const notDeletedHere = markChatDeletedHere(threadRef);
       const deleteResult = await deleteThreadMutation({
         environmentId: threadRef.environmentId,
-        input: { threadId: threadRef.threadId },
+        input: {
+          threadId: threadRef.threadId,
+          ...(expectedArchivedAt ? { expectedArchivedAt } : {}),
+        },
       });
       if (deleteResult._tag === "Failure") {
         notDeletedHere();
+        if (expectedArchivedAt) refreshArchivedThreadsForEnvironment(threadRef.environmentId);
         return deleteResult;
       }
       refreshArchivedThreadsForEnvironment(threadRef.environmentId);
@@ -800,8 +857,10 @@ export function useThreadActions() {
       clearTerminalUiState(threadRef);
       clearThreadPreviewState(threadRef);
 
-      // The page of a deleted chat goes to the start page when the news of it comes first.
-      if (
+      if (advance && isStillOpen(threadRef)) {
+        await navigateAfterThreadDeletion(advance);
+      } else if (
+        // The page can go to the start page when the news of the deletion comes first.
         shouldNavigateToFallback &&
         (isStillOpen(threadRef) || router.state.location.pathname === "/")
       ) {
@@ -932,7 +991,7 @@ export function useThreadActions() {
       clearProjectDraftThreadById,
       clearTerminalUiState,
       deleteThreadMutation,
-      getCurrentRouteThreadRef,
+      isStillOpen,
       loadSessionState,
       loadWorktreeThreadIds,
       privateLabel,
@@ -1107,6 +1166,7 @@ export function useThreadActions() {
       // treats either as a promotion that un-settles; settling supersedes them.
       ThreadUndo.invalidate("pin", scopedThreadKey(target));
       ThreadUndo.invalidate("snooze", scopedThreadKey(target));
+      const advance = isStillOpen(target) ? planResultAdvance(router, target, "settle") : undefined;
       const action = ThreadUndo.begin("settle", scopedThreadKey(target));
       const result = await settleThreadMutation({
         environmentId: target.environmentId,
@@ -1171,9 +1231,15 @@ export function useThreadActions() {
         },
         failureTitle: "Could not undo settle",
       });
+      if (advance && isStillOpen(target)) {
+        const moved = await settlePromise(advance);
+        if (moved._tag === "Failure") return moved;
+      }
       return result;
     },
     [
+      router,
+      isStillOpen,
       markThreadVisited,
       pinThread,
       reorderActiveThreadMutation,

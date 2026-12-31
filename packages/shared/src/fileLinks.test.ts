@@ -117,7 +117,7 @@ describe("resolvePathLinkTarget", () => {
 
 describe("storedAttachmentName", () => {
   const stored =
-    "/home/user/data/userdata/attachments/thread-delegated-task-command-3amcp-3af505eb10-e0fb7e49-46d4-426a-88b4-c36a4bacf211-txt.txt";
+    "/home/user/data/userdata/attachments/thread-delegated-task-command-3amcp-3a33333333-3333-4333-8333-333333333333-txt.txt";
 
   it("names a stored attachment as the agent did, never by its random id", () => {
     expect(storedAttachmentName(stored, "script_with_times.txt")).toBe("script_with_times.txt");

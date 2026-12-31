@@ -70,6 +70,17 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+it("never highlights a different line when the requested one is missing", async () => {
+  const missing = await open("short.log", 999, 1, 100);
+  expect(missing.view.querySelector("[data-file-link-reveal]")).toBeNull();
+  missing.close();
+  const present = await open("short.log", 80, 2, 100);
+  expect(present.view.querySelector("[data-file-link-reveal]")?.getAttribute("data-line")).toBe(
+    "80",
+  );
+  present.close();
+});
+
 it("opens a file again at the line it was left at", async () => {
   const first = await open("read.ts", null, 1);
   first.view.scrollTop = topOf(300) + 5;

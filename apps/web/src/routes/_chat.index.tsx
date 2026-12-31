@@ -26,6 +26,7 @@ import {
   usePrimaryEnvironmentId,
   usePrimaryEnvironmentPending,
 } from "../state/environments";
+import { beginFirstScreen, clearFirstScreen, markFirstScreen } from "../hooks/useNewChatComputer";
 import { landingReady, useScratchProject } from "../hooks/useScratchProject";
 import { APP_DISPLAY_NAME } from "~/branding";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
@@ -117,10 +118,14 @@ export function IndexDraftLanding() {
     };
     if (scratchTargetEnvironmentId !== null) {
       startingRef.current = true;
+      const firstScreen = beginFirstScreen();
       void openScratchProject(scratchTargetEnvironmentId)
         .then((project) => {
           // Scratch can arrive after the user has opened a chat from the sidebar.
-          if (!isStillOnIndex()) return;
+          if (!isStillOnIndex()) {
+            clearFirstScreen();
+            return;
+          }
           return project === null
             ? null
             : handleNewThread(scopeProjectRef(project.environmentId, project.id), {
@@ -129,9 +134,17 @@ export function IndexDraftLanding() {
               });
         })
         .then((opened) => {
-          if (opened === null) markFailed();
+          if (opened === null) {
+            clearFirstScreen();
+            markFailed();
+          } else if (opened !== undefined) {
+            markFirstScreen(opened.draftId, firstScreen);
+          }
         })
-        .catch(markFailed);
+        .catch(() => {
+          clearFirstScreen();
+          markFailed();
+        });
       return;
     }
     if (mostRecentProject === null) {

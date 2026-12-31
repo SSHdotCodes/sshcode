@@ -1,5 +1,8 @@
+import { afterReset, isScopedLimitWindow } from "@t3tools/shared/accountBalance";
+import { formatResetsIn, isUsageWindowLimited } from "@t3tools/shared/usageLimits";
 import { providerHealthNotice } from "@t3tools/client-runtime/providerHealth";
 import {
+  activeProviderFailure,
   failureModels,
   isProviderAvailable,
   lastingFailure,
@@ -40,7 +43,7 @@ export type ProviderStatusKey = keyof typeof PROVIDER_STATUS_STYLES;
 
 // Antigravity's local health check verifies installation, not Google sign-in.
 // API-key and Agent Platform warnings still need attention.
-function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
+export function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   return (
     provider.driver === "antigravity" &&
     provider.installed &&
@@ -166,6 +169,47 @@ export function getProviderSummary(provider: ServerProvider | undefined, now = D
     headline: "Available",
     detail: provider.message ?? null,
   };
+}
+
+/**
+ * What a signed-in account can't do right now because a usage limit is used up, or null. Among
+ * several limits the one that holds longest counts, and one for the whole account before one for
+ * some models. `wholeAccount` tells the two apart.
+ */
+export function providerLimitNote(
+  provider: ServerProvider | undefined,
+  now: number,
+): { readonly text: string; readonly wholeAccount: boolean } | null {
+  if (!provider || provider.auth.status === "unauthenticated") return null;
+  const windows = provider.usageLimits?.unavailable ? [] : (provider.usageLimits?.windows ?? []);
+  const limited = windows
+    .filter((window) => !window.informational)
+    // A reading from before the reset describes the last period.
+    .map((window) => afterReset(window, now))
+    .filter(isUsageWindowLimited)
+    .toSorted(
+      (left, right) =>
+        Number(isScopedLimitWindow(left)) - Number(isScopedLimitWindow(right)) ||
+        Date.parse(right.resetsAt ?? "") - Date.parse(left.resetsAt ?? ""),
+    )[0];
+  if (limited) {
+    const resets = formatResetsIn(limited, now);
+    return {
+      text: `${limited.label} limit reached${resets ? ` · ${resets}` : ""}`,
+      wholeAccount: !isScopedLimitWindow(limited),
+    };
+  }
+  // A refusal can come before the next reading, or from a provider that reports no limits.
+  const failure = activeProviderFailure(provider, now);
+  if (failure?.kind !== "usage_limit") return null;
+  const resets =
+    failure.resetAt === undefined
+      ? null
+      : formatResetsIn(
+          { id: "", kind: "session", label: "", usedPercent: 100, resetsAt: failure.resetAt },
+          now,
+        );
+  return { text: `Usage limit reached${resets ? ` · ${resets}` : ""}`, wholeAccount: true };
 }
 
 /**

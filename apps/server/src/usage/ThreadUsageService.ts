@@ -28,6 +28,12 @@ export class ThreadUsageService extends Context.Service<
 
 const isUsageReadError = Schema.is(UsageReadError);
 
+/** One read answers both kinds of request; the rows go only to who asked for them. */
+interface ReadUsage {
+  readonly chat: ThreadUsage;
+  readonly perSubagent: ThreadUsage["perSubagent"];
+}
+
 const make = Effect.gen(function* () {
   const usage = yield* UsageService.UsageService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -40,9 +46,9 @@ const make = Effect.gen(function* () {
   const version = Object.hasOwn(usage, "threadUsageCacheVersion")
     ? (usage.threadUsageCacheVersion ?? Effect.succeed(0))
     : Effect.succeed(0);
-  const inFlight = new Map<string, Fiber.Fiber<ThreadUsage, UsageReadError>>();
-  const cache = new Map<string, { readonly version: number; readonly value: ThreadUsage }>();
-  const remember = (key: string, version: number, value: ThreadUsage) => {
+  const inFlight = new Map<string, Fiber.Fiber<ReadUsage, UsageReadError>>();
+  const cache = new Map<string, { readonly version: number; readonly value: ReadUsage }>();
+  const remember = (key: string, version: number, value: ReadUsage) => {
     cache.delete(key);
     cache.set(key, { version, value });
     while (cache.size > THREAD_USAGE_CACHE_MAX) {
@@ -88,7 +94,7 @@ const make = Effect.gen(function* () {
       const weeklyStartMs = week?.start ?? (family ? (weeklyWindowStart(family) ?? null) : null);
       // Resolve only this chat's lineage family first; weekly account bindings
       // are looked up by exact active session id after reading the corpus.
-      const [{ familyMapping, appRuns, descendantSet }, observed] = yield* Effect.all(
+      const [{ familyMapping, appRuns, elsewhere, descendantSet }, observed] = yield* Effect.all(
         [
           projections.getUsageBindings(input.threadId, []).pipe(
             Effect.flatMap((familyMapping) => {
@@ -111,13 +117,12 @@ const make = Effect.gen(function* () {
                     .map((binding) => binding.threadId),
                 ),
               ];
-              return projections.getUsageSubagentRuns(descendants).pipe(
-                Effect.map((appRuns) => ({
-                  familyMapping,
-                  appRuns,
-                  descendantSet: new Set(descendants),
-                })),
-              );
+              return Effect.all({
+                familyMapping: Effect.succeed(familyMapping),
+                appRuns: projections.getUsageSubagentRuns(descendants),
+                elsewhere: projections.countSubagentsElsewhere([input.threadId, ...descendants]),
+                descendantSet: Effect.succeed(new Set(descendants)),
+              });
             }),
           ),
           projections.getUsageCompactions(input.threadId),
@@ -162,7 +167,7 @@ const make = Effect.gen(function* () {
           mappingTruncated = mappingTruncated || accountMapping.truncated;
         }
       }
-      const result = yield* aggregateThreadUsage({
+      const { perSubagent, ...result } = yield* aggregateThreadUsage({
         ...input,
         now,
         weeklyStartMs,
@@ -209,11 +214,12 @@ const make = Effect.gen(function* () {
                 },
               }
             : result.compactions;
-      const value = {
+      const chat = {
         ...result,
         compactions,
+        ...(elsewhere > 0 ? { subagentsElsewhere: elsewhere } : {}),
         notes: [
-          "Observed transcripts on this environment, including subagents. Deleted history may be incomplete.",
+          "Observed transcripts on this computer, including subagents. Deleted history may be incomplete.",
           "Account attribution follows configured transcript homes; historical account switches cannot be distinguished.",
           ...(records.partial ? ["Some usage sources could not finish reporting."] : []),
           ...(mappingTruncated
@@ -229,6 +235,7 @@ const make = Effect.gen(function* () {
         ],
         ...(records.refreshing === true ? { refreshing: true as const } : {}),
       } satisfies ThreadUsage;
+      const value: ReadUsage = { chat, perSubagent };
       if (records.refreshing !== true) remember(key, recordsVersion, value);
       return value;
     }).pipe(
@@ -254,15 +261,20 @@ const make = Effect.gen(function* () {
           cached !== undefined &&
           cached.version === currentVersion
         ) {
-          const at = Date.parse(cached.value.readAt);
-          const week = cached.value.weeklyShare;
+          const at = Date.parse(cached.value.chat.readAt);
+          const week = cached.value.chat.weeklyShare;
           if (
             at <= now &&
-            now - at < THREAD_USAGE_CACHE_TTL_MS &&
+            now - at < UsageService.THREAD_RECORDS_MAX_STALE_MS &&
             (!week || now < Date.parse(week.endsAt))
           ) {
             const day = makeDayFormatter(input.timeZone);
-            if (day(at) === day(now)) return cached.value;
+            if (day(at) === day(now)) {
+              if (now - at < THREAD_USAGE_CACHE_TTL_MS) return cached.value;
+              // The client follows a provisional answer with one awaited refresh.
+              // Don't walk thousands of descendants to total the old corpus again.
+              return { ...cached.value, chat: { ...cached.value.chat, refreshing: true as const } };
+            }
           }
         }
         // A caller willing to show cached figures must not queue behind an
@@ -275,7 +287,11 @@ const make = Effect.gen(function* () {
         inFlight.set(flightKey, fiber);
         fiber.addObserver(() => inFlight.delete(flightKey));
         return yield* Fiber.join(fiber);
-      }),
+      }).pipe(
+        Effect.map(({ chat, perSubagent }) =>
+          input.perSubagent === true && perSubagent !== undefined ? { ...chat, perSubagent } : chat,
+        ),
+      ),
   });
 });
 export const layer = Layer.effect(ThreadUsageService, make);

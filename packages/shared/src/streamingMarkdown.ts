@@ -19,6 +19,8 @@ const PARTIAL_TAG = /^<\/?[A-Za-z][^<>\n]{0,200}$/;
 const BLOCK_START_AT = /[ \t]*(?:>|[-*+][ \t]|\d{1,9}[.)][ \t]|#{1,6}[ \t]|\|)/y;
 const LITERAL_URL = /https?:\/\/\S*/y;
 const LITERAL_MATH = /\$(?![\s$])[^$\n`]*[^\s$\\]\$(?!\d)/y;
+// An address with its title, or a path, which agents write with its spaces.
+const MAY_BE_ADDRESS = /^(?:\S*(?:\s\S*)?|(?:~?\/|[A-Za-z]:\\)[^\n]*)$/;
 // Text that never gets its closing mark must not stay hidden or styled for long.
 const MAX_HELD_CHARS = 2_000;
 const MAX_ITALIC_CHARS = 160;
@@ -327,7 +329,7 @@ function settleInline(source: string, codeEnd: string): string {
       if (source[end + 1] === "(") {
         const rawClose = closeParen![end + 1]!;
         const close = rawClose >= 0 && rawClose < limit ? rawClose : limit;
-        if (withinHold && close >= limit && !/\s\S*\s/.test(source.slice(end + 2, limit))) {
+        if (withinHold && close >= limit && MAY_BE_ADDRESS.test(source.slice(end + 2, limit))) {
           if (image) {
             limit = start;
             break;
@@ -452,6 +454,8 @@ function settleInline(source: string, codeEnd: string): string {
 export function settleStreamingMarkdown(text: string, codeEnd = ""): string {
   const { open, closedEnd } = findFences(text);
   if (open) return settleOpenFence(text, open);
+  // Dropping a complete closing fence would apply inline formatting to the code above it.
+  if (closedEnd === text.length) return text;
   const math = openDisplayMath(text.slice(closedEnd));
   if (math !== null) return text.slice(0, closedEnd + math);
   const decided = dropUndecidedLines(text);

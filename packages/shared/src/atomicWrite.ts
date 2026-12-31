@@ -8,11 +8,12 @@ import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
  * target is resolved first so the link survives and its destination is
  * rewritten, since renaming over the link itself would swap it for a regular file.
  */
-export const writeFileStringAtomically = <E = never, R = never>(input: {
+export const writeFileStringAtomically = <E = never, R = never, A = void>(input: {
   readonly filePath: string;
-  readonly contents: string;
-  /** Runs once the new contents are on disk; a failure leaves the target untouched. */
-  readonly beforeRename?: Effect.Effect<void, E, R>;
+  readonly contents: string | Uint8Array;
+  /** Runs on the staged file. A failure leaves the target untouched. The result is
+   * returned only once the rename succeeds. */
+  readonly beforeRename?: Effect.Effect<A, E, R> | ((tempPath: string) => Effect.Effect<A, E, R>);
   /**
    * Waits until the disk has the new contents, so a power cut leaves the old file or the new one
    * and never an empty one. Costs several milliseconds: for files nothing can rebuild.
@@ -39,13 +40,20 @@ export const writeFileStringAtomically = <E = never, R = never>(input: {
       );
       const tempPath = path.join(tempDirectory, "contents.tmp");
 
-      yield* fs.writeFileString(tempPath, input.contents);
+      yield* typeof input.contents === "string"
+        ? fs.writeFileString(tempPath, input.contents)
+        : fs.writeFile(tempPath, input.contents);
       if (input.flush) {
         yield* Effect.scoped(
           Effect.flatMap(fs.open(tempPath, { flag: "r+" }), (file) => file.sync),
         );
       }
-      if (input.beforeRename !== undefined) yield* input.beforeRename;
+      const check =
+        typeof input.beforeRename === "function"
+          ? input.beforeRename(tempPath)
+          : input.beforeRename;
+      const result = check === undefined ? undefined : yield* check;
       yield* fs.rename(tempPath, targetPath);
+      return result;
     }),
   );

@@ -3,6 +3,7 @@ import type {
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
 } from "@t3tools/contracts";
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import { sameReset } from "@t3tools/provider-core/server/usageLimits";
 import * as DateTime from "effect/DateTime";
 
@@ -65,7 +66,7 @@ const STALE_BOUNCE_WINDOW = 15 * MINUTE;
 /** After a stale bounce, the next post-reset probe arrives within a couple of polling intervals. */
 const STALE_SETTLE_WINDOW = 30 * MINUTE;
 
-const LOCAL_DAY = new Intl.DateTimeFormat("en-CA", {
+const LOCAL_DAY = localDateTimeFormatter("en-CA", {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",

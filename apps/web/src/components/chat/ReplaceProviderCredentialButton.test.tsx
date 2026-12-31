@@ -6,6 +6,8 @@ import {
   ThreadId,
   type OrchestrationV2Run,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { act, Activity, createContext } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -218,6 +220,42 @@ it("can retry after a saved key without saving it again", async () => {
   await act(async () => button("Try again").click());
   expect(harness.replace).toHaveBeenCalledOnce();
   expect(harness.start).toHaveBeenCalledTimes(2);
+});
+const lostReply = () =>
+  AsyncResult.failure(
+    Cause.fail(Object.assign(new Error("private input"), { _tag: "RpcClientError" })),
+  );
+
+it("keeps the key in its field without sending a message if the save reply is lost", async () => {
+  harness.replace.mockResolvedValueOnce(lostReply());
+  open();
+  enter("private input");
+  await act(async () => button("Save and try again").click());
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+    "SSHCode couldn’t confirm that the key was saved. Try again with the same key.",
+  );
+  expect(document.body.textContent).not.toContain("private input");
+  expect(document.querySelector("input")?.value).toBe("private input");
+  expect(harness.start).not.toHaveBeenCalled();
+  await act(async () => button("Save and try again").click());
+  expect(harness.start).toHaveBeenCalledOnce();
+});
+
+it("reports an unanswered continuation and retries it under its original id", async () => {
+  harness.start.mockResolvedValueOnce(lostReply());
+  open();
+  enter("private input");
+  await act(async () => button("Save and try again").click());
+  expect(document.body.textContent).toContain("API key saved.");
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+    "“Continue” may have arrived. Check the chat before trying again.",
+  );
+  expect(document.body.textContent).not.toContain("private input");
+  await act(async () => button("Try again").click());
+  expect(harness.replace).toHaveBeenCalledOnce();
+  expect(harness.start).toHaveBeenCalledTimes(2);
+  expect(harness.start.mock.calls[1]).toEqual(harness.start.mock.calls[0]);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 it("clears a dismissed key and does not retry a save completed after closing", async () => {
   const save = deferred<{ _tag: "Success" }>();

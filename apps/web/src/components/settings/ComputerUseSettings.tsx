@@ -269,7 +269,7 @@ function ComputerUseEnvironmentSettings({
         <SettingsRow
           serverScoped
           title="Enable Computer use"
-          description="Agents can control apps on this computer. Off until you turn it on."
+          description={`Agents can control apps on this computer.${settings.enabled ? "" : " Off until you turn it on."}`}
           control={
             <Switch
               aria-label="Enable Computer use"

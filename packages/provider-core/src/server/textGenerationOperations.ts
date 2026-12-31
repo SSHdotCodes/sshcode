@@ -33,7 +33,7 @@ export type Operation = keyof ProviderTextGeneration;
 /** One prompt for a provider to run. */
 export interface Request<
   S extends Schema.Top,
-  O extends Operation = Exclude<Operation, "generateOverviewBriefing">,
+  O extends Operation = Exclude<Operation, "generateOverviewBriefing" | "findLinks">,
 > {
   readonly operation: O;
   readonly cwd: string;
@@ -68,6 +68,18 @@ export type Runner = <S extends Schema.Top>(
 
 export const OVERVIEW_BRIEFING_INSTRUCTIONS =
   "Write what is happening now in the owner's SSHCode chats in one or two short sentences of at most 30 words, not counting links. Use only the supplied chat digest. Lead with what needs the owner, then what is running or just finished, with specific outcomes. Plain words, no labels or headings. Copy the supplied chat links exactly. When nothing matters, say All quiet.";
+
+const FoundLinks = Schema.Struct({ links: Schema.Array(Schema.String) });
+
+/** For a runner that lets this operation, and no other, search the web. */
+export const findLinks =
+  (
+    run: <S extends Schema.Top>(
+      request: Request<S, "findLinks">,
+    ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>,
+  ): NonNullable<ProviderTextGeneration["findLinks"]> =>
+  (input) =>
+    run({ operation: "findLinks", ...input, outputSchema: FoundLinks });
 
 const OverviewBriefingOutput = Schema.Struct({
   output: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(800)),

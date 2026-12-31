@@ -25,12 +25,30 @@ const computer = vi.hoisted(() => ({
   offline: false,
   offlineFrom: 0,
   /** The save with this number is lost with the connection, once the test lets go of it. */
-  lost: null as null | { write: number; gone: Promise<void> },
+  lost: null as null | { write: number; gone: Promise<void>; reachedDisk?: boolean },
   restoreRace: false,
+  /** Every save fails, as on a full disk. */
+  full: false,
 }));
+/** What the browser stored for the next window. */
+const stored = vi.hoisted(() => new Map<string, { key: string; owner: string }>());
+vi.mock("./unsavedFileRecords", async (original) => {
+  const { makeUnsavedFileRecords } = await original<typeof import("./unsavedFileRecords")>();
+  const { keep, takeOver, forgetComputer } = makeUnsavedFileRecords(
+    {
+      list: async () => [...stored.values()] as never,
+      put: async (record) => stored.set(record.key, record),
+      putNow: (record) => void stored.set(record.key, record),
+      remove: async (record) => stored.delete(record.key),
+    },
+    undefined,
+  );
+  return { keepUnsavedFile: keep, takeOverUnsavedFiles: takeOver, forgetComputer };
+});
 const mocks = vi.hoisted(() => ({
   addToast: vi.fn(),
   closeToast: vi.fn(),
+  updateToast: vi.fn(),
   readFile: null as unknown,
   readWithRevision: null as unknown,
   optimisticFile: null as unknown,
@@ -43,7 +61,10 @@ vi.mock("~/state/projects", () => ({
     writeFile: {},
   },
 }));
-vi.mock("~/state/environments", () => ({ useConnectedEnvironmentIds: () => ["computer"] }));
+vi.mock("~/state/environments", () => ({
+  readConnectedEnvironmentIds: () => ["computer"],
+  useConnectedEnvironmentIds: () => ["computer"],
+}));
 vi.mock("~/state/filesystem", () => ({}));
 vi.mock("~/state/queries", () => ({}));
 vi.mock("~/state/session", () => ({
@@ -52,7 +73,7 @@ vi.mock("~/state/session", () => ({
 }));
 vi.mock("~/components/ui/toast", async () => ({
   stackedThreadToast: (await import("~/components/ui/toastHelpers")).stackedThreadToast,
-  toastManager: { add: mocks.addToast, close: mocks.closeToast },
+  toastManager: { add: mocks.addToast, close: mocks.closeToast, update: mocks.updateToast },
 }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand:
@@ -60,15 +81,28 @@ vi.mock("~/state/use-atom-command", () => ({
     async ({ input }: { input: ProjectWriteFileInput }) => {
       computer.writes += 1;
       if (computer.lost?.write === computer.writes) {
+        if (computer.lost.reachedDisk) computer.disk = input.contents;
         await computer.lost.gone;
         return AsyncResult.failure(Cause.fail(new Error("The connection was lost.")));
       }
       // A read sent now meets the same outage.
       computer.offline = computer.offlineFrom === computer.writes;
+      if (computer.full)
+        return AsyncResult.failure(
+          Cause.fail(
+            new ProjectWriteFileError({
+              ...input,
+              failure: "operation_failed",
+              operation: "write-file",
+            }),
+          ),
+        );
       if (computer.restoreRace && computer.writes === 2) computer.disk = "restored by agent\n";
       if (
         (input.createOnly && computer.disk !== null && computer.disk !== input.contents) ||
-        (input.ifRevision !== undefined && input.ifRevision !== `rev:${computer.disk}`)
+        (computer.namesRevisions &&
+          input.ifRevision !== undefined &&
+          input.ifRevision !== `rev:${computer.disk}`)
       )
         return AsyncResult.failure(
           Cause.fail(new ProjectWriteFileError({ ...input, failure: "file_changed" })),
@@ -82,11 +116,14 @@ vi.mock("~/state/use-atom-command", () => ({
 }));
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { withdrawFileQuestion } from "./askWhichFileToKeep";
 import {
+  clearProjectFileQueryData,
   getProjectFileContents,
   getUnsavedProjectFileQueryData,
   setProjectFileQueryData,
 } from "./projectFilesQueryState";
+import { UnsavedFileSaves } from "./UnsavedFileSaves";
 import { useFileSaveCoordinator } from "./useFileSaveCoordinator";
 
 let renderer: ReactTestRenderer | null = null;
@@ -132,12 +169,15 @@ beforeEach(async () => {
   vi.stubGlobal("window", new EventTarget());
   mocks.addToast.mockReset().mockReturnValue("toast");
   mocks.closeToast.mockReset();
+  mocks.updateToast.mockReset();
   pending.mockReset();
   computer.disk = "one\ntwo\nthree\nfour\n";
   computer.namesRevisions = true;
   computer.writes = 0;
   computer.lost = null;
   computer.restoreRace = false;
+  computer.full = false;
+  stored.clear();
   computer.offline = false;
   computer.offlineFrom = 0;
   mocks.optimisticFile = Atom.make(null);
@@ -175,7 +215,10 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => renderer?.unmount());
   renderer = null;
-  await vi.runAllTimersAsync();
+  // A test can end with an edit that is still tried again and again.
+  clearProjectFileQueryData(environmentId, "/repo", path);
+  await vi.advanceTimersByTimeAsync(30_000);
+  withdrawFileQuestion([environmentId, "/repo", path]);
   unmountQuery();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -347,6 +390,49 @@ it("does not recreate a deleted file blindly when the computer goes away", async
   expect(shown()).toBe("mine\n");
 });
 
+it("keeps a failed restore within reach after the editor closed", async () => {
+  computer.disk = null;
+  type("mine\n");
+  await settle();
+  await act(async () => renderer!.unmount());
+  renderer = null;
+  await settle();
+  computer.offline = true;
+  await answer("Keep my edit");
+  expect(mocks.closeToast).not.toHaveBeenCalled();
+  expect(mocks.updateToast).toHaveBeenCalledWith(
+    "toast",
+    expect.objectContaining({
+      description: expect.stringContaining("Your edit is still here"),
+    }),
+  );
+  expect(mocks.addToast).toHaveBeenCalledOnce();
+  expect(computer.disk).toBeNull();
+  computer.offline = false;
+  await answer("Keep my edit");
+  expect(computer.disk).toBe("mine\n");
+  expect(mocks.closeToast).toHaveBeenCalledExactlyOnceWith("toast");
+});
+
+it("checks a replacement again after a failed restore, even on a double click", async () => {
+  computer.disk = null;
+  type("mine\n");
+  await settle();
+  computer.offline = true;
+  const keep = mocks.addToast.mock.lastCall![0].actionProps.onClick;
+  keep();
+  keep();
+  await settle();
+  expect(mocks.updateToast).toHaveBeenCalledOnce();
+  computer.offline = false;
+  computer.disk = "newer\n";
+  await answer("Keep my edit");
+  expect(computer.disk).toBe("newer\n");
+  expect(mocks.addToast).toHaveBeenCalledTimes(2);
+  await answer("Use the other change");
+  expect(shown()).toBe("newer\n");
+});
+
 it("keeps a replacement made while a restore is on its way to the computer", async () => {
   computer.disk = null;
   computer.restoreRace = true;
@@ -466,4 +552,175 @@ it("follows agent edits after losing the connection just after a save", async ()
   await settle();
   expect(computer.disk).toBe("agent!\n");
   expect(mocks.addToast).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["one!!\ntwo\nthree\nfour\n", "goes on typing"],
+  ["one\ntwo\nthree\nfour\n", "takes the edit back"],
+])("saves %j when the answer to the save before it was lost: the person %s", async (next) => {
+  let lose = () => {};
+  const gone = new Promise<void>((resolve) => (lose = resolve));
+  computer.lost = { write: 1, gone, reachedDisk: true };
+  type("one!\ntwo\nthree\nfour\n");
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(computer.disk).toBe("one!\ntwo\nthree\nfour\n");
+  type(next);
+  lose();
+  await settle();
+  expect(computer.disk).toBe(next);
+  expect(shown()).toBe(next);
+  expect(mocks.addToast).not.toHaveBeenCalled();
+});
+
+it("says that a file is not saved, and saves it by itself once the disk has room", async () => {
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  expect(mocks.addToast).toHaveBeenCalledOnce();
+  expect(mocks.addToast.mock.lastCall![0]).toMatchObject({
+    type: "error",
+    title: "notes.md is not saved",
+    timeout: 0,
+  });
+  expect(mocks.addToast.mock.lastCall![0].description).toContain("disk is not full");
+
+  // The tab is closed. The words are still nowhere but here.
+  await act(async () => renderer?.unmount());
+  renderer = null;
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(mocks.addToast).toHaveBeenCalledOnce();
+  expect(mocks.closeToast).not.toHaveBeenCalled();
+  expect(shown()).toBe("one!\ntwo\nthree\nfour\n");
+
+  computer.full = false;
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+  expect(computer.disk).toBe("one!\ntwo\nthree\nfour\n");
+  expect(mocks.closeToast).toHaveBeenCalledExactlyOnceWith("toast");
+  expect(pending).toHaveBeenLastCalledWith(path, false);
+  const { writes } = computer;
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(computer.writes).toBe(writes);
+});
+
+it("does not bring a closed notice back at every try", async () => {
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  mocks.addToast.mock.lastCall![0].onClose();
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(mocks.addToast).toHaveBeenCalledOnce();
+  computer.full = false;
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+
+  computer.full = true;
+  type("one!!\ntwo\nthree\nfour\n");
+  await settle();
+  expect(mocks.addToast).toHaveBeenCalledTimes(2);
+  // Its folder is gone for good, say.
+  mocks.addToast.mock.lastCall![0].data.secondaryActionProps.onClick();
+  await settle();
+  expect(shown()).toBe("one!\ntwo\nthree\nfour\n");
+  expect(getUnsavedProjectFileQueryData(environmentId, "/repo", path)).toBeNull();
+  const { writes } = computer;
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(computer.writes).toBe(writes);
+});
+
+/** The app is closed and opened again: nothing in memory is left. */
+const restart = async () => {
+  await act(async () => renderer?.unmount());
+  const [record] = [...stored.values()];
+  clearProjectFileQueryData(environmentId, "/repo", path);
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+  expect(stored.size).toBe(0);
+  if (record) stored.set("gone", { ...record, key: "gone", owner: "gone" });
+  mocks.addToast.mockClear();
+  await act(async () => {
+    renderer = create(<UnsavedFileSaves />);
+  });
+};
+
+it("saves what was typed before a restart, beside what an agent changed meanwhile", async () => {
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  computer.disk = "one\ntwo\nthree\nFOUR\n";
+  computer.full = false;
+  await restart();
+  await settle();
+  expect(computer.disk).toBe("one!\ntwo\nthree\nFOUR\n");
+  expect(mocks.addToast).not.toHaveBeenCalled();
+  expect(stored.size).toBe(0);
+});
+
+it("goes on after a restart from a save whose answer never came", async () => {
+  computer.lost = { write: 1, gone: new Promise(() => {}), reachedDisk: true };
+  type("one!\ntwo\nthree\nfour\n");
+  await act(() => vi.advanceTimersByTimeAsync(600));
+  type("one!!\ntwo\nthree\nfour\n");
+  await settle();
+  expect(computer.disk).toBe("one!\ntwo\nthree\nfour\n");
+  await restart();
+  await settle();
+  expect(computer.disk).toBe("one!!\ntwo\nthree\nfour\n");
+  expect(mocks.addToast).not.toHaveBeenCalled();
+});
+
+it("asks after a restart when an agent changed the same line meanwhile", async () => {
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  computer.disk = "ONE\ntwo\nthree\nfour\n";
+  computer.full = false;
+  await restart();
+  await settle();
+  expect(computer.disk).toBe("ONE\ntwo\nthree\nfour\n");
+  expect(stored.size).toBe(1);
+  await answer("Keep my edit");
+  expect(computer.disk).toBe("one!\ntwo\nthree\nfour\n");
+  expect(stored.size).toBe(0);
+});
+
+it("checks the file before replaying an edit from a server without revisions", async () => {
+  computer.namesRevisions = false;
+  appAtomRegistry.refresh(mocks.readFile as Atom.Atom<unknown>);
+  await settle();
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  computer.disk = "ONE\ntwo\nthree\nfour\n";
+  computer.full = false;
+  await restart();
+  await settle();
+  expect(computer.disk).toBe("ONE\ntwo\nthree\nfour\n");
+  expect(stored.size).toBe(1);
+  await answer("Keep my edit");
+  expect(computer.disk).toBe("one!\ntwo\nthree\nfour\n");
+});
+
+it("checks before replaying an edit after the computer rolls back to an older version", async () => {
+  computer.full = true;
+  type("one!\ntwo\nthree\nfour\n");
+  await settle();
+  computer.disk = "ONE\ntwo\nthree\nfour\n";
+  computer.full = false;
+  computer.namesRevisions = false;
+  await restart();
+  await settle();
+  expect(computer.disk).toBe("ONE\ntwo\nthree\nfour\n");
+  expect(stored.size).toBe(1);
+  await answer("Use the other change");
+  expect(shown()).toBe("ONE\ntwo\nthree\nfour\n");
+});
+
+it("does not write the same file a second time when only the answer was lost", async () => {
+  computer.lost = { write: 1, gone: new Promise(() => {}), reachedDisk: true };
+  type("already written\n");
+  await settle();
+  expect(computer.writes).toBe(1);
+  await restart();
+  await settle();
+  expect(computer.writes).toBe(1);
+  expect(computer.disk).toBe("already written\n");
+  expect(stored.size).toBe(0);
 });

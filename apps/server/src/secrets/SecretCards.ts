@@ -2,6 +2,7 @@ import {
   SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   secretNames,
   TurnItemId,
+  type ApiKeyRequest,
   type OrchestrationV2TurnItem,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -60,6 +61,9 @@ function sameLabel(a: string, b: string) {
   return first.length > 0 && second.length > 0 ? sameSet(first, second) : one.title === two.title;
 }
 
+/** The end of a connect request is not part of what it asks for. */
+const askedConnection = ({ connect }: ApiKeyRequest) =>
+  connect && { keyId: connect.keyId, connection: connect.connection };
 type Asked = Pick<SecretCard, "label" | "fields" | "apiKey">;
 /**
  * Whether two cards of one chat ask for the same thing. Anything unsure is not the same: a second
@@ -67,6 +71,12 @@ type Asked = Pick<SecretCard, "label" | "fields" | "apiKey">;
  */
 export function sameSecretCard(a: Asked, b: Asked) {
   if (a.apiKey || b.apiKey) {
+    if (a.apiKey?.connect || b.apiKey?.connect)
+      return (
+        !!a.apiKey &&
+        !!b.apiKey &&
+        Equal.equals(askedConnection(a.apiKey), askedConnection(b.apiKey))
+      );
     if (a.apiKey?.access || b.apiKey?.access)
       return (
         Equal.equals(a.apiKey?.access?.keys, b.apiKey?.access?.keys) &&

@@ -11,28 +11,46 @@ import { projectSubagentForWire } from "./WireProjection.ts";
 const LINE_LENGTH = 400;
 
 /**
- * A lead's own records of the finished subagents that still have a chat, here or on the other
- * computer. An opened chat carries only the ones of its newest turns, and the subagent's own
- * computer knows nothing of the lead.
+ * Older reports include local chats that can still be read and remote chats. The first page
+ * already has the local rows, so it only needs ids for remote and deleted chats.
  */
-const finishedRows = (sql: SqlClient.SqlClient, threadId: ThreadId, remoteOnly: boolean) => sql`
+const finishedRows = (sql: SqlClient.SqlClient, threadId: ThreadId, idsOnly: boolean) => sql`
   FROM orchestration_v2_projection_subagents AS task
     INDEXED BY orchestration_v2_projection_subagents_thread_idx
   LEFT JOIN orchestration_v2_projection_threads AS child ON child.thread_id = task.child_thread_id
   WHERE task.thread_id = ${threadId} AND task.child_thread_id IS NOT NULL
     AND task.status NOT IN ('pending', 'running', 'waiting')
-    AND CASE WHEN child.thread_id IS NULL
-      THEN json_extract(task.payload_json, '$.remote.environmentId') IS NOT NULL
-      ELSE ${remoteOnly ? sql`0` : sql`child.deleted_at IS NULL`} END
+    AND ${
+      idsOnly
+        ? sql`(child.thread_id IS NULL OR child.deleted_at IS NOT NULL)`
+        : sql`CASE WHEN child.thread_id IS NULL
+            THEN json_extract(task.payload_json, '$.remote.environmentId') IS NOT NULL
+            ELSE child.deleted_at IS NULL END`
+    }
 `;
 
-/** The chats of the finished subagents that ran on another computer. */
-export const readRemoteFinishedIds = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
-  sql<{ readonly child_thread_id: ThreadId }>`
-    SELECT DISTINCT task.child_thread_id ${finishedRows(sql, threadId, true)}
+/** Deleted chats still have reports in the lead's transcript after a fresh connection. */
+export const readFinishedChatIds = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
+  sql<{ readonly child_thread_id: ThreadId; readonly remote: number }>`
+    SELECT DISTINCT
+      task.child_thread_id,
+      child.thread_id IS NULL
+        AND json_extract(task.payload_json, '$.remote.environmentId') IS NOT NULL AS remote
+    ${finishedRows(sql, threadId, true)}
   `.pipe(
     NodeSqliteClient.readOnly,
-    Effect.map((rows) => rows.map((row) => row.child_thread_id)),
+    Effect.map((rows) => {
+      const remoteFinishedIds = new Set<ThreadId>();
+      const deletedFinishedIds = new Set<ThreadId>();
+      for (const row of rows) {
+        (row.remote ? remoteFinishedIds : deletedFinishedIds).add(row.child_thread_id);
+      }
+      for (const id of remoteFinishedIds) deletedFinishedIds.delete(id);
+      return {
+        remoteFinishedIds: [...remoteFinishedIds],
+        deletedFinishedIds: [...deletedFinishedIds],
+      };
+    }),
   );
 
 /** Every finished subagent's newest record, oldest first, with its long texts cut to a line. */

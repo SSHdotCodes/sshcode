@@ -942,6 +942,8 @@ export const ServerConfig = Schema.Struct({
   saveFiles: Schema.optionalKey(Schema.Boolean),
   /** The owner can save an uploaded file in a project via projects.writeFile. */
   projectFileUploads: Schema.optionalKey(Schema.Boolean),
+  /** The owner can create, rename, copy and delete files via projects.changeEntry. */
+  projectFileChanges: Schema.optionalKey(Schema.Boolean),
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   threadSearchProgressive: Schema.optionalKey(Schema.Boolean),

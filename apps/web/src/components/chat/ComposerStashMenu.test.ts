@@ -1,10 +1,13 @@
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import {
   formatComposerContextReference,
   toComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
-import { stashEntrySnippet } from "./ComposerStashMenu";
+import { stashEntrySnippet, stashEntryText } from "./ComposerStashMenu";
 
 const entry = (prompt: string) => ({
   id: "stash-1",
@@ -42,5 +45,24 @@ describe("stashEntrySnippet", () => {
       }),
     ).toBe("(2 images)");
     expect(stashEntrySnippet({ ...entry(""), pendingImageCount: 1 })).toBe("(1 image)");
+  });
+
+  it("shows quote words and masks quoted paths while Screen recording privacy is on", () => {
+    const quote = serializeAssistantCitation({
+      version: 1,
+      environmentId: EnvironmentId.make("local"),
+      threadId: ThreadId.make("t1"),
+      messageId: MessageId.make("m1"),
+      text: "Check src/almond.ts:12-18 here.",
+      start: 0,
+      end: 31,
+      prefix: "",
+      suffix: "",
+    });
+    expect(stashEntryText(entry(quote), false)).toBe("Check src/almond.ts:12-18 here.");
+    const hidden = stashEntryText(entry(quote), true);
+    expect(hidden).not.toContain("almond");
+    expect(hidden).not.toContain("t3-citation://");
+    expect(hidden).toBe(`Check ${privacyLabel(true, "File", "src/almond.ts", "")} here.`);
   });
 });

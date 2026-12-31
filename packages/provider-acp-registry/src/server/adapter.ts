@@ -150,14 +150,19 @@ export interface AcpRegistryAdapterV2Options {
 const MISTRAL_VIBE_RATE_LIMITED = -31001;
 const DEVIN_RATE_LIMITED = -32010;
 
-function isMistralVibeImageLimit(cause: unknown): cause is EffectAcpErrors.AcpRequestError {
-  return (
-    isAcpRequestError(cause) &&
-    (cause.code === 3051 ||
-      /total number of images exceeds the maximum allowed of 8\b|"code"\s*:\s*"?3051\b/iu.test(
-        acpRequestErrorMessage(cause),
-      ))
-  );
+function mistralVibeImageLimit(cause: EffectAcpErrors.AcpRequestError) {
+  // In an API response 3051 also covers sampling errors, long prompts and
+  // models without vision. Only a count refusal calls for a new session.
+  const message = acpRequestErrorMessage(cause);
+  const count = /\btotal number of images exceeds the maximum allowed of ([1-9]\d{0,8})\b/iu.exec(
+    message,
+  )?.[1];
+  if (count) return count;
+  // Keep the original fallback for a bare ACP 3051 with no explanation.
+  return cause.code === 3051 &&
+    /^(?:request rejected|bad request|invalid request|internal error)[.!]?$/iu.test(message.trim())
+    ? "8"
+    : undefined;
 }
 
 const VIBE_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -402,18 +407,19 @@ export function acpRegistryPromptFailure(
   observedAtMs?: number,
   replyText?: string,
 ) {
-  if (agentId === "mistral-vibe" && isMistralVibeImageLimit(cause)) {
+  const request = isAcpRequestError(cause) ? cause : undefined;
+  const cap = agentId === "mistral-vibe" && request ? mistralVibeImageLimit(request) : undefined;
+  if (cap && request) {
     return makeProviderFailure({
       code: "3051",
       class: "provider_error",
-      message: acpRequestErrorMessage(cause),
+      message: acpRequestErrorMessage(request),
       summary: freshSessionAttempted
-        ? "SSHCode couldn’t recover from Mistral’s 8-image limit, so start a new chat with fewer images."
-        : "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat, then try again.",
+        ? `SSHCode couldn’t recover from Mistral’s ${cap}-image limit, so start a new chat with fewer images.`
+        : `This chat exceeds Mistral’s ${cap}-image limit, so remove images or start a new chat, then try again.`,
       retryable: false,
     });
   }
-  const request = isAcpRequestError(cause) ? cause : undefined;
   const native = request === undefined ? undefined : acpRequestErrorMessage(request);
   const message =
     native === undefined
@@ -705,10 +711,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           extractSubagentUpdate: extractVibeSubagentUpdate,
           subagentsIdleOnTurnCompletion: true,
           requireAdvertisedModel: true,
-          freshSessionOnPromptFailure: (cause) =>
-            isMistralVibeImageLimit(cause)
-              ? "Mistral’s 8-image limit was reached. Continued with text history."
-              : undefined,
+          freshSessionOnPromptFailure: (cause) => {
+            const cap = isAcpRequestError(cause) && mistralVibeImageLimit(cause);
+            return cap
+              ? `Mistral’s ${cap}-image limit was reached. Continued with text history.`
+              : undefined;
+          },
         }
       : {}),
     ...(isDevin
@@ -745,6 +753,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(kimiDiscovery
       ? {
           ...kimiBackgroundWork,
+          elicitationQuestionsInMessage: true,
+          keepsShellCommands: true,
           normalizeSessionUpdate: kimiToolInput,
           normalizeToolCall: normalizeKimiToolCall,
           extractSubagentUpdate: extractKimiSubagentUpdate,
@@ -826,7 +836,11 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }
       : {}),
     ...(isDevin
-      ? { steer: (input) => steerDevinTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }) }
+      ? {
+          steer: (input) => steerDevinTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
+          // A prompt can still be waiting for Devin's next step when its offer returns.
+          steerWaitsForNextReply: true,
+        }
       : {}),
     ...(isMiniMax
       ? {

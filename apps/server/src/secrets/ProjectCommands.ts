@@ -14,7 +14,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import type * as Semaphore from "effect/Semaphore";
-import { privateToolChat } from "../bots/botsRuntime.ts";
+import { chatPrivacyKnown, localLeads, privateToolChat } from "../bots/botsRuntime.ts";
 import type { StoredKey } from "./ApiKeyLedger.ts";
 import type { ApiKeyVault } from "./ApiKeyVault.ts";
 import {
@@ -22,6 +22,8 @@ import {
   encodeLease,
   launchProof,
   launchAccount,
+  LEASE_BYTES,
+  LEASE_ENDED,
   tokenPattern,
   type CommandLease,
 } from "./CommandLease.ts";
@@ -29,10 +31,12 @@ import {
   addApprovals,
   addSavedApproval,
   approvalFor,
+  behindAddress,
   describeCommand,
   invalidProject,
   projectRows,
   removeApprovals,
+  removeMark,
   savedForChat,
   validCommand,
   type CommandGrant,
@@ -57,6 +61,7 @@ const check = <T>(fn: () => T) => Effect.try({ try: fn, catch: asError });
 
 export function makeProjectCommands(input: {
   machine: ApiKeyDevice;
+  alone?: boolean;
   lock: Semaphore.Semaphore;
   sweep: Effect.Effect<readonly StoredKey[], ApiKeyError>;
   persist: (rows: readonly StoredKey[]) => Effect.Effect<void, ApiKeyError>;
@@ -65,7 +70,7 @@ export function makeProjectCommands(input: {
   vault: ApiKeyVault["Service"];
   run: <T>(work: Effect.Effect<T, ApiKeyError>) => Promise<T>;
 }) {
-  const { machine, sweep, persist, gate, vault, lock, usage, run } = input;
+  const { machine, alone, sweep, persist, gate, vault, lock, usage, run } = input;
   // Per-install secret in the owner's OS vault. Only that OS user's CLI can
   // read it, so it must exist before a ticket is handed out.
   const launchSecret = Effect.gen(function* () {
@@ -74,36 +79,110 @@ export function makeProjectCommands(input: {
     yield* vault.set(launchAccount, Redacted.make(NodeCrypto.randomBytes(32).toString("hex")));
   });
 
+  /** Running commands that end when this server stops, by the ticket each one was started with. */
+  const ending = new Map<object, { readonly thread: ThreadId; readonly ticket: string }>();
+
   const revoke = (id: string) =>
     Effect.gen(function* () {
       const rows = yield* sweep;
       const now = yield* Clock.currentTimeMillis;
-      const next = yield* check(() => removeApprovals(rows, machine, id, now));
+      const next = yield* check(() => removeApprovals(rows, machine, id, now, alone));
       if (next.some((r, i) => r !== rows[i])) yield* persist(next);
     }).pipe(lock.withPermits(1));
 
-  const approve = (thread: ThreadId, access: ProjectKeyAccess, repo?: KeyRepo) =>
+  /** `itself`: the card said that commands of the chat get the key itself too. */
+  const approve = (thread: ThreadId, access: ProjectKeyAccess, repo?: KeyRepo, itself = false) =>
     Effect.gen(function* () {
       if (!privateToolChat(thread)) return yield* invalidProject();
       const id = NodeCrypto.randomUUID();
       const rows = yield* sweep;
       const now = yield* Clock.currentTimeMillis;
-      const next = yield* check(() => addApprovals(rows, thread, access, repo, machine, id, now));
+      const next = yield* check(() =>
+        addApprovals(
+          rows,
+          thread,
+          access,
+          repo,
+          machine,
+          id,
+          now,
+          undefined,
+          alone,
+          itself,
+          localLeads(thread),
+        ),
+      );
       if (next.some((r, i) => r !== rows[i])) yield* persist(next);
       return id;
     }).pipe(lock.withPermits(1));
 
-  /** Saving an all-chat key from a chat's card also approves it for that chat. */
-  const approveSaved = (chat: KeyChat, id: string) =>
+  /**
+   * Saving or choosing a key on a chat's card, or allowing one of its programs, also approves
+   * the key for that chat. With `itself` the chat's commands get the key itself too, and its own
+   * key, which needs no approval otherwise, is recorded for that. Returns how to take it back.
+   */
+  const approveSaved = (chat: KeyChat, id: string, name?: string, itself = false) =>
     Effect.gen(function* () {
       if (!privateToolChat(chat.id)) return yield* invalidProject();
       const rows = yield* sweep;
       const now = yield* Clock.currentTimeMillis;
+      const approval = NodeCrypto.randomUUID();
       const next = yield* check(() =>
-        addSavedApproval(rows, chat, id, machine, NodeCrypto.randomUUID(), now),
+        addSavedApproval(
+          rows,
+          chat,
+          id,
+          machine,
+          approval,
+          now,
+          name,
+          alone,
+          itself,
+          localLeads(chat.id),
+        ),
       );
-      if (next?.some((r, i) => r !== rows[i])) yield* persist(next);
+      if (!next?.some((r, i) => r !== rows[i])) return { undo: Effect.void };
+      yield* persist(next);
+      const before = rows.find((r) => r.id === id)?.projectPermissions ?? [];
+      const marked = next
+        .find((r) => r.id === id)
+        ?.projectPermissions?.find(
+          (p) => p.itself && before.some((o) => o.id === p.id && !o.itself),
+        );
+      return { undo: marked ? unmark(marked.id) : revoke(approval) };
     }).pipe(lock.withPermits(1));
+
+  const unmark = (id: string) =>
+    Effect.gen(function* () {
+      const rows = yield* sweep;
+      const now = yield* Clock.currentTimeMillis;
+      const next = yield* check(() => removeMark(rows, machine, id, now, alone));
+      if (next.some((r, i) => r !== rows[i])) yield* persist(next);
+    }).pipe(lock.withPermits(1));
+
+  /** Whether a yes on a card for this connection also lets the chat's commands get the key. */
+  const coversChat = (
+    thread: ThreadId,
+    id: string,
+    connection: { readonly kind: string; readonly device: ApiKeyDevice },
+  ) =>
+    connection.kind !== "command" || connection.device !== machine
+      ? Effect.succeed(false)
+      : sweep.pipe(
+          Effect.flatMap((rows) =>
+            check(() =>
+              behindAddress(
+                rows,
+                { device: machine, id: thread, title: "Chat" },
+                id,
+                machine,
+                alone,
+              ),
+            ),
+          ),
+          Effect.orElseSucceed(() => false),
+          lock.withPermits(1),
+        );
 
   const issue = (caller: ProjectCaller, grants: readonly CommandGrant[]) =>
     Effect.tryPromise({
@@ -118,7 +197,19 @@ export function makeProjectCommands(input: {
         const ticket = await gate.mcp(
           thread,
           async (stream, request) => {
-            gate.guard(stream, { thread, valid, privateNow });
+            // Said before the close, so the launcher can tell it from a server that stopped. A
+            // server that stops loses its index of linked chats before this
+            // connection: every chat reads as not private then, and that is no order to end.
+            const end = () => {
+              if (!chatPrivacyKnown() || stream.destroyed || stream.writableEnded)
+                return void stream.destroy();
+              stream.end(LEASE_ENDED);
+              // @effect-diagnostics-next-line globalTimers:off -- Cancelled on socket close and unrefed.
+              const late = NodeTimers.setTimeout(() => stream.destroy(), 2_000);
+              late.unref();
+              stream.once("close", () => NodeTimers.clearTimeout(late));
+            };
+            gate.guard(stream, { thread, valid, privateNow }, end);
             const encoded = request.headers["x-sshcode-cwd"];
             const nonce = request.headers["x-sshcode-nonce"];
             const presented = request.headers["x-sshcode-proof"];
@@ -151,17 +242,28 @@ export function makeProjectCommands(input: {
                 const rows = yield* recheck;
                 const local: CommandLease["local"][number][] = [];
                 let modal: CommandLease["modal"];
+                const native: NonNullable<CommandLease["native"]>[number][] = [];
                 let until = Infinity;
-                for (const { key } of grants) {
+                for (const { key, itself } of grants) {
                   for (const id of [key.id, key.partnerId]) {
                     if (!id) continue;
                     const row = rows.find((r) => r.id === id);
-                    if (!row || !(yield* vault.get(id)))
-                      return yield* new ApiKeyError({ reason: "unavailable" });
+                    if (!row) return yield* new ApiKeyError({ reason: "unavailable" });
+                    if (!(yield* vault.get(id)))
+                      return yield* new ApiKeyError({ reason: "storage" });
                     until = Math.min(until, row.expiresAt ?? Infinity);
                   }
-                  if (key.endpoint === null) {
-                    if (!key.partnerId || modal) return yield* invalidProject();
+                  if (key.endpoint === null || itself) {
+                    if (!key.partnerId) {
+                      native.push({
+                        id: key.id,
+                        // Under its own name. The provider's variable stays unset for a key
+                        // that has an address: no program finds it there unasked.
+                        variables: [...new Set([itself ? key.savedAs : key.variable, key.name])],
+                      });
+                      continue;
+                    }
+                    if (modal) return yield* invalidProject();
                     modal = { id: key.partnerId, secret: key.id };
                     continue;
                   }
@@ -194,17 +296,46 @@ export function makeProjectCommands(input: {
                 }
                 // The server only vouches for references. No credential ever goes
                 // over the wire, even for a native client that needs environment delivery.
-                const body = encodeLease({ local, ...(modal ? { modal } : {}) });
-                const proof = modal ? launchProof(signing, nonce, cwd, ticket, body) : "";
+                const held = {
+                  local,
+                  ...(modal ? { modal } : {}),
+                  ...(native.length ? { native } : {}),
+                };
+                // A command that holds all its keys goes on when this server stops, and looks in
+                // the key list by itself. One through the address has no address then, and what a
+                // chat got from the other computer is not in this list.
+                const alone = encodeLease({
+                  ...held,
+                  watch: {
+                    access: {
+                      chat: caller.chat,
+                      ...(caller.repo ? { repo: caller.repo } : {}),
+                      keys: grants.map(({ key }) => key),
+                    },
+                    ancestors: caller.ancestors ?? [],
+                    grants: grants.map(({ approvalId, itself }) => ({
+                      ...(approvalId ? { approvalId } : {}),
+                      ...(itself ? { itself } : {}),
+                    })),
+                  },
+                });
+                const body =
+                  local.length || caller.peerGrants || Buffer.byteLength(alone) > LEASE_BYTES - 256
+                    ? encodeLease(held)
+                    : alone;
+                const proof =
+                  modal || native.length ? launchProof(signing, nonce, cwd, ticket, body) : "";
                 yield* recheck;
                 return {
                   line: proof + ":" + body + "\n",
+                  alone: body === alone,
                   until,
                   now: yield* Clock.currentTimeMillis,
                 };
               }).pipe(lock.withPermits(1)),
             );
-            if (stream.destroyed || lease.now >= lease.until) throw new Error();
+            if (stream.destroyed || stream.writableEnded || lease.now >= lease.until)
+              throw new Error();
             await new Promise<void>((resolve) => {
               let expiry: ReturnType<typeof NodeTimers.setTimeout> | undefined;
               function expire(ms: number) {
@@ -212,28 +343,31 @@ export function makeProjectCommands(input: {
                 const delay = Math.min(ms, 2_147_483_647);
                 // @effect-diagnostics-next-line globalTimers:off -- Cancelled on socket close and unrefed with the listener.
                 expiry = NodeTimers.setTimeout(() => {
-                  if (ms <= delay) stream.destroy();
+                  if (ms <= delay) end();
                   else expire(ms - delay);
                 }, delay);
                 expiry.unref();
               }
+              if (!lease.alone) ending.set(stream, { thread, ticket });
               stream.once("close", () => {
+                ending.delete(stream);
                 if (expiry) NodeTimers.clearTimeout(expiry);
                 resolve();
               });
-              // A native SDK bypasses the HTTP gate. Count one program launch only
+              // A key in the environment bypasses the HTTP gate. Count one program launch only
               // after the CLI reports a successful spawn, never as a billable request.
-              const pair = grants.find((g) => g.key.endpoint === null)?.key;
+              const direct = grants.filter((g) => g.key.endpoint === null || g.itself);
               stream.once("data", (chunk: Buffer) => {
-                if (!pair || chunk.length !== 1 || chunk[0] !== 1) {
-                  stream.destroy();
+                if (!direct.length || chunk.length !== 1 || chunk[0] !== 1) {
+                  end();
                   return;
                 }
-                stream.once("data", () => stream.destroy());
-                void usage
-                  .forRequest(pair.id, project)
-                  .record({ launch: true, failed: false })
-                  .catch(() => {});
+                stream.once("data", end);
+                for (const { key } of direct)
+                  void usage
+                    .forRequest(key.id, project)
+                    .record({ launch: true, failed: false })
+                    .catch(() => {});
               });
               stream.once("end", () => stream.destroy());
               expire(lease.until - lease.now);
@@ -249,31 +383,54 @@ export function makeProjectCommands(input: {
       catch: asError,
     });
 
-  const request = (caller: ProjectCaller, names: readonly string[], prepare: boolean) =>
+  /**
+   * `itself` is for a command that reads the keys from its environment. A key with an address
+   * comes as itself then, where the owner's yes in this chat or one of its leads said so; without
+   * such a yes the answer names the key, and the caller decides which card asks.
+   */
+  const request = (
+    caller: ProjectCaller,
+    names: readonly string[],
+    prepare: boolean,
+    itself = false,
+  ) =>
     Effect.gen(function* () {
       const { thread, privateNow } = caller;
       if (!privateNow() || caller.chat.device !== machine || caller.chat.id !== thread)
         return yield* invalidProject();
-      const rows = projectRows(yield* sweep, thread);
+      const rows = projectRows(yield* sweep, thread, caller.ancestors);
       const access = yield* check(() => describeCommand(rows, caller, names));
       const missing: CommandKey[] = [];
       const grants: CommandGrant[] = [];
       for (const key of access.keys) {
-        const active = approvalFor(rows, caller, key);
-        if (!active && !savedForChat(rows, key)) missing.push(key);
-        grants.push({ key, ...(active ? { approvalId: active.id } : {}) });
+        const raw = itself && key.endpoint !== null && !key.partnerId;
+        const active = approvalFor(rows, caller, key, raw);
+        if (!active && (raw || !savedForChat(rows, key))) missing.push(key);
+        grants.push({
+          key,
+          ...(active ? { approvalId: active.id } : {}),
+          ...(raw ? { itself: true as const } : {}),
+        });
       }
       if (missing.length) {
         if (caller.peerGrants) return yield* new ApiKeyError({ reason: "owner_required" });
         return { access: { ...access, keys: missing } } as const;
       }
-      if (!prepare) return { ready: true } as const;
-      yield* launchSecret;
       // The command itself only hears that its ticket was refused, whatever the reason.
+      // Check before returning `ready` too so `request_api_key` matches `prepare_api_key`
+      // when a reboot cleared the vault entry or the store is full/locked.
       for (const { key } of grants)
         for (const id of [key.id, key.partnerId])
           if (id && !(yield* vault.get(id))) return yield* new ApiKeyError({ reason: "storage" });
-      return { ticket: yield* issue(caller, grants) } as const;
+      if (!prepare) return { ready: true } as const;
+      yield* launchSecret;
+      return {
+        ticket: yield* issue(caller, grants),
+        /** What the command finds the keys under that reach it as themselves. */
+        direct: grants.flatMap(({ key, itself: raw }) =>
+          (raw || key.endpoint === null) && !key.partnerId ? [key.name] : [],
+        ),
+      } as const;
     }).pipe(lock.withPermits(1));
   const inherited = (scope: ProjectScope) =>
     sweep.pipe(
@@ -288,6 +445,19 @@ export function makeProjectCommands(input: {
       ]),
       lock.withPermits(1),
     );
-  return { machine, approve, approveSaved, revoke, request, inherited };
+  return {
+    machine,
+    /**
+     * The running commands that a restart of this server ends: their requests go through it, or
+     * their keys came from the other computer. One that holds its keys itself goes on.
+     */
+    endWithServer: () => [...ending.values()],
+    approve,
+    approveSaved,
+    coversChat,
+    revoke,
+    request,
+    inherited,
+  };
 }
 export type ProjectCommands = ReturnType<typeof makeProjectCommands>;

@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import { useState, useSyncExternalStore } from "react";
 import { Pressable, View } from "react-native";
 import {
@@ -35,7 +36,7 @@ export interface ThreadUsageContext {
 }
 
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const clockFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const clockFormatter = localDateTimeFormatter(undefined, { hour: "numeric", minute: "2-digit" });
 const clock = (ms: number) => clockFormatter.format(new Date(ms));
 
 // The Usage fold is the section's choice, not the chat's: it stays as the user left it

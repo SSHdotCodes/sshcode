@@ -234,10 +234,12 @@ describe("phone E2E storage", () => {
 
         yield* MobileSecureStorage.make.setItem(CONNECTION_CATALOG_KEY, "{broken");
         yield* MobileSecureStorage.make.setItem(LEGACY_CONNECTIONS_KEY, "{legacy");
-        const catalog = yield* makeCatalogStore().pipe(Effect.provide(MobileSecureStorage.layer));
+        const catalog = yield* makeCatalogStore({ onUnreadable: () => undefined }).pipe(
+          Effect.provide(MobileSecureStorage.layer),
+        );
         expect((yield* catalog.read).targets).toHaveLength(0);
-        expect(items.has(CONNECTION_CATALOG_KEY)).toBe(true);
-        expect(items.has(LEGACY_CONNECTIONS_KEY)).toBe(false);
+        expect(items.get(CONNECTION_CATALOG_KEY)).toBe("{broken");
+        expect(items.get(LEGACY_CONNECTIONS_KEY)).toBe("{legacy");
         expect((yield* Effect.promise(() => store.readPin(environment)))?.deviceId).toBe(
           pin.deviceId,
         );

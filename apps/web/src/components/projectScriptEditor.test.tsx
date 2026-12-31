@@ -1,3 +1,5 @@
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -5,7 +7,8 @@ import { act, StrictMode, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-vi.mock("~/state/session", () => ({
+vi.mock("~/state/session", async (original) => ({
+  ...(await original<typeof import("~/state/session")>()),
   readEnvironmentScope: () => true,
   useEnvironmentScope: () => true,
 }));
@@ -100,6 +103,7 @@ function deferredSave() {
 }
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   renderer = null;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   onSubmit.mockReset();
@@ -109,6 +113,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => renderer?.unmount());
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.unstubAllGlobals();
 });
 
@@ -273,4 +278,29 @@ describe("project action editor save lifecycle", () => {
     });
     expect(onClose).not.toHaveBeenCalled();
   });
+});
+
+it("keeps hidden action names, command paths and preview URLs out of edits and saves the originals", async () => {
+  const action = request("marble");
+  action.initial.previewUrl = "http://marble.invalid";
+  onSubmit.mockResolvedValue(AsyncResult.success(undefined));
+  open(action);
+  const field = (id: string) => renderer!.root.findByProps({ id: "script-" + id }).props;
+  expect(field("preview-url").value).toBe(action.initial.previewUrl);
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  for (const id of ["name", "command", "preview-url"]) {
+    expect(field(id).value).not.toContain("marble");
+    expect(field(id).readOnly).toBe(true);
+  }
+  await act(submit);
+  expect(onSubmit).toHaveBeenCalledWith(
+    "marble",
+    expect.objectContaining({
+      name: "marble",
+      command: "run-marble",
+      previewUrl: "http://marble.invalid",
+    }),
+  );
 });

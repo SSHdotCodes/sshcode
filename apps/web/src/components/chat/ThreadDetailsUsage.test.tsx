@@ -296,6 +296,18 @@ it("keeps the other saved windows and the reading time behind the capacity line"
   await render({ ...provider, usageLimits: { ...limits, windows: [] } }, { threadId: null });
   expect(container.textContent).toContain("Unavailable");
   expect(container.textContent).not.toContain("Reading as of");
+
+  // With an account on the left, the value must say what could not be read.
+  await render(
+    { ...provider, usageLimits: { ...limits, windows: [] } },
+    { session: { title: "Claude", changed: false, rows: [] } },
+  );
+  expect(row("Claude")?.textContent).toBe("ClaudeLimits unavailable");
+  await render(
+    { ...provider, usageLimits: limits },
+    { session: { title: "Claude", changed: false, rows: [] } },
+  );
+  expect(row("Claude")?.textContent).toBe("Claude55% left");
 });
 
 it("surfaces a harness whose compaction limit differs and hides the account in privacy mode", async () => {

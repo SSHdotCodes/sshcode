@@ -18,19 +18,20 @@ import {
   type ModelSelection,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationMessageContext,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { stoppableRunId } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
-import { useComposerDraftStore } from "../composerDraftStore";
-import { overviewDraftTarget, returnOverviewQuestion } from "../lib/overviewComposer";
+import { returnOverviewQuestion } from "../lib/overviewComposer";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { useThreadProjection } from "../state/entities";
 import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useLocalStorage } from "./useLocalStorage";
+import { useKeptState } from "./useKeptState";
 import { useNowMinute } from "./useNowMinute";
 import { useScratchProject } from "./useScratchProject";
 
@@ -61,15 +62,26 @@ export function useOverview(
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const interruptTurn = useOrchestrationCommand(threadEnvironment.interruptTurn);
   const { openScratchProject } = useScratchProject();
-  // Shown until the server echoes the message back.
-  const [pending, setPending] = useState<{
+  const visit = useId();
+  // Sending outlives the page. Once accepted, only this visit needs to wait for its echo.
+  const [sending, setSending] = useKeptState<{
     id: MessageId;
+    threadId: ThreadId;
+    visit: string;
     text: string;
     retry: boolean;
     instanceId: ModelSelection["instanceId"];
     context?: OrchestrationMessageContext;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+    error?: string;
+    clearRestored?: (() => void) | undefined;
+    /** Set while the words are back in the box: once read, the failure needs no second visit. */
+    forget?: (() => void) | undefined;
+  } | null>(`overview-send:${environmentId}`, null);
+  useEffect(() => sending?.forget, [sending]);
+  const [accepted, setAccepted] = useState<typeof sending>(null);
+  const pending = sending ?? accepted;
+  const sameConversation = thread === null || thread.id === pending?.threadId;
+  const error = pending?.error ?? null;
 
   const conversation = useMemo(
     () => overviewConversation(projection ?? { messages: [] }),
@@ -78,6 +90,7 @@ export function useOverview(
   const stored = conversation.entries;
   const awaitingEcho =
     pending !== null &&
+    sameConversation &&
     error === null &&
     !projection?.messages.some((message) => message.id === pending.id);
   const entries: ReadonlyArray<OverviewEntry> =
@@ -93,6 +106,7 @@ export function useOverview(
         ]
       : stored;
   const working =
+    (sending !== null && !error) ||
     awaitingEcho ||
     (projection
       ? conversation.working
@@ -116,19 +130,29 @@ export function useOverview(
         attachments: [],
         ...(context ? { context } : {}),
       };
-      // The failed first try put its words back in the box; this try sends them after all.
-      const drafts = useComposerDraftStore.getState();
-      const target = overviewDraftTarget(environmentId);
-      if (retry && drafts.getComposerDraft(target)?.prompt === trimmed)
-        drafts.clearComposerContent(target);
-      setError(null);
-      setPending({
+      const question = {
         id: messageId,
+        visit,
+        threadId: thread?.id ?? makeOverviewThreadId(randomUUID()),
         text: trimmed,
         retry,
         instanceId: chosen.instanceId,
         ...(context === undefined ? {} : { context }),
-      });
+      };
+      setAccepted(null);
+      const current = setSending(question);
+      const failed = (reason: string) => {
+        if (!current()) return;
+        const clearRestored = returnOverviewQuestion(environmentId, trimmed, context);
+        const shown = setSending({
+          ...question,
+          error: clearRestored
+            ? reason
+            : `${reason} Your earlier question was “${overviewMessageText(trimmed, context)}”`,
+          clearRestored,
+          forget: clearRestored && (() => void (shown() && setSending(null))),
+        });
+      };
       let result;
       if (thread !== null) {
         result = await startTurn({
@@ -145,15 +169,12 @@ export function useOverview(
         });
       } else {
         const project = await openScratchProject(environmentId, "Could not start Overview");
-        if (project === null) {
-          returnOverviewQuestion(environmentId, trimmed, context);
-          setError("Could not start Overview.");
-          return;
-        }
+        if (!current()) return;
+        if (project === null) return failed("Could not start Overview.");
         result = await startTurn({
           environmentId,
           input: {
-            threadId: makeOverviewThreadId(randomUUID()),
+            threadId: question.threadId,
             message,
             modelSelection: chosen,
             runtimeMode: "full-access",
@@ -176,18 +197,23 @@ export function useOverview(
         });
       }
       if (result._tag === "Failure") {
-        returnOverviewQuestion(environmentId, trimmed, context);
         const cause = squashAtomCommandFailure(result);
-        setError(cause instanceof Error ? cause.message : "Overview couldn't send that.");
+        failed(cause instanceof Error ? cause.message : "Overview couldn't send that.");
+      } else if (current()) {
+        setAccepted(question);
+        setSending(null);
       }
     },
-    [environmentId, openScratchProject, startTurn, thread],
+    [environmentId, openScratchProject, setSending, startTurn, thread, visit],
   );
 
   const nowMinute = useNowMinute();
   const retrySelection = selection?.model === "gemini-4-neon" ? selection : fallback;
   const mayFallback =
     pending !== null &&
+    pending.visit === visit &&
+    sameConversation &&
+    selection !== null &&
     !pending.retry &&
     retrySelection !== undefined &&
     pending.instanceId !== retrySelection.instanceId &&
@@ -200,6 +226,7 @@ export function useOverview(
     let cancelled = false;
     queueMicrotask(() => {
       if (!cancelled) {
+        pending.clearRestored?.();
         void submit(
           pending.text,
           pending.context,

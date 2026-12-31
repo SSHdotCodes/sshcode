@@ -4,7 +4,10 @@ import type { EnvironmentId, ScopedProjectRef, ScopedThreadRef } from "@t3tools/
 import { questionDraftKey } from "../closedQuestionDrafts";
 import { useRecoveredQueuedEdits } from "../components/chat/recoveredQueuedEdits";
 import { forgetRewinds } from "../components/chat/rewindBackup";
+import { useFileCommentDrafts } from "../components/files/fileCommentDrafts";
+import { forgetComputer as forgetUnsavedFilesOfComputer } from "../components/files/unsavedFileRecords";
 import { useDiffCommentDrafts } from "../components/diffs/diffCommentDrafts";
+import { forgetPendingIdeas } from "../components/notes/pendingIdeas";
 import { usePullRequestReviewStore } from "../components/pullRequest/pullRequestReviewStore";
 import { forgetMissingWorkflowProposals } from "../components/workflows/workflowProposals";
 import { forgetDiffFolders } from "./diffFolders";
@@ -49,15 +52,23 @@ function forgetTexts(of: {
   }
   const { byScope, setDraft } = useDiffCommentDrafts.getState();
   for (const scope of Object.keys(byScope)) if (scope.startsWith(of.chats)) setDraft(scope, null);
+  const { byFile, finishDraft } = useFileCommentDrafts.getState();
+  for (const [key, { entry }] of Object.entries(byFile))
+    if (key.startsWith(of.chats)) finishDraft(key, entry.id);
 }
 
 /**
  * A deleted chat takes along what was half written in the boxes around its message box: side
- * questions, tasks for subagents, answers, edits of queued messages and comments on its changes.
+ * questions, tasks for subagents, answers, edits of queued messages and comments on changes and files.
  * Nothing shows them any more, and they would stay saved for good.
  */
 export function forgetUnsentTextsOfChat({ environmentId, threadId }: ScopedThreadRef): void {
   const chat = scopedThreadKey({ environmentId, threadId });
+  forgetKeptState(
+    (key) =>
+      key === `side-chat:${chat}` ||
+      key.startsWith(`bot-note:${environmentId}:${encodeURIComponent(threadId)}:`),
+  );
   forgetTexts({
     chats: `${chat}:`,
     // Every request of the chat: its key without the empty request id at the end.
@@ -69,8 +80,16 @@ export function forgetUnsentTextsOfChat({ environmentId, threadId }: ScopedThrea
 
 /** The same for a removed computer: all its chats, and its boxes outside of them. */
 export function forgetUnsentTextsOfComputer(environmentId: EnvironmentId): void {
+  void forgetUnsavedFilesOfComputer(environmentId);
   forgetMissingWorkflowProposals(environmentId, []);
-  forgetKeptState((key) => key.startsWith(`idea:${environmentId}:`));
+  forgetPendingIdeas(environmentId);
+  forgetKeptState(
+    (key) =>
+      key.startsWith(`idea:${environmentId}:`) ||
+      key.startsWith(`side-chat:${environmentId}:`) ||
+      key.startsWith(`bot-note:${environmentId}:`) ||
+      key === `overview-send:${environmentId}`,
+  );
   forgetDiffFolders((key) => key.startsWith(`pull-request:${environmentId}:`));
   const id = JSON.stringify(environmentId);
   forgetTexts({

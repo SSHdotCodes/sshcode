@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -357,6 +358,7 @@ const ComposerMentionExtension = Node.create({
 });
 
 function ComposerMentionNodeView({ node }: NodeViewProps) {
+  const label = usePrivacyLabel();
   const actions = use(ComposerContextActionsContext);
   const path = (node.attrs.path as string) ?? "";
   const chip = (
@@ -364,7 +366,7 @@ function ComposerMentionNodeView({ node }: NodeViewProps) {
       kind="mention"
       render={<button type="button" />}
       onClick={() => actions.openMention(path)}
-      aria-label={`Preview ${path}`}
+      aria-label={`Preview ${label("File", path, path)}`}
       contentEditable={false}
       spellCheck={false}
       data-composer-mention-chip="true"
@@ -373,7 +375,7 @@ function ComposerMentionNodeView({ node }: NodeViewProps) {
         path={path}
         environmentId={actions.environmentId}
         cwd={actions.cwd}
-        label={basenameOfPath(path)}
+        label={label("File", path, basenameOfPath(path))}
         theme={resolvedThemeFromDocument()}
       />
     </ContextChip>
@@ -477,6 +479,7 @@ const ComposerCitationExtension = Node.create({
 
 function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
   const commentContext = use(ComposerCitationCommentContext);
+  const { cwd } = use(ComposerContextActionsContext);
   const citation = node.attrs.citation as AssistantCitation;
   const citeKey = node.attrs.citeKey as string;
   const commentTarget =
@@ -488,7 +491,7 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
   }, [getPos]);
 
   const onSaveComment = useCallback(
-    (comment: string): boolean => {
+    (comment: string, sending = false): boolean => {
       if (!editor.isEditable) return false;
       const pos = nodePos();
       if (pos === null) return false;
@@ -501,6 +504,9 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
         citation: next,
         source: serializeAssistantCitation(next),
       });
+      // Restoring focus on close moves the caret here. Do it before sending so that
+      // selection change cannot write the old prompt back over the cleared draft.
+      if (sending) tr.setSelection(TextSelection.create(tr.doc, pos + current.nodeSize));
       editor.view.dispatch(tr);
       return true;
     },
@@ -559,6 +565,7 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
     >
       <AssistantCitationChip
         citation={citation}
+        cwd={cwd}
         composer
         commentEditor={{
           open: commentTarget !== null,
@@ -571,7 +578,7 @@ function ComposerCitationNodeView({ node, editor, getPos }: NodeViewProps) {
           onSave: onSaveComment,
           onDraftChange: (comment) => commentContext.onDraftChange(citeKey, comment),
           onSaveAndSend: (comment) => {
-            if (!onSaveComment(comment)) return false;
+            if (!onSaveComment(comment, true)) return false;
             commentContext.onSubmitAndSend();
             return true;
           },
@@ -1206,8 +1213,8 @@ function ComposerPromptEditorTiptapInner(
     getComposerAutocorrector();
     const environmentId = contextActions.environmentId;
     if (!environmentId) return;
-    refreshComposerPersonalWords(environmentId, () =>
-      readPersonalWords({ environmentId, input: {} }).then((result) =>
+    refreshComposerPersonalWords(environmentId, (preview) =>
+      readPersonalWords({ environmentId, input: preview ? { preview } : {} }).then((result) =>
         result._tag === "Success" ? result.value : undefined,
       ),
     );
@@ -2761,6 +2768,7 @@ function ComposerPromptEditorTiptapInner(
             ) : null}
             {isEmpty && contextRecords.size === 0 && placeholder ? (
               <div
+                data-composer-placeholder=""
                 className={cn(
                   "pointer-events-none absolute inset-0 leading-relaxed text-placeholder",
                   !literalText && "pe-8",

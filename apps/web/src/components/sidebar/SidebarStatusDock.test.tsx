@@ -7,6 +7,7 @@ const NOW = new Date(2026, 11, 24, 12, 30).getTime();
 
 const state = vi.hoisted(() => ({
   choices: {} as SharedChoices,
+  hidden: false,
   presentations: new Map<string, unknown>(),
   threadReads: 0,
   ringSpace: null as { width: number; height: number } | null,
@@ -25,6 +26,9 @@ vi.mock("../../state/entities", () => ({
 vi.mock("../../state/sharedChoices", () => ({ useSharedChoices: () => state.choices }));
 vi.mock("../../hooks/useNowMinute", () => ({ useNowMinuteMs: () => NOW }));
 vi.mock("../../hooks/useSettings", () => ({
+  useClientSettingsHydrated: () => true,
+  useClientSettings: (select: (settings: { screenRecordingPrivacy: boolean }) => unknown) =>
+    select({ screenRecordingPrivacy: state.hidden }),
   usePrimarySettings: (select: (settings: { timestampFormat: string }) => unknown) =>
     select({ timestampFormat: "12-hour" }),
 }));
@@ -145,6 +149,7 @@ async function render(needsYou = { here: 0, elsewhere: 0 }) {
 const asBars = { usageShownAs: { value: "bars", at: 1 } } satisfies SharedChoices;
 
 beforeEach(() => {
+  state.hidden = false;
   state.choices = {};
   state.threadReads = 0;
   state.ringSpace = null;
@@ -266,5 +271,18 @@ it.each([
       (node) => node.type === "button" && node.props["aria-pressed"] !== undefined,
     );
     expect(bell.map((node) => node.props["aria-label"])).toEqual([text]);
+  },
+);
+
+it.each(["bars", "rings"])(
+  "keeps account names out of %s and their button labels",
+  async (style) => {
+    state.hidden = true;
+    if (style === "bars") state.choices = asBars;
+    plans({ Claude: { usedPercent: 13 }, "Marble office": { usedPercent: 29 } });
+    const { names, text } = await render();
+    expect(names).toContain("Claude");
+    expect([...names, ...text].join(" ")).not.toContain("Marble office");
+    expect(names).toContainEqual(expect.stringMatching(/^Account \w+/));
   },
 );

@@ -1,7 +1,7 @@
 import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { Link2Icon, Unlink2Icon } from "lucide-react";
 import type { ThreadLinkPeer } from "@t3tools/contracts";
-import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useServerConfig } from "../../state/entities";
 import { createThreadProjectionCache } from "../../lib/threadProjectionCache";
 import { broadcastSentLine } from "@t3tools/client-runtime/broadcast";
@@ -11,13 +11,18 @@ import { BugIcon, MessagesSquareIcon, WorkflowIcon } from "lucide-react";
 import { UserMessageBubble } from "./UserMessageBubble";
 import { noticeIsDivider } from "@t3tools/client-runtime/state/chat-dividers";
 import {
+  agentExit,
   providerErrorDetails,
   providerFailureLabel,
   providerFailureText,
 } from "@t3tools/client-runtime/state/provider-error-presentation";
 import { botInboundNote } from "@t3tools/client-runtime/state/bots";
 import { notificationWakeStamp } from "@t3tools/client-runtime/work-log/monitor-notification";
-import { createHistoryPrefetch } from "@t3tools/client-runtime/state/threads";
+import {
+  createHistoryPrefetch,
+  type ThreadHistoryWindow,
+} from "@t3tools/client-runtime/state/threads";
+import { historyGaps, nearbyHistoryGap } from "./timelineHistoryGaps";
 import type { BotWakeItem } from "@t3tools/shared/bots";
 import { BotInboundNotes } from "../bots/BotInboundNote";
 import type { TimelineJumpRequest } from "@t3tools/client-runtime/state/thread-search";
@@ -139,6 +144,7 @@ import {
   summarizeSubagentGroup,
   type SubagentGroupState,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { resultRefsAt } from "@t3tools/client-runtime/state/subagent-results";
 import { everySecond } from "~/lib/everySecond";
 import { observeResize } from "~/lib/observeResize";
 
@@ -173,6 +179,7 @@ import {
 import {
   LegendList,
   type LegendListRef,
+  type LegendListState,
   type MaintainScrollAtEndOptions,
 } from "@legendapp/list/react";
 import { InlineDiff } from "./lazyPanels";
@@ -187,6 +194,7 @@ import {
 } from "../../session-logic";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import {
+  type ChatAttachment,
   type ChatMessage,
   type ChatFileAttachment,
   type ChatImageAttachment,
@@ -304,7 +312,8 @@ import { useStore } from "zustand";
 import { shouldAnimateTimelineRowArrival, useTimelineArrivals } from "./timelineArrivals";
 import { useKeptChatPaneHidden } from "./KeptChatPane";
 import { ReplaceProviderCredentialButton } from "./ReplaceProviderCredentialButton";
-import { canContinueOnAnotherModel, type ContinueCandidate } from "./continueOnModel";
+import { expiredPlanNotice } from "./expiredPlanNotice";
+import { canContinueOnAnotherModel, canTryAgain, type ContinueCandidate } from "./continueOnModel";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { WorkspaceEntryIcon, WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
@@ -344,6 +353,7 @@ import {
   shouldShowTimelineMinimap,
   timelineMinimapHasPrevious,
   resolveWorkGroupScrollIndex,
+  newestAnsweredRequestId,
   openingBriefMessageId,
   shouldCollapseUserMessage,
   shouldFollowWorkGroupAppend,
@@ -358,6 +368,7 @@ import {
   threadReadTargetId,
   threadReadTargetTitle,
   toolGroupAction,
+  privateWorkFileLabel,
   workEntryDisplayLabel,
   workEntryFileLabel,
   workEntryReadOutput,
@@ -370,6 +381,7 @@ import {
   type MessagesTimelineRow,
   type TimelineLatestRun,
   type WorkGroupScrollAnchor,
+  unfinishedAnswerLabel,
 } from "./MessagesTimeline.logic";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
@@ -419,12 +431,15 @@ import { useClientSettings } from "~/hooks/useSettings";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
+import { useAttachmentUploadStore } from "~/lib/attachmentUploadQueue";
+import { formatAttachmentUploadProgress, sentFilesProgress } from "~/lib/attachmentUploadState";
 import { WebsiteLetterTile } from "../WebsiteLetterTile";
 import { useUiStateStore } from "~/uiStateStore";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import {
   formatChatTimestampTooltip,
   formatDayAwareTimestamp,
+  formatTimestamp,
   formatUpcomingTimestamp,
 } from "../../timestampFormat";
 import { FetchedToolOutput, V2ItemInspector } from "./V2ItemInspector";
@@ -503,7 +518,7 @@ interface TimelineAutoModelNote {
 }
 
 interface TimelineRowSharedState {
-  searchJumpRowId: string | null;
+  searchJump: { readonly rowId: string } | null;
   discord: boolean;
   botChat: boolean;
   casualVoice: boolean;
@@ -531,6 +546,10 @@ interface TimelineRowSharedState {
   onSendAppMessage: ((text: string) => Promise<void>) | undefined;
   /** Sends a reply from an interactive native card (steers if running). */
   onSendCardReply: ((payload: AgentCardSendPayload) => Promise<void>) | undefined;
+  /** Opens an answered question again, to send another answer. */
+  onChangeAnswer: ((requestId: string) => void) | undefined;
+  /** Its row always shows "Change"; an older answer's row shows it on hover. */
+  newestAnswerId: string | null;
   /**
    * An MCP App row entering or leaving full screen. The row stays rendered
    * and the list stops following new output meanwhile, so the app is not
@@ -551,7 +570,10 @@ interface TimelineRowSharedState {
   onImageExpand: (preview: ExpandedImagePreview) => void;
   displayThreadKey?: string;
   onOpenTurnDiff: (runId: RunId, filePath?: string) => void;
-  onOpenThread: (threadId: OrchestrationV2TurnItem["threadId"]) => void;
+  onOpenThread: (
+    threadId: OrchestrationV2TurnItem["threadId"],
+    results?: ReadonlyArray<ScopedThreadRef>,
+  ) => void;
   onForkFromRun: (input: {
     readonly sourceThreadId: ThreadId;
     readonly runId: RunId;
@@ -587,6 +609,7 @@ interface TimelineRowActivityState {
   isWorking: boolean;
   /** The message that starts this turn has not reached the computer yet, so nothing works on it. */
   isSending: boolean;
+  sendingAttachments: ReadonlyArray<ChatAttachment>;
   isCompacting: boolean;
   isRevertingCheckpoint: boolean;
   activeTurnInProgress: boolean;
@@ -604,6 +627,7 @@ interface TimelineRowActivityState {
 }
 
 const NO_PINNED_MESSAGES: ReadonlySet<MessageId> = new Set();
+const NO_ATTACHMENTS: ReadonlyArray<ChatAttachment> = [];
 const TimelineRowCtx = createContext<TimelineRowSharedState>(null!);
 const TimelineRowActivityCtx = createContext<TimelineRowActivityState>(null!);
 const TimelineArrivalsCtx = createContext<ReturnType<typeof useTimelineArrivals>>(null!);
@@ -704,7 +728,10 @@ export interface TimelineContinueOnModel {
   readonly runId: RunId;
   readonly candidates: ReadonlyArray<ContinueCandidate>;
   readonly busy: boolean;
+  readonly canTryAgain?: boolean;
   readonly onContinue: (candidate: ContinueCandidate) => void;
+  /** Goes on with the chat's own model. */
+  readonly onTryAgain: () => void;
 }
 // Streamed text lands a paragraph at a time. A smooth scroll to the end
 // turns each landing into a short glide instead of a jump. Thread switches
@@ -713,6 +740,9 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
   ...TIMELINE_MAINTAIN_SCROLL_AT_END,
   animated: true,
 } as const satisfies MaintainScrollAtEndOptions;
+
+/** How long after a chat is shown the messages it missed may still come in. */
+const TIMELINE_CATCH_UP_MS = 1_000;
 
 // ---------------------------------------------------------------------------
 // Props (public API)
@@ -724,7 +754,8 @@ export interface MessagesTimelineHistoryControls {
   readonly historyCursor: string | null;
   readonly loading: boolean;
   readonly error: string | null;
-  readonly onLoadEarlier: (throughEntryId?: string) => void;
+  readonly windows?: readonly ThreadHistoryWindow[] | undefined;
+  readonly onLoadEarlier: (throughEntryId?: string, cursor?: string) => void;
 }
 
 interface MessagesTimelineProps {
@@ -740,6 +771,8 @@ interface MessagesTimelineProps {
   isWorking: boolean;
   /** Nothing works yet: the message that starts the turn has not reached the computer. */
   isSending?: boolean;
+  /** The files of the messages that have not reached the computer. */
+  sendingAttachments?: ReadonlyArray<ChatAttachment>;
   /** The live work belongs to a runless root turn (a provider-native subagent). */
   runlessWorkActive?: boolean;
   activeTurnInProgress: boolean;
@@ -784,7 +817,10 @@ interface MessagesTimelineProps {
   /** Suppresses live arrival fades while initial history is still syncing. */
   suppressArrivals?: boolean;
   onOpenTurnDiff: (runId: RunId, filePath?: string) => void;
-  onOpenThread: (threadId: OrchestrationV2TurnItem["threadId"]) => void;
+  onOpenThread: (
+    threadId: OrchestrationV2TurnItem["threadId"],
+    results?: ReadonlyArray<ScopedThreadRef>,
+  ) => void;
   parentThreadLink?: {
     readonly threadId: ThreadId;
     readonly title: string;
@@ -806,6 +842,7 @@ interface MessagesTimelineProps {
   onUseArtifactTemplate?: (template: CodexArtifactTemplate) => void;
   onSendAppMessage?: (text: string) => Promise<void>;
   onSendCardReply?: (payload: AgentCardSendPayload) => Promise<void>;
+  onChangeAnswer?: (requestId: string) => void;
   onRunShellCommand?: (command: string) => void;
   steerWait?: SteerWait | null;
   onSendSteerNow?: (toolItemIds: ReadonlyArray<TurnItemId>) => Promise<void>;
@@ -902,6 +939,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onAskAboutAssistantText,
   isWorking,
   isSending = false,
+  sendingAttachments = NO_ATTACHMENTS,
   runlessWorkActive = false,
   activeTurnInProgress,
   activeTurnStartedAt = null,
@@ -951,6 +989,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onUseArtifactTemplate = NOOP_USE_ARTIFACT_TEMPLATE,
   onSendAppMessage,
   onSendCardReply,
+  onChangeAnswer,
   onRunShellCommand,
   steerWait = null,
   onSendSteerNow,
@@ -1014,8 +1053,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const [previousListIdentity, setPreviousListIdentity] = useState(listIdentityKey);
   const previousLatestRunRef = useRef({ listIdentityKey, latestRun });
-  // The list stays mounted across thread switches. Its first end pins on the
-  // new thread must snap, not glide, even if that thread is mid-turn.
+  // The list stays mounted across thread switches. Until its first end pins on the
+  // new thread are done it draws only what is on screen.
   const [settlingListIdentity, setSettlingListIdentity] = useState<string | null>(listIdentityKey);
   // The rows the list opened with, once its opening scroll to the end is done.
   const [openedRowsKey, setOpenedRowsKey] = useState<string | null>(null);
@@ -1080,7 +1119,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   }, []);
 
   useEffect(() => {
-    if (settlingListIdentity === null) return;
+    if (settlingListIdentity === null || !listReady) return;
     // Two frames covers the fresh-data layout pass and the initial end pin.
     let second: number | null = null;
     const first = requestAnimationFrame(() => {
@@ -1092,7 +1131,22 @@ const ConversationTimeline = memo(function ConversationTimeline({
       cancelAnimationFrame(first);
       if (second !== null) cancelAnimationFrame(second);
     };
-  }, [settlingListIdentity]);
+  }, [listReady, settlingListIdentity]);
+
+  // A kept chat keeps its list, and what it missed lands a moment after it is shown again. Its
+  // effects start anew on each reveal, so every showing goes straight to the end at first.
+  const [caughtUpListIdentity, setCaughtUpListIdentity] = useState<string | null>(null);
+  useEffect(() => {
+    if (!listReady) return;
+    const timer = window.setTimeout(
+      () => setCaughtUpListIdentity(listIdentityKey),
+      TIMELINE_CATCH_UP_MS,
+    );
+    return () => {
+      window.clearTimeout(timer);
+      setCaughtUpListIdentity(null);
+    };
+  }, [listIdentityKey, listReady]);
 
   // The toggled row holds its place while rows re-measure, even at the end:
   // jumping to the new end would scroll the clicked row out of view.
@@ -1347,6 +1401,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           supportsConversationRollback,
           worktreeSetup,
           botChat,
+          historyWindows: historyControls?.windows,
         },
         workspaceRoot,
       ),
@@ -1367,6 +1422,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       supportsConversationRollback,
       worktreeSetup,
       botChat,
+      historyControls?.windows,
     ],
   );
   const findTarget = useMemo(
@@ -1439,7 +1495,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
     [runs],
   );
   const visitWatermark = useContext(ThreadVisitContext);
-  const hasMoreHistory = historyControls?.hasMoreHistory ?? false;
+  const earlierControls = useMemo(() => {
+    if (!historyControls?.windows) return historyControls;
+    const cursor = historyControls.windows[0]?.cursor;
+    return cursor
+      ? {
+          ...historyControls,
+          historyCursor: cursor,
+          onLoadEarlier: () => historyControls.onLoadEarlier(undefined, cursor),
+        }
+      : undefined;
+  }, [historyControls]);
+  const hasMoreHistory = earlierControls?.hasMoreHistory ?? false;
   const decoratedRows = useMemo(
     () =>
       decorateMessagesTimelineRows(
@@ -1451,6 +1518,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           discord,
           casualVoice,
           hasMoreHistory,
+          historyWindows: historyControls?.windows,
           timelineEntries,
           runs,
           preserveWorkingRow:
@@ -1468,6 +1536,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       discord,
       casualVoice,
       hasMoreHistory,
+      historyControls?.windows,
       runs,
       providerByRunId,
       worktreeSetup,
@@ -1475,6 +1544,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ],
   );
   const rows = useStableRows(decoratedRows, listIdentityKey);
+  const gaps = useMemo(
+    () => historyGaps(rows, historyControls?.windows),
+    [rows, historyControls?.windows],
+  );
   const paneHidden = useKeptChatPaneHidden();
   const withArrivals = (content: ReactNode) => (
     <TimelineArrivals
@@ -1495,6 +1568,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const timer = window.setTimeout(() => setSearchJumpHighlight(null), 2200);
     return () => window.clearTimeout(timer);
   }, [searchJumpHighlight]);
+  const [settlingGapJump, setSettlingGapJump] = useState(false);
   const cancelJumpSettle = useRef<(() => void) | null>(null);
   useEffect(() => () => cancelJumpSettle.current?.(), []);
   const scrollToTimelineRow = useCallback(
@@ -1508,11 +1582,14 @@ const ConversationTimeline = memo(function ConversationTimeline({
     ) => {
       const viewOffset = CHAT_TIMELINE_ANCHOR_OFFSET;
       cancelJumpSettle.current?.();
+      const inWindows = gaps.length > 0;
+      if (inWindows) setSettlingGapJump(true);
       let cancelled = false;
       let frame: number | null = null;
       const viewport = list.getScrollableNode();
       const cancel = () => {
         cancelled = true;
+        if (inWindows) setSettlingGapJump(false);
         if (frame !== null) cancelAnimationFrame(frame);
         viewport?.removeEventListener("wheel", cancel);
         viewport?.removeEventListener("touchmove", cancel);
@@ -1526,7 +1603,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       void Promise.resolve(
         list.scrollToIndex({
           index: target.rowIndex,
-          animated: target.animated && !isLongTimelineJump(list.getState(), target.rowIndex),
+          animated: target.animated && !isLongTimelineJump(list.getState(), target.rowIndex, gaps),
           viewOffset,
         }),
       ).then(() => {
@@ -1587,7 +1664,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
         if (!cancelled) frame = requestAnimationFrame(reconcile);
       });
     },
-    [],
+    [gaps],
   );
   const scrollToMinimapItem = useCallback(
     (item: TimelineMinimapItem) => {
@@ -1704,7 +1781,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     pageKey: timelineEntries[0]?.id ?? "empty",
     onManualNavigation,
     scrollToRow: scrollToMinimapItem,
-    historyControls,
+    historyControls: earlierControls,
   });
   const restoreRowIndex =
     restoringThreadPosition && rememberedPosition?.atEnd === false
@@ -1883,11 +1960,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const rowsKey = rows.length === 0 ? null : `${rows.length}:${rows.at(-1)?.id}`;
   // An emptied list opens at its end again.
   if (rowsKey === null && openedRowsKey !== null) setOpenedRowsKey(null);
-  const handleListLoad = useCallback(() => {
-    onCitationListLoad();
-    setListReady(true);
-    setOpenedRowsKey(rowsKey);
-  }, [onCitationListLoad, rowsKey]);
   // Ends a chat switch timing: first when the list has laid out its rows, then
   // again on each reveal of a kept view, whose layout effects mount anew.
   const shownBeforeRef = useRef(false);
@@ -1983,6 +2055,27 @@ const ConversationTimeline = memo(function ConversationTimeline({
     fullscreenAppRowId !== null ||
     disclosureSettling !== null
   );
+  const initialScrollAtEnd =
+    !findActive &&
+    citationRequest === null &&
+    rememberedPosition?.atEnd !== false &&
+    (openedRowsKey === null || openedRowsKey === rowsKey);
+  const opensAtEnd = initialScrollAtEnd && keepsEnd && !mediaJump && !paintOnly;
+  const drawingFirstScreen = opensAtEnd && settlingListIdentity !== null;
+  const handleListLoad = useCallback(() => {
+    onCitationListLoad();
+    if (opensAtEnd) {
+      const list = listRef.current;
+      const state = list?.getState();
+      // A late row measurement can shorten the estimate after the browser already
+      // clamped the opening scroll. Only an offset beyond the measured end is stale.
+      if (state && state.scroll > Math.max(0, state.contentLength - state.scrollLength) + 1) {
+        void list?.scrollToEnd({ animated: false });
+      }
+    }
+    setListReady(true);
+    setOpenedRowsKey(rowsKey);
+  }, [listRef, onCitationListLoad, opensAtEnd, rowsKey]);
   useKeepEndThroughWidthChange({
     viewport: timelineViewportElement,
     listRef,
@@ -2035,8 +2128,51 @@ const ConversationTimeline = memo(function ConversationTimeline({
 
   const [prefetchEarlier] = useState(createHistoryPrefetch);
   const historyGestureUntil = useRef(0);
+  // LegendList must not compensate for a programmatic Find jump. Once the
+  // reader scrolls, keep their row pinned across prepends as usual.
+  const [readingAfterFind, setReadingAfterFind] = useState<number | null>(null);
+  if (readingAfterFind !== null && (!findActive || readingAfterFind !== findNavigationId))
+    setReadingAfterFind(null);
+  const gapGestureTop = useRef<number | null>(null);
+  const requestedGap = useRef<{
+    key: string;
+    windows: MessagesTimelineHistoryControls["windows"];
+  } | null>(null);
+  // Allow retrying a gap once an offline or transient error clears.
+  useEffect(() => {
+    if (historyControls?.error) requestedGap.current = null;
+  }, [historyControls?.error]);
   const canReadEarlier =
-    !paintOnly && !findActive && !citationPositioning && !mediaJump && !restoringThreadPosition;
+    !paintOnly &&
+    (!findActive || gaps.length > 0) &&
+    !citationPositioning &&
+    !mediaJump &&
+    !restoringThreadPosition;
+  const readGap = useCallback(
+    (state: LegendListState, direction: 1 | -1) => {
+      if (!historyControls || historyControls.loading || historyControls.error || !gaps.length)
+        return;
+      const request = nearbyHistoryGap(
+        gaps,
+        (index) => state.positionAtIndex(index),
+        state.scroll,
+        state.scrollLength,
+        direction,
+        historyControls.unavailableEntryId,
+      );
+      if (!request) return;
+      const key = request.throughEntryId ?? request.cursor;
+      if (
+        requestedGap.current?.key === key &&
+        requestedGap.current.windows === historyControls.windows
+      )
+        return;
+      requestedGap.current = { key, windows: historyControls.windows };
+      gapGestureTop.current = null;
+      historyControls.onLoadEarlier(request.throughEntryId, request.cursor);
+    },
+    [historyControls, gaps],
+  );
   const noteHistoryGesture = useCallback(
     (event: React.SyntheticEvent) => {
       if (!canReadEarlier || !historyControls?.hasMoreHistory) return;
@@ -2059,38 +2195,57 @@ const ConversationTimeline = memo(function ConversationTimeline({
           input.shiftKey ||
           input.isComposing ||
           isEditableFocused(input.target) ||
-          !["PageUp", "Home", "ArrowUp"].includes(input.key)
+          !["PageUp", "Home", "ArrowUp", "PageDown", "ArrowDown", "End"].includes(input.key)
         )
           return;
+        upward = ["PageUp", "Home", "ArrowUp"].includes(input.key);
         if (
           scrollNode &&
           input.target instanceof Node &&
           scrollNode.contains(input.target) &&
-          !isTimelineScrollTarget(input.target, scrollNode, -1)
+          !isTimelineScrollTarget(input.target, scrollNode, upward ? -1 : 1)
         )
           return;
-        upward = true;
       } else if (input instanceof PointerEvent && input.target !== scrollNode) {
         return;
       }
       historyGestureUntil.current = performance.now() + 1200;
       const state = listRef.current?.getState();
       if (!state || state.data !== rows) return;
+      if (gaps.length) {
+        if (findActive && readingAfterFind === null) setReadingAfterFind(findNavigationId);
+        gapGestureTop.current = state.scroll;
+        if (input instanceof WheelEvent || input instanceof KeyboardEvent)
+          readGap(state, upward ? -1 : 1);
+      }
       // A single flick can reach the top before React turns off follow, and
       // an upward wheel at the top of a short page produces no scroll event.
       if (
         prefetchEarlier(
           listIdentityKey,
-          historyControls,
+          earlierControls,
           state.scroll ?? 0,
           state.scrollLength ?? 0,
           upward,
           upward,
         )
       )
-        historyControls.onLoadEarlier();
+        earlierControls?.onLoadEarlier();
     },
-    [canReadEarlier, historyControls, listRef, rows, prefetchEarlier, listIdentityKey],
+    [
+      canReadEarlier,
+      findActive,
+      findNavigationId,
+      readingAfterFind,
+      historyControls,
+      earlierControls,
+      gaps,
+      readGap,
+      listRef,
+      rows,
+      prefetchEarlier,
+      listIdentityKey,
+    ],
   );
   const pastPrompt = useCallback(
     (item: TimelineMinimapItem) => {
@@ -2115,17 +2270,29 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
     const isAtEnd = resolveTimelineIsAtEnd(state);
+    const userScroll = performance.now() < historyGestureUntil.current && canReadEarlier;
+    if (
+      state &&
+      userScroll &&
+      gaps.length &&
+      gapGestureTop.current !== null &&
+      gapGestureTop.current !== state.scroll
+    ) {
+      const direction = state.scroll > gapGestureTop.current ? 1 : -1;
+      gapGestureTop.current = state.scroll;
+      readGap(state, direction);
+    }
     if (
       state &&
       prefetchEarlier(
         listIdentityKey,
-        historyControls,
+        earlierControls,
         state.scroll ?? 0,
         state.scrollLength ?? 0,
-        performance.now() < historyGestureUntil.current && canReadEarlier && isAtEnd === false,
+        userScroll && isAtEnd === false,
       )
     )
-      historyControls?.onLoadEarlier();
+      earlierControls?.onLoadEarlier();
     if (state?.data?.length && isAtEnd !== undefined && !paintOnly) {
       // Following restores to the end, even while smooth scrolling catches up.
       // Reading row bounds here would force layout as each chunk arrives.
@@ -2186,7 +2353,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
     rows,
     listIdentityKey,
     prefetchEarlier,
-    historyControls,
+    earlierControls,
+    gaps,
+    readGap,
     canReadEarlier,
     liveFollowEnabled,
     anchoredEndSpace,
@@ -2248,15 +2417,16 @@ const ConversationTimeline = memo(function ConversationTimeline({
     };
   }, [timelineViewportElement, minimapLayoutKey, reportContentOverflow]);
 
-  const searchJumpRowId =
-    searchJumpHighlight?.listKey === listIdentityKey ? searchJumpHighlight.rowId : null;
+  const searchJump = searchJumpHighlight?.listKey === listIdentityKey ? searchJumpHighlight : null;
   const parentThreadId = parentThreadLink?.threadId ?? null;
-  const briefMessageId = historyControls?.hasMoreHistory
+  const briefMessageId = earlierControls?.hasMoreHistory
     ? null
     : openingBriefMessageId(timelineEntries);
+  const newestAnswerId =
+    onChangeAnswer === undefined ? null : newestAnsweredRequestId(timelineEntries);
   const sharedState = useMemo<TimelineRowSharedState>(
     () => ({
-      searchJumpRowId,
+      searchJump,
       discord,
       botChat,
       casualVoice,
@@ -2283,6 +2453,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
       onUseArtifactTemplate,
       onSendAppMessage,
       onSendCardReply,
+      onChangeAnswer,
+      newestAnswerId,
       onAppFullscreenChange,
       onFileDownload,
       openPullRequest,
@@ -2310,7 +2482,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       workGroupViewState,
     }),
     [
-      searchJumpRowId,
+      searchJump,
       discord,
       botChat,
       casualVoice,
@@ -2336,6 +2508,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
       onUseArtifactTemplate,
       onSendAppMessage,
       onSendCardReply,
+      onChangeAnswer,
+      newestAnswerId,
       onAppFullscreenChange,
       onFileDownload,
       openPullRequest,
@@ -2410,6 +2584,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       liveStatusElapsedMs,
       isWorking,
       isSending,
+      sendingAttachments,
       isCompacting: compactionAwaitingRow,
       isRevertingCheckpoint,
       backgroundWorktreeSetup,
@@ -2429,6 +2604,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       isPreparingWorktree,
       isRevertingCheckpoint,
       isSending,
+      sendingAttachments,
       isWorking,
       latestRun?.runId,
       latestRun?.status,
@@ -2440,7 +2616,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const [foundAtStart, setFoundAtStart] = useState(false);
   const clearFindBar =
     findActive &&
-    !historyControls &&
+    !earlierControls &&
     !historyStart &&
     (foundAtStart || (activeFindMatch !== null && rows[0]?.id === activeFindMatch.entryId));
   if (clearFindBar !== foundAtStart) setFoundAtStart(clearFindBar);
@@ -2456,11 +2632,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
             {topFadeEnabled ? TIMELINE_LIST_FADE_HEADER : TIMELINE_LIST_HEADER}
           </>
         )}
-        {historyControls ? <TimelineHistoryControl {...historyControls} /> : null}
-        {!historyControls?.hasMoreHistory ? historyStart : null}
+        {earlierControls ? <TimelineHistoryControl {...earlierControls} /> : null}
+        {!earlierControls?.hasMoreHistory ? historyStart : null}
       </>
     ),
-    [findInset, historyControls, historyStart, topFadeEnabled, topRoom],
+    [findInset, earlierControls, historyStart, topFadeEnabled, topRoom],
   );
 
   const registerTimeline = canvas?.registerTimeline;
@@ -2543,16 +2719,25 @@ const ConversationTimeline = memo(function ConversationTimeline({
   });
 
   // Refresh mounted containers when activity rows are replaced or removed on Stop.
-  const listExtraData = `${listIdentityKey}:${rows.length}`;
+  const listExtraData = gaps.length
+    ? `${listIdentityKey}:${rows.length}:${historyControls?.loading ? 1 : 0}:${historyControls?.error ?? ""}:${historyControls?.unavailableEntryId ?? ""}`
+    : `${listIdentityKey}:${rows.length}`;
+  const gapControls = gaps.length ? historyControls : undefined;
   const renderItem = useCallback(
-    ({ item }: { item: MessagesTimelineRow }) => (
-      <div className="messages-timeline-row-frame">
-        <div className="chat-content-lane overflow-x-clip" data-timeline-root="true">
-          <TimelineRowContent row={item} />
-        </div>
-      </div>
-    ),
-    [],
+    ({ item }: { item: MessagesTimelineRow }) => {
+      const gap = gapControls && gaps.find((candidate) => candidate.rowId === item.id);
+      return (
+        <>
+          {gap && gapControls ? <TimelineHistoryControl {...gapControls} gap={gap} /> : null}
+          <div className="messages-timeline-row-frame">
+            <div className="chat-content-lane overflow-x-clip" data-timeline-root="true">
+              <TimelineRowContent row={item} />
+            </div>
+          </div>
+        </>
+      );
+    },
+    [gapControls, gaps],
   );
 
   const forwardMinimapWheel = useCallback(
@@ -2658,13 +2843,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 {...(initialScrollIndex ? { initialScrollIndex } : {})}
                 // Off from the first new row on. The list would otherwise run its opening
                 // scroll again for that row, which delays the first message sent in a chat.
-                initialScrollAtEnd={
-                  !findActive &&
-                  citationRequest === null &&
-                  rememberedPosition?.atEnd !== false &&
-                  (openedRowsKey === null || openedRowsKey === rowsKey)
-                }
-                // Legend needs a data refresh to mount new pins without a scroll event.
+                initialScrollAtEnd={initialScrollAtEnd}
+                // Restore the usual scroll buffer on the next list update. Forcing
+                // a data refresh here re-estimates rows and briefly moves the last reply.
+                drawDistance={drawingFirstScreen ? 16 : 250}
                 dataVersion={readyCitationRequest?.key ?? listIdentityKey}
                 {...(alwaysRender ? { alwaysRender } : {})}
                 onLoad={handleListLoad}
@@ -2673,12 +2855,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 maintainScrollAtEnd={
                   !keepsEnd
                     ? false
-                    : isWorking && !prefersReducedMotion && settlingListIdentity === null
+                    : isWorking && !prefersReducedMotion && caughtUpListIdentity === listIdentityKey
                       ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
                       : TIMELINE_MAINTAIN_SCROLL_AT_END
                 }
                 maintainVisibleContentPosition={
-                  findActive ||
+                  (findActive && readingAfterFind === null) ||
+                  (gaps.length > 0 && (mediaJump !== null || settlingGapJump)) ||
                   citationPositioning ||
                   (restoringThreadPosition && rememberedPosition?.atEnd === false)
                     ? false
@@ -2715,7 +2898,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
   );
 });
 
-function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
+function TimelineHistoryControl(
+  props: MessagesTimelineHistoryControls & { gap?: ReturnType<typeof historyGaps>[number] },
+) {
   if (!props.hasMoreHistory && props.error === null) {
     return null;
   }
@@ -2726,11 +2911,21 @@ function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
           <button
             type="button"
             disabled={props.loading}
-            aria-label="Load earlier turns"
-            onClick={() => props.onLoadEarlier()}
+            aria-label={props.gap ? "Load more turns" : "Load earlier turns"}
+            onClick={() => {
+              if (props.gap && props.gap.nextEntryId === props.unavailableEntryId)
+                props.onLoadEarlier(undefined, props.gap.cursor);
+              else props.onLoadEarlier(props.gap?.nextEntryId);
+            }}
             className="w-full py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:cursor-default"
           >
-            {props.loading ? "Loading earlier turns…" : "Load earlier turns"}
+            {props.gap
+              ? props.loading
+                ? "Loading more turns…"
+                : "Load more turns"
+              : props.loading
+                ? "Loading earlier turns…"
+                : "Load earlier turns"}
           </button>
         ) : null}
         {props.error !== null ? (
@@ -3242,7 +3437,7 @@ type TimelineWorkEntry = Extract<MessagesTimelineRow, { kind: "work" }>["grouped
 type TimelineRow = MessagesTimelineRow;
 
 const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: TimelineRow }) {
-  const { discord, botChat, casualVoice, searchJumpRowId, onToggleWorkEntry } = use(TimelineRowCtx);
+  const { discord, botChat, casualVoice, searchJump, onToggleWorkEntry } = use(TimelineRowCtx);
   // Arrival markers apply to row styles. Deliver them without refreshing list containers.
   const arrived = useStore(
     use(TimelineArrivalsCtx),
@@ -3252,7 +3447,7 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
         isExpandedToolGroup: row.kind === "work" && row.isExpandedToolGroup,
       }),
   );
-  const searchJumpHighlighted = searchJumpRowId === row.id;
+  const searchJumpHighlighted = searchJump?.rowId === row.id;
   if (row.kind === "steer-reply") return casualVoice ? <SteerReplyTimelineRow row={row} /> : null;
   const noticeEntry =
     row.kind === "work" &&
@@ -3434,6 +3629,7 @@ function WorktreeSetupTimelineRow({
     <WorktreeSetupCard
       snapshot={row.snapshot}
       embedded={row.embedded}
+      reasonBelow={row.reasonBelow}
       onCancel={row.embedded ? null : ctx.onCancelWorktreeSetup}
       onWorkLocally={
         !row.embedded && row.snapshot.phase === "running" ? ctx.onWorktreeSetupWorkLocally : null
@@ -3515,6 +3711,7 @@ function ContextCompactionTimelineRow({
 }
 
 function UserVideoAttachment({ file }: { readonly file: ChatFileAttachment }) {
+  const name = usePrivacyLabel()("File", file.name, file.name);
   const ctx = use(TimelineRowCtx);
   // Only the fields the asset is built from, so a new `file` object with the same video
   // keeps the same signed-URL request (and the React Compiler can keep this memo).
@@ -3537,7 +3734,7 @@ function UserVideoAttachment({ file }: { readonly file: ChatFileAttachment }) {
   if (asset === null && src === null) {
     return (
       <div className="flex aspect-[4/3] w-full items-center justify-center rounded-lg border border-border/80 bg-black px-2 py-3 text-center text-2xs text-white/70">
-        {file.name}
+        {name}
       </div>
     );
   }
@@ -3548,7 +3745,7 @@ function UserVideoAttachment({ file }: { readonly file: ChatFileAttachment }) {
       sourceFailed={
         file.previewUrl === undefined && resource !== null && assetUrl._tag === "Failure"
       }
-      label={file.name}
+      label={name}
       preload="visible"
       onOpen={() => {
         const preview = buildAttachmentVideoPreview(ctx.activeThreadEnvironmentId, file);
@@ -3975,6 +4172,7 @@ function BotUserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "messag
 }
 
 function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const label = usePrivacyLabel();
   const ctx = use(TimelineRowCtx);
   const { onImageExpand, onFileOpen, onFileDownload, activeThreadEnvironmentId } = ctx;
   const senderThreadId = row.message.senderThreadId;
@@ -4205,8 +4403,19 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   // Find opens a folded message when it selects a match inside it.
   const openAgentMessage = useCallback(() => setAgentMessageOpen(true), [setAgentMessageOpen]);
   const agentMessageRevealRef = useFindRevealRef(openAgentMessage);
+  // A new sidebar or palette selection can target the same row twice before the tint clears.
+  const questionAnswer = row.message.questionAnswer;
+  const isAnswer = questionAnswer !== undefined || row.message.id.startsWith("async-answer:");
+  const searchJump =
+    (isAnswer || isAgentMessage) && ctx.searchJump?.rowId === row.id ? ctx.searchJump : null;
+  useLayoutEffect(() => {
+    if (searchJump) openAgentMessage();
+  }, [searchJump, openAgentMessage]);
   const intent = userMessageIntent(row.message);
-  const deliveryStatus = userMessageDeliveryStatus(row.projectedItem?.item.status);
+  const status = userMessageDeliveryStatus(row.projectedItem?.item.status);
+  // Stop can cancel a steer after it reached the provider but before a read receipt.
+  const deliveryStatus =
+    status === "cancelled" && intent?.label === "Steer" ? "Agent may have missed this" : status;
   const broadcastLine = broadcastSentLine(row.message.id);
 
   const content = (
@@ -4246,7 +4455,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                       "block cursor-zoom-in",
                       !singleImageAttachment && "h-full w-full",
                     )}
-                    aria-label={`Preview ${image.name}`}
+                    aria-label={`Preview ${label("File", image.name, image.name)}`}
                     onClick={() => {
                       const preview = buildExpandedImagePreview(
                         regularImages,
@@ -4260,7 +4469,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                     <img
                       loading={singleImageAttachment ? undefined : "lazy"}
                       src={image.previewUrl}
-                      alt={image.name}
+                      alt={label("File", image.name, image.name)}
                       className={
                         singleImageAttachment
                           ? "block h-auto max-h-[min(40rem,75vh)] w-auto max-w-full"
@@ -4271,7 +4480,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 </MessageImageActions>
               ) : (
                 <div className="flex min-h-[72px] items-center justify-center px-2 py-3 text-center text-2xs text-muted-foreground">
-                  {image.name}
+                  {label("File", image.name, image.name)}
                 </div>
               )}
               {image.previewUrl && image.source?.kind === "snap-shot" ? (
@@ -4290,7 +4499,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             const fileIdentity = (
               <>
                 <PierreEntryIcon pathValue={file.name} kind="file" theme={ctx.resolvedTheme} />
-                <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {label("File", file.name, file.name)}
+                </span>
               </>
             );
             if (file.downloadable !== false) {
@@ -4298,7 +4509,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 <div key={file.id} className="flex min-w-0 items-center gap-1">
                   <button
                     type="button"
-                    aria-label={`Preview ${file.name}`}
+                    aria-label={`Preview ${label("File", file.name, file.name)}`}
                     {...fileDragProps({
                       environmentId: activeThreadEnvironmentId,
                       attachment: file,
@@ -4318,14 +4529,16 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                         <Button
                           size="icon-xs"
                           variant="ghost-muted"
-                          aria-label={`Download ${file.name}`}
+                          aria-label={`Download ${label("File", file.name, file.name)}`}
                           onClick={() => ctx.onFileDownload(file)}
                         />
                       }
                     >
                       <DownloadIcon />
                     </TooltipTrigger>
-                    <TooltipPopup side="top">Download {file.name}</TooltipPopup>
+                    <TooltipPopup side="top">
+                      Download {label("File", file.name, file.name)}
+                    </TooltipPopup>
                   </Tooltip>
                 </div>
               );
@@ -4340,7 +4553,9 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           {unknownAttachments.map((attachment) => (
             <div key={attachment.id} className="flex min-w-0 items-center gap-2 py-1 text-sm">
               <PierreEntryIcon pathValue={attachment.name} kind="file" theme={ctx.resolvedTheme} />
-              <span className="min-w-0 flex-1 truncate">{attachment.name}</span>
+              <span className="min-w-0 flex-1 truncate">
+                {label("File", attachment.name, attachment.name)}
+              </span>
             </div>
           ))}
         </div>
@@ -4422,12 +4637,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
   );
 
   // An `ask_user` answer folds the same way, to a row that opens on the question and answer.
-  const questionAnswer = row.message.questionAnswer;
-  if (questionAnswer !== undefined || row.message.id.startsWith("async-answer:")) {
+  if (isAnswer) {
+    const finding = use(MarkdownFindContext);
     return (
       <div data-question-answer={agentMessageOpen ? "expanded" : "collapsed"}>
         <AnsweredQuestionRow
           answer={questionAnswer}
+          changed={row.message.answerChanged === true}
           text={row.message.text}
           createdAt={row.message.createdAt}
           expanded={agentMessageOpen}
@@ -4436,24 +4652,26 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             setAgentMessageOpen(!agentMessageOpen);
           }}
         />
-        {agentMessageOpen ? (
-          questionAnswer !== undefined ? (
-            <QuestionAnswerHistory answer={questionAnswer} />
-          ) : (
-            <div className="ms-7 mt-2" onClick={stopRowToggle}>
-              <ChatMarkdown
-                text={row.message.text}
-                cwd={ctx.markdownCwd}
-                threadRef={ctx.threadRef ?? undefined}
-                lineBreaks
-                writtenListNumbers
-                parseRawHtml={false}
-                skills={ctx.skills}
-                onImageExpand={ctx.onImageExpand}
-                className="text-muted-foreground"
-              />
-            </div>
-          )
+        {agentMessageOpen || finding ? (
+          <div ref={agentMessageRevealRef} data-thread-find-text="true" hidden={!agentMessageOpen}>
+            {questionAnswer !== undefined ? (
+              <QuestionAnswerHistory answer={questionAnswer} />
+            ) : (
+              <div className="ms-7 mt-2" onClick={stopRowToggle}>
+                <ChatMarkdown
+                  text={row.message.text}
+                  cwd={ctx.markdownCwd}
+                  threadRef={ctx.threadRef ?? undefined}
+                  lineBreaks
+                  writtenListNumbers
+                  parseRawHtml={false}
+                  skills={ctx.skills}
+                  onImageExpand={ctx.onImageExpand}
+                  className="text-muted-foreground"
+                />
+              </div>
+            )}
+          </div>
         ) : null}
       </div>
     );
@@ -4519,10 +4737,10 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
               }}
               className="rounded-sm hover:text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
             >
-              Sent by automation
+              Sent by a scheduled task
             </Link>
           ) : (
-            "Sent by automation"
+            "Sent by a scheduled task"
           )}
         </p>
       ) : userMessage.attribution === "t3code" ? (
@@ -4794,15 +5012,45 @@ function LinkedPeerMascot({ peer }: { readonly peer: ThreadLinkPeer }) {
   return <HarnessMascot driver={driver} agentId={agentId} size={19} still />;
 }
 
+/**
+ * A click on a card sends the answer at once, so a wrong one needs a way back. Place it after the
+ * time, which slides in on hover and would push it away from under the pointer.
+ */
+function ChangeAnswerButton({ requestId }: { readonly requestId: string }) {
+  const { newestAnswerId, onChangeAnswer } = use(TimelineRowCtx);
+  if (onChangeAnswer === undefined) return null;
+  const button = (
+    <InlineButton
+      tone="muted"
+      aria-label="Change answer"
+      onClick={(event) => {
+        event.stopPropagation();
+        onChangeAnswer(requestId);
+      }}
+      onKeyDown={stopRowToggle}
+    >
+      Change
+    </InlineButton>
+  );
+  if (requestId === newestAnswerId) return button;
+  return (
+    <span className="pointer-events-none absolute opacity-0 group-hover/timeline-row:pointer-events-auto group-hover/timeline-row:static group-hover/timeline-row:opacity-100 group-focus-within/timeline-row:pointer-events-auto group-focus-within/timeline-row:static group-focus-within/timeline-row:opacity-100">
+      {button}
+    </span>
+  );
+}
+
 /** The user's answer to an `ask_user` card, folded to a tool-style row. */
 function AnsweredQuestionRow({
   answer,
+  changed,
   text,
   createdAt,
   expanded,
   onToggle,
 }: {
   readonly answer: import("@t3tools/contracts").UserInputAttachmentAnswerPayload | undefined;
+  readonly changed: boolean;
   readonly text: string;
   readonly createdAt: string;
   readonly expanded: boolean;
@@ -4813,7 +5061,11 @@ function AnsweredQuestionRow({
     answer === undefined
       ? text.split(/\n{2,}/).filter((block) => block.trim()).length
       : Object.keys(answer.questionTextById ?? answer.answers).length;
-  const heading = questionCount > 1 ? `Answered ${questionCount} questions` : "Answered question";
+  const heading = changed
+    ? "Changed answer"
+    : questionCount > 1
+      ? `Answered ${questionCount} questions`
+      : "Answered question";
   const preview = getQuestionAnswerPreview(
     answer !== undefined && hasQuestionAnswer(answer) ? answer : text,
   );
@@ -4842,7 +5094,10 @@ function AnsweredQuestionRow({
         </p>
       }
       trailing={
-        <TimelineRowTimestamp createdAt={createdAt} timestampFormat={ctx.timestampFormat} />
+        <>
+          <TimelineRowTimestamp createdAt={createdAt} timestampFormat={ctx.timestampFormat} />
+          {answer === undefined ? null : <ChangeAnswerButton requestId={answer.requestId} />}
+        </>
       }
     />
   );
@@ -5277,6 +5532,7 @@ function AssistantMessageMeta({
   onBeforeQuote?: (() => void) | undefined;
 }) {
   const ctx = use(TimelineRowCtx);
+  const unfinished = projectedItem ? unfinishedAnswerLabel(projectedItem.item.status) : null;
 
   return (
     <div
@@ -5290,11 +5546,11 @@ function AssistantMessageMeta({
         className,
       )}
     >
-      {projectedItem && projectedItem.item.status !== "completed" ? (
-        <span className="rounded-full border border-border/70 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground">
-          {projectedItem.item.status}
+      {unfinished === null ? null : (
+        <span className="rounded-full border border-border/70 px-1.5 py-0.5 text-3xs text-muted-foreground">
+          {unfinished}
         </span>
-      ) : null}
+      )}
       {ctx.discord && ctx.onCiteAssistantText && ctx.threadRef && message.text.trim() ? (
         <DiscordQuoteButton message={message} onBeforeQuote={onBeforeQuote} />
       ) : null}
@@ -5542,11 +5798,13 @@ function V2SubagentMember({
   inherited,
   createdAt,
   layout,
+  onOpenThread,
 }: {
   item: SubagentTurnItem;
   inherited: boolean;
   createdAt: string;
   layout: "card" | "line";
+  onOpenThread?: (threadId: ThreadId) => void;
 }) {
   const ctx = use(TimelineRowCtx);
   return (
@@ -5558,7 +5816,7 @@ function V2SubagentMember({
       timestampFormat={ctx.timestampFormat}
       providerStatuses={ctx.providerStatuses}
       runs={ctx.runs}
-      onOpenThread={ctx.onOpenThread}
+      onOpenThread={onOpenThread ?? ctx.onOpenThread}
       renderSubagentImages={renderGeneratedImages}
       subagentLayout={layout}
     />
@@ -5640,6 +5898,8 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
         : item;
     return {
       item: shownItem,
+      childThreadId: shownItem.childThreadId,
+      remote: live?.remote,
       status,
       state,
       model: live?.model ?? live?.modelSelection?.model,
@@ -5667,9 +5927,11 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
     if (hit !== null) setExpanded(true);
   }
   if (foundIndex >= SUBAGENT_TEAM_SHOWN && !showAll) setShowAll(true);
-  const titles = members.map((item) => formatSubagentDisplayTitle(item.title ?? "Subagent"));
+  const titles = usePrivacyMode()
+    ? null
+    : members.map((item) => formatSubagentDisplayTitle(item.title ?? "Subagent"));
   // Once open, each title has its own row. Only keep a shared name above them.
-  const name = subagentGroupName(titles) ?? (expanded ? null : titles.join(", "));
+  const name = titles && (subagentGroupName(titles) ?? (expanded ? null : titles.join(", ")));
   const countLabel = `${members.length} subagents`;
   const needsYou = summary.tally["needs-you"] > 0;
   const working = summary.tally.working > 0;
@@ -5679,12 +5941,18 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
     showAll || agents.length <= SUBAGENT_TEAM_SHOWN + 4 ? agents.length : SUBAGENT_TEAM_SHOWN;
   // Opening the group must keep every question, pause and failure visible in its original order.
   const shown = agents.filter(({ keepsShown }, index) => keepsShown || (!folded && index < limit));
+  const openMember = (threadId: ThreadId) => {
+    const results = resultRefsAt(ctx.activeThreadEnvironmentId, threadId, agents);
+    if (results) ctx.onOpenThread(threadId, results);
+    else ctx.onOpenThread(threadId);
+  };
   const rows = shown.map(({ item, paints }) => (
     <V2SubagentMember
       key={item.id}
       item={item}
       inherited={inherited}
       createdAt={row.createdAt}
+      onOpenThread={openMember}
       layout={paints ? "card" : "line"}
     />
   ));
@@ -6077,12 +6345,27 @@ function WorkStatusDetail({ threadRef }: { readonly threadRef: ScopedThreadRef |
     : "Waiting for a progress update";
 }
 
+function SendingLabel({ attachments }: { attachments: ReadonlyArray<ChatAttachment> }) {
+  const percent = useAttachmentUploadStore(({ uploadsByImageId }) => {
+    const progress = sentFilesProgress(attachments, uploadsByImageId);
+    return progress === null ? null : formatAttachmentUploadProgress(progress);
+  });
+  return percent === null ? (
+    <span role="status">Sending…</span>
+  ) : (
+    <>
+      <span role="status">Uploading</span> <span className="tabular-nums">{percent}</span>
+    </>
+  );
+}
+
 function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "working" }> }) {
   const { discord, botChat, threadRef } = use(TimelineRowCtx);
   const {
     isCompacting,
     isPreparingWorktree,
     isSending,
+    sendingAttachments,
     backgroundWorktreeSetup,
     mascotState,
     latestRunFailed,
@@ -6117,7 +6400,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
   ) : isCompacting ? (
     <CompactingLabel />
   ) : isSending ? (
-    <span role="status">Sending…</span>
+    <SendingLabel attachments={sendingAttachments} />
   ) : wait !== null ? (
     <>
       {turnWaitLabel(wait)}
@@ -6353,6 +6636,7 @@ function liveStatusPhase(
 }
 
 function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
+  const hidden = usePrivacyMode();
   const ctx = use(TimelineRowCtx);
   const { isCompacting, isPreparingWorktree, isSending, liveStatusElapsedMs } =
     use(TimelineRowActivityCtx);
@@ -6363,7 +6647,12 @@ function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "think
       <LiveActivityRow
         label={workLabel(
           row.runningTool,
-          liveWorkEntryLabel(row.runningTool, ctx.workspaceRoot, true),
+          privateWorkFileLabel(
+            hidden,
+            row.runningTool,
+            liveWorkEntryLabel(row.runningTool, ctx.workspaceRoot, true),
+            ctx.workspaceRoot,
+          ),
           ctx.workspaceRoot,
           true,
         )}
@@ -6491,7 +6780,8 @@ function useThreadReadTarget(entry: TimelineWorkEntry, environmentId: Environmen
   const threadId = rawThreadId === null ? null : ThreadId.make(rawThreadId);
   const shell = useLinkedThreadShell(threadId ? scopeThreadRef(environmentId, threadId) : null);
   const title = threadReadTargetTitle(shell);
-  return threadId && title ? { threadId, title } : null;
+  const privateLabel = usePrivacyLabel();
+  return threadId && title ? { threadId, title: privateLabel("Chat", threadId, title) } : null;
 }
 
 function threadReadLabel(label: string, target: ReturnType<typeof useThreadReadTarget>) {
@@ -6575,7 +6865,15 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
   const questionHeading = row.entry.questionAnswer
     ? getQuestionTextPreview(row.entry.questionAnswer)
     : "";
-  const label = questionHeading || liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active);
+  const hidden = usePrivacyMode();
+  const label =
+    questionHeading ||
+    privateWorkFileLabel(
+      hidden,
+      row.entry,
+      liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active),
+      ctx.workspaceRoot,
+    );
   const threadLabel = threadReadLabel(label, threadTarget);
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
@@ -7029,6 +7327,7 @@ function UserMessageMentionChip(props: {
   copyMarkdown: string;
 }) {
   const ctx = use(TimelineRowCtx);
+  const label = usePrivacyLabel();
   return (
     <Tooltip>
       <TooltipTrigger
@@ -7036,7 +7335,7 @@ function UserMessageMentionChip(props: {
           <ContextChip
             kind="mention"
             render={<button type="button" />}
-            aria-label={`Preview ${props.record.path}`}
+            aria-label={`Preview ${label("File", props.record.path, props.record.path)}`}
             data-markdown-copy={props.copyMarkdown}
             onClick={() => {
               if (ctx.threadRef)
@@ -7049,7 +7348,9 @@ function UserMessageMentionChip(props: {
               cwd={ctx.workspaceRoot}
               theme={ctx.resolvedTheme}
             />
-            <ContextChipLabel>{props.record.label}</ContextChipLabel>
+            <ContextChipLabel>
+              {label("File", props.record.path, props.record.label)}
+            </ContextChipLabel>
           </ContextChip>
         }
       />
@@ -7110,6 +7411,7 @@ function UserMessagePreviewAnnotationDetails(props: {
   image: ChatImageAttachment | null;
 }) {
   const ctx = use(TimelineRowCtx);
+  const privateLabel = usePrivacyLabel();
   const visibleElements = props.record.elements ?? [];
   return (
     <div className="max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70">
@@ -7117,7 +7419,7 @@ function UserMessagePreviewAnnotationDetails(props: {
         <button
           type="button"
           className="block max-h-64 w-full cursor-zoom-in overflow-hidden border-b border-border/70 bg-muted"
-          aria-label={`Preview ${props.image.name}`}
+          aria-label={`Preview ${privateLabel("File", props.image.name, props.image.name)}`}
           onClick={() => {
             if (!props.image) return;
             const preview = buildExpandedImagePreview(
@@ -7141,7 +7443,13 @@ function UserMessagePreviewAnnotationDetails(props: {
       )}
       <div className="min-w-0 px-3 py-2.5">
         <div className="text-message-foreground text-xs font-medium">
-          {props.record.pageTitle?.trim() || props.record.pageUrl || "Preview annotation"}
+          {props.record.pageUrl
+            ? privateLabel(
+                "Site",
+                props.record.pageUrl,
+                props.record.pageTitle?.trim() || props.record.pageUrl,
+              )
+            : props.record.pageTitle?.trim() || "Preview annotation"}
         </div>
         {props.record.comment ? (
           <div className="mt-1 whitespace-pre-wrap wrap-break-word text-sm">
@@ -7164,7 +7472,7 @@ function UserMessagePreviewAnnotationDetails(props: {
             {visibleElements.map((element) => {
               const source = element.source;
               const sourceLabel = source?.fileName
-                ? `${source.fileName}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
+                ? `${privateLabel("File", source.fileName, source.fileName)}${source.lineNumber === null ? "" : `:${source.lineNumber}`}`
                 : null;
               return (
                 <div
@@ -7199,16 +7507,19 @@ function UserMessageElementDetails({
 }: {
   record: Extract<KnownComposerContextRecord, { kind: "element" }>;
 }) {
+  const privateLabel = usePrivacyLabel();
   const sourceLabel = record.source?.fileName
-    ? `${record.source.fileName}${record.source.lineNumber === null ? "" : `:${record.source.lineNumber}`}`
+    ? `${privateLabel("File", record.source.fileName, record.source.fileName)}${record.source.lineNumber === null ? "" : `:${record.source.lineNumber}`}`
     : null;
   return (
     <div className="max-w-full overflow-hidden rounded-lg border border-border/70 bg-background/70">
       <div className="border-b border-border/70 px-3 py-2.5">
         <div className="truncate text-message-foreground text-xs font-medium">
-          {record.pageTitle?.trim() || record.pageUrl}
+          {privateLabel("Site", record.pageUrl, record.pageTitle?.trim() || record.pageUrl)}
         </div>
-        <div className="mt-0.5 truncate text-secondary-label text-3xs">{record.pageUrl}</div>
+        <div className="mt-0.5 truncate text-secondary-label text-3xs">
+          {privateLabel("Site", record.pageUrl, record.pageUrl)}
+        </div>
       </div>
       <div className="space-y-2 px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-2 text-xs">
@@ -7241,6 +7552,7 @@ type AttachmentMenuHandler = (
 ) => void;
 
 interface UserMessageContextRenderContext {
+  privateLabel: ReturnType<typeof usePrivacyLabel>;
   environmentId: EnvironmentId;
   reference: ChatMarkdownContextReference;
   annotationImage: ChatImageAttachment | null;
@@ -7254,9 +7566,10 @@ interface UserMessageContextRenderContext {
 }
 
 function UnavailableUserMessageContextChip(props: UserMessageContextRenderContext) {
+  const { kind, label } = props.reference;
   return (
     <UnresolvedChip
-      label={props.reference.label}
+      label={kind === "workflow" ? props.privateLabel("Task", label, label) : label}
       copyMarkdown={props.copyMarkdown}
       tooltip="This context is no longer available."
     />
@@ -7288,7 +7601,7 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
       render: (record, context) => (
         <UserMessageContextChip
           icon={<WorkflowIcon />}
-          label={record.label}
+          label={context.privateLabel("Task", record.label, record.label)}
           kindLabel="Workflow"
           copyMarkdown={context.copyMarkdown}
           kind="neutral"
@@ -7349,7 +7662,7 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
         const attachment = context.attachment;
         return (
           <ImageChipButton
-            name={record.name}
+            name={context.privateLabel("File", record.name, record.name)}
             previewUrl={attachment.previewUrl}
             size={formatAttachmentSize(record.sizeBytes)}
             data-markdown-copy={context.copyMarkdown}
@@ -7380,18 +7693,19 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
         const dragProps = fileDragProps({ environmentId: context.environmentId, attachment });
         const disabled =
           attachment.downloadable === false && (!isVideo || attachment.previewUrl === undefined);
+        const name = context.privateLabel("File", record.name, record.name);
         const size = formatAttachmentSize(record.sizeBytes);
         const open = () =>
           isVideo ? context.onExpandVideo(attachment) : context.onOpenFile(attachment);
         return (
           <FileChip
             dragProps={dragProps}
-            name={record.name}
+            name={name}
             size={size}
             isVideo={isVideo}
             theme={context.resolvedTheme}
             disabled={disabled}
-            accessibleLabel={`${isVideo ? "Video" : "File"} attachment, ${record.name}, ${size}`}
+            accessibleLabel={`${isVideo ? "Video" : "File"} attachment, ${name}, ${size}`}
             copyMarkdown={context.copyMarkdown}
             onOpen={open}
             onContextMenu={
@@ -7399,7 +7713,7 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
                 ? undefined
                 : (event) => context.onAttachmentMenu(event, attachment, open)
             }
-            tooltip={`${record.name}\n${size}`}
+            tooltip={`${name}\n${size}`}
           />
         );
       },
@@ -7449,7 +7763,10 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
           return <UnavailableUserMessageContextChip {...context} />;
         }
         const isPullRequest = isPullRequestSummaryContext(record);
-        const label = reviewCommentContextLabel(record);
+        const label = reviewCommentContextLabel(
+          record,
+          context.privateLabel("File", record.filePath, record.filePath),
+        );
         const kindLabel = isPullRequest ? pullRequestContextKindLabel(record) : "Review comment";
         const pullRequestState = pullRequestContextDisplayState(record) ?? "unknown";
         if (isPullRequest && record.pullRequest !== undefined) {
@@ -7464,7 +7781,7 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
         return (
           <UserMessageContextPopover
             copyMarkdown={context.copyMarkdown}
-            accessibleLabel={`${kindLabel}, ${label}${record.pullRequest ? `, ${record.pullRequest.title}` : ""}`}
+            accessibleLabel={`${kindLabel}, ${label}${record.pullRequest ? `, ${context.privateLabel("PR", record.pullRequest.title, record.pullRequest.title)}` : ""}`}
             kind={isPullRequest ? PULL_REQUEST_CHIP_KINDS[pullRequestState] : "review-comment"}
             icon={isPullRequest ? <PullRequestGlyph.pullRequest /> : <MessageCircleIcon />}
             label={label}
@@ -7523,6 +7840,7 @@ function UserMessageContextReferenceChip(props: {
   onOpenFile: (file: ChatFileAttachment) => void;
   onAttachmentMenu: AttachmentMenuHandler;
 }) {
+  const privateLabel = usePrivacyLabel();
   const { resolvedTheme, activeThreadEnvironmentId } = use(TimelineRowCtx);
   // Have the viewer ready before the comment is opened. Ordinary messages need no diff code.
   const needsDiff =
@@ -7539,6 +7857,7 @@ function UserMessageContextReferenceChip(props: {
   });
   return userMessageContextPresentationRegistry.render(props.reference.kind, props.record, {
     environmentId: activeThreadEnvironmentId,
+    privateLabel,
     reference: props.reference,
     annotationImage: props.annotationImage,
     attachment: props.attachment,
@@ -7685,6 +8004,7 @@ const UserMessageBody = memo(function UserMessageBody(props: {
 
 function UserMessageReviewCommentCard({ comment }: { comment: ReviewCommentContext }) {
   const ctx = use(TimelineRowCtx);
+  const privateLabel = usePrivacyLabel();
   const fenceLanguage = comment.fenceLanguage ?? "diff";
   const renderablePatch = getRenderablePatch(
     buildReviewCommentRenderablePatch(comment),
@@ -7695,7 +8015,11 @@ function UserMessageReviewCommentCard({ comment }: { comment: ReviewCommentConte
     <div className="space-y-2 rounded-lg border border-border/70 bg-background/70 p-3">
       <div className="space-y-1">
         <div className="text-xs font-medium text-foreground">
-          {formatWorkspaceRelativePath(comment.filePath, ctx.workspaceRoot)}
+          {privateLabel(
+            "File",
+            comment.filePath,
+            formatWorkspaceRelativePath(comment.filePath, ctx.workspaceRoot),
+          )}
         </div>
         <div className="text-2xs text-muted-foreground">
           {comment.sectionTitle} · {comment.rangeLabel}
@@ -8114,6 +8438,7 @@ function buildToolCallExpandedBody(
   workspaceRoot: string | undefined,
   visibleLabel: string,
   viewedImagePath: string | null,
+  privateLabel: ReturnType<typeof usePrivacyLabel>,
 ): string | null {
   const blocks: string[] = [];
   const seen = new Set<string>([visibleLabel.trim()]);
@@ -8157,7 +8482,7 @@ function buildToolCallExpandedBody(
       filePath.trim() === detail ||
       formattedPath === detail
       ? []
-      : [formattedPath];
+      : [privateLabel("File", filePath, formattedPath)];
   });
   if (changedFiles.length > 0) {
     addBlock([...new Set(changedFiles)].join("\n"));
@@ -8215,6 +8540,20 @@ export function workEntryIconName(workEntry: TimelineWorkEntry): WorkEntryIconNa
   }
 
   return workToneIcon(workEntry.tone).iconName;
+}
+
+/** An exit status cannot tell us which work finished, or whether a signal meant low memory. */
+function agentExitLabel(item: Extract<OrchestrationV2TurnItem, { type: "error" }>) {
+  if (item.automaticProviderRetry || item.retry || item.failure.code === TURN_STOPPED_CODE)
+    return null;
+  const { code, message, summary } = item.failure;
+  // The computer can confirm a memory kill after the program supplied a generic summary.
+  if (code === "oom_kill")
+    return "The agent ran out of memory. Check what it finished, then try again.";
+  if ((item.title && item.title !== "Provider error") || (summary && !summary.startsWith(message)))
+    return null;
+  const exit = agentExit(message);
+  return exit && `${exit} Check what it finished, then try again.`;
 }
 
 /** The agent's full error text. It stays open when its row scrolls away, and opens in place. */
@@ -8385,6 +8724,8 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowP
 });
 
 function WorkEntryLogRow(props: WorkEntryRowProps) {
+  const hidden = usePrivacyMode();
+  const privateLabel = usePrivacyLabel();
   const { workEntry, workspaceRoot, displayLabel } = props;
   const ctx = use(TimelineRowCtx);
   const { threadRef, onImageExpand, timestampFormat } = ctx;
@@ -8439,9 +8780,19 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     const stopped = failureItem.failure.code === TURN_STOPPED_CODE;
     const resetAt = failureItem.failure.resetAt;
     const resetTime = resetAt ? formatUpcomingTimestamp(resetAt, timestampFormat) : null;
-    const label = providerFailureLabel(failureItem, resetTime);
-    const failureText = providerFailureText(failureItem);
-    const errorDetails = providerErrorDetails(failureItem.failure);
+    const shortLabel =
+      failureItem.failure.class === "billing_error"
+        ? expiredPlanNotice(failureItem.failure.message)
+        : agentExitLabel(failureItem);
+    const label = shortLabel ?? providerFailureLabel(failureItem, resetTime);
+    const failureText = shortLabel
+      ? null
+      : providerFailureText(failureItem, (at) =>
+          formatTimestamp(new Date(at).toISOString(), timestampFormat),
+        );
+    const errorDetails = shortLabel
+      ? failureItem.failure.message
+      : providerErrorDetails(failureItem.failure);
     const retryRunId =
       failureItem.runId !== null &&
       retryableWorkspacePreparationRunIds.has(failureItem.runId) &&
@@ -8513,6 +8864,23 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           ) : null}
           {continueOnModel !== null &&
           failureItem.runId === continueOnModel.runId &&
+          continueOnModel.canTryAgain !== false &&
+          failureItem.automaticProviderRetry?.status !== "scheduled" &&
+          retryRunId === null &&
+          canTryAgain(failureItem.failure.class) ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={continueOnModel.busy}
+              onClick={continueOnModel.onTryAgain}
+            >
+              <RotateCcwIcon aria-hidden />
+              Try again
+            </Button>
+          ) : null}
+          {continueOnModel !== null &&
+          failureItem.runId === continueOnModel.runId &&
           canContinueOnAnotherModel(failureItem.failure.class) ? (
             <ContinueOnModelButton
               candidates={continueOnModel.candidates}
@@ -8563,7 +8931,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? workEntry.toolLifecycleStatus === "inProgress"
         ? "Thinking"
         : "Thought"
-      : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot));
+      : questionHeading ||
+        privateWorkFileLabel(
+          hidden,
+          workEntry,
+          displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot),
+          workspaceRoot,
+        );
   const answerPreview =
     workEntry.questionAnswer && hasQuestionAnswer(workEntry.questionAnswer)
       ? getQuestionAnswerPreview(workEntry.questionAnswer)
@@ -8578,7 +8952,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   // skill's heading already names it, so only its arguments are left to show.
   const plainOutput =
     toolGroupAction(workEntry) === "read"
-      ? workEntryReadOutput(workEntry, workspaceRoot)
+      ? workEntryReadOutput(workEntry, workspaceRoot, hidden)
       : skill
         ? (skill.args ?? null)
         : undefined;
@@ -8608,6 +8982,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             workspaceRoot,
             previewText,
             viewedImage ? viewedImagePath : null,
+            privateLabel,
           )
       : null;
   // Projected rows expand to the item inspector, so only offer a disclosure
@@ -8790,6 +9165,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
           ) : null}
           <TimelineRowTimestamp createdAt={workEntry.createdAt} timestampFormat={timestampFormat} />
+          {workEntry.questionAnswer ? (
+            <ChangeAnswerButton requestId={workEntry.questionAnswer.requestId} />
+          ) : null}
           <span
             className={cn(
               "flex size-4 shrink-0 items-center justify-center",
@@ -8857,6 +9235,7 @@ function QuestionAnswerHistory({
 }: {
   answer: import("@t3tools/contracts").UserInputAttachmentAnswerPayload;
 }) {
+  const privateLabel = usePrivacyLabel();
   const { activeThreadEnvironmentId, markdownCwd, onImageExpand, skills, threadRef } =
     use(TimelineRowCtx);
   const attachments = useMemo(() => Object.values(answer.attachmentsByQuestionId).flat(), [answer]);
@@ -8921,7 +9300,7 @@ function QuestionAnswerHistory({
                     <button
                       key={image.attachmentId}
                       type="button"
-                      aria-label={`Enlarge ${image.name}`}
+                      aria-label={`Enlarge ${privateLabel("File", image.name, image.name)}`}
                       className="h-10 w-16 cursor-zoom-in overflow-hidden rounded-md border border-border/60 bg-muted/40"
                       onClick={() => {
                         const preview = buildQuestionImagePreview(
@@ -8941,7 +9320,7 @@ function QuestionAnswerHistory({
                 })}
               </div>
             ) : null}
-            <div className="flex flex-wrap gap-2">
+            <div data-thread-find-ignore className="flex flex-wrap gap-2">
               {(answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => {
                 const url = urls[attachments.indexOf(attachment)];
                 const save = url?.startsWith("blob:");
@@ -8957,11 +9336,11 @@ function QuestionAnswerHistory({
                     {attachment.type === "image" && url ? (
                       <img
                         src={url}
-                        alt={attachment.name}
+                        alt={privateLabel("File", attachment.name, attachment.name)}
                         className="h-20 max-w-32 rounded object-contain"
                       />
                     ) : (
-                      attachment.name
+                      privateLabel("File", attachment.name, attachment.name)
                     )}
                   </a>
                 );

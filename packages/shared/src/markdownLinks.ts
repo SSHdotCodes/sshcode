@@ -57,23 +57,29 @@ function withoutRangeEnd(path: string): string {
 
 const INLINE_CODE_WHITESPACE_PATTERN = /\s/;
 
-// Inline code with spaces is a file only when it is absolute and every word is a plain name:
-// `/Users/me/Mobile Documents/a - b.md` is, `/usr/bin/python3 -m venv .venv` (a flag) is not.
-// A space only in the last segment reads as a command (`/usr/local/bin/node server.js`), so it
-// must sit under a user root, and nothing after a bin folder counts.
+// Names with spaces can resemble commands. Leave flags and paths through bin alone.
+// An absolute POSIX path with spaces only in the last segment needs a user root.
 const SPACED_ABSOLUTE_PATH_ROOT_PATTERN = /^(?:\/|~\/|[A-Za-z]:[\\/]|\\\\)/;
 const SPACED_PATH_BODY_PATTERN =
   /^(?:[\p{L}\p{M}\p{N}._$+@()[\]-]+(?: (?!-+\p{L})[\p{L}\p{M}\p{N}._$+@()[\]-]+)*(?:[\\/]|$))+$/u;
 
-function isSpacedAbsoluteFilePath(text: string): boolean {
-  const root = SPACED_ABSOLUTE_PATH_ROOT_PATTERN.exec(text)?.[0];
-  if (root === undefined) return false;
+function isSpacedFilePath(text: string): boolean {
+  const root = SPACED_ABSOLUTE_PATH_ROOT_PATTERN.exec(text)?.[0] ?? "";
+  if (!root && !POSITION_SUFFIX_PATTERN.test(text)) return false;
   const body = text.slice(root.length).replace(POSITION_SUFFIX_PATTERN, "");
   if (!SPACED_PATH_BODY_PATTERN.test(body)) return false;
   const firstSpace = body.indexOf(" ");
+  // A filename followed by another word, or a local program followed
+  // by another path, is usually a command. Keep "./src/test file.ts:12".
+  if (/\.[a-zA-Z0-9]+ /.test(body)) return false;
+  if (!root && /^node_modules[\\/]/.test(body)) return false;
   const foldersBeforeSpace = body.slice(0, firstSpace).split(PATH_SEPARATOR_PATTERN).slice(0, -1);
+  // For a relative path insist on a folder before the space and an explicit
+  // line number, as in src/a b/file.ts:12. Leave "read src/a.ts:12" alone.
+  if (!root && foldersBeforeSpace.length === 0) return false;
   if (foldersBeforeSpace.some((folder) => folder === "bin" || folder === "sbin")) return false;
   const spaceInFolder = PATH_SEPARATOR_PATTERN.test(body.slice(firstSpace));
+  if (spaceInFolder && /^\.{1,2}[\\/]/.test(body)) return false;
   if (root === "\\\\" && foldersBeforeSpace.length < (spaceInFolder ? 1 : 2)) return false;
   if (!spaceInFolder && root === "/" && !/^(?:Users|home)[\\/]/.test(body)) return false;
   if (PATH_SEPARATOR_PATTERN.test(body.at(-1) ?? "")) return true;
@@ -229,6 +235,81 @@ function looksLikeHostname(segment: string, hasPosition: boolean): boolean {
   return !hasPosition && COUNTRY_HOSTNAME_TLDS.has(lastLabel);
 }
 
+// Sentences need more evidence than explicit Markdown links. In particular,
+// a service name and port can look exactly like a file and line.
+const SOURCE_EXTENSIONS = new Set(
+  (
+    "js jsx ts tsx mjs mts cjs cts vue svelte astro css sass scss less html htm xml svg " +
+    "md mdx markdown rst txt json jsonc jsonl yaml yml toml ini conf cfg env sql graphql gql proto " +
+    "py pyi pyw ipynb rb php go rs c h cpp hpp cxx hxx cc hh cs fs fsx m mm swift java kt kts " +
+    "gradle scala groovy dart lua pl r jl ex exs erl hrl hs clj cljs cljc zig nim wasm wat asm " +
+    "sh bash zsh fish ps1 bat cmd lock diff patch log tf tex sol " +
+    "csv tsv plist entitlements pbxproj xcconfig strings storyboard csproj sln prisma tfvars nix mk " +
+    "cmake properties hbs ejs pug njk liquid tmpl cu cuh cl metal glsl vert frag wgsl hlsl mli ml " +
+    "elm f90 bzl vb"
+  ).split(" "),
+);
+
+function knownLocationFile(path: string) {
+  const extension = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  return SOURCE_EXTENSIONS.has(extension) && !/(?:^|[\\/])node\.js$/i.test(path);
+}
+
+// Consume quoted phrases as a unit, so a rejected command or ambiguous
+// path never gets a second chance to link just its last word.
+const LOCATION_TOKEN =
+  /`{3}[\s\S]*?(?:`{3}|$)|~{3}[\s\S]*?(?:~{3}|$)|(?:^|[\s(*（「『、。，：；！？])(?:(["'`])([^"'\n`]+)\1|((?:[\w./~-]|\[[\w.+-]+\]|\[\[[\w.+-]+\]\])+:\d+(?::\d+)?(?:[-–]\d+(?::\d+)?)?))(?=$|[\s*),;!?）」』、。，：；！？]|[.:](?=\s|$))/gu;
+
+// Recognize code and escapes before cell boundaries. A line break stops
+// quotes at the edge of a cell while preserving every source offset.
+const TABLE_TOKEN =
+  /`{3}[\s\S]*?(?:`{3}|$)|~{3}[\s\S]*?(?:~{3}|$)|\\[\\`|]|(`{1,2})(?!`)[^\n]*?(?<!`)\1(?!`)|\|/g;
+
+function separateTableCells(text: string) {
+  return text.replace(TABLE_TOKEN, (token) => {
+    if (token === "|") return "\n";
+    if (!token.startsWith("`") || !token.includes("|")) return token;
+    // A code example with a pipe can itself contain quotes and file names.
+    // Keep its backticks so adjacent text cannot become part of a path.
+    return "`" + " ".repeat(token.length - 2) + "`";
+  });
+}
+
+/** Exact offsets in the supplied text, excluding surrounding quotes or backticks. */
+export function findFileLocations(text: string, inTableCell = false) {
+  const locations: { path: string; start: number; end: number }[] = [];
+  if (!text.includes("/") || !text.includes(":")) return locations;
+  const cells = !inTableCell && text.includes("|") ? separateTableCells(text) : text;
+  let previousEnd = 0;
+  for (const match of cells.matchAll(LOCATION_TOKEN)) {
+    const path = match[2] ?? match[3];
+    const end = match.index + match[0].length - (match[1] ? 1 : 0);
+    const before = previousEnd;
+    previousEnd = match.index + match[0].length;
+    if (!path?.includes("/")) continue;
+    const start = end - path.length;
+    const { path: file, line } = splitFilePathPosition(path);
+    if (!line || !knownLocationFile(file)) continue;
+    if (!match[1]) {
+      // A space in an unquoted folder or command makes the start uncertain.
+      const prefix =
+        cells
+          .slice(before, start)
+          .split(/[\n,;:!?，。]/)
+          .at(-1) ?? "";
+      const precedingWord = prefix.trimEnd().split(/\s+/).at(-1) ?? "";
+      if (
+        precedingWord.includes("/") ||
+        /(?:^|\s)(?:[~/]|\.{1,2}\/|node_modules\/|-+\w)/.test(prefix) ||
+        /^\s+-+\w/.test(text.slice(end))
+      )
+        continue;
+    }
+    if (inlineCodeFilePathCandidate(path)) locations.push({ path, start, end });
+  }
+  return locations;
+}
+
 /**
  * Picks path-shaped inline code for the client's markdown file-link resolver.
  * It does not resolve paths or turn plain prose and fenced code into links.
@@ -236,7 +317,7 @@ function looksLikeHostname(segment: string, hasPosition: boolean): boolean {
 export function inlineCodeFilePathCandidate(codeText: string): string | null {
   const trimmed = codeText.trim();
   if (trimmed.length === 0 || trimmed.includes("`") || /[<>]/.test(trimmed)) return null;
-  if (INLINE_CODE_WHITESPACE_PATTERN.test(trimmed) && !isSpacedAbsoluteFilePath(trimmed)) {
+  if (INLINE_CODE_WHITESPACE_PATTERN.test(trimmed) && !isSpacedFilePath(withoutRangeEnd(trimmed))) {
     return null;
   }
 
@@ -244,6 +325,11 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
   const candidate = withoutRangeEnd(authored);
   const hasPosition = POSITION_SUFFIX_PATTERN.test(candidate);
   if (!hasPosition && !PATH_SEPARATOR_PATTERN.test(candidate)) return null;
+
+  if (hasPosition && PATH_SEPARATOR_PATTERN.test(candidate)) {
+    const { path: file, line } = splitFilePathPosition(candidate);
+    if (!line || (FILE_EXTENSION_PATTERN.test(file) && !knownLocationFile(file))) return null;
+  }
 
   const hasExplicitPathShape =
     RELATIVE_PATH_PREFIX_PATTERN.test(candidate) ||
@@ -658,6 +744,75 @@ function pairedHrefEnd(markdown: string, start: number, firstEnd: number): numbe
   return null;
 }
 
+/** How far past `](` the end of a path with spaces is looked for. */
+const MAX_SPACED_HREF_LENGTH = 1024;
+const WITH_FILE_EXTENSION_PATTERN = /\.[A-Za-z][A-Za-z0-9]*$/;
+
+/**
+ * The file in `](/Users/me/My Project/plan.md:3)`, and where its `)` is. Markdown ends an address
+ * at its first space unless `<` and `>` are around it, but agents write such paths as they are.
+ * `start` is behind the `(`. Null for prose in brackets, web addresses and everything Markdown reads.
+ */
+export function spacedFileHref(
+  text: string,
+  start: number,
+): { readonly href: string; readonly end: number } | null {
+  const limit = Math.min(text.length, start + MAX_SPACED_HREF_LENGTH);
+  let open = 0;
+  for (let index = start; index < limit; index += 1) {
+    const char = text[index]!;
+    if (char === "(") open += 1;
+    else if (char === ")") {
+      if (open > 0) {
+        open -= 1;
+        continue;
+      }
+      const href = text.slice(start, index).trim();
+      const file = /\S +\S/.test(href) ? parseMarkdownFileLink(href) : null;
+      if (!file) return null;
+      const named =
+        /^(?:file:|sandbox:)/i.test(href) ||
+        RELATIVE_PATH_PREFIX_PATTERN.test(href) ||
+        SPACED_ABSOLUTE_PATH_ROOT_PATTERN.test(href) ||
+        // Without a root, `(yes and/or no)` is prose and `(My Notes/plan.md)` is a file.
+        (PATH_SEPARATOR_PATTERN.test(file.path) && WITH_FILE_EXTENSION_PATTERN.test(file.path));
+      return named ? { href, end: index } : null;
+    } else if (char === "\n" || char === "<" || char === ">" || char === '"' || char === "`") {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Puts `<` and `>` around the paths `spacedFileHref` finds outside code, for renderers that only
+ * read what Markdown reads.
+ */
+export function markdownWithSpacedFileLinks(markdown: string): string {
+  if (!markdown.includes("](")) return markdown;
+  const segments = markdown.split(FENCED_CODE_SEGMENT_PATTERN);
+  for (let index = 0; index < segments.length; index += 2) {
+    const segment = segments[index] ?? "";
+    let edited = "";
+    let kept = 0;
+    let labelled = false;
+    const scanDestination = markdownLinkDestinationScanner(segment);
+    for (const match of segment.matchAll(/`[^`\n]+`|\]\(|[[\n]/g)) {
+      if (match.index < kept) continue;
+      if (match[0] === "[") labelled = true;
+      else if (match[0] === "\n") labelled = false;
+      if (!labelled || match[0] !== "](") continue;
+      // Respect ordinary Markdown first, including a title after the file name.
+      const destination = scanDestination(match.index + 1);
+      if (!destination?.spaced) continue;
+      edited += `${segment.slice(kept, match.index + 2)}<${destination.spaced.href}>`;
+      kept = destination.spaced.end;
+    }
+    segments[index] = edited + segment.slice(kept);
+  }
+  return segments.join("");
+}
+
 function markdownLinkDestinationScanner(markdown: string) {
   const whitespaceEnd = markdownRunEndFinder(markdown, /\S/g);
   const angleEnd = markdownRunEndFinder(markdown, /\\[\\<>]|[<>\r\n]/g);
@@ -683,7 +838,9 @@ function markdownLinkDestinationScanner(markdown: string) {
       return { hrefStart, hrefEnd: pairedEnd, end: pairedTail };
     }
     const end = bareTail(hrefEnd);
-    return end === null ? null : { hrefStart, hrefEnd, end };
+    if (end !== null) return { hrefStart, hrefEnd, end };
+    const spaced = spacedFileHref(markdown, start + 1);
+    return spaced && { hrefStart: start + 1, hrefEnd: spaced.end, end: spaced.end + 1, spaced };
   };
 }
 

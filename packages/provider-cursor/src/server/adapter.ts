@@ -917,9 +917,16 @@ interface CursorProjectionTarget {
 // ever shows a bounded tail, so keep a little more than that.
 const MAX_CURSOR_STREAMED_OUTPUT_CHARS = 256 * 1024;
 
+interface CursorCall {
+  readonly nativeId: string;
+  readonly key: string;
+  completed?: boolean;
+  planId?: OrchestrationV2PlanArtifact["id"];
+}
+
 interface ActiveCursorToolCall {
   inputOnly?: boolean;
-  readonly callId: string;
+  readonly call: CursorCall;
   toolCall: ToolCall;
   readonly target: CursorProjectionTarget;
   readonly ordinal: number;
@@ -930,7 +937,7 @@ interface ActiveCursorToolCall {
 interface ActiveCursorSubagent {
   task: OrchestrationV2Subagent;
   toolCall: Extract<ToolCall, { readonly type: "task" }>;
-  readonly callId: string;
+  readonly call: CursorCall;
   readonly childThreadId: ThreadId;
   readonly childRootNodeId: OrchestrationV2ExecutionNode["id"];
   readonly turnItemId: OrchestrationV2TurnItem["id"];
@@ -958,10 +965,11 @@ interface ActiveCursorTurn {
   readonly completed: Deferred.Deferred<void, never>;
   // Item ordinals allocated in this turn. No later turn looks items up here.
   readonly itemOrdinals: Map<string, number>;
-  readonly tools: Map<string, ActiveCursorToolCall>;
-  pendingPlans?: Map<string, Extract<ToolCall, { type: "createPlan" | "updateTodos" }>>;
+  readonly calls: Map<string, CursorCall>;
+  readonly tools: Map<CursorCall, ActiveCursorToolCall>;
+  pendingPlans?: Map<CursorCall, Extract<ToolCall, { type: "createPlan" | "updateTodos" }>>;
   completedPlanOrdinal?: number;
-  readonly subagents: Map<string, ActiveCursorSubagent>;
+  readonly subagents: Map<CursorCall, ActiveCursorSubagent>;
   readonly assistant: ActiveCursorTextStream;
   assistantReply: CursorTransportFailure;
   /** Open only between step-started and its end, tool or prompt boundary. */
@@ -1090,7 +1098,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const liveAgent = yield* Ref.make<CursorLiveAgent | null>(null);
         const activeTurn = yield* Ref.make<ActiveCursorTurn | null>(null);
-        const planIds = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact["id"]>());
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) =>
           Queue.offer(events, event).pipe(Effect.asVoid);
@@ -1108,23 +1115,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const resolvePlanId = Effect.fnUntraced(function* (
           context: ActiveCursorTurn,
-          nativeItemId: string,
+          call: CursorCall,
         ) {
-          const existing = (yield* Ref.get(planIds)).get(nativeItemId);
-          if (existing !== undefined) {
-            return existing;
-          }
-          const planId = yield* idAllocator.allocate.plan({
+          if (call.planId !== undefined) return call.planId;
+          call.planId = yield* idAllocator.allocate.plan({
             threadId: context.input.threadId,
             runId: context.input.runId,
             driver: CursorAgentSdk.CURSOR_PROVIDER,
           });
-          yield* Ref.update(planIds, (current) => {
-            const updated = new Map(current);
-            updated.set(nativeItemId, planId);
-            return updated;
-          });
-          return planId;
+          return call.planId;
         });
 
         const parentTarget = (context: ActiveCursorTurn): CursorProjectionTarget => ({
@@ -1354,15 +1353,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             : (input.unfinishedStatus ?? (failed ? "failed" : "completed"));
           const nodeId = idAllocator.derive.nodeFromProviderItem({
             driver: CursorAgentSdk.CURSOR_PROVIDER,
-            nativeItemId: active.callId,
+            nativeItemId: active.call.key,
           });
           const turnItemId = idAllocator.derive.turnItemFromProviderItem({
             driver: CursorAgentSdk.CURSOR_PROVIDER,
-            nativeItemId: active.callId,
+            nativeItemId: active.call.key,
           });
           const nativeItemRef = {
             driver: CursorAgentSdk.CURSOR_PROVIDER,
-            nativeId: active.callId,
+            nativeId: active.call.nativeId,
             strength: "strong" as const,
           };
           const node: OrchestrationV2ExecutionNode = {
@@ -1532,37 +1531,37 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const ensureToolStarted = Effect.fnUntraced(function* (
           context: ActiveCursorTurn,
-          callId: string,
+          call: CursorCall,
           toolCall: ToolCall,
         ) {
-          const existing = context.tools.get(callId);
+          const existing = context.tools.get(call);
           if (existing !== undefined) {
             existing.toolCall = toolCall;
             return existing;
           }
           const startedAt = yield* DateTime.now;
           const active: ActiveCursorToolCall = {
-            callId,
+            call,
             toolCall,
             target: parentTarget(context),
-            ordinal: yield* resolveItemOrdinal(context, callId),
+            ordinal: yield* resolveItemOrdinal(context, call.key),
             startedAt,
             streamedOutput: "",
           };
-          context.tools.set(callId, active);
+          context.tools.set(call, active);
           yield* emitToolArtifacts({ active, completed: false });
           return active;
         });
 
         const emitPlanArtifacts = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
-          readonly callId: string;
+          readonly call: CursorCall;
           readonly markdown: string;
           readonly status: "running" | "completed" | "failed" | "interrupted";
         }) {
-          const nativeItemId = `plan:${input.callId}`;
+          const nativeItemId = `plan:${input.call.key}`;
           const now = yield* DateTime.now;
-          const planId = yield* resolvePlanId(input.context, nativeItemId);
+          const planId = yield* resolvePlanId(input.context, input.call);
           const ordinal = yield* resolveItemOrdinal(input.context, nativeItemId);
           const nodeId = idAllocator.derive.nodeFromProviderItem({
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -1578,7 +1577,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const markdown = status === "cancelled" ? "" : input.markdown;
           const nativeItemRef = {
             driver: CursorAgentSdk.CURSOR_PROVIDER,
-            nativeId: input.callId,
+            nativeId: input.call.nativeId,
             strength: "strong" as const,
           };
           const plan: OrchestrationV2PlanArtifact = {
@@ -1645,13 +1644,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const emitTodoArtifacts = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
-          readonly callId: string;
+          readonly call: CursorCall;
           readonly toolCall: Extract<ToolCall, { readonly type: "updateTodos" }>;
           readonly status: "running" | "completed" | "failed" | "interrupted";
         }) {
-          const nativeItemId = `todos:${input.callId}`;
+          const nativeItemId = `todos:${input.call.key}`;
           const now = yield* DateTime.now;
-          const planId = yield* resolvePlanId(input.context, nativeItemId);
+          const planId = yield* resolvePlanId(input.context, input.call);
           const ordinal = yield* resolveItemOrdinal(input.context, nativeItemId);
           const nodeId = idAllocator.derive.nodeFromProviderItem({
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -1665,7 +1664,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const steps = cursorTodoSteps(input.toolCall);
           const nativeItemRef = {
             driver: CursorAgentSdk.CURSOR_PROVIDER,
-            nativeId: input.callId,
+            nativeId: input.call.nativeId,
             strength: "strong" as const,
           };
           yield* emitProviderEvent({
@@ -1729,7 +1728,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const emitSubagent = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
-          readonly callId: string;
+          readonly call: CursorCall;
           readonly toolCall: Extract<ToolCall, { readonly type: "task" }>;
           readonly completed: boolean;
           readonly status?: OrchestrationV2Subagent["status"];
@@ -1737,7 +1736,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const args = input.toolCall.args;
           const result =
             input.toolCall.result?.status === "success" ? input.toolCall.result.value : undefined;
-          const existing = input.context.subagents.get(input.callId);
+          const existing = input.context.subagents.get(input.call);
           if (
             existing !== undefined &&
             !isOrchestrationV2WorkActive(existing.task.status) &&
@@ -1758,7 +1757,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           ]
             .filter((part) => part.trim().length > 0)
             .join("\n");
-          const nativeItemId = input.callId;
+          const nativeItemId = input.call.key;
           const nodeId =
             existing?.task.id ??
             idAllocator.derive.nodeFromProviderItem({
@@ -1775,7 +1774,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             existing?.childThreadId ??
             idAllocator.derive.threadFromProviderThread({
               driver: CursorAgentSdk.CURSOR_PROVIDER,
-              nativeThreadId: `${input.context.run.runId}:task:${input.callId}`,
+              nativeThreadId: `task:${input.call.key}`,
             });
           const subagentTypeName = args.subagentType?.name?.trim();
           const subagentTypeKind = args.subagentType?.kind.trim();
@@ -1801,7 +1800,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               childThreadId,
               nativeTaskRef: {
                 driver: CursorAgentSdk.CURSOR_PROVIDER,
-                nativeId: input.callId,
+                nativeId: input.call.nativeId,
                 strength: "strong" as const,
               },
               prompt: args.prompt,
@@ -1813,7 +1812,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             ...(nativeType === undefined ? {} : { nativeType }),
             nativeTaskRef: {
               driver: CursorAgentSdk.CURSOR_PROVIDER,
-              nativeId: input.callId,
+              nativeId: input.call.nativeId,
               strength: "strong" as const,
             },
             status,
@@ -1824,7 +1823,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const subagent: ActiveCursorSubagent = {
             task,
             toolCall: input.toolCall,
-            callId: input.callId,
+            call: input.call,
             childThreadId,
             childRootNodeId,
             turnItemId:
@@ -1838,7 +1837,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             nextChildOrdinal: existing?.nextChildOrdinal ?? 100,
             resultProjected: existing?.resultProjected ?? false,
           };
-          input.context.subagents.set(input.callId, subagent);
+          input.context.subagents.set(input.call, subagent);
 
           if (existing === undefined) {
             yield* emitProviderEvent({
@@ -1979,10 +1978,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             for (const [index, nestedTool] of toolCallsFromConversationSteps(
               result?.conversationSteps ?? [],
             ).entries()) {
-              const callId = `${nativeItemId}:child-tool:${nestedTool.callId || index + 1}`;
               const startedAt = task.startedAt ?? now;
               const active: ActiveCursorToolCall = {
-                callId,
+                // Nested messages omit ids or reuse the tool name. These steps come
+                // together in one ordered result.
+                call: {
+                  key: `${nativeItemId}:child-tool:${index}`,
+                  nativeId: nestedTool.callId || String(index + 1),
+                },
                 toolCall: nestedTool.toolCall,
                 target: {
                   threadId: childThreadId,
@@ -2047,37 +2050,52 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             }
           >,
         ) {
+          // Cursor's tool ids can recur in the next model call. A replay of the
+          // same pair must not reopen a finished row or lose its streamed output.
+          const pair = `${encodeURIComponent(update.modelCallId)}:${update.callId}`;
+          let call = context.calls.get(pair);
+          if (!call) {
+            call = {
+              key: `tool:${context.input.attemptId}:${context.calls.size}`,
+              nativeId: update.callId,
+            };
+            context.calls.set(pair, call);
+          }
+          if (call.completed) return;
           const completed = update.type === "tool-call-completed";
+          call.completed = completed;
           const toolCall = update.toolCall;
           switch (toolCall.type) {
             case "createPlan":
             case "updateTodos": {
-              const { callId } = update;
-              if (completed) context.pendingPlans?.delete(callId);
-              else (context.pendingPlans ??= new Map()).set(callId, toolCall);
+              if (completed) context.pendingPlans?.delete(call);
+              else (context.pendingPlans ??= new Map()).set(call, toolCall);
               const status = !completed
                 ? "running"
                 : cursorToolFailed(toolCall)
                   ? "failed"
                   : "completed";
               if (toolCall.type === "createPlan") {
-                yield* emitPlanArtifacts({ context, callId, markdown: toolCall.args.plan, status });
+                yield* emitPlanArtifacts({ context, call, markdown: toolCall.args.plan, status });
                 if (status === "completed" && context.pendingPlans !== undefined) {
                   for (const [pendingId, pendingCall] of context.pendingPlans) {
                     if (pendingCall.type !== "createPlan") continue;
-                    const pendingOrdinal = yield* resolveItemOrdinal(context, `plan:${pendingId}`);
+                    const pendingOrdinal = yield* resolveItemOrdinal(
+                      context,
+                      `plan:${pendingId.key}`,
+                    );
                     if (pendingOrdinal < (context.completedPlanOrdinal ?? -1)) {
                       context.pendingPlans.delete(pendingId);
                       yield* emitPlanArtifacts({
                         context,
-                        callId: pendingId,
+                        call: pendingId,
                         markdown: pendingCall.args.plan,
                         status: "interrupted",
                       });
                     }
                   }
                 }
-              } else yield* emitTodoArtifacts({ context, callId, toolCall, status });
+              } else yield* emitTodoArtifacts({ context, call, toolCall, status });
               return;
             }
             case "task":
@@ -2086,19 +2104,19 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }
               yield* emitSubagent({
                 context,
-                callId: update.callId,
+                call,
                 toolCall,
                 completed,
               });
               return;
             default: {
-              const active = yield* ensureToolStarted(context, update.callId, toolCall);
+              const active = yield* ensureToolStarted(context, call, toolCall);
               active.inputOnly = update.type === "partial-tool-call";
               if (update.type !== "tool-call-started") {
                 yield* emitToolArtifacts({ active, completed });
               }
               if (completed) {
-                context.tools.delete(update.callId);
+                context.tools.delete(call);
               }
             }
           }
@@ -2239,7 +2257,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 threadId: shell.target.threadId,
                 itemId: idAllocator.derive.turnItemFromProviderItem({
                   driver: CursorAgentSdk.CURSOR_PROVIDER,
-                  nativeItemId: shell.callId,
+                  nativeItemId: shell.call.key,
                 }),
                 chunk,
               });
@@ -2300,19 +2318,19 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           input.context.tools.clear();
           // No tool result confirmed these drafts. Keep a stopped proposal readable but inactive.
           const unfinishedPlanStatus = input.status === "failed" ? "failed" : "interrupted";
-          for (const [callId, toolCall] of input.context.pendingPlans ?? []) {
+          for (const [call, toolCall] of input.context.pendingPlans ?? []) {
             const context = input.context;
             if (toolCall.type === "createPlan")
               yield* emitPlanArtifacts({
                 context,
-                callId,
+                call,
                 markdown: toolCall.args.plan,
                 status: unfinishedPlanStatus,
               });
             else
               yield* emitTodoArtifacts({
                 context,
-                callId,
+                call,
                 toolCall,
                 status: unfinishedPlanStatus,
               });
@@ -2325,7 +2343,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             if (!isOrchestrationV2WorkActive(subagent.task.status)) continue;
             yield* emitSubagent({
               context: input.context,
-              callId: subagent.callId,
+              call: subagent.call,
               toolCall: subagent.toolCall,
               completed: true,
               status: input.status === "completed" ? "idle" : input.status,
@@ -2606,6 +2624,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               startedAt,
               completed,
               itemOrdinals: new Map(),
+              calls: new Map(),
               tools: new Map(),
               subagents: new Map(),
               assistant: {

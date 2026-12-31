@@ -75,6 +75,42 @@ describe("ProviderStatusBanner", () => {
     ).toBe(true);
   });
 
+  it.each([
+    ["gemini-api-key", "Gemini API key"],
+    ["agent-platform", "Agent Platform"],
+  ])("keeps the %s setup step until Antigravity connects", async (type, label) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const status: ServerProvider = {
+      ...warningProvider(),
+      instanceId: ProviderInstanceId.make("account"),
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Antigravity",
+      auth: { status: "unknown", type },
+      message: `Antigravity is installed. Connect with ${label} to load models.`,
+    };
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const open = vi.fn();
+    const show = (provider: ServerProvider) =>
+      act(async () =>
+        root.render(
+          <ProviderStatusBanner status={provider} onDismiss={vi.fn()} onOpenProviderSetup={open} />,
+        ),
+      );
+    try {
+      await show(status);
+      expect(host.textContent).toContain(`Connect with ${label}`);
+      expect(host.textContent).not.toContain("signed out");
+      await act(async () => host.querySelector("button")!.click());
+      expect(open).toHaveBeenCalledWith(status.instanceId);
+      await show({ ...status, status: "ready", auth: { status: "authenticated", type } });
+      expect(host.textContent).toBe("");
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("shows Antigravity installation and startup failures before auth is checked", () => {
     const status: ServerProvider = {
       ...warningProvider(),

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { formatTranscriptTimestamp } from "./time";
 
 const now = new Date(2026, 10, 11, 17);
@@ -27,4 +27,20 @@ describe("transcript timestamps", () => {
   it("leaves invalid timestamps empty", () => {
     expect(formatTranscriptTimestamp("invalid", now)).toBe("");
   });
+});
+
+it("uses the new local day and time after travelling with the chat open", async () => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.resetModules();
+  try {
+    const { formatTranscriptTimestamp: timestamp } = await import("./time");
+    const message = "2027-03-01T05:30:00Z";
+    const now = new Date("2027-03-01T12:30:00Z");
+    expect(timestamp(message, now).replace(/\u202f/g, " ")).toBe("12:30 AM");
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(timestamp(message, now).replace(/\u202f/g, " ")).toBe("Feb 28, 9:30 PM");
+  } finally {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  }
 });

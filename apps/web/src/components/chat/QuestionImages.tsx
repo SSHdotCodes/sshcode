@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { AssetResource, EnvironmentId, UserInputImage } from "@t3tools/contracts";
 import { CheckIcon, ImageIcon, Maximize2Icon } from "lucide-react";
 import type { ReactNode } from "react";
@@ -82,6 +83,7 @@ export function QuestionImageTile({
   onSelect: () => void;
   onExpand: () => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <div className="group/tile relative min-w-0" data-question-image-tile>
       <button
@@ -152,7 +154,7 @@ export function QuestionImageTile({
         {image === undefined || url === null ? null : (
           <button
             type="button"
-            aria-label={`Enlarge ${image.name}`}
+            aria-label={`Enlarge ${privateLabel("File", image.name, image.name)}`}
             data-question-image-expand
             onClick={onExpand}
             className="pointer-events-auto absolute right-1.5 bottom-1.5 flex size-7 items-center justify-center rounded-lg border border-border/60 bg-background/90 text-muted-foreground opacity-0 shadow-xs outline-none transition-opacity duration-100 group-hover/tile:opacity-100 hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none"
@@ -178,10 +180,11 @@ export function QuestionReferenceImage({
   compact: boolean;
   onExpand: () => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <button
       type="button"
-      aria-label={`Enlarge ${image.name}`}
+      aria-label={`Enlarge ${privateLabel("File", image.name, image.name)}`}
       disabled={url === null}
       onClick={onExpand}
       data-question-reference-image
@@ -221,10 +224,11 @@ export function QuestionImageThumbnail({
   url: string | null;
   onExpand: () => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <button
       type="button"
-      aria-label={`Enlarge ${image.name}`}
+      aria-label={`Enlarge ${privateLabel("File", image.name, image.name)}`}
       data-question-image-thumbnail
       onClick={(event) => {
         event.stopPropagation();

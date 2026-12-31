@@ -1,3 +1,4 @@
+import { themeToastTitle } from "./ThemeName";
 import { lazyChunk } from "~/lib/lazyWithPreload";
 import { Suspense, useCallback, useSyncExternalStore } from "react";
 
@@ -64,7 +65,7 @@ export function ThemeEditorHost() {
         toastManager.add(
           stackedThreadToast({
             type: "success",
-            title: `${savedTheme.label} updated`,
+            title: themeToastTitle(savedTheme, "updated"),
             description: `Its ${mergedAppearance} palette was added.`,
           }),
         );
@@ -82,7 +83,7 @@ export function ThemeEditorHost() {
         toastManager.add(
           stackedThreadToast({
             type: "success",
-            title: `${savedTheme.label} saved`,
+            title: themeToastTitle(savedTheme, "saved"),
             description: wasActive ? "Your changes are now active." : "Your changes are saved.",
           }),
         );
@@ -105,7 +106,7 @@ export function ThemeEditorHost() {
       toastManager.add(
         stackedThreadToast({
           type: "success",
-          title: `${savedTheme.label} created`,
+          title: themeToastTitle(savedTheme, "created"),
           description: half === null ? "It’s now active." : `It’s now your ${half} theme.`,
         }),
       );

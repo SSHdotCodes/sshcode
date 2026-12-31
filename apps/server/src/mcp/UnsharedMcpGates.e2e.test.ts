@@ -514,6 +514,7 @@ describe("SEC-14 end-to-end: ordinary unshared chats keep every gated MCP tool w
               Layer.provide(
                 Layer.mock(BrowserObservations.BrowserObservations)({
                   observeActionChange: () => Effect.succeed(undefined),
+                  newUrl: (_namespace, _tabId, url) => Effect.succeed(url),
                 }),
               ),
               Layer.provide(

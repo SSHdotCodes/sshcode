@@ -30,6 +30,7 @@ import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -75,8 +76,11 @@ function promiseGate<A>() {
   return { promise, resolve };
 }
 
-function asyncEventStream() {
+function asyncEventStream(connected = true) {
   const values: Array<{ value: unknown; handled: ReturnType<typeof promiseGate<void>> }> = [];
+  if (connected) {
+    values.push({ value: { type: "server.connected", properties: {} }, handled: promiseGate() });
+  }
   const waiters: Array<(value: IteratorResult<unknown>) => void> = [];
   let previousHandled: ReturnType<typeof promiseGate<void>> | undefined;
   let closed = false;
@@ -714,7 +718,7 @@ describe("OpenCodeAdapterV2", () => {
           `instructions-${isSubagent}`,
           "instructions",
           {
-            event: { subscribe: async () => ({ stream: { async *[Symbol.asyncIterator]() {} } }) },
+            event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
             session: {
               create: async () => ({
                 data: { id: "instructions", time: { created: 1, updated: 1 } },
@@ -1007,7 +1011,6 @@ describe("OpenCodeAdapterV2", () => {
         Stream.runCollect,
         Effect.forkScoped,
       );
-      yield* push("server.connected", {});
       yield* harness.startTurn();
       yield* push("message.updated", {
         info: { id: promptId, sessionID: "root", role: "user", time: { created: 1 } },
@@ -1263,9 +1266,6 @@ describe("OpenCodeAdapterV2", () => {
         if (ending === "unresolved")
           yield* Effect.promise(() => nativeEvents.push(step("unknown", "unknown-assistant")));
         if (ending === "reconnect") {
-          yield* Effect.promise(() =>
-            nativeEvents.push({ type: "server.connected", properties: {} }),
-          );
           yield* Effect.promise(() =>
             nativeEvents.push({ type: "server.connected", properties: {} }),
           );
@@ -5026,6 +5026,78 @@ describe("OpenCodeAdapterV2", () => {
     ),
   );
 
+  it.effect("finishes a fast first turn when OpenCode takes time to connect the event stream", () =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream(false);
+      let listening = false;
+      const harness = yield* makeOpenCodeRuntimeHarness("late-stream", "root", {
+        event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          promptAsync: async ({ messageID }: { messageID: string }) => {
+            // OpenCode sends these only to clients already listening.
+            if (listening) {
+              await nativeEvents.push({
+                type: "message.updated",
+                properties: {
+                  sessionID: "root",
+                  info: { id: messageID, sessionID: "root", role: "user", time: { created: 1 } },
+                },
+              });
+              await nativeEvents.push({
+                type: "session.status",
+                properties: { sessionID: "root", status: { type: "idle" } },
+              });
+            }
+            return { data: true };
+          },
+          status: async () => ({ data: {} }),
+        },
+      });
+      const start = yield* harness.startTurn().pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      listening = true;
+      yield* Effect.promise(() => nativeEvents.push({ type: "server.connected", properties: {} }));
+      yield* Fiber.join(start);
+      const terminal = yield* harness.events.pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      assert.equal(terminal.status, "completed");
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
+  it.effect.each(["silent", "closed"])(
+    "fails before sending the prompt when the initial event stream is %s",
+    (state) =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream(false);
+        let sent = false;
+        const harness = yield* makeOpenCodeRuntimeHarness("missing-stream", "root", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            promptAsync: async () => {
+              sent = true;
+              return { data: true };
+            },
+          },
+        });
+        const start = yield* harness.startTurn().pipe(Effect.forkChild({ startImmediately: true }));
+        if (state === "closed") nativeEvents.close();
+        else yield* TestClock.adjust("10 seconds");
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(start)));
+        assert.isFalse(sent);
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
   it.effect("fails an active turn when the OpenCode event stream ends cleanly", () =>
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();
@@ -5101,7 +5173,6 @@ describe("OpenCodeAdapterV2", () => {
           Stream.runCollect,
           Effect.forkScoped,
         );
-        yield* push({ type: "server.connected", properties: {} });
         yield* harness.startTurn();
         const user = {
           id: promptId,
@@ -5214,7 +5285,6 @@ describe("OpenCodeAdapterV2", () => {
         Stream.runCollect,
         Effect.forkScoped,
       );
-      yield* push({ type: "server.connected", properties: {} });
       yield* harness.startTurn();
       yield* push({ type: "question.asked", properties: question("first") });
       yield* push({ type: "server.connected", properties: {} });
@@ -5229,6 +5299,62 @@ describe("OpenCodeAdapterV2", () => {
           ["second", "pending"],
         ],
       );
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
+  it.effect("aborts a quiet stream even when cancelled as its reader starts", () =>
+    Effect.gen(function* () {
+      // Let the reader start at successive points after subscribe returns.
+      for (let step = 1; step <= 32; step++) {
+        const scope = yield* Scope.make();
+        const reading = yield* Deferred.make<void>();
+        const stopped = promiseGate<void>();
+        let aborted = false;
+        let subscribed = false;
+        let steps = 0;
+        const scheduler = new (class extends Scheduler.MixedScheduler {
+          override shouldYield() {
+            return subscribed && ++steps === step;
+          }
+        })();
+        const opening = yield* makeOpenCodeRuntimeHarness("cancel-open", "root", {
+          event: {
+            subscribe: async (_: undefined, { signal }: { readonly signal: AbortSignal }) => {
+              subscribed = true;
+              return {
+                stream: (async function* () {
+                  signal.addEventListener("abort", () => {
+                    aborted = true;
+                    stopped.resolve();
+                  });
+                  Deferred.doneUnsafe(reading, Exit.void);
+                  await stopped.promise;
+                  yield* [];
+                })(),
+              };
+            },
+          },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          },
+        }).pipe(
+          Scope.provide(scope),
+          Effect.provideService(Scheduler.Scheduler, scheduler),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.await(reading);
+        yield* Fiber.interrupt(opening);
+        const closing = yield* Scope.close(scope, Exit.void).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        // Release even a stranded read so a regression cannot hang the test runner's cleanup.
+        stopped.resolve();
+        yield* Fiber.join(closing);
+        assert.isTrue(aborted, `lost the stream at step ${step}`);
+      }
     }).pipe(
       Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
       Effect.scoped,

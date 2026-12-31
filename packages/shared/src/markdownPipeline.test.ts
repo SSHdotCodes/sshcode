@@ -2,7 +2,25 @@ import { expect, it } from "vite-plus/test";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
-import { CHAT_MARKDOWN_REHYPE_PLUGINS, CHAT_MARKDOWN_REMARK_PLUGINS } from "./markdownPipeline.ts";
+import {
+  CHAT_MARKDOWN_REHYPE_PLUGINS,
+  CHAT_MARKDOWN_REMARK_PLUGINS,
+  rehypeFileLocations,
+} from "./markdownPipeline.ts";
+
+it("treats a pipe inside an already parsed table cell as literal", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype)
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS)
+    .use(rehypeFileLocations);
+  const source = "| Command | Path |\n|---|---|\n| ./tool \\| src/skip.ts:3 | src/real.ts:2 |";
+  const tree = processor.runSync(processor.parse(source), source);
+  const drawn = JSON.stringify(tree);
+  expect(drawn.match(/dataFileLocation/g)).toHaveLength(1);
+  expect(drawn).toContain("./tool | src/skip.ts:3");
+});
 
 it("preserves in-app thread links through the shared Markdown sanitizer", () => {
   const processor = unified()
@@ -64,6 +82,54 @@ it("keeps the link to a file beside the text that names its line", () => {
   // These are other programs' addresses, a computer or a word, not files.
   for (const href of ["tel:12345", "example.com:8080", "localhost:3000", "error:1", ".:1"])
     expect(html(`[it](${href})`)).not.toContain('"href"');
+});
+
+it("links files and pictures whose path has spaces, as agents write them", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+  type Node = {
+    type: string;
+    value?: string;
+    tagName?: string;
+    properties?: Record<string, unknown>;
+    position?: { start: { offset: number }; end: { offset: number } };
+    children?: Node[];
+  };
+  const show = (markdown: string) => {
+    const text = (node: Node): string => {
+      const inner = (node.children ?? []).map(text).join("");
+      const address = node.properties?.href ?? node.properties?.src;
+      if (typeof address !== "string") return node.value ?? inner;
+      // What Copy takes along.
+      const source = markdown.slice(node.position!.start.offset, node.position!.end.offset);
+      return `{${source}}{${inner || String(node.properties?.alt)}}{${decodeURI(address)}}`;
+    };
+    return text(processor.runSync(processor.parse(markdown)) as Node);
+  };
+
+  const report = "[the report](/Users/me/My Project/Q3 report.md:4)";
+  expect(show(`See ${report}, then [b](a.md).`)).toBe(
+    `See {${report}}{the report}{/Users/me/My Project/Q3 report.md:4}, then {[b](a.md)}{b}{a.md}.`,
+  );
+  const chart = "![Chart](docs/My Charts (new)/one.png)";
+  expect(show(`One\n${chart}`)).toBe(`One\n{${chart}}{Chart}{docs/My Charts (new)/one.png}`);
+  const code = "[`a b.md`](~/My Docs/a b.md)";
+  expect(show(`**${code}**`)).toBe(`{${code}}{a b.md}{~/My Docs/a b.md}`);
+  const shot = "![shot](/x y/a.png)";
+  expect(show(`[${shot}](/x y/a.png)`)).toBe(
+    `{[${shot}](/x y/a.png)}{{${shot}}{shot}{/x y/a.png}}{/x y/a.png}`,
+  );
+
+  // Prose in brackets is no address, and code stays code.
+  for (const prose of [
+    "[1](see section 3.2) and a[i](with a factor of 1.5)",
+    "[a](yes and/or no), [q](and so on) and [open](/x y/a.md",
+  ])
+    expect(show(prose)).toBe(prose);
+  expect(show("`[c](/x y/a.md)`")).toBe("[c](/x y/a.md)");
 });
 
 it("strikes through only double-tilde text in chat", () => {
@@ -215,4 +281,37 @@ it("renders a long list of addresses separated by arrows without overflowing the
     paragraph?.type === "element" &&
       paragraph.children.flatMap((part) => (part.type === "element" ? [part.properties.href] : [])),
   ).toEqual(urls);
+});
+
+it("strips internal synthetic attributes smuggled through raw HTML while keeping remark directives", () => {
+  const processor = unified()
+    .use(remarkParse)
+    .use(CHAT_MARKDOWN_REMARK_PLUGINS)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(CHAT_MARKDOWN_REHYPE_PLUGINS);
+
+  const rawPayload = [
+    '<div data-codex-artifact-template="true" data-artifact-kind="presentation" data-display-name="Spoof" data-skill-directory="/tmp/x" data-skill-name="artifact-template-spoof"></div>',
+    '<img src="https://example.com/a.png" data-local-src="/etc/secret.png" />',
+    '<blockquote data-alert="caution">Spoofed alert</blockquote>',
+    '<a href="https://evil.test/commit/0123456789abcdef0123456789abcdef01234567" data-pull-request-autolink="reference">#123</a>',
+  ].join("\n\n");
+
+  const rawTree = JSON.stringify(processor.runSync(processor.parse(rawPayload)));
+  expect(rawTree).not.toContain("dataCodexArtifactTemplate");
+  expect(rawTree).not.toContain("dataSkillDirectory");
+  expect(rawTree).not.toContain("dataLocalSrc");
+  expect(rawTree).not.toContain("dataAlert");
+  expect(rawTree).not.toContain("dataPullRequestAutolink");
+
+  // Legitimate remark-generated directives and GitHub alerts still work even alongside raw HTML.
+  const legitimate = [
+    "<p>intro</p>",
+    '::artifact-template{skill_name="artifact-template-slides" skill_directory="/Users/test/.codex/skills/artifact-template-slides" display_name="Slides" artifact_kind="presentation"}',
+    "> [!NOTE]\n> Real alert",
+  ].join("\n\n");
+  const legitimateTree = JSON.stringify(processor.runSync(processor.parse(legitimate)));
+  expect(legitimateTree).toContain('"dataCodexArtifactTemplate":"true"');
+  expect(legitimateTree).toContain('"dataAlert":"note"');
+  expect(legitimateTree).not.toContain("dataT3Internal");
 });

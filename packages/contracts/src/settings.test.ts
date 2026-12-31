@@ -1393,3 +1393,10 @@ it("keeps the usage choices readable by versions from before bars", () => {
   const before = SharedChoices.mapFields(({ usageShownAs: _usageShownAs, ...fields }) => fields);
   expect(Schema.decodeUnknownSync(before)(saved)).toEqual({ usageRings });
 });
+
+it("reads Overview marks independently when one has an unknown shape", () => {
+  const overviewDone = { first: 10, second: 20, future: { at: 30 }, odd: "4", bad: 0.5 };
+  expect(
+    decodeServerSettings({ sharedChoices: { overviewDone } }).sharedChoices.overviewDone,
+  ).toEqual({ first: 10, second: 20 });
+});

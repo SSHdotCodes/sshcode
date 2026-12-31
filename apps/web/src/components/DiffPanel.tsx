@@ -1,8 +1,18 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { useAtomValue } from "@effect/atom-react";
 import type { FileDiffContentsLoader, FileDiffMetadata } from "@pierre/diffs";
 import { useParams } from "@tanstack/react-router";
+import {
+  checkpointReview,
+  reviewActionTitle,
+  type ReviewMark,
+  reviewMarkAt,
+  reviewTurns,
+  reviewRangeLabel,
+} from "@t3tools/client-runtime/state/checkpoint-review";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -24,9 +34,11 @@ import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from "lucid
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useCodeViewFileReveal } from "./diffs/useCodeViewFileReveal";
 import { useCodeViewScrollRestore } from "./diffs/useCodeViewScrollRestore";
 import { useFoldedDiffFiles } from "./diffs/useFoldedDiffFiles";
+import { whitespaceOnlyFileCount } from "./diffs/whitespaceOnlyFiles";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { useOpenInPreferredEditor } from "../editorPreferences";
 import { useFileContextMenuHandler } from "../fileContextMenu";
@@ -56,7 +68,7 @@ import {
 import { PREFERRED_HIGHLIGHTER } from "../lib/syntaxHighlighting";
 import {
   areAllDiffFilesCollapsed,
-  shouldDefaultCollapseDiffFiles,
+  opensDiffFileFolded,
   toggleAllDiffFiles,
 } from "../lib/diffCollapse";
 import { useTurnDiffSummaries } from "../hooks/useTurnDiffSummaries";
@@ -90,8 +102,10 @@ import {
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -101,11 +115,14 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { useEnvironmentQuery } from "../state/query";
 import { useAtomCommand } from "../state/use-atom-command";
 import { serverEnvironment } from "../state/server";
+import { orchestrationEnvironment } from "../state/orchestration";
+import { turnNotebookLoader } from "../lib/notebookDiff";
 import { reviewEnvironment } from "../state/review";
 import { vcsEnvironment } from "../state/vcs";
 import { buildBaseRefChoices, filterBaseRefChoices } from "../lib/baseRefChoices";
 import { createGitDiffFileContentsLoader } from "../lib/diffFileContents";
 
+import GitActionsControl from "./GitActionsControl";
 import { useReviewFilePatches } from "./diffs/useReviewFilePatches";
 import { DiffFileLoadingBoundary } from "./diffs/DiffFileLoadingBoundary";
 import { DiffFileStatus } from "./diffs/DiffFileStatus";
@@ -208,8 +225,8 @@ function useRetainedScopedValue<T>(
   value: T | null,
   retain: boolean,
 ): T | null {
-  const [retained, setRetained] = useState<{ readonly scopeKey: string; readonly value: T } | null>(
-    null,
+  const [retained, setRetained] = useState(() =>
+    scopeKey !== null && value !== null ? { scopeKey, value } : null,
   );
   if (
     scopeKey !== null &&
@@ -232,6 +249,9 @@ export interface DiffPanelProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   workspaceMutationId: string | null;
   visible: boolean;
+  /** Whether what is read here can be committed below it, as beside a folded details card. */
+  showGitActions?: boolean;
+  onComposerFocusRequest?: () => void;
 }
 
 export default function DiffPanel({
@@ -239,6 +259,8 @@ export default function DiffPanel({
   composerDraftTarget,
   workspaceMutationId,
   visible,
+  showGitActions = false,
+  onComposerFocusRequest,
 }: DiffPanelProps) {
   const resolvedTheme = useResolvedTheme();
   const settings = useClientSettings();
@@ -301,12 +323,19 @@ export default function DiffPanel({
   const diffSelection = useDiffPanelStore((state) =>
     selectThreadDiffPanelSelection(state.byThreadKey, routeThreadRef),
   );
+  const threadScopeKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  const reviewed = useDiffPanelStore((state) =>
+    threadScopeKey ? state.reviewedByThreadKey[threadScopeKey] : undefined,
+  );
+  const reviewSaveFailed = useDiffPanelStore(
+    (state) => !!threadScopeKey && state.reviewSaveFailedFor === threadScopeKey,
+  );
+  const reviewing = diffSelection.kind === "review";
+  const markedThrough = reviewed?.turnCount ?? 0;
+  const gitScope = diffSelection.kind === "branch" || diffSelection.kind === "unstaged";
   const isGitRepo = gitStatusData?.isRepo ?? true;
   const { turnDiffSummaries, inferredCheckpointTurnCountByRunId } =
     useTurnDiffSummaries(activeThreadProjection);
-  const threadScopeKey = routeThreadRef
-    ? `${routeThreadRef.environmentId}:${routeThreadRef.threadId}`
-    : null;
   const [wordWrap, setWordWrap] = useSessionChoice(
     `diff:${threadScopeKey}:wrap`,
     settings.wordWrap,
@@ -360,7 +389,7 @@ export default function DiffPanel({
   const selectedRunId =
     diffSelection.kind === "turn"
       ? diffSelection.turnId
-      : diffSelection.kind === "latest"
+      : diffSelection.kind === "latest" || reviewing
         ? latestRunId
         : null;
   const selectedGitScope = diffSelection.kind === "unstaged" ? "unstaged" : "branch";
@@ -373,53 +402,142 @@ export default function DiffPanel({
       ? undefined
       : (orderedTurnDiffSummaries.find((summary) => summary.runId === selectedRunId) ??
         orderedTurnDiffSummaries[0]);
-  const selectedCheckpointTurnCount =
-    selectedTurn &&
-    (selectedTurn.checkpointTurnCount ?? inferredCheckpointTurnCountByRunId[selectedTurn.runId]);
-  const selectedScopeLabel =
-    selectedRunId === null
-      ? selectedGitScope === "unstaged"
-        ? "Uncommitted"
-        : "Changes"
-      : diffSelection.kind === "latest"
-        ? "Latest turn"
-        : `Turn ${selectedCheckpointTurnCount ?? "?"}`;
-  const reviewSectionId = selectedTurn ? `turn:${selectedTurn.runId}` : selectedGitScope;
-  const collapseScopeKey = threadScopeKey && `${threadScopeKey}:${reviewSectionId}`;
-  // Its file stays on screen until the comment is finished, even once the diff is empty.
-  const commentedFileKey = useDiffCommentDrafts(
-    (store) => store.byScope[collapseScopeKey ?? reviewSectionId]?.file.fileKey,
+  // The draft owns both ends of its comparison. Another window can change
+  // the shared review mark while this editor is open or the panel is closed.
+  const reviewPrefix = `${threadScopeKey}:review:`;
+  const latestCount = orderedTurnDiffSummaries[0]?.checkpointTurnCount;
+  const [unavailableDrafts, setUnavailableDrafts] = useState(() => new Set<string>());
+  const reviewDraft = useDiffCommentDrafts(
+    useShallow((store) => {
+      for (const key of Object.keys(store.byScope)) {
+        if (!key.startsWith(reviewPrefix)) continue;
+        const range = /^(\d+):(\d+)$/.exec(key.slice(reviewPrefix.length));
+        if (!range) continue;
+        const { id, file } = store.byScope[key]!;
+        if (unavailableDrafts.has(id)) continue;
+        const start = Number(range[1]);
+        const end = Number(range[2]);
+        // Very large files are not stored with the text. Only try to recover
+        // one while viewing the range, and never from an undone turn.
+        if (
+          file.fileDiff !== null ||
+          (reviewing &&
+            latestCount !== undefined &&
+            end <= latestCount &&
+            !turnDiffSummaries.some(
+              (turn) => turn.checkpointTurnCount === end && turn.status === "stale",
+            ))
+        )
+          return { id, start, end };
+      }
+      return null;
+    }),
   );
-  const isWritingComment = commentedFileKey !== undefined;
-  const codeViewMountKey = `${collapseScopeKey ?? reviewSectionId}:${codeViewRevision}`;
-  const reviewSectionTitle = selectedTurn
-    ? `Turn ${selectedCheckpointTurnCount ?? "?"}`
-    : selectedGitScope === "unstaged"
-      ? "Uncommitted"
-      : "Changes";
-  const selectedCheckpointRange = useMemo(
-    () =>
-      typeof selectedCheckpointTurnCount === "number"
-        ? {
-            fromTurnCount: Math.max(0, selectedCheckpointTurnCount - 1),
-            toTurnCount: selectedCheckpointTurnCount,
-          }
-        : null,
-    [selectedCheckpointTurnCount],
-  );
+  const reviewStart = reviewing && reviewDraft ? reviewDraft.start : markedThrough;
+  const draftEnd = reviewDraft?.end ?? null;
+  // Each menu choice has its own identity, even when picking the same range again.
+  const [opened, setOpened] = useState<{
+    selection: typeof diffSelection;
+    start: number;
+    end: ReviewMark;
+  } | null>(null);
+  const pinned =
+    visible && opened?.selection === diffSelection && opened.start === reviewStart
+      ? opened.end
+      : undefined;
+  const { runs, providerThreads, providerSessions, checkpointScopes, checkpoints } =
+    activeThreadProjection ?? {};
+  const range = useMemo(() => {
+    if (!reviewing) return;
+    const turns =
+      runs && providerThreads && providerSessions && checkpointScopes && checkpoints
+        ? reviewTurns(turnDiffSummaries, {
+            runs,
+            providerThreads,
+            providerSessions,
+            checkpointScopes,
+            checkpoints,
+          })
+        : turnDiffSummaries;
+    const start =
+      reviewStart === markedThrough ? reviewed : { turnCount: reviewStart, runId: null };
+    return { ...checkpointReview(start, turns, pinned), turns };
+  }, [
+    reviewing,
+    runs,
+    providerThreads,
+    providerSessions,
+    checkpointScopes,
+    checkpoints,
+    turnDiffSummaries,
+    reviewStart,
+    markedThrough,
+    reviewed,
+    pinned,
+  ]);
+  if (visible && range?.end) {
+    if (range.end.runId !== pinned?.runId)
+      setOpened({ selection: diffSelection, start: reviewStart, end: range.end });
+  } else if (opened) setOpened(null);
+  const rangeEnd = range?.end?.turnCount;
+  const requestedEnd = reviewing
+    ? draftEnd !== null && rangeEnd !== undefined
+      ? Math.min(draftEnd, rangeEnd)
+      : rangeEnd
+    : selectedTurn &&
+      (selectedTurn.checkpointTurnCount ?? inferredCheckpointTurnCountByRunId[selectedTurn.runId]);
+  const caughtUp = range?.caughtUp;
+  const reviewMarkGone = !!range?.message && !caughtUp;
+  const requestedStart =
+    requestedEnd === undefined || reviewMarkGone || caughtUp
+      ? null
+      : reviewing
+        ? reviewStart
+        : Math.max(0, requestedEnd - 1);
   const activeCheckpointDiff = useCheckpointDiff(
     {
       environmentId: activeThread?.environmentId ?? null,
       threadId: activeThreadId,
-      fromTurnCount: selectedCheckpointRange?.fromTurnCount ?? null,
-      toTurnCount: selectedCheckpointRange?.toTurnCount ?? null,
+      fromTurnCount: requestedStart,
+      toTurnCount: requestedStart === null ? null : (requestedEnd ?? null),
       ignoreWhitespace: diffIgnoreWhitespace,
-      cacheScope: selectedTurn ? `turn:${selectedTurn.runId}` : null,
     },
-    { enabled: visible && isGitRepo && selectedTurn !== undefined },
+    { enabled: visible && isGitRepo && requestedStart !== null },
   );
+  const selectedCheckpointTurnCount = activeCheckpointDiff.data?.toTurnCount ?? requestedEnd;
+  const selectedCheckpointRange = useMemo(
+    () =>
+      requestedStart === null || selectedCheckpointTurnCount === undefined
+        ? null
+        : { fromTurnCount: requestedStart, toTurnCount: selectedCheckpointTurnCount },
+    [requestedStart, selectedCheckpointTurnCount],
+  );
+  const reviewTitle =
+    range && (selectedCheckpointTurnCount === range.end?.turnCount || range.message)
+      ? range.title
+      : reviewRangeLabel(reviewStart, selectedCheckpointTurnCount, latestCount, range?.turns);
+  const reviewSectionId = reviewing
+    ? `review:${reviewStart}:${draftEnd ?? selectedCheckpointTurnCount}`
+    : selectedTurn
+      ? `turn:${selectedTurn.runId}`
+      : selectedGitScope;
+  const collapseScopeKey = threadScopeKey && `${threadScopeKey}:${reviewSectionId}`;
+  // Its file stays on screen until the comment is finished, even once the diff is empty.
+  const commentFile = useDiffCommentDrafts(
+    (store) => store.byScope[collapseScopeKey ?? reviewSectionId]?.file,
+  );
+  const commentedFileKey = commentFile?.fileKey;
+  const codeViewMountKey = `${collapseScopeKey ?? reviewSectionId}:${codeViewRevision}`;
+  const reviewSectionTitle = reviewing
+    ? reviewTitle
+    : !gitScope
+      ? `Turn ${selectedCheckpointTurnCount ?? "?"}`
+      : selectedGitScope === "unstaged"
+        ? "Uncommitted"
+        : "Changes";
+  const selectedScopeLabel = diffSelection.kind === "latest" ? "Latest turn" : reviewSectionTitle;
   const branchDiffPreviewScopeKey =
-    canReadFiles && selectedRunId === null && activeThread && activeCwd
+    canReadFiles && gitScope && activeThread && activeCwd
       ? JSON.stringify([
           activeThread.environmentId,
           activeCwd,
@@ -428,7 +546,7 @@ export default function DiffPanel({
         ])
       : null;
   const branchDiffPreview = useEnvironmentQuery(
-    visible && canReadFiles && selectedRunId === null && activeThread && activeCwd
+    visible && canReadFiles && gitScope && activeThread && activeCwd
       ? reviewEnvironment.diffPreview({
           environmentId: activeThread.environmentId,
           input: {
@@ -444,21 +562,39 @@ export default function DiffPanel({
     branchDiffPreview.data,
     !visible,
   );
-  const canRefreshGitDiff =
-    isGitRepo && selectedRunId === null && activeThread != null && activeCwd != null;
+  const canRefreshGitDiff = isGitRepo && gitScope && activeThread != null && activeCwd != null;
 
   const selectedGitSource = branchDiffPreviewData?.sources.find(
     (source) => source.kind === (selectedGitScope === "unstaged" ? "working-tree" : "branch-range"),
   );
   // Without a diff, such as after the chosen branch was deleted, another one can still be picked.
   const comparisonBaseRef = selectedGitSource ? selectedGitSource.baseRef : selectedBaseRef;
+  const privateLabel = usePrivacyLabel();
   const comparisonHeadRef = selectedGitSource?.headRef ?? gitStatusData?.refName ?? "HEAD";
+  const headLabel = privateLabel("Branch", comparisonHeadRef, comparisonHeadRef);
+  const baseLabel =
+    comparisonBaseRef && privateLabel("Branch", comparisonBaseRef, comparisonBaseRef);
   const branchRefsCwd = branchDiffPreviewData?.cwd ?? activeCwd;
   const refreshPreviewQuery = branchDiffPreview.refresh;
 
+  const readNotebook = useAtomCommand(orchestrationEnvironment.turnNotebook);
+  const notebookEnvironmentId = activeThread?.environmentId;
+  const loadTurnNotebook = useMemo(() => {
+    if (!selectedCheckpointRange || !canReadFiles || !notebookEnvironmentId || !activeThreadId)
+      return;
+    return turnNotebookLoader(async (notebookPath) => {
+      const result = await readNotebook({
+        environmentId: notebookEnvironmentId,
+        input: { threadId: activeThreadId, ...selectedCheckpointRange, notebookPath },
+      });
+      if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+      return result.value.diff;
+    });
+  }, [readNotebook, selectedCheckpointRange, canReadFiles, notebookEnvironmentId, activeThreadId]);
+
   const currentLoadDiffFiles = useMemo<FileDiffContentsLoader | undefined>(() => {
     const preview = branchDiffPreviewData;
-    if (selectedRunId !== null || !activeThread || !preview || !selectedGitSource) {
+    if (!gitScope || !activeThread || !preview || !selectedGitSource) {
       return undefined;
     }
 
@@ -477,7 +613,7 @@ export default function DiffPanel({
     getDiffFileContents,
     canReadFiles,
     selectedGitSource,
-    selectedRunId,
+    gitScope,
   ]);
   const loadDiffFilesRef = useRef(currentLoadDiffFiles);
   loadDiffFilesRef.current = currentLoadDiffFiles;
@@ -489,7 +625,7 @@ export default function DiffPanel({
   const shouldLoadBaseRefs =
     visible &&
     baseRefPickerOpen &&
-    selectedRunId === null &&
+    gitScope &&
     selectedGitScope === "branch" &&
     activeThread != null &&
     branchRefsCwd != null;
@@ -559,9 +695,9 @@ export default function DiffPanel({
       lazySource
         ? null
         : getRenderablePatch(selectedPatch, `diff-panel:${resolvedTheme}`, {
-            compactPartialHunkOffsets: selectedRunId === null,
+            compactPartialHunkOffsets: gitScope,
           }),
-    [lazySource, resolvedTheme, selectedPatch, selectedRunId],
+    [lazySource, resolvedTheme, selectedPatch, gitScope],
   );
   const fileStats = useMemo(
     () => new Map(lazySource?.files?.map((file) => [file.path, file])),
@@ -655,6 +791,15 @@ export default function DiffPanel({
   }, [canRefreshGitDiff, refreshBranchDiffPreview, visible]);
 
   const isRefreshingDiff = branchDiffPreview.isPending || areFilePatchesPending;
+  const conflictedPaths = useMemo(
+    () =>
+      new Set(
+        gitScope
+          ? gitStatusData?.workingTree?.files.flatMap((file) => (file.conflicted ? file.path : []))
+          : [],
+      ),
+    [gitStatusData, gitScope],
+  );
   const renderableFileEntries = useMemo(
     () => renderableFiles.map(getCachedFileEntry),
     [renderableFiles],
@@ -671,23 +816,42 @@ export default function DiffPanel({
     }
     return getDiffLineStat(renderableFiles);
   }, [renderableFiles, selectedGitSource, selectedTurn]);
-  const collapseByDefault = shouldDefaultCollapseDiffFiles({
-    diffFilesCollapsed: settings.diffFilesCollapsed,
-    fileCount:
-      !selectedTurn && selectedGitSource?.files
-        ? selectedGitSource.files.length
-        : renderableFileEntries.length,
-    changedLineCount: diffLineStat.additions + diffLineStat.deletions,
-    truncated: Boolean(lazySource) || isSelectedPatchTruncated,
-  });
+  const foldsNewFile = (index: number) => {
+    const { additions, deletions } = getDiffLineStat([renderableFileEntries[index]!.fileDiff]);
+    return opensDiffFileFolded({
+      diffFilesCollapsed: settings.diffFilesCollapsed,
+      fileCount:
+        !selectedTurn && selectedGitSource?.files
+          ? selectedGitSource.files.length
+          : renderableFileEntries.length,
+      changedLineCount: additions + deletions,
+      truncated: Boolean(lazySource) || isSelectedPatchTruncated,
+    });
+  };
   const diffFileKeys = useMemo(
     () => renderableFileEntries.map((file) => file.fileKey),
     [renderableFileEntries],
   );
+  const isWritingComment =
+    commentFile !== undefined &&
+    (commentFile.fileDiff !== null || diffFileKeys.includes(commentFile.fileKey));
+  // Leave the words in the draft store. A hidden annotation must not hold the
+  // review on an unreadable range or a file which is no longer in its patch.
+  if (
+    reviewing &&
+    reviewDraft &&
+    visible &&
+    !isLoadingSelectedPatch &&
+    (hasResolvedPatch || selectedPatchError || reviewMarkGone || caughtUp) &&
+    !commentFile?.fileDiff &&
+    (draftEnd !== selectedCheckpointTurnCount || !isWritingComment)
+  ) {
+    setUnavailableDrafts(new Set(unavailableDrafts).add(reviewDraft.id));
+  }
   const { folded: collapsedDiffFileKeys, setFolded: setCollapsedDiffFiles } = useFoldedDiffFiles({
     scopeKey: collapseScopeKey,
     fileKeys: diffFileKeys,
-    foldNewFiles: collapseByDefault,
+    foldsNewFile,
     foldsBigDiffs: settings.diffFilesCollapsed,
     commentedFileKey,
   });
@@ -705,7 +869,27 @@ export default function DiffPanel({
   } | null>(null);
   const autoLoadPaused = pausedJump !== null;
   const resumeAutoLoad = useCallback(() => setPausedJump(null), []);
-  const renderLoadingBoundary = useCallback(
+  const whitespaceOnlyFiles =
+    diffIgnoreWhitespace && !selectedTurn && !isRefreshingDiff
+      ? whitespaceOnlyFileCount(selectedGitSource, gitStatusData)
+      : 0;
+  const whitespaceOnlyNote = useMemo(
+    () =>
+      whitespaceOnlyFiles > 0 ? (
+        <div className="flex items-center gap-1.5 px-3 py-2 text-2xs text-muted-foreground">
+          <span>
+            {whitespaceOnlyFiles === 1
+              ? "In 1 more file only whitespace changed."
+              : `In ${whitespaceOnlyFiles} more files only whitespace changed.`}
+          </span>
+          <Button size="xs" variant="ghost" onClick={() => setDiffIgnoreWhitespace(false)}>
+            Show
+          </Button>
+        </div>
+      ) : null,
+    [setDiffIgnoreWhitespace, whitespaceOnlyFiles],
+  );
+  const renderCodeViewFooter = useCallback(
     () =>
       remainingFileCount > 0 ? (
         <DiffFileLoadingBoundary
@@ -714,8 +898,10 @@ export default function DiffPanel({
           paused={autoLoadPaused}
           onResume={resumeAutoLoad}
         />
-      ) : null,
-    [remainingFileCount, loadNextFiles, autoLoadPaused, resumeAutoLoad],
+      ) : (
+        whitespaceOnlyNote
+      ),
+    [remainingFileCount, loadNextFiles, autoLoadPaused, resumeAutoLoad, whitespaceOnlyNote],
   );
   // Returning to a chat puts its diff back where it was left. Lazy files that
   // sat above the saved position load again only when asked for.
@@ -953,16 +1139,13 @@ export default function DiffPanel({
     useDiffPanelStore.getState().selectBranchBaseRef(routeThreadRef, baseRef);
   };
   // Latest follows new checkpoints. A numbered turn stays pinned to its run.
-  const selectedTurnValue = selectedTurn ? `turn:${selectedTurn.runId}` : "";
-  const selectedScopeValue =
-    selectedRunId === null
-      ? selectedGitScope
-      : diffSelection.kind === "latest"
-        ? "latest"
-        : selectedTurnValue;
+  const selectedTurnValue = selectedTurn && !reviewing ? `turn:${selectedTurn.runId}` : "";
+  const selectedScopeValue = diffSelection.kind === "turn" ? selectedTurnValue : diffSelection.kind;
   const selectScopeValue = (value: string) => {
     if (value === "unstaged" || value === "branch") {
       selectGitScope(value);
+    } else if (value === "review" && routeThreadRef) {
+      useDiffPanelStore.getState().selectReview(routeThreadRef);
     } else if (value === "latest") {
       if (routeThreadRef && newestRunId)
         useDiffPanelStore.getState().selectLatestTurn(routeThreadRef);
@@ -972,6 +1155,18 @@ export default function DiffPanel({
     }
   };
 
+  const undoReview = () => {
+    if (routeThreadRef) useDiffPanelStore.getState().undoReviewMark(routeThreadRef);
+  };
+  const clearReview = () => {
+    if (routeThreadRef) useDiffPanelStore.getState().clearReviewMark(routeThreadRef);
+  };
+  const markLabel = `Mark through turn ${selectedCheckpointTurnCount} as reviewed`;
+  const markTitle =
+    selectedCheckpointRange &&
+    reviewActionTitle(selectedCheckpointRange.toTurnCount, markedThrough, reviewing, true);
+  // "Mark reviewed up to here" needs more room before it runs into the counts beside it.
+  const longMarkTitle = Boolean(markTitle && markTitle !== "Mark reviewed");
   const headerRow = (
     <>
       <div className="flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]">
@@ -995,6 +1190,17 @@ export default function DiffPanel({
               <DropdownMenuRadioItem value="latest" closeOnClick>
                 <span>Latest turn</span>
               </DropdownMenuRadioItem>
+              {newestRunId || reviewed ? (
+                <DropdownMenuRadioItem
+                  value="review"
+                  closeOnClick
+                  onClick={() => {
+                    if (reviewing) selectScopeValue("review");
+                  }}
+                >
+                  {reviewed ? `Since review · Turn ${markedThrough}` : "All turns"}
+                </DropdownMenuRadioItem>
+              ) : null}
             </DropdownMenuRadioGroup>
             <DropdownMenuSub>
               <DropdownMenuSubTrigger>Turn</DropdownMenuSubTrigger>
@@ -1023,21 +1229,72 @@ export default function DiffPanel({
                 </DropdownMenuRadioGroup>
               </DropdownMenuSubContent>
             </DropdownMenuSub>
+            {reviewed ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={undoReview} disabled={draftEnd !== null}>
+                  Undo review mark
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={clearReview} disabled={draftEnd !== null}>
+                  Clear review mark
+                </DropdownMenuItem>
+              </>
+            ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
-        {selectedRunId === null && selectedGitScope === "branch" && comparisonBaseRef && (
+        {routeThreadRef &&
+        selectedTurn?.status === "ready" &&
+        selectedCheckpointRange &&
+        selectedCheckpointRange.toTurnCount > markedThrough &&
+        hasResolvedPatch &&
+        !selectedPatchError ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost-muted"
+                  size="compact"
+                  aria-label={markLabel}
+                  disabled={draftEnd !== null || isWritingComment || isLoadingSelectedPatch}
+                  onClick={(event) => {
+                    if (event.detail > 1) return;
+                    useDiffPanelStore
+                      .getState()
+                      .selectReview(
+                        routeThreadRef,
+                        range?.end?.turnCount === selectedCheckpointRange.toTurnCount
+                          ? range.end
+                          : reviewMarkAt(turnDiffSummaries, selectedCheckpointRange.toTurnCount),
+                      );
+                  }}
+                />
+              }
+            >
+              <CheckIcon />
+              <span
+                className={cn(
+                  "hidden",
+                  longMarkTitle ? "@min-[33rem]/diff-head:inline" : "@min-[30rem]/diff-head:inline",
+                )}
+              >
+                {markTitle}
+              </span>
+            </TooltipTrigger>
+            <TooltipPopup>{markLabel}</TooltipPopup>
+          </Tooltip>
+        ) : null}
+        {gitScope && selectedGitScope === "branch" && comparisonBaseRef && (
           <div
             className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-xs text-muted-foreground"
             role="group"
-            aria-label={`Comparing ${comparisonHeadRef} against ${comparisonBaseRef}`}
+            aria-label={`Comparing ${headLabel} against ${baseLabel}`}
           >
             <Tooltip>
+              {/* Gives way first, so a short target such as "main" stays whole. */}
               <TooltipTrigger render={<span className="min-w-0 max-w-40 shrink truncate" />}>
-                {comparisonHeadRef}
+                {headLabel}
               </TooltipTrigger>
-              <TooltipPopup side="top">
-                {`${comparisonHeadRef} → ${comparisonBaseRef}`}
-              </TooltipPopup>
+              <TooltipPopup side="top">{`${headLabel} → ${baseLabel}`}</TooltipPopup>
             </Tooltip>
             <ArrowRightIcon aria-hidden="true" className="size-3 shrink-0 opacity-60" />
             <Combobox
@@ -1055,11 +1312,11 @@ export default function DiffPanel({
             >
               <ComboboxTrigger
                 render={<Button variant="ghost-muted" size="compact" />}
-                className="min-w-0 max-w-44 shrink overflow-hidden"
-                title={comparisonBaseRef}
-                aria-label={`Change comparison target. Currently ${comparisonBaseRef}`}
+                className="max-w-[min(11rem,65%)] min-w-0 shrink-0 overflow-hidden"
+                title={baseLabel ?? undefined}
+                aria-label={`Change comparison target. Currently ${baseLabel}`}
               >
-                <span className="min-w-0 truncate">{comparisonBaseRef}</span>
+                <span className="min-w-0 truncate">{baseLabel}</span>
                 <ChevronDownIcon className="size-3.5 shrink-0 opacity-70" />
               </ComboboxTrigger>
               <ComboboxPopup
@@ -1095,6 +1352,7 @@ export default function DiffPanel({
                     const item = valueForBaseRefChoice(choice);
                     const hasBoth = choice.local !== null && choice.remote !== null;
                     const useRemote = choice.remote?.name === item;
+                    const branchLabel = privateLabel("Branch", item, choice.label);
                     return (
                       <ComboboxItem
                         key={choice.id}
@@ -1102,7 +1360,7 @@ export default function DiffPanel({
                         value={item}
                       >
                         <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_2rem] items-center overflow-hidden">
-                          <span className="block min-w-0 truncate pe-2">{choice.label}</span>
+                          <span className="block min-w-0 truncate pe-2">{branchLabel}</span>
                           {hasBoth ? (
                             <div
                               className="flex justify-end"
@@ -1110,7 +1368,7 @@ export default function DiffPanel({
                               onPointerDown={(event) => event.stopPropagation()}
                             >
                               <Switch
-                                aria-label={`Use remote version of ${choice.label}`}
+                                aria-label={`Use remote version of ${branchLabel}`}
                                 checked={useRemote}
                                 className="[--thumb-size:--spacing(3)]"
                                 onCheckedChange={(checked) => {
@@ -1154,7 +1412,12 @@ export default function DiffPanel({
             additions={diffLineStat.additions}
             deletions={diffLineStat.deletions}
             // Narrow panels give the space to the scope name ("Changes") instead.
-            className="mr-1.5 hidden text-2xs tabular-nums @min-[32rem]/diff-head:inline-flex"
+            className={cn(
+              "mr-1.5 hidden text-2xs tabular-nums",
+              longMarkTitle
+                ? "@min-[40rem]/diff-head:inline-flex"
+                : "@min-[32rem]/diff-head:inline-flex",
+            )}
             layout="inline"
           />
         ) : null}
@@ -1291,6 +1554,11 @@ export default function DiffPanel({
 
   return (
     <DiffPanelShell mode={mode} header={headerRow}>
+      {reviewSaveFailed && !gitScope ? (
+        <p role="alert" className="px-3 py-1 text-xs text-destructive">
+          Could not save the review mark on this computer. Try again.
+        </p>
+      ) : null}
       {!activeThread ? (
         <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground">
           Select a chat to inspect turn diffs.
@@ -1299,11 +1567,18 @@ export default function DiffPanel({
         <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground">
           Turn diffs are unavailable because this project is not a git repository.
         </div>
-      ) : selectedRunId !== null && orderedTurnDiffSummaries.length === 0 ? (
+      ) : (reviewMarkGone || caughtUp) && !isWritingComment ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-1 px-5 text-center text-xs text-muted-foreground">
+          {range?.message}
+          <Button variant="ghost" size="compact" onClick={undoReview}>
+            Undo
+          </Button>
+        </div>
+      ) : !gitScope && orderedTurnDiffSummaries.length === 0 && !isWritingComment ? (
         <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground">
           No completed turns yet.
         </div>
-      ) : selectedRunId === null && !canReadFiles ? (
+      ) : gitScope && !canReadFiles ? (
         fileAccess.isPending ? (
           <DiffPanelLoadingState label="Checking file access…" />
         ) : (
@@ -1340,11 +1615,13 @@ export default function DiffPanel({
                 />
               ) : (
                 <div className="flex h-full items-center justify-center px-3 py-2 text-xs text-muted-foreground">
-                  <p>
-                    {hasNoNetChanges
-                      ? "No net changes in this selection."
-                      : "No patch available for this selection."}
-                  </p>
+                  {whitespaceOnlyNote ?? (
+                    <p>
+                      {hasNoNetChanges
+                        ? "No net changes in this selection."
+                        : "No patch available for this selection."}
+                    </p>
+                  )}
                 </div>
               )
             ) : lazySource || isWritingComment || renderablePatch?.kind === "files" ? (
@@ -1365,23 +1642,22 @@ export default function DiffPanel({
                       (node): node is HTMLElement =>
                         node instanceof HTMLElement && node.hasAttribute("data-title"),
                     );
-                    const filePath = title?.textContent;
-                    // The filename remains the explicit "open in editor" affordance.
-                    if (filePath) {
-                      openDiffFile(filePath);
-                      return;
-                    }
                     const header = composedPath.find(
                       (node): node is HTMLElement =>
                         node instanceof HTMLElement && node.hasAttribute("data-diffs-header"),
                     );
-                    const headerFilePath = header?.querySelector("[data-title]")?.textContent;
-                    if (!headerFilePath) return;
-                    const file = codeViewFiles.find(
-                      (candidate) => candidate.filePath === headerFilePath,
-                    );
-                    if (file && file.fileDiff.hunks.length > 0) {
-                      toggleDiffFileCollapsed(file.fileKey);
+                    const filePath =
+                      title?.dataset.filePath ??
+                      (title ?? header?.querySelector("[data-title]"))?.textContent;
+                    if (!filePath) return;
+                    const file = codeViewFiles.find((candidate) => candidate.filePath === filePath);
+                    const fileKey = file?.fileDiff.hunks.length ? file.fileKey : undefined;
+                    // The filename remains the explicit "open in editor" affordance, once its
+                    // changes can be seen: a folded file unfolds first.
+                    if (title && !(fileKey && collapsedDiffFileKeys.has(fileKey))) {
+                      openDiffFile(filePath);
+                    } else if (fileKey) {
+                      toggleDiffFileCollapsed(fileKey);
                     }
                   }}
                   onContextMenuCapture={(event) => {
@@ -1390,7 +1666,7 @@ export default function DiffPanel({
                       (node): node is HTMLElement =>
                         node instanceof HTMLElement && node.hasAttribute("data-title"),
                     );
-                    const filePath = title?.textContent?.trim();
+                    const filePath = title?.dataset.filePath ?? title?.textContent?.trim();
                     if (!filePath) return;
                     event.preventDefault();
                     onFileContextMenu(
@@ -1413,7 +1689,7 @@ export default function DiffPanel({
                     codeViewKey={`${codeViewMountKey}:${lazySource ? filePatchScope : "preview"}`}
                     className="h-full min-h-0 overflow-auto"
                     files={codeViewFiles}
-                    renderCodeViewFooter={renderLoadingBoundary}
+                    renderCodeViewFooter={renderCodeViewFooter}
                     sectionId={reviewSectionId}
                     sectionTitle={reviewSectionTitle}
                     composerDraftTarget={composerDraftTarget}
@@ -1431,7 +1707,8 @@ export default function DiffPanel({
                       );
                     }}
                     renderHeaderMetadata={(fileDiff) => {
-                      const total = fileStats.get(resolveFileDiffPath(fileDiff));
+                      const path = resolveFileDiffPath(fileDiff);
+                      const total = fileStats.get(path);
                       const stat = total && {
                         additions: fileDiff.type === "deleted" ? 0 : total.additions,
                         deletions: fileDiff.type === "new" ? 0 : total.deletions,
@@ -1440,6 +1717,9 @@ export default function DiffPanel({
                       const noHunkSummary = describeFileDiffWithoutHunks(fileDiff);
                       return (
                         <>
+                          {conflictedPaths.has(path) ? (
+                            <span className="text-2xs text-warning-foreground">Conflict</span>
+                          ) : null}
                           {modeChange ? (
                             <span className="text-2xs text-muted-foreground">{modeChange}</span>
                           ) : null}
@@ -1465,7 +1745,11 @@ export default function DiffPanel({
                         fileDiff.hunks.length === 0;
                       return (
                         <DiffFileCollapseToggle
-                          filePath={resolveFileDiffPath(fileDiff)}
+                          filePath={privateLabel(
+                            "File",
+                            resolveFileDiffPath(fileDiff),
+                            resolveFileDiffPath(fileDiff),
+                          )}
                           fileKey={fileKey}
                           collapsed={unavailable || collapsedDiffFileKeys.has(fileKey)}
                           unavailable={unavailable}
@@ -1483,6 +1767,7 @@ export default function DiffPanel({
                       themeType: resolvedTheme as DiffThemeType,
                       stickyHeaders: true,
                       onPostRender: codeViewScroll.flush,
+                      ...(loadTurnNotebook && { loadNotebook: loadTurnNotebook }),
                       ...(currentLoadDiffFiles ? { loadDiffFiles } : {}),
                     }}
                   />
@@ -1521,6 +1806,22 @@ export default function DiffPanel({
                 </div>
               </div>
             )}
+            {showGitActions &&
+            gitScope &&
+            isGitRepo &&
+            activeCwd &&
+            routeThreadRef &&
+            selectedGitSource?.files?.length ? (
+              <div className="shrink-0 border-t border-border/60 p-1">
+                <GitActionsControl
+                  displayMode="panel"
+                  showsChanges={false}
+                  gitCwd={activeCwd}
+                  activeThreadRef={routeThreadRef}
+                  {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+                />
+              </div>
+            ) : null}
           </div>
         </>
       )}

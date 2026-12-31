@@ -33,6 +33,38 @@ describe("delimited file previews", () => {
       ["", "three"],
     ]);
   });
+  it("parts a .csv from a country with a decimal comma at its semicolons", () => {
+    expect(parseDelimitedPreview("Name;Preis\r\nMüller;12,50\r\n", ",").rows).toEqual([
+      ["Name", "Preis"],
+      ["Müller", "12,50"],
+    ]);
+    expect(parseDelimitedPreview('\ufeff"Ort, Land";Preis\nKöln;3', ",").rows).toEqual([
+      ["Ort, Land", "Preis"],
+      ["Köln", "3"],
+    ]);
+    expect(parseDelimitedPreview("Name;Preis, netto;Menge\nA;1,5;2", ",").rows).toEqual([
+      ["Name", "Preis, netto", "Menge"],
+      ["A", "1,5", "2"],
+    ]);
+    expect(parseDelimitedPreview("a\tb\n1\t2,5", ",").rows).toEqual([
+      ["a", "b"],
+      ["1", "2,5"],
+    ]);
+  });
+  it("follows Excel's own word about the delimiter, and leaves it out of the table", () => {
+    expect(parseDelimitedPreview("sep=;\r\na,b;c\r\n1;2", ",").rows).toEqual([
+      ["a,b", "c"],
+      ["1", "2"],
+    ]);
+  });
+  it("keeps commas when a name has a semicolon, and a single column whole", () => {
+    expect(parseDelimitedPreview("name; first,city\nA; B,C", ",").rows).toEqual([
+      ["name; first", "city"],
+      ["A; B", "C"],
+    ]);
+    expect(parseDelimitedPreview("name\na;b", ",").rows).toEqual([["name"], ["a;b"]]);
+    expect(parseDelimitedPreview("a;b\tc", "\t").rows).toEqual([["a;b", "c"]]);
+  });
   describe.each([",", "\t"] as const)("with delimiter %j", (delimiter) => {
     it("preserves a final quoted empty record without requiring a line ending", () => {
       for (const ending of ["", "\n", "\r\n"]) {
@@ -74,5 +106,7 @@ describe("delimited file previews", () => {
     expect(table.rows[0]).toHaveLength(30);
     expect(table.rows[0]?.[0]).toHaveLength(2000);
     expect(parseDelimitedPreview('a,"unfinished', ",").truncated).toBe(true);
+    expect(parseDelimitedPreview("a\n".repeat(150), ",", 120).rows).toHaveLength(120);
+    expect(parseDelimitedPreview("a\n".repeat(150), ",", 150).truncated).toBe(false);
   });
 });

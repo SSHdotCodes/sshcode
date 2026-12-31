@@ -216,7 +216,7 @@ export const parseTailscaleStatus = (
   );
 
 /** Runs a read-only tailscale command and returns its stdout. */
-const readTailscaleOutput = (subcommand: "status" | "debug", args: readonly string[]) =>
+const readTailscaleOutput = (subcommand: "status" | "debug" | "serve", args: readonly string[]) =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const hostPlatform = yield* HostProcess.Platform;
@@ -391,6 +391,62 @@ export const disableTailscaleServe = (
       TAILSCALE_SERVE_TIMEOUT,
     );
   });
+
+const decodeServeStatus = Schema.decodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      Web: Schema.optional(
+        Schema.Record(
+          Schema.String,
+          Schema.Struct({
+            Handlers: Schema.optional(
+              Schema.Record(
+                Schema.String,
+                Schema.Struct({ Proxy: Schema.optional(Schema.Unknown) }),
+              ),
+            ),
+          }),
+        ),
+      ),
+    }),
+  ),
+);
+
+/** The local port behind `servePort`, when all it does is what `ensureTailscaleServe` sets up. */
+export const parseTailscaleServeTarget = (rawStatusJson: string, servePort: number) =>
+  decodeServeStatus(rawStatusJson).pipe(
+    Effect.map(({ Web }) => {
+      const served = Object.entries(Web ?? {}).filter(([host]) => host.endsWith(`:${servePort}`));
+      const handlers = served.flatMap(([, { Handlers }]) => Object.entries(Handlers ?? {}));
+      const [path, handler] = handlers[0] ?? [];
+      const proxy = handler?.Proxy;
+      const port =
+        handlers.length === 1 && path === "/" && typeof proxy === "string"
+          ? /^http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(proxy)?.[1]
+          : undefined;
+      return port === undefined ? null : Number(port);
+    }),
+    Effect.orElseSucceed(() => null),
+  );
+
+/**
+ * Turns off what a server that ended without warning (a crash, a logout, a power cut) left
+ * behind: Tailscale keeps holding `servePort` for a local port where nobody answers any more.
+ * Anything else on that port stays. Resolves to whether it turned something off.
+ */
+export const releaseLeftoverTailscaleServe = Effect.fn("tailscale.releaseLeftoverServe")(
+  function* (input: {
+    readonly servePort: number;
+    readonly answers: (localPort: number) => Effect.Effect<boolean>;
+  }) {
+    const raw = yield* readTailscaleOutput("serve", ["serve", "status", "--json"]);
+    const localPort = yield* parseTailscaleServeTarget(raw, input.servePort);
+    if (localPort === null || (yield* input.answers(localPort))) return false;
+    yield* disableTailscaleServe({ servePort: input.servePort });
+    return true;
+  },
+  Effect.orElseSucceed(() => false),
+);
 
 /** Whether the same command may work later, as Tailscale is not up or not signed in yet. */
 const mayWorkLater = (error: TailscaleCommandError): boolean =>

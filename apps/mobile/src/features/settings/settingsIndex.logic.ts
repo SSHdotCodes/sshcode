@@ -211,7 +211,7 @@ export const SETTINGS_INDEX_SECTIONS: ReadonlyArray<SettingsIndexSection> = [
     ],
   },
   {
-    title: "Machines",
+    title: "Computers",
     separated: true,
     entries: [
       {

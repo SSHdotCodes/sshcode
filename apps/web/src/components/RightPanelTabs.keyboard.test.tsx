@@ -3,6 +3,9 @@
 import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { deferred } from "../test/deferred";
+import { useRightPanelStore, selectThreadRightPanelState } from "../rightPanelStore";
 import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
@@ -15,6 +18,11 @@ import { Popover, PopoverPopup } from "./ui/popover";
 
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/browser/browserDefaults", () => ({ useBrowserDefaults: () => ({ profiles: [] }) }));
+const menu = vi.hoisted(() => vi.fn());
+vi.mock("~/localApi", async (load) => ({
+  ...(await load<typeof import("../localApi")>()),
+  readLocalApi: () => ({ contextMenu: { show: menu } }),
+}));
 
 let root: Root;
 let container: HTMLDivElement;
@@ -124,6 +132,45 @@ async function press(key: string, options: KeyboardEventInit = {}) {
   await act(() => vi.advanceTimersToNextFrame());
   return event;
 }
+
+it.each(["close-all", "close-others", "close-to-right", "close"])(
+  "does not let a stale %s menu close a new tab or terminal split",
+  async (action) => {
+    const ref = { environmentId: EnvironmentId.make("here"), threadId: ThreadId.make(action) };
+    const store = useRightPanelStore.getState();
+    const tabs = () =>
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, ref).surfaces;
+    store.openTerminal(ref, "first");
+    store.openBrowser(ref, "second");
+    const render = () =>
+      renderPanel({
+        surfaces: tabs(),
+        onCloseAllSurfaces: () => store.closeAllSurfaces(ref),
+        onCloseOtherSurfaces: (tab) => store.closeOtherSurfaces(ref, tab.id),
+        onCloseSurfacesToRight: (tab) => store.closeSurfacesToRight(ref, tab.id),
+        onCloseSurface: (tab) => store.closeSurface(ref, tab.id),
+      });
+    const openMenu = () =>
+      act(async () => {
+        container
+          .querySelector("[data-active-tab]")!
+          .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      });
+    const answer = deferred<string>();
+    menu.mockReset().mockReturnValueOnce(answer.promise).mockResolvedValueOnce(action);
+    await render();
+    await openMenu();
+    expect(menu).toHaveBeenCalledOnce();
+    if (action === "close") store.splitTerminal(ref, tabs()[0]!.id, "split");
+    else store.openBrowser(ref, "new");
+    const before = tabs().map((s) => s.id);
+    await render();
+    await act(async () => answer.resolve(action));
+    expect(tabs().map((s) => s.id)).toEqual(before);
+    await openMenu();
+    expect(tabs().length).toBeLessThan(before.length);
+  },
+);
 
 it("opens a narrow panel on the current tab without arming a background tab's close button", async () => {
   const close = vi.fn();

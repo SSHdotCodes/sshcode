@@ -7,4 +7,5 @@ export {
   useSourceControlPublishRepositoryAction,
   useVcsInitAction,
   useVcsPullAction,
+  useVcsUndoCommitAction,
 } from "../state/sourceControlActions";

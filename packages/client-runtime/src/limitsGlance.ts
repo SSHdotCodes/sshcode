@@ -1,6 +1,7 @@
 import {
   displayLimitWindows,
   formatDuration,
+  isUsageWindowLimited,
   type LimitPool,
   type LimitPoolWindow,
 } from "@t3tools/shared/usageLimits";
@@ -15,10 +16,12 @@ export type LimitRingChoices = Readonly<Record<string, boolean>>;
 
 export type LimitTone = "ok" | "warn" | "critical";
 
+const WARN_FROM = 70;
+
 /** How much headroom a window has left: fine, getting close, or nearly out. */
 export function limitTone(usedPercent: number): LimitTone {
   if (usedPercent >= 90) return "critical";
-  if (usedPercent >= 70) return "warn";
+  if (usedPercent >= WARN_FROM) return "warn";
   return "ok";
 }
 
@@ -29,9 +32,9 @@ export const LIMIT_TONE_COLOR: Record<LimitTone, string> = {
   critical: "#ff453a",
 };
 
-/** The soonest reset among the window's accounts, in epoch milliseconds. */
-export function nextResetAt(window: LimitPoolWindow): number | null {
-  return window.resets[0]?.at ?? null;
+/** The soonest reset among the window's accounts, ignoring past resets when the clock is known. */
+export function nextResetAt(window: LimitPoolWindow, now?: number): number | null {
+  return now === undefined ? (window.resets[0]?.at ?? null) : upcomingResetAt(window, now);
 }
 
 /** The soonest reset still ahead, in epoch milliseconds; null when none was reported or all passed. */
@@ -62,7 +65,10 @@ export interface ProviderLimits {
   /** In the provider's own order: session before weekly, a model's windows
       together. */
   readonly windows: readonly LimitPoolWindow[];
-  /** The window closest to running out. */
+  /**
+   * The window a glance shows: the fullest weekly or monthly one. A five-hour or
+   * daily one leads only once it runs low, or a new week would never look new.
+   */
   readonly tightest: LimitPoolWindow;
 }
 
@@ -74,8 +80,21 @@ function byTightness(left: LimitPoolWindow, right: LimitPoolWindow, now?: number
   return (
     Number(isExpiredWindow(left, now)) - Number(isExpiredWindow(right, now)) ||
     right.usedPercent - left.usedPercent ||
-    (nextResetAt(left) ?? Number.POSITIVE_INFINITY) -
-      (nextResetAt(right) ?? Number.POSITIVE_INFINITY)
+    (nextResetAt(left, now) ?? Number.POSITIVE_INFINITY) -
+      (nextResetAt(right, now) ?? Number.POSITIVE_INFINITY)
+  );
+}
+
+/** A five-hour or daily window with room left, which starts over by itself soon enough. */
+const isRoomyShortWindow = (window: LimitPoolWindow): boolean =>
+  window.kind === "session" && !isUsageWindowLimited(window) && window.usedPercent < WARN_FROM;
+
+function byGlance(left: LimitPoolWindow, right: LimitPoolWindow, now?: number): number {
+  return (
+    Number(isExpiredWindow(left, now)) - Number(isExpiredWindow(right, now)) ||
+    Number(isUsageWindowLimited(right)) - Number(isUsageWindowLimited(left)) ||
+    Number(isRoomyShortWindow(left)) - Number(isRoomyShortWindow(right)) ||
+    byTightness(left, right, now)
   );
 }
 
@@ -93,7 +112,7 @@ export function summarizeProviderLimits(
 ): ProviderLimits[] {
   return pools.flatMap((pool) => {
     const windows = displayLimitWindows(pool);
-    const tightest = [...windows].sort((left, right) => byTightness(left, right, now))[0];
+    const tightest = [...windows].sort((left, right) => byGlance(left, right, now))[0];
     return tightest ? [{ driver: pool.driver, pool, windows, tightest }] : [];
   });
 }

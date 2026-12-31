@@ -1,6 +1,12 @@
 import type { EnvironmentId, ProjectId, PullRequestCheck } from "@t3tools/contracts";
 import { Children, isValidElement, type ReactNode } from "react";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+// A row is called like a function here, so it has no hooks.
+vi.mock("~/hooks/usePrivacyMode", () => ({
+  usePrivacyLabel: () => (_kind: string, _identity: string, label: string) => label,
+  usePrivacyMode: () => false,
+}));
 
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import type { EnvironmentPullRequestEntry } from "./pullRequestList.logic";

@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import * as Layer from "effect/Layer";
+import { HttpClient } from "effect/http";
 import { Atom } from "effect/reactivity";
 
 import * as Runtime from "../lib/runtime";
@@ -25,7 +26,7 @@ export const WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS = {
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 
 const layerSnapshotLoader = Layer.mergeAll(
-  BoundedThreadSnapshotLoader.layer,
+  BoundedThreadSnapshotLoader.layerWithOptions({ imageSizes: true }),
   // The saved list shows at launch either way; resuming from its cursor skips
   // refetching every chat before the server's replay catches it up.
   ShellSnapshotLoader.layerWithOptions({ resumeCachedSnapshot: true }),
@@ -48,7 +49,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
       ...WEB_SERVER_CONFIG_SUBSCRIPTION_OPTIONS,
       heldCatalogs: true,
       timings: ConnectionTimings.WEB_CONNECTION_TIMINGS,
-    }),
+    }).pipe(Layer.updateService(HttpClient.HttpClient, ConnectionPlatform.connectionHttpClient)),
   ),
   Layer.provideMerge(
     Layer.mergeAll(

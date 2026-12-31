@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "./dayTime.ts";
 import { MAX_AUTOMATIC_PROVIDER_RETRIES } from "@t3tools/contracts";
 import type {
   OrchestrationV2ProviderFailure,
@@ -45,11 +46,22 @@ export function latestRootProviderFailureItem(
 /** When the failed turn is tried again by itself: until then its failure is not the user's to handle. */
 export function providerRetryShellField(item: OrchestrationV2TurnItem | null): {
   readonly providerRetryAt?: string;
+  readonly turnWait?: OrchestrationV2ThreadShell["turnWait"];
 } {
-  const retry = item?.type === "error" ? item.automaticProviderRetry : undefined;
-  return retry?.status === "scheduled" && retry.scheduledAt !== null
-    ? { providerRetryAt: retry.scheduledAt }
-    : {};
+  if (item?.type !== "error") return {};
+  const retry = item.automaticProviderRetry;
+  if (retry?.status !== "scheduled" || retry.scheduledAt === null) return {};
+  return {
+    providerRetryAt: retry.scheduledAt,
+    ...(retry.networkDeadline === undefined
+      ? {}
+      : {
+          turnWait: {
+            connection: true,
+            since: DateTime.formatIso(item.completedAt ?? item.updatedAt),
+          },
+        }),
+  };
 }
 
 /**
@@ -178,7 +190,7 @@ export function latestUnheldRun(
   return latest;
 }
 
-const RETRY_CLOCK = new Intl.DateTimeFormat(undefined, {
+const RETRY_CLOCK = localDateTimeFormatter(undefined, {
   hour: "numeric",
   minute: "2-digit",
   second: "2-digit",
@@ -192,6 +204,7 @@ export function automaticProviderRetryLimit(code: string | null) {
 /** Shared copy for the web and mobile error rows, including persisted retry progress. */
 export function automaticProviderRetryPresentation(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
+  formatClockTime?: (at: number) => string,
 ): { readonly label: string; readonly detail: string } | null {
   const retry = item.automaticProviderRetry;
   if (retry === undefined) return null;
@@ -200,7 +213,11 @@ export function automaticProviderRetryPresentation(
   const retryTime =
     retry.scheduledAt === null
       ? "shortly"
-      : `at ${RETRY_CLOCK.format(DateTime.toEpochMillis(DateTime.makeUnsafe(retry.scheduledAt)))}`;
+      : `at ${
+          formatClockTime
+            ? formatClockTime(DateTime.toEpochMillis(DateTime.makeUnsafe(retry.scheduledAt)))
+            : RETRY_CLOCK.format(DateTime.toEpochMillis(DateTime.makeUnsafe(retry.scheduledAt)))
+        }`;
   switch (retry.status) {
     case "scheduled":
       if (retry.networkDeadline)

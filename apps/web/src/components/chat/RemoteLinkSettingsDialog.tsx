@@ -265,7 +265,7 @@ export function RemoteLinkSettingsDialog({
                   <p>
                     <span className="text-muted-foreground">Folder</span>{" "}
                     {remote.peerFolder
-                      ? `“${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
+                      ? `“${privateLabel("Folder", remote.peerFolder.label, remote.peerFolder.label)}” (${remoteLinkFolderAccess(remote.peerFolder)})`
                       : "Not shared"}
                   </p>
                 </div>

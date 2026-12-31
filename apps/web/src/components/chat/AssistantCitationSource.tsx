@@ -97,6 +97,7 @@ export interface AssistantCitationRequest {
 export interface AssistantCitationTarget extends AssistantCitationRequest {
   activationRef: RefObject<{
     scrolled: boolean;
+    acrossGap?: boolean;
     dismissed: boolean;
     cancelScroll?: () => void;
     pulse?: { startedAt: number; reducedMotion: boolean };
@@ -193,6 +194,7 @@ export function observeAssistantCitationSource({
             offset,
             animated:
               !reducedMotion &&
+              !activation.acrossGap &&
               !isLongTimelineJumpOffset(
                 {
                   scroll: state.scroll,

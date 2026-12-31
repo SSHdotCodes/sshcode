@@ -27,6 +27,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
+import { reclaimIdleDatabasePages } from "../storageDatabase.ts";
 import { deleteEvents } from "./EventLogDelete.ts";
 import * as EventLogRetention from "./EventLogRetention.ts";
 import { shortenNodePayloads, STORES_SHORT_NODES } from "./nodePayload.ts";
@@ -373,10 +374,22 @@ const layerShortening = Layer.effectDiscard(
   }),
 );
 
+const layerReclaim = Layer.effectDiscard(
+  forkParked(
+    Effect.forever(
+      reclaimIdleDatabasePages.pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.flatMap((more) => Effect.sleep(more ? "100 millis" : COMPACTION_INTERVAL)),
+      ),
+    ).pipe(Effect.delay(BACKLOG_DELAY)),
+  ),
+);
+
 /** The background work on stored history, plus the cursor replay paths read the floor from. */
 export const layer = Layer.mergeAll(
   layerCompaction,
   layerRetention,
   layerAging,
   STORES_SHORT_NODES ? layerShortening : Layer.empty,
+  layerReclaim,
 ).pipe(Layer.provideMerge(layerCursor));

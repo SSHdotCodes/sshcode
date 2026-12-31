@@ -33,6 +33,8 @@ const NO_OVERLAY: FileViewedOverlay = new Map();
 export interface PullRequestFilesViewedView {
   /** Whether anything remembers this at all, which is what hides the whole control. */
   readonly enabled: boolean;
+  /** Whether the marks have been read, so that no mark means not viewed. */
+  readonly loaded: boolean;
   readonly isViewed: (path: string) => boolean;
   /** This file has been pushed to since it was cleared. */
   readonly isStale: (path: string) => boolean;
@@ -81,6 +83,7 @@ export function usePullRequestFilesViewed(options: {
   // put them rather than emptying under the reader; the error travels with them, because ticks
   // that stopped being refreshed look exactly like ticks that are current.
   const states = useMemo(() => toFileViewedStates(query.data), [query.data]);
+  const loaded = states !== null;
   const truncated = query.data?.truncated === true;
   const error = query.error;
   const [overlay, setOverlay] = useState<FileViewedOverlay>(NO_OVERLAY);
@@ -224,6 +227,7 @@ export function usePullRequestFilesViewed(options: {
   return useMemo(
     () => ({
       enabled,
+      loaded,
       isViewed,
       isStale,
       setViewed,
@@ -232,6 +236,6 @@ export function usePullRequestFilesViewed(options: {
       error,
       refresh: refreshFromHost,
     }),
-    [enabled, error, isStale, isViewed, refreshFromHost, setViewed, truncated, viewedCount],
+    [enabled, error, isStale, isViewed, loaded, refreshFromHost, setViewed, truncated, viewedCount],
   );
 }

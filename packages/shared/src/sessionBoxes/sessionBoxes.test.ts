@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "../composerContextReferences.ts";
 import {
   commandLine,
   needsYouReason,
@@ -8,9 +9,11 @@ import {
   sessionBoxActivity,
   sessionBoxNow,
   sessionBoxName,
+  sessionBoxTopic,
   type NeedsYouInput,
 } from "./index.ts";
-import { hashedLinearScores, type HashedLinearModel } from "./model.ts";
+import { hashedLinearPredict, hashedLinearScores, type HashedLinearModel } from "./model.ts";
+import * as text from "./text.ts";
 import { sessionBoxLabelModels } from "./label.ts";
 import { sessionBoxActivityModels } from "./activity.ts";
 import { sessionBoxAttentionModels } from "./attention.ts";
@@ -71,6 +74,7 @@ describe("sessionBoxNow", () => {
 
   it("stays quiet for short replies and requests that repeat the title", () => {
     expect(sessionBoxNow("yes do it", "Anything")).toBeNull();
+    expect(sessionBoxNow(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, "Anything")).toBeNull();
     expect(
       sessionBoxNow("Can you refresh the Studio Console on mobile", "Studio Console Mobile"),
     ).toBeNull();
@@ -150,6 +154,32 @@ describe("sessionBoxAttention", () => {
 });
 
 describe("local model encoding", () => {
+  it("cleans each title only once when choosing pictures for the chat list", () => {
+    const clean = vi.spyOn(text, "cleanSessionTitle");
+    try {
+      const titles = ["Fix the crash", "[Fix the crash](image.png) 🐛", "New chat"];
+      expect(titles.map(sessionBoxTopic)).toEqual(["bug", "bug", "general"]);
+      expect(clean).toHaveBeenCalledTimes(titles.length);
+    } finally {
+      clean.mockRestore();
+    }
+  });
+
+  it("breaks ties in class order and returns a stable probability for large scores", () => {
+    const model = {
+      version: 1,
+      buckets: 1,
+      classes: ["first", "second", "third"],
+      scale: 1,
+      weights: "AAEB",
+      bias: [1000, 1000, 1000],
+    };
+    expect(hashedLinearPredict(model, ["one", "two"])).toEqual({
+      label: "second",
+      probability: 1 / (Math.exp(-2) + 2),
+    });
+  });
+
   it("keeps the rule fallbacks usable without installed weights", () => {
     const saved = {
       ...sessionBoxLabelModels,

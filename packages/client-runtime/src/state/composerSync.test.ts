@@ -26,7 +26,8 @@ function device(
   const sync = startDraftSync({
     environmentId: env,
     read: () => (mine === null ? new Map([[composerSyncKey(id), null]]) : rows(mine)),
-    apply: (_, text) => {
+    apply: (target, text) => {
+      if (target !== id) return;
       mine = text;
       notify();
     },
@@ -250,6 +251,48 @@ describe("cross-device drafts", () => {
     finish(true);
     await vi.runAllTimersAsync();
     expect(b.text()).toBe("");
+  });
+  it.each([true, null])(
+    "a change to another chat cannot roll back a write before its echo (reply %s)",
+    async (reply) => {
+      const a = device("", "", async () => reply);
+      a.receive("");
+      a.edit("on its way");
+      a.sync.flush();
+      if (!reply) a.edit("");
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The phone's other chat was already on the subscription before this write.
+      const other = ThreadId.make("another");
+      const frame = { type: "change", draft: { target: other, text: "elsewhere" } } as const;
+      a.sync.receive(applyDraftFrame(rows(""), frame), frame.type);
+      expect(a.text()).toBe(reply ? "on its way" : "");
+      a.receive("on its way");
+      expect(a.text()).toBe(reply ? "on its way" : "");
+      if (!reply)
+        expect(a.write).toHaveBeenLastCalledWith({
+          target: id,
+          text: "",
+          base: draftFingerprint("on its way"),
+        });
+      a.sync.stop();
+    },
+  );
+  it("does not briefly put a sent draft back when both replies beat the subscription", async () => {
+    const a = device();
+    a.receive("");
+    a.edit("sent");
+    a.sync.flush();
+    await vi.advanceTimersByTimeAsync(0);
+    a.edit("");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.write).toHaveBeenCalledTimes(2);
+    a.sync.receive(rows("sent"), "change");
+    expect(a.text()).toBe("");
+    a.sync.receive(rows(""), "change");
+    a.sync.receive(rows("from the phone"), "change");
+    expect(a.text()).toBe("from the phone");
+    a.sync.stop();
   });
   it.each([true, null])(
     "does not bring back a sent message whose files were added while its text was syncing (reply %s)",

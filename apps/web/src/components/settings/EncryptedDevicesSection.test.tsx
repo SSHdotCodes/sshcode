@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
   AuthAccessReadScope,
   EnvironmentAuthorizationError,
@@ -164,6 +166,7 @@ const sectionTitled = (title: string) =>
   );
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.devices = [];
   state.queryError = null;
@@ -186,6 +189,38 @@ afterEach(() => {
 });
 
 describe("EncryptedDevicesSection (web)", () => {
+  it("redraws a device name in the open removal question without changing the target", async () => {
+    const id = "AAAAAAAAAAAAAAAAAAAAA0";
+    state.devices = [device(id, "Marble phone")];
+    state.remove.mockResolvedValue({ _tag: "Success", value: { removed: true } });
+    render();
+    act(() =>
+      buttons()
+        .find((b) => b.textContent === "Remove")!
+        .click(),
+    );
+    expect(host.textContent).toContain("Remove Marble phone?");
+    try {
+      await act(async () =>
+        persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+      );
+      expect(host.textContent).not.toContain("Marble phone");
+      const label = host.querySelector("h3")!.textContent;
+      expect(label).toMatch(/^Computer \w+$/);
+      expect(host.textContent).toContain(`Remove ${label}?`);
+      await act(async () => {
+        Array.from(host.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'))
+          .find((b) => b.textContent === "Remove")!
+          .click();
+      });
+      expect(state.remove).toHaveBeenCalledWith({ environmentId: "mac", input: { id } });
+    } finally {
+      await act(async () =>
+        persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+      );
+    }
+  });
+
   it("renders nothing when there are no enrolled devices", () => {
     render();
     expect(host.innerHTML).toBe("");

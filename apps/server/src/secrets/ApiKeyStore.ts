@@ -21,6 +21,7 @@ import {
   StoredKey,
   VALID_KEY_ID,
   validateConnection,
+  validEndpoint,
   type Peer,
   type Writer,
 } from "./ApiKeyLedger.ts";
@@ -34,7 +35,13 @@ import {
   projectTarget,
   modalPartner,
 } from "./ProjectKeys.ts";
-import { addSavedApproval, invalidProject, keyChat, removeApprovals } from "./ProjectAccess.ts";
+import {
+  addSavedApproval,
+  chatKeys,
+  invalidProject,
+  keyChat,
+  removeApprovals,
+} from "./ProjectAccess.ts";
 import { makeProjectCommands, type ProjectCommands } from "./ProjectCommands.ts";
 import { makeToolGate, type ToolGate } from "./ToolGate.ts";
 import { pinConnection } from "./ToolDestination.ts";
@@ -53,19 +60,32 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as NodeOS from "node:os";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ApiKeyVault from "./ApiKeyVault.ts";
-import { BrowserPeer, MacBrowserImports, browserPeerAccount } from "@t3tools/shared/browserPeer";
-import { onChatPrivacyChange, privateToolChat } from "../bots/botsRuntime.ts";
+import {
+  BrowserPeer,
+  MacBrowserImports,
+  browserPeerAccount,
+  installedStateDir,
+} from "@t3tools/shared/browserPeer";
+import { localLeads, onChatPrivacyChange, privateToolChat } from "../bots/botsRuntime.ts";
 
 import { makeProjectKeyUsage, type ProjectIdentity } from "./ProjectKeyUsage.ts";
 export class ApiKeyStore extends Context.Service<
   ApiKeyStore,
   {
-    /** Private replication interface. Never registered as an RPC. */
+    /**
+     * Private replication interface. Never registered as an RPC. Its `machine` is also how the
+     * server knows that it is an installed computer, and which one.
+     */
     readonly peer?: Peer;
+    /** This computer has no second one: nothing is sent, waited for or said about another. */
+    readonly alone?: true;
     readonly mirror?: Mirror;
     readonly browserPeer?: BrowserPeer;
     readonly browserImports?: MacBrowserImports;
@@ -77,7 +97,7 @@ export class ApiKeyStore extends Context.Service<
     ) => Effect.Effect<Redacted.Redacted<string> | undefined, ApiKeyError>;
     readonly propose?: (
       id: string,
-      connection: Omit<ApiKeyConnection, "argsDigest" | "optionsDigest">,
+      connection: Omit<ApiKeyConnection, "argsDigest" | "optionsDigest" | "resolved">,
       args: readonly string[],
       publicOptions?: ApiKeyPublicOptions,
     ) => Effect.Effect<ApiKeyConnection, ApiKeyError>;
@@ -124,6 +144,8 @@ export class ApiKeyStore extends Context.Service<
       readonly name: string;
       readonly provider?: string | undefined;
       readonly fits: (key: ApiKeyMetadata) => boolean;
+      /** The card said that commands of the chat get the key itself too. */
+      readonly itself?: boolean;
     }) => Effect.Effect<
       {
         readonly use: string;
@@ -132,6 +154,17 @@ export class ApiKeyStore extends Context.Service<
       },
       ApiKeyError
     >;
+    /**
+     * Connects exactly what the owner allowed on a card, and for an address also this chat, which
+     * is who asked to send there. With `forChat` the chat's commands get the key itself too.
+     * `undo` puts back what was connected in its place.
+     */
+    readonly allowConnection: (input: {
+      readonly id: string;
+      readonly connection: ApiKeyConnection;
+      readonly thread: { readonly id: ThreadId; readonly title: string };
+      readonly forChat?: boolean;
+    }) => Effect.Effect<{ readonly undo: Effect.Effect<void, ApiKeyError> }, ApiKeyError>;
     /** Whether this call made the key usable. False when an earlier one already had. */
     readonly finalize: (id: string) => Effect.Effect<boolean, ApiKeyError>;
     readonly list: (
@@ -167,7 +200,7 @@ export class ApiKeyStore extends Context.Service<
       name: string,
       options?: { readonly forProvider: boolean },
     ) => Effect.Effect<Redacted.Redacted<string> | undefined, ApiKeyError>;
-    /** `t3 secret run` as an agent's shell can invoke it, even without `t3` on PATH. */
+    /** `sshcode secret run` as an agent's shell can invoke it, even without `sshcode` on PATH. */
     readonly secretRunCommand: Effect.Effect<string>;
     /** The CLI receives a one-request, provider-bound loopback handle. */
     readonly exchange: (
@@ -217,8 +250,12 @@ const COPIED_VALUE_MAX_BYTES = 4 * 16_384;
 /** Far above 1,000 keys' metadata. */
 const COPIED_LIST_MAX_BYTES = 1024 * 1024;
 
-const make = (machine?: Writer) =>
+const make = (machine?: Writer, alone = false) =>
   Effect.gen(function* () {
+    // Only changes that travel to a second computer are counted and kept after a delete. A
+    // computer by itself writes plain rows, as every earlier version did, so going back to one
+    // loses no key.
+    const writer = alone ? undefined : machine;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig.ServerConfig;
@@ -386,14 +423,14 @@ const make = (machine?: Writer) =>
     const finishOrLater = (items: readonly StoredKey[]) => orLater(finish(items), items);
     const discard = (item: StoredKey, now: number) =>
       Effect.gen(function* () {
-        if (machine && item.revision) {
+        if (writer && item.revision) {
           if (item.revision.deleted) return item;
           if (machine === "Remote" && item.macManaged) {
             for (const id of [...(item.retired ?? []), item.id]) yield* vault.remove(id);
             return undefined;
           }
           return {
-            ...revised(item, machine, now, true),
+            ...revised(item, writer, now, true),
             retired: [...(item.retired ?? []), item.id],
           };
         }
@@ -427,13 +464,13 @@ const make = (machine?: Writer) =>
           const marker = yield* orLater(discard(item, endedAt), ended);
           if (marker) live.push(marker);
           dirty ||= !Equal.equals(marker, item);
-        } else if (machine === "Mac" && item.scope === "all" && !item.revision && !item.staged) {
+        } else if (writer === "Mac" && item.scope === "all" && !item.revision && !item.staged) {
           // Legacy copies remain managed on the Mac. The selected key
           // joins two-way sync and retains its existing expiry.
           live.push(
             revised(
               item.name === "GEMINI_API_KEY_AUTO" ? item : { ...item, macManaged: true },
-              machine,
+              writer,
               Math.max(0, Math.floor(item.createdAt)),
             ),
           );
@@ -448,21 +485,6 @@ const make = (machine?: Writer) =>
       }
       return yield* finishOrLater(live);
     });
-    // An agent may prefill a destination for the owner. That suggestion
-    // lives in memory on this machine and cannot change future launches.
-    type Suggestion = {
-      id: string;
-      connection: ApiKeyConnection;
-      args: readonly string[];
-      publicOptions: ApiKeyPublicOptions | undefined;
-      until: number;
-    };
-    const suggestions = new Map<string, Suggestion>();
-    const suggestionKey = (id: string, c: ApiKeyConnection) =>
-      [id, c.device, c.kind, c.tool, c.variable].join("\0");
-    const dropSuggestions = (id: string) => {
-      for (const [key, s] of suggestions) if (s.id === id) suggestions.delete(key);
-    };
     const removeUnlocked = (id: string) =>
       Effect.gen(function* () {
         const items = yield* sweepUnlocked;
@@ -476,7 +498,6 @@ const make = (machine?: Writer) =>
         yield* persist(next);
         // Gone for everyone now. A value the vault does not delete yet goes with a later sweep.
         yield* finishOrLater(next);
-        dropSuggestions(item.id);
       });
     const finalizeUnlocked = (id: string) =>
       Effect.gen(function* () {
@@ -531,7 +552,7 @@ const make = (machine?: Writer) =>
               : undefined;
           // A previously local Remote entry remains local when rotated.
           const accepted =
-            machine === "Remote" && prior && !prior.revision
+            !writer || (machine === "Remote" && prior && !prior.revision)
               ? {
                   ...metadata(item),
                   ...kept,
@@ -558,7 +579,6 @@ const make = (machine?: Writer) =>
           ];
           yield* persist(next);
           yield* finishOrLater(next);
-          for (const old of previous) dropSuggestions(old.id);
         } else {
           // One write swaps the keys, so a failure never leaves the old one in front.
           const { staged: _, fromCard: __, ...usable } = item;
@@ -568,7 +588,6 @@ const make = (machine?: Writer) =>
           ];
           yield* persist(next);
           yield* finishOrLater(next);
-          for (const old of previous) dropSuggestions(old.id);
         }
         return !!item.staged;
       });
@@ -579,9 +598,10 @@ const make = (machine?: Writer) =>
       publicOptions,
     ) =>
       Effect.gen(function* () {
-        const row = (yield* sweepUnlocked).find(
-          (item) => active(item) && item.id === id && item.scope === "all",
-        );
+        const rows = yield* sweepUnlocked;
+        const row = rows.find((item) => active(item) && item.id === id && item.scope === "all");
+        const refuse = (detail?: string) =>
+          new ApiKeyError({ reason: "invalid_connection", ...(detail ? { detail } : {}) });
         // The server marks custom origins. An agent cannot activate or
         // suppress this warning. The exact proposal is shown to the owner.
         const { providerProxy: _, ...cleanProposal } = proposal;
@@ -595,37 +615,61 @@ const make = (machine?: Writer) =>
               row.projectKey &&
               URL.parse(cleanProposal.target)?.origin !==
                 (projectOrigin && new URL(projectOrigin).origin)));
+        const { target, device } = cleanProposal;
+        if (!machine)
+          return yield* refuse(
+            "Saved keys can't be connected to one tool here. Pass the name without connect.",
+          );
+        const url = target.startsWith("https:") ? URL.parse(target) : null;
+        const base = url && `${url.origin}${url.pathname}`;
+        if (base && !validEndpoint(target) && validEndpoint(base))
+          return yield* refuse(`Pass target as ${base}.`);
+        if (!base && !target.startsWith("/"))
+          return yield* refuse(`Pass target as an absolute path or HTTPS address, not ${target}.`);
+        if (row?.macManaged && machine === "Remote")
+          return yield* refuse("The Mac manages this key. Ask from a chat there.");
+        if (row && (alone || !row.revision) && device !== machine)
+          return yield* refuse(
+            alone
+              ? "This key is on this computer. Leave device out."
+              : `This key is only on ${machine}. Pass device "${machine}".`,
+          );
+        // Only the computer that runs it can say where a path leads.
+        const real =
+          device === machine && target.startsWith("/")
+            ? yield* fs
+                .realPath(target)
+                .pipe(Effect.mapError(() => refuse(`There is no program at ${target}.`)))
+            : target;
         const connection = pinConnection(
           custom ? { ...cleanProposal, providerProxy: true } : cleanProposal,
           args,
           publicOptions,
+          real,
         );
         if (
-          !machine ||
           !row ||
           !connection ||
           !validateConnection(connection, row) ||
           (connection.kind === "harness" && !!assignedProjectKey(row)) ||
-          (connection.kind === "api" && !!row.projectKey?.pairId) ||
-          (!row.revision && connection.device !== machine) ||
-          (row.macManaged && machine === "Remote")
-        ) {
-          return yield* new ApiKeyError({ reason: "invalid_connection" });
-        }
-        const now = yield* Clock.currentTimeMillis;
-        for (const [key, s] of suggestions) if (s.until <= now) suggestions.delete(key);
-        const key = suggestionKey(id, connection);
-        if (!suggestions.has(key) && suggestions.size >= 64)
-          return yield* new ApiKeyError({ reason: "invalid_connection" });
-        suggestions.set(key, {
-          id,
-          connection,
-          args,
-          publicOptions,
-          until: now + 86_400_000,
-        });
+          (connection.kind === "api" && !!row.projectKey?.pairId)
+        )
+          return yield* refuse();
+        if (takenSlot(rows, row, connection))
+          return yield* refuse(
+            `Another saved key is connected as ${connection.tool}. Pass another tool name.`,
+          );
         return connection;
       }).pipe(lock.withPermits(1));
+    /** A program gets one key per variable, so another key's connection there has to go first. */
+    const takenSlot = (rows: readonly StoredKey[], own: StoredKey, binding: ApiKeyConnection) =>
+      binding.kind !== "api" &&
+      rows.some(
+        (row) =>
+          row !== own &&
+          active(row) &&
+          row.connections?.some((c) => sameConnectionSlot(c, binding)),
+      );
     const connect = (id: string, binding: ApiKeyConnection, add: boolean) =>
       Effect.gen(function* () {
         const items = yield* sweepUnlocked;
@@ -641,15 +685,14 @@ const make = (machine?: Writer) =>
         )
           return yield* new ApiKeyError({ reason: "invalid_connection" });
         const matches = (c: ApiKeyConnection) => sameConnectionSlot(c, binding);
-        if (
-          add &&
-          binding.kind !== "api" &&
-          items.some((row) => row !== item && active(row) && row.connections?.some(matches))
-        )
+        if (add && takenSlot(items, item, binding))
           return yield* new ApiKeyError({ reason: "invalid_connection" });
         const existing = item.connections ?? [];
         const connections = existing.filter((c) => !matches(c));
-        if (!add && connections.length === existing.length) return;
+        const replaced = existing.filter(matches);
+        // Nothing changes, so nobody's approval to send there ends either.
+        if (add ? replaced.some((c) => Equal.equals(c, binding)) : !replaced.length)
+          return replaced;
         if (add) connections.push(binding);
         if (connections.length > 256)
           return yield* new ApiKeyError({ reason: "invalid_connection" });
@@ -668,21 +711,34 @@ const make = (machine?: Writer) =>
         )
           return yield* new ApiKeyError({ reason: "invalid_connection" });
         const next =
-          item.revision && machine
-            ? revised(updated, machine, yield* Clock.currentTimeMillis)
+          item.revision && writer
+            ? revised(updated, writer, yield* Clock.currentTimeMillis)
             : updated;
         yield* persist(items.map((row) => (row === item ? next : row)));
+        return replaced;
       }).pipe(lock.withPermits(1));
     /** A remote computer marks the Mac's keys, so a card and the check of its answer read the same row. */
     const macCopy = (item: ApiKeyMetadata) =>
       item.macManaged && machine === "Remote" ? { originalMacCopy: true as const } : {};
+    /** A chat finds its own keys and those of the chats it is a subagent of on this computer. */
     const visible = (item: ApiKeyMetadata, threadId: ThreadId, includeShared = true) =>
-      (includeShared && item.scope === "all") || item.threadId === threadId;
+      (includeShared && item.scope === "all") ||
+      item.threadId === threadId ||
+      (item.scope === "chat" &&
+        item.threadId !== null &&
+        localLeads(threadId).includes(item.threadId));
+    /** As `visible`, and a nearer chat's key hides a lead's key of the same name. */
+    const seenBy = <T extends ApiKeyMetadata>(
+      rows: readonly T[],
+      threadId: ThreadId,
+      includeShared = true,
+    ) =>
+      chatKeys(rows, threadId, localLeads(threadId)).filter(
+        (item) => includeShared || item.scope !== "all",
+      );
     const find = (name: string, threadId: ThreadId, includeShared = true) =>
       Effect.gen(function* () {
-        const own = (yield* sweepUnlocked).filter(
-          (item) => active(item) && visible(item, threadId, includeShared),
-        );
+        const own = seenBy((yield* sweepUnlocked).filter(active), threadId, includeShared);
         const copies = includeShared
           ? (yield* liveCopied)
               .filter((item) => item.name === name)
@@ -732,9 +788,18 @@ const make = (machine?: Writer) =>
       Effect.asVoid,
       lock.withPermits(1),
     );
-    const peer = machine
-      ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish: finishOrLater })
-      : undefined;
+    const peer: Peer | undefined = !machine
+      ? undefined
+      : writer
+        ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish: finishOrLater })
+        : // Nothing to send, and nothing is taken in.
+          {
+            machine,
+            index: Effect.succeed([]),
+            snapshot: Effect.succeed([]),
+            receive: () => Effect.fail(new ApiKeyError({ reason: "owner_required" })),
+            confirm: () => Effect.fail(new ApiKeyError({ reason: "owner_required" })),
+          };
     // Retire the raw pre-upgrade files only after an authenticated packet
     // has committed here. A locally owned name wins a collision. It cannot
     // acknowledge a different id, but its hidden legacy file can still go.
@@ -782,6 +847,7 @@ const make = (machine?: Writer) =>
     const projectCommands = machine
       ? makeProjectCommands({
           machine,
+          alone,
           lock,
           sweep: sweepUnlocked,
           persist,
@@ -793,12 +859,16 @@ const make = (machine?: Writer) =>
       : undefined;
     const store: ApiKeyStore["Service"] = ApiKeyStore.of({
       ...(projectCommands ? { projectCommands } : {}),
-      ...(machine === "Remote"
-        ? { browserPeer: new BrowserPeer(config.stateDir, machine, loadBrowserKey) }
-        : machine === "Mac"
+      ...(writer === "Remote"
+        ? { browserPeer: new BrowserPeer(config.stateDir, writer, loadBrowserKey) }
+        : writer === "Mac"
           ? { browserImports: new MacBrowserImports(config.stateDir, loadBrowserKey) }
           : {}),
-      ...(peer ? { peer, mirror: makeMirror(peer, vault, secrets, crypto, retirePrevious) } : {}),
+      ...(peer ? { peer } : {}),
+      ...(peer && writer
+        ? { mirror: makeMirror(peer, vault, secrets, crypto, retirePrevious) }
+        : {}),
+      ...(machine && !writer ? { alone: true as const } : {}),
       gate,
       resolveTool: (name, binding) =>
         Effect.gen(function* () {
@@ -815,6 +885,7 @@ const make = (machine?: Writer) =>
                   c.variable === binding.variable &&
                   c.device === binding.device &&
                   c.target === binding.target &&
+                  c.resolved === binding.resolved &&
                   c.argsDigest === binding.argsDigest &&
                   c.optionsDigest === binding.optionsDigest &&
                   c.delivery === binding.delivery &&
@@ -843,7 +914,7 @@ const make = (machine?: Writer) =>
               const rows = yield* sweepUnlocked;
               yield* editModal(input, {
                 rows,
-                machine,
+                machine: writer,
                 vault,
                 persist,
                 uuid: crypto.randomUUIDv4().pipe(Effect.mapError(storageError)),
@@ -854,10 +925,9 @@ const make = (machine?: Writer) =>
             yield* Effect.gen(function* () {
               const rows = yield* sweepUnlocked;
               if (input.expiry) yield* validateExpiry(input.expiry.expiresAt);
-              const next = assignProjectKey(rows, input, machine, yield* Clock.currentTimeMillis);
+              const next = assignProjectKey(rows, input, writer, yield* Clock.currentTimeMillis);
               if (!next) return yield* new ApiKeyError({ reason: "invalid_project" });
               yield* persist(next);
-              dropSuggestions(input.id);
             }).pipe(lock.withPermits(1));
           if (input.action === "save" || input.action === "add-project")
             yield* store.save({
@@ -876,24 +946,20 @@ const make = (machine?: Writer) =>
             });
           if (input.action === "connect" || input.action === "disconnect")
             yield* connect(input.id, input.connection, input.action === "connect");
-          if (input.action === "dismiss" || input.action === "connect")
-            suggestions.delete(suggestionKey(input.id, input.connection));
           if (input.action === "update") yield* store.updateExpiry(input);
           if (input.action === "delete") yield* store.remove(input.id);
           const listed = yield* store.list();
           const own = yield* Effect.promise(() => usage.withUsage(listed));
-          if (!machine) return own;
-          const now = yield* Clock.currentTimeMillis;
-          const pending = (item: ApiKeyMetadata) => {
-            const proposals = [...suggestions.values()]
-              .filter((s) => s.id === item.id && s.until > now)
-              .map(({ connection, args, publicOptions }) => ({
-                connection,
-                args,
-                ...(publicOptions?.length ? { publicOptions } : {}),
-              }));
-            return proposals.length ? { proposals } : {};
-          };
+          if (!writer)
+            return alone
+              ? own.map((item) => ({
+                  ...item,
+                  // Only a list two computers once shared has these.
+                  devices: undefined,
+                  macManaged: undefined,
+                  alone: true as const,
+                }))
+              : own;
           const mirrored =
             machine === "Remote"
               ? (yield* liveCopied).filter(
@@ -903,7 +969,6 @@ const make = (machine?: Writer) =>
           return [
             ...own.map((item) => ({
               ...item,
-              ...pending(item),
               storedOn: machine,
               ...macCopy(item),
             })),
@@ -1009,14 +1074,15 @@ const make = (machine?: Writer) =>
             const fresh = {
               ...metadata(item),
               projectKey: null,
-              revision: tombstone?.revision,
+              // Without a second computer the deleted row only gives up its name.
+              revision: writer && tombstone?.revision,
               retired: tombstone?.retired,
             };
-            const next = machine ? revised(fresh, machine, item.createdAt) : fresh;
+            const next = writer ? revised(fresh, writer, item.createdAt) : fresh;
             assigned = assignProjectKey(
               [...items.filter((row) => row !== tombstone), next],
               { id, action: "assign", previous: null, projectKey, replaceId },
-              machine,
+              writer,
               item.createdAt,
             );
             if (!assigned) return yield* new ApiKeyError({ reason: "invalid_project" });
@@ -1054,7 +1120,7 @@ const make = (machine?: Writer) =>
           if (expired(row, yield* Clock.currentTimeMillis)) return yield* unavailable();
           return { key: metadata(row), value };
         }).pipe(lock.withPermits(1)),
-      allowSaved: ({ id, thread, name, provider, fits }) =>
+      allowSaved: ({ id, thread, name, provider, fits, itself = false }) =>
         Effect.gen(function* () {
           const unavailable = () => new ApiKeyError({ reason: "unavailable" });
           const rows = yield* sweepUnlocked;
@@ -1068,29 +1134,36 @@ const make = (machine?: Writer) =>
           const withProvider = (value: string | undefined, at: number) => (r: StoredKey) => {
             if (r.id !== id || r.provider === value) return r;
             const next = { ...r, provider: value };
-            return machine && r.revision ? revised(next, machine, at) : next;
+            return writer && r.revision ? revised(next, writer, at) : next;
           };
           const named = provider === undefined ? rows : rows.map(withProvider(provider, now));
-          // Only an installed app or server asks for approvals, and a chat's own key needs none.
+          // Only an installed app or server asks for approvals, and a chat's own key needs none
+          // for its address. With `itself` that key is recorded too: its commands get it.
           const approval = machine && row.scope === "all" ? machine : undefined;
+          const records =
+            approval ?? (itself && machine && privateToolChat(thread.id) ? machine : undefined);
           const approvalId = yield* crypto.randomUUIDv4().pipe(Effect.mapError(storageError));
           if (approval && !privateToolChat(thread.id)) return yield* invalidProject();
-          const next = !approval
+          const approved = !records
             ? named
             : yield* Effect.try({
                 try: () =>
                   addSavedApproval(
                     named,
-                    keyChat(approval, thread.id, thread.title),
+                    keyChat(records, thread.id, thread.title),
                     id,
-                    approval,
+                    records,
                     approvalId,
                     now,
-                    name,
+                    approval ? name : row.name,
+                    alone,
+                    itself,
+                    localLeads(thread.id),
                   ),
                 catch: unavailable,
               });
-          if (!next) return yield* unavailable();
+          if (!approved && approval) return yield* unavailable();
+          const next = approved ?? named;
           if (next.some((r, index) => r !== rows[index])) yield* persist(next);
           return {
             use: approval ? name : row.name,
@@ -1098,9 +1171,9 @@ const make = (machine?: Writer) =>
             undo: Effect.gen(function* () {
               const current = yield* sweepUnlocked;
               const at = yield* Clock.currentTimeMillis;
-              const without = approval
+              const without = records
                 ? yield* Effect.try({
-                    try: () => removeApprovals(current, approval, approvalId, at),
+                    try: () => removeApprovals(current, records, approvalId, at, alone),
                     catch: unavailable,
                   })
                 : current;
@@ -1114,6 +1187,36 @@ const make = (machine?: Writer) =>
             }).pipe(lock.withPermits(1)),
           };
         }).pipe(lock.withPermits(1)),
+      allowConnection: ({ id, connection, thread, forChat }) =>
+        Effect.gen(function* () {
+          if (!privateToolChat(thread.id)) return yield* invalidProject();
+          const replaced = yield* connect(id, connection, true);
+          // Without this the chat gets its usual access card next, so a failure is not the owner's.
+          if (connection.kind === "api" && connection.device === machine && projectCommands)
+            yield* projectCommands
+              .approveSaved(keyChat(machine, thread.id, thread.title), id)
+              .pipe(Effect.ignore);
+          // The card said that the chat's commands get the key too. Without this they ask again.
+          const approved =
+            forChat &&
+            projectCommands &&
+            connection.kind === "command" &&
+            connection.device === machine
+              ? yield* projectCommands
+                  .approveSaved(keyChat(machine, thread.id, thread.title), id, undefined, true)
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              : undefined;
+          const connected = !replaced.some((old) => Equal.equals(old, connection));
+          return {
+            undo: Effect.gen(function* () {
+              if (approved) yield* approved.undo;
+              if (!connected) return;
+              // Taking an address away also ends every approval to send there.
+              yield* connect(id, connection, false);
+              for (const old of replaced) yield* connect(id, old, true);
+            }),
+          };
+        }),
       // Settings (no thread) manage this server's own keys; a chat also sees the Mac's copies,
       // except one this server's own key of the same name hides (as `prepare` does).
       list: (threadId, options) =>
@@ -1121,9 +1224,7 @@ const make = (machine?: Writer) =>
           const items = yield* sweepUnlocked;
           if (threadId === undefined) return items.filter(active).map(metadata);
           const includeShared = options?.includeShared ?? true;
-          const own = items
-            .filter((item) => active(item) && visible(item, threadId, includeShared))
-            .map(metadata);
+          const own = seenBy(items.filter(active), threadId, includeShared).map(metadata);
           if (!includeShared) return own;
           const names = new Set(own.map((item) => item.name));
           return [
@@ -1158,7 +1259,7 @@ const make = (machine?: Writer) =>
             items.map((item) => {
               if (item.id !== input.id || item.expiresAt === input.expiresAt) return item;
               const next = { ...item, expiresAt: input.expiresAt };
-              return machine && item.revision ? revised(next, machine, now) : next;
+              return writer && item.revision ? revised(next, writer, now) : next;
             }),
           );
         }).pipe(lock.withPermits(1)),
@@ -1238,10 +1339,7 @@ const make = (machine?: Writer) =>
                   provider: assignedProjectKey(item)?.provider ?? item.provider,
                   ...(project ? { project: usage.forRequest(item.id, project) } : {}),
                   valid: (rows) => {
-                    const current = projectChoice(
-                      rows.filter((r) => visible(r, threadId, includeShared)),
-                      name,
-                    );
+                    const current = projectChoice(seenBy(rows, threadId, includeShared), name);
                     return (
                       current !== undefined &&
                       matches(current) &&
@@ -1334,8 +1432,54 @@ const make = (machine?: Writer) =>
     return store;
   });
 
-export const layerForDevice = (machine?: Writer) =>
-  Layer.effect(ApiKeyStore, make(machine)).pipe(Layer.provide(ServerSecretStore.layer));
+/** `alone`: `machine` is a computer by itself, with no second one to exchange keys with. */
+export const layerForDevice = (machine?: Writer, alone = false) =>
+  Layer.effect(ApiKeyStore, make(machine, alone)).pipe(Layer.provide(ServerSecretStore.layer));
 export const layer = layerForDevice();
 
-export const layerLive = layer.pipe(Layer.provide(ApiKeyVault.layer));
+/**
+ * Whether this server is the installed app or `sshcode serve` of this account: the computer whose
+ * saved keys a chat's commands use once the person allows it. The commands an agent's shell starts
+ * open the vault entries of exactly this folder (`installedStateDir`), never of one their caller
+ * names. A development server, a QA sandbox and a copy with a folder of its own therefore keep keys
+ * the earlier way and never reach the installed app's entries. Windows has no such commands yet.
+ */
+export const installedComputer = (input: {
+  readonly platform: NodeJS.Platform;
+  readonly stateDir: string;
+  /** The home folder of the account itself, which is what those commands read. Not `HOME`. */
+  readonly accountHome: string | undefined;
+  readonly devUrl: URL | undefined;
+  readonly qaSandbox: string | undefined;
+  readonly vitest?: string | undefined;
+}) =>
+  (input.platform === "darwin" || input.platform === "linux") &&
+  !input.devUrl &&
+  !input.qaSandbox &&
+  !input.vitest &&
+  !!input.accountHome &&
+  input.stateDir === installedStateDir(input.accountHome);
+
+/**
+ * An installation is one computer by itself. Where the stored list needs a name for it, that is
+ * "Mac" on every system: the only name earlier versions read.
+ */
+export const layerLive = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const env = yield* HostProcess.Environment;
+    const installed = installedComputer({
+      platform: yield* HostProcess.Platform,
+      stateDir: config.stateDir,
+      accountHome: yield* Effect.try(() => NodeOS.userInfo().homedir).pipe(
+        Effect.orElseSucceed(() => undefined),
+      ),
+      devUrl: config.devUrl,
+      qaSandbox: env.T3CODE_QA_SANDBOX,
+      vitest: env.VITEST,
+    });
+    return installed
+      ? layerForDevice("Mac", true).pipe(Layer.provide(ApiKeyVault.layer))
+      : layer.pipe(Layer.provide(ApiKeyVault.layerLive));
+  }),
+);

@@ -1,4 +1,4 @@
-import { focusThreadSearchSnippet, splitThreadSearchExcerpt } from "@t3tools/shared/threadSearch";
+import { threadSearchExcerpt, splitThreadSearchExcerpt } from "@t3tools/shared/threadSearch";
 import type {
   EnvironmentThreadSearchMatch,
   ThreadSearchResultsState,
@@ -32,15 +32,9 @@ export function ThreadSearchMatchExcerpt(props: {
   readonly compact?: boolean;
   readonly sidebar?: boolean;
 }) {
-  const { matchedModel, matchedHarness, messageId, titleCorrection } = props.match;
-  if (messageId === null && !matchedModel && !matchedHarness) return null;
-  const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
-  const isUser = props.match.source === "user";
-  const parts = splitThreadSearchExcerpt(
-    context || focusThreadSearchSnippet(props.match.snippet, titleCorrection ?? props.query),
-    props.query,
-    titleCorrection,
-  );
+  const excerpt = threadSearchExcerpt(props.match, props.query);
+  if (!excerpt) return null;
+  const parts = splitThreadSearchExcerpt(excerpt.text, props.query, props.match.titleCorrection);
   return (
     <Text
       className={cn(
@@ -53,7 +47,7 @@ export function ThreadSearchMatchExcerpt(props: {
       )}
       numberOfLines={2}
     >
-      {matchedHarness ? "Harness:" : matchedModel ? "Model:" : isUser ? "You:" : "Agent:"}{" "}
+      {excerpt.label && `${excerpt.label} `}
       {parts.map((part) => (
         <Text
           className={cn(

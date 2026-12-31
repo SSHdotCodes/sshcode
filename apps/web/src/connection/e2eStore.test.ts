@@ -274,9 +274,9 @@ describe("IndexedDB client trust", () => {
         yield* assertTrust;
 
         catalog.set("document", "{broken");
-        const repaired = yield* makeCatalogStore(backend);
+        const repaired = yield* makeCatalogStore({ ...backend, onUnreadable: () => undefined });
         expect(yield* repaired.read).toEqual(EMPTY_CONNECTION_CATALOG_DOCUMENT);
-        expect(catalog.get("document")).toBe(yield* encode(EMPTY_CONNECTION_CATALOG_DOCUMENT));
+        expect(catalog.get("document")).toBe("{broken");
         yield* assertTrust;
         expect(platform.opened).toEqual(["t3code-e2e"]);
         staged.key.privateKey.fill(0);

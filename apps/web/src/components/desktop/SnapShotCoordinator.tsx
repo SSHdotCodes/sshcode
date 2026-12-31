@@ -11,6 +11,7 @@ import {
   type PersistedComposerImageAttachment,
   useComposerDraftStore,
 } from "../../composerDraftStore";
+import { isPictureKept } from "../../unsentAttachments";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useClientSettings } from "../../hooks/useSettings";
 import { readThreadShell } from "../../state/entities";
@@ -173,12 +174,13 @@ export async function deliverSnapShot(
   ) {
     throw new Error("Remove an attachment, then try this capture again.");
   }
+  const isKept = await isPictureKept(capture.id);
   const persisted: PersistedComposerImageAttachment = {
     id: capture.id,
     name: file.name,
     mimeType: file.type,
     sizeBytes: file.size,
-    dataUrl,
+    dataUrl: isKept ? "" : dataUrl,
     source,
   };
   const persistedAttachments =
@@ -186,7 +188,10 @@ export async function deliverSnapShot(
       .getComposerDraft(target)
       ?.persistedAttachments.filter((attachment) => attachment.id !== capture.id) ?? [];
   await store.syncPersistedAttachments(target, [...persistedAttachments, persisted]);
-  if (!store.getComposerDraft(target)?.persistedAttachments.some(({ id }) => id === capture.id)) {
+  if (
+    !isKept &&
+    !store.getComposerDraft(target)?.persistedAttachments.some(({ id }) => id === capture.id)
+  ) {
     throw new Error("The captured window could not be saved to the draft.");
   }
 

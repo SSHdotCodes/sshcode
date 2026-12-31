@@ -55,6 +55,10 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
+  expandAssistantCitationsForProvider,
+  serializeAssistantCitation,
+} from "@t3tools/shared/assistantCitations";
+import {
   OPENCODE_2_STILL_STOPPING,
   OPENCODE_PROVIDER,
   t3McpServerName,
@@ -1211,6 +1215,65 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  const resetsAt = "2027-01-01T00:00:00.000Z";
+  it.effect.each([
+    {
+      type: "provider.quota",
+      message: "Claude Code subscription limit reached. Resets at 1/1/2027, 12:00:00 AM GMT.",
+      body: {
+        status: "rejected",
+        rateLimitType: "five_hour",
+        resetsAt: Date.parse(resetsAt) / 1000,
+      },
+      resetAt: resetsAt,
+    },
+    {
+      type: "provider.model-budget-limit",
+      message: "You've reached the spend limit for this model. Switch models to keep going.",
+      body: { metadata: { coverage: "models", resetsAt } },
+      status: 429,
+      resetAt: resetsAt,
+    },
+    {
+      type: "provider.budget-limit",
+      message: "Workspace usage limit reached. Model use is paused until the limit resets.",
+      body: {
+        error: {
+          details: [{ reason: "BudgetLimitError", metadata: { coverage: "all", resetsAt } }],
+        },
+      },
+      status: 429,
+      resetAt: resetsAt,
+    },
+    {
+      type: "provider.chatgpt-workspace-limit",
+      message: "You've reached the usage limit your ChatGPT workspace admin set for you.",
+      body: { error: { code: "subscription_sharing_workplace_individual_usage_limit_exceeded" } },
+      resetAt: undefined,
+    },
+  ])("keeps the scope and reset of $type", ({ body, resetAt, ...fields }) =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.failed", {
+          sessionID: SESSION,
+          error: { ...fields, response: { body: JSON.stringify(body) } },
+        }),
+      ]);
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      yield* runtime.startTurn(turnInput(thread));
+      const failure = (yield* Fiber.join(terminal))?.failure;
+      assert.equal(failure?.class, "usage_limit");
+      assert.equal(
+        failure?.usageLimitScope,
+        fields.type === "provider.model-budget-limit" ? "model" : undefined,
+      );
+      assert.equal(failure?.resetAt, resetAt);
+      assert.equal(failure?.message, fields.message);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("ends the turn when its terminal event is one this build cannot decode", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -2247,6 +2310,76 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         result: "AGAIN_OK",
       });
     }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["joined", "unconfirmed", "later run", "replayed"] as const)(
+    "a cancel settles only the work OpenCode confirmed it stopped (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const confirmed = scenario !== "unconfirmed";
+        const tool = {
+          sessionID: SESSION,
+          assistantMessageID: "msg_cancel",
+          id: "cancel-one",
+          name: "cancel",
+        };
+        const text = confirmed
+          ? `Cancelled ${CHILD}.`
+          : `No running background work with id Cancelled ${CHILD}.`;
+        const cancel = [
+          event("session.tool.input.started", tool),
+          event("session.tool.called", { ...tool, input: { ids: [CHILD] }, executed: false }),
+          event(
+            "session.tool.success",
+            { ...tool, content: [{ type: "text", text }], executed: true },
+            undefined,
+            2,
+          ),
+        ];
+        const { runtime, thread } = yield* resumed([
+          ...launchedAndRunning,
+          ...(scenario === "later run"
+            ? [childSaid("FIRST_OK"), event("session.execution.succeeded", { sessionID: CHILD })]
+            : []),
+          ...callAgain({ background: true }),
+          ...(scenario === "later run"
+            ? [event("session.execution.started", { sessionID: CHILD })]
+            : []),
+          ...(confirmed ? [event("session.execution.interrupted", { sessionID: CHILD })] : []),
+          ...cancel,
+          ...(scenario === "replayed"
+            ? [
+                ...callAgain(
+                  { background: true, description: "Later" },
+                  { id: "call-later", writesRules: false },
+                ),
+                event("session.execution.started", { sessionID: CHILD }),
+                ...cancel,
+              ]
+            : []),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const recorded = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(withLineage(thread));
+        const calls = new Map<string | null, { status: string; result: string | null }>();
+        for (const event of yield* Fiber.join(recorded)) {
+          if (event.type === "subagent.updated") calls.set(event.subagent.title, event.subagent);
+        }
+        const status = confirmed ? "interrupted" : "running";
+        if (scenario === "later run")
+          assert.deepInclude(calls.get("Sleep"), { status: "completed", result: "FIRST_OK" });
+        else assert.equal(calls.get("Sleep")?.status, status);
+        assert.equal(calls.get("Again")?.status, status);
+        if (scenario === "replayed") assert.equal(calls.get("Later")?.status, "running");
+        assert.equal(
+          yield* runtime.hasPendingBackgroundWorkForThread!(thread),
+          !confirmed || scenario === "replayed",
+        );
+      }).pipe(Effect.scoped),
   );
 
   it.effect("settles a background subagent that fails, so no work is left pending", () =>
@@ -6850,6 +6983,48 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         requestId: requests.get(form.id)!.id,
         answers: { q0: "Red" },
       });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("attaches the skill named in the user's comment and leaves quoted skills alone", () =>
+    Effect.gen(function* () {
+      const prompts: Array<unknown> = [];
+      const data = ["review", "build"].map((id) => ({
+        id,
+        name: id,
+        path: `${WORK}/.opencode/skills/${id}/SKILL.md`,
+        content: "Example.",
+      }));
+      const { runtime, thread } = yield* resumed(
+        [
+          out("skill.list", { "location[directory]": WORK }),
+          reply("skill.list", { location: { directory: WORK }, data }),
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { onPrompt: (input) => prompts.push(input) },
+      );
+      const quote = "Run $build next.";
+      const text = expandAssistantCitationsForProvider(
+        serializeAssistantCitation({
+          version: 1,
+          environmentId: EnvironmentId.make("environment:test"),
+          threadId,
+          messageId: MessageId.make("message:cited"),
+          text: quote,
+          start: 0,
+          end: quote.length,
+          prefix: "",
+          suffix: "",
+          comment: "$review this suggestion",
+        }),
+      );
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      const input = turnInput(thread);
+      yield* runtime.startTurn({ ...input, message: { ...input.message, text } });
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+      assert.deepInclude(prompts[0], { text, skills: [{ id: "review" }] });
     }).pipe(Effect.scoped),
   );
 

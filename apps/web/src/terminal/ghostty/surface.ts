@@ -285,6 +285,8 @@ function programLinkTarget(uri: string): string | null {
 export interface TerminalLinkWithRange {
   readonly text: string;
   readonly range: GhosttyCellRange;
+  /** The program chose the words on screen, so they need not be the address. */
+  readonly labelled?: boolean;
 }
 
 function isSameTerminalLink(
@@ -1831,12 +1833,19 @@ export class GhosttyTerminalSurface {
     const previous = this.hoveredLink;
     const unchanged =
       previous?.text === link?.text &&
+      previous?.labelled === link?.labelled &&
       previous?.range.start.x === link?.range.start.x &&
       previous?.range.start.y === link?.range.start.y &&
       previous?.range.end.x === link?.range.end.x &&
       previous?.range.end.y === link?.range.end.y;
     this.canvas.style.cursor = link ? "pointer" : "";
     if (unchanged) return;
+    // A program's link shows any words it likes, so its address is told before the click.
+    this.canvas.title = link?.labelled
+      ? link.text
+          // oxlint-disable-next-line no-control-regex -- strip control/bidi characters from tooltips
+          .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, "")
+      : "";
     this.hoveredLink = link;
     this.forceFullRender = true;
     this.requestRender();
@@ -2381,6 +2390,7 @@ export class GhosttyTerminalSurface {
       return {
         text: target,
         range: { start, end },
+        labelled: true,
       };
     }
     return terminalLinkAtPositionWithRange(

@@ -23,6 +23,7 @@ import { authenticateMediaRequest } from "../auth/http.ts";
 import { canUseOwnerBrowser } from "./OwnerMediaRoute.ts";
 import { assetResponseHeaders } from "../http.ts";
 import { addRoute, defineDispatch, useRouter } from "../http/routeRegistry.ts";
+import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as E2eRequestSession from "../auth/E2eRequestSession.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
@@ -211,9 +212,14 @@ const serveSocket = (
               ServerBrowserTabNotFoundError: () => Effect.succeed({ _tag: "gone" as const }),
               ServerBrowserLaunchError: (error) => {
                 const setup = hostSetup(error.cause);
-                return setup === undefined
-                  ? Effect.fail(error)
-                  : Effect.succeed({ _tag: "hostSetup" as const, reason: encodeHostSetup(setup) });
+                if (setup !== undefined)
+                  return Effect.succeed({
+                    _tag: "hostSetup" as const,
+                    reason: encodeHostSetup(setup),
+                  });
+                return Effect.logWarning("server preview browser failed to start", {
+                  cause: error.cause,
+                }).pipe(Effect.as({ _tag: "unavailable" as const, ...unavailable(error) }));
               },
             }),
           );
@@ -231,6 +237,14 @@ const serveSocket = (
           yield* writer.write(
             new Socket.CloseEvent(PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE, attached.reason),
           );
+          return HttpServerResponse.empty();
+        }
+        if (attached._tag === "unavailable") {
+          const { message, retrying } = attached;
+          // The reason comes before the close, whose own reason holds 123 bytes. Clients that do
+          // not know the message read the code: refused, or try again soon.
+          yield* writer.write(encodeUnavailable({ type: "unavailable", message, retrying }));
+          yield* writer.write(new Socket.CloseEvent(retrying ? 1013 : 1008, "unavailable"));
           return HttpServerResponse.empty();
         }
         const viewer = attached.viewer;
@@ -300,16 +314,33 @@ const serveSocket = (
         return yield* Effect.raceFirst(Effect.forever(sendOutput), Effect.forever(receiveInput));
       }),
     ).pipe(
-      Effect.catchTags({
-        ServerBrowserLaunchError: (error) =>
-          Effect.logWarning("server preview browser failed to start", { cause: error.cause }).pipe(
-            Effect.as(HttpServerResponse.text("Service Unavailable", { status: 503 })),
-          ),
-      }),
       // A dropped socket is a normal end of viewing.
       Effect.catch(() => Effect.succeed(HttpServerResponse.empty())),
     );
   });
+
+/** What a viewer shows for a page that did not open, and whether waiting helps by itself. */
+const unavailable = (error: ServerBrowser.ServerBrowserLaunchError) =>
+  isInstallingError(error.cause)
+    ? {
+        message:
+          "SSHCode is still downloading its browser. The page opens by itself once that is done.",
+        retrying: true,
+      }
+    : error.explained
+      ? // The viewer has a button for this.
+        { message: error.message.replace(/ Try again\.$/, ""), retrying: false }
+      : { message: "The page could not open. Trying again…", retrying: true };
+const isInstallingError = Schema.is(PreviewBrowser.PreviewBrowserInstallingError);
+const encodeUnavailable = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("unavailable"),
+      message: Schema.String,
+      retrying: Schema.Boolean,
+    }),
+  ),
+);
 
 /** Which host setup a launch failure is missing, and the command that fixes it. */
 const hostSetup = (cause: unknown): PreviewStreamHostSetup | undefined =>

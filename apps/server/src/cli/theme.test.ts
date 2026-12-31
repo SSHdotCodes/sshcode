@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -18,6 +19,20 @@ import { writeDefaultTheme } from "./theme.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
+
+// A read-only directory stays read-only until the command has rolled back.
+// Exercise every real lock attempt without waiting for the permissions to change.
+vi.mock("proper-lockfile", async (original) => {
+  const real = await original<typeof import("proper-lockfile")>();
+  const lock: typeof real.lock = (file, options) =>
+    real.lock(
+      file,
+      typeof options?.retries === "object"
+        ? { ...options, retries: { ...options.retries, minTimeout: 0, maxTimeout: 0 } }
+        : options,
+    );
+  return { ...real, lock };
+});
 
 const makeTempDir = useTempDirs();
 

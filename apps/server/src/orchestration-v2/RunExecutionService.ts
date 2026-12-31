@@ -60,9 +60,10 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
-import type {
-  InheritedBackgroundTurnItemRoute,
-  ProjectionStoreV2Error,
+import {
+  isLeadManagedTask,
+  type InheritedBackgroundTurnItemRoute,
+  type ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
 import { isSignOutCommand } from "./CommandPolicy.ts";
 export { selectInheritedBackgroundTurnItems } from "./ProjectionStore.ts";
@@ -111,6 +112,28 @@ type ProviderTerminalEvent = Extract<
  * seconds after such ends on 2026-11-21; Claude's within a second of a background exit.
  */
 export const PROVIDER_CONTINUATION_GRACE = { seconds: 30 } as const;
+
+const providerContinuation = (run: OrchestrationV2Run, availableAt?: DateTime.Utc) => ({
+  id: `effect:provider-continuation:${run.id}`,
+  commandId: CommandId.make(`command:effect:provider-continuation:${run.id}`),
+  threadId: run.threadId,
+  request: { type: "provider-continuation.await" as const, sourceRunId: run.id },
+  ...(availableAt === undefined ? {} : { availableAt }),
+});
+
+/** A remote lead has no local task row to recover. Save the check for a limit
+ * wait with the failure so a crash before the check cannot lose it. */
+export const remoteLimitContinuation = (
+  thread: OrchestrationV2AppThread,
+  run: OrchestrationV2Run,
+  failure: OrchestrationV2ProviderFailure,
+) =>
+  failure.class === "usage_limit" &&
+  failure.resetAt &&
+  (thread.lineage.parentEnvironmentId !== undefined || thread.lineage.parentThreadId === null) &&
+  isLeadManagedTask(thread)
+    ? [providerContinuation(run)]
+    : [];
 
 function isTerminalProviderTurnStatus(status: OrchestrationV2ProviderTurn["status"]): boolean {
   return (
@@ -780,6 +803,11 @@ const CUT_START_REPORT_MS = 250;
 const FAILED_START_END_MS = 1_000;
 /** How long the next turn waits for a cut one to be reported and stopped. */
 const UNREPORTED_TURN_WAIT_MS = 10_000;
+/** Real providers report on wall time. A scripted provider reports on its simulated clock. */
+export const ProviderTurnReportClock = Context.Reference<Clock.Clock>(
+  "t3/orchestration-v2/ProviderTurnReportClock",
+  { defaultValue: () => Clock.Clock.defaultValue() },
+);
 
 /**
  * IMPLEMENTATIONS
@@ -805,8 +833,10 @@ export const layer: Layer.Layer<
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const overviewStatus = yield* OverviewStatus.OverviewStatus;
     const reachesProvider = yield* makeReachesProvider;
+    const reportClock = yield* ProviderTurnReportClock;
 
     const writeFinalRunEvents = (input: {
+      readonly appThread: OrchestrationV2AppThread;
       readonly run: OrchestrationV2Run;
       readonly rootNode: OrchestrationV2ExecutionNode;
       readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -987,20 +1017,14 @@ export const layer: Layer.Layer<
             ...(input.terminal.status === "completed" &&
             input.terminal.continuationExpected === true
               ? [
-                  {
-                    id: `effect:provider-continuation:${input.run.id}`,
-                    commandId: CommandId.make(
-                      `command:effect:provider-continuation:${input.run.id}`,
-                    ),
-                    threadId: input.run.threadId,
-                    request: {
-                      type: "provider-continuation.await" as const,
-                      sourceRunId: input.run.id,
-                    },
-                    availableAt: DateTime.add(completedAt, PROVIDER_CONTINUATION_GRACE),
-                  },
+                  providerContinuation(
+                    input.run,
+                    DateTime.add(completedAt, PROVIDER_CONTINUATION_GRACE),
+                  ),
                 ]
-              : []),
+              : !stopRequested && !input.signOut && input.terminal.status === "failed"
+                ? remoteLimitContinuation(input.appThread, input.run, input.terminal.failure)
+                : []),
           ],
           events: [
             // Terminalize open run-owned subagent rows before the root run
@@ -1154,8 +1178,7 @@ export const layer: Layer.Layer<
       if (unreported === undefined) return input;
       yield* Deferred.await(unreported).pipe(
         Effect.timeoutOption(UNREPORTED_TURN_WAIT_MS),
-        // Real time: the report comes from the provider, whatever a test's clock says.
-        Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+        Effect.provideService(Clock.Clock, reportClock),
       );
       const latestOrdinal = yield* (
         input.readLatestProviderTurnOrdinal?.({
@@ -1249,6 +1272,7 @@ export const layer: Layer.Layer<
                 });
                 const rootCause = providerFailureRootCause(cause);
                 yield* writeFinalRunEvents({
+                  appThread: input.appThread,
                   run: input.run,
                   signOut: isSignOutCommand(input.message),
                   rootNode: input.rootNode,
@@ -1374,6 +1398,7 @@ export const layer: Layer.Layer<
               const providerThread = yield* Ref.get(latestProviderThread);
               const openSubagents = yield* Ref.get(openRunOwnedSubagents);
               yield* writeFinalRunEvents({
+                appThread: input.appThread,
                 run: input.run,
                 signOut: isSignOutCommand(input.message),
                 rootNode: input.rootNode,
@@ -1856,23 +1881,17 @@ export const layer: Layer.Layer<
           const releaseNextTurn = Effect.suspend(() => {
             if (unreportedTurns.get(input.providerThread.id) === reportedTurn)
               unreportedTurns.delete(input.providerThread.id);
-            return Deferred.succeed(reportedTurn, undefined);
+            return Effect.andThen(
+              eventSink.setUnrecordedTurnInterrupt(input.attemptId, undefined),
+              Deferred.succeed(reportedTurn, undefined),
+            );
           });
-          /**
-           * A Stop that commits before the provider reports its turn finds none to interrupt:
-           * it only cancels the start request, which the provider may already have accepted.
-           * That turn would work on unseen, beside the next one. Its first report is stored
-           * before this looks, so either Stop saw the turn or this sees the Stop.
-           */
-          const checkReportedTurn = Effect.fnUntraced(function* (
+          let interruptSent = false;
+          const interruptReportedTurn = Effect.fnUntraced(function* (
             turn: OrchestrationV2ProviderTurn,
           ) {
-            if (
-              input.shouldFinalizeRun === undefined ||
-              isTerminalProviderTurnStatus(turn.status) ||
-              (yield* input.shouldFinalizeRun().pipe(retryProviderStorageRead))
-            )
-              return yield* releaseNextTurn;
+            if (interruptSent) return;
+            interruptSent = true;
             // Its terminal event releases the next turn.
             const providerThread = yield* Ref.get(latestProviderThread);
             yield* Effect.suspend(() =>
@@ -1930,6 +1949,16 @@ export const layer: Layer.Layer<
               event.providerTurn.runAttemptId === input.attemptId
             ) {
               yield* Ref.set(latestRootProviderTurn, event.providerTurn);
+              if (
+                !stopCheckedForStartedTurn &&
+                !isTerminalProviderTurnStatus(event.providerTurn.status)
+              ) {
+                // Stop can commit while ingestion is backing off on a full disk.
+                yield* eventSink.setUnrecordedTurnInterrupt(
+                  input.attemptId,
+                  interruptReportedTurn(event.providerTurn),
+                );
+              }
             }
             let storedEventCount = 0;
             const eventAt = clock.currentTimeMillisUnsafe();
@@ -2011,7 +2040,16 @@ export const layer: Layer.Layer<
               event.providerTurn.runAttemptId === input.attemptId
             ) {
               stopCheckedForStartedTurn = true;
-              yield* checkReportedTurn(event.providerTurn);
+              yield* eventSink.setUnrecordedTurnInterrupt(input.attemptId, undefined);
+              // A Stop before the provider even reported this turn could not
+              // signal it. Recheck ownership once the report is durable.
+              if (
+                input.shouldFinalizeRun === undefined ||
+                isTerminalProviderTurnStatus(event.providerTurn.status) ||
+                (yield* input.shouldFinalizeRun().pipe(retryProviderStorageRead))
+              )
+                yield* releaseNextTurn;
+              else yield* interruptReportedTurn(event.providerTurn);
             }
             if (
               event.type === "provider_thread.updated" &&
@@ -2172,6 +2210,7 @@ export const layer: Layer.Layer<
                     ? yield* loadLostRootToolCalls
                     : noLostToolCalls;
                   const settle = writeFinalRunEvents({
+                    appThread: input.appThread,
                     run: input.run,
                     signOut: isSignOutCommand(input.message),
                     rootNode: input.rootNode,
@@ -2380,7 +2419,7 @@ export const layer: Layer.Layer<
                 Effect.sleep(CUT_START_REPORT_MS).pipe(
                   Effect.andThen(Ref.get(latestRootProviderTurn)),
                   Effect.flatMap((turn) => (turn === undefined ? releaseNextTurn : Effect.void)),
-                  Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+                  Effect.provideService(Clock.Clock, reportClock),
                   Effect.forkDetach,
                 ),
               ),
@@ -2404,6 +2443,7 @@ export const layer: Layer.Layer<
             if (reportedTurn !== undefined) yield* interruptUnrecordedTurn(reportedTurn);
             const failure = Cause.squash(cause);
             yield* writeFinalRunEvents({
+              appThread: input.appThread,
               run: input.run,
               signOut: isSignOutCommand(input.message),
               rootNode: input.rootNode,

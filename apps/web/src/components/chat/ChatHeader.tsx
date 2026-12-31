@@ -29,6 +29,7 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { CHECKING_CONNECTION } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
@@ -71,6 +72,7 @@ import {
 } from "../WorkspaceBreadcrumb";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import { selectFromStart } from "../../lib/selectFromStart";
 import { useUiMode } from "../../hooks/useTheme";
 import { useEnvironment } from "../../state/environments";
 import {
@@ -93,6 +95,7 @@ interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
   activeThreadTitle: string;
+  checkingConnection?: boolean;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   movedAway?: boolean;
@@ -152,6 +155,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
   activeThreadTitle,
+  checkingConnection,
   isServerThread,
   movedAway = false,
   activeProject,
@@ -452,6 +456,13 @@ export const ChatHeader = memo(function ChatHeader({
     />
   ) : null;
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
+  // Enter and Escape remove the focused input. A click or Tab already chose where to go.
+  useEffect(() => {
+    if (isRenamingTitle || !renameCommittedRef.current) return;
+    renameCommittedRef.current = false;
+    if (document.activeElement === document.body)
+      titleButtonRef.current?.focus({ preventScroll: true });
+  }, [isRenamingTitle]);
   const titleMenuTimerRef = useRef<number | null>(null);
   const cancelPendingTitleMenu = useCallback(() => {
     if (titleMenuTimerRef.current === null) return;
@@ -532,6 +543,10 @@ export const ChatHeader = memo(function ChatHeader({
   const handleRenameKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       if (event.key === "Enter") {
         renameCommittedRef.current = true;
         commitRename(event.currentTarget.value);
@@ -574,7 +589,7 @@ export const ChatHeader = memo(function ChatHeader({
               if (!renameCommittedRef.current) commitRename(event.currentTarget.value);
             }}
             onKeyDown={handleRenameKeyDown}
-            onFocus={(event) => event.currentTarget.select()}
+            onFocus={(event) => selectFromStart(event.currentTarget)}
             className="min-w-0 flex-1 bg-transparent outline-none"
           />
         ) : movedAway ? (
@@ -597,6 +612,13 @@ export const ChatHeader = memo(function ChatHeader({
         {linkedChatControl}
         {linkDialog}
         {linkSettingsDialog}
+        {parentThreadLink ? (
+          <SubagentStepper
+            environmentId={activeThreadEnvironmentId}
+            threadId={activeThreadId}
+            resultsOnly
+          />
+        ) : null}
         {activeProject ? (
           <Tooltip>
             <TooltipTrigger
@@ -621,15 +643,17 @@ export const ChatHeader = memo(function ChatHeader({
         ) : null}
         <Tooltip>
           <TooltipTrigger render={<span className="dc-chat-topic" />}>
-            {[
-              environment
-                ? privateLabel("Computer", environment.environmentId, environment.label)
-                : null,
-              privacy ? null : headerThread?.branch,
-              headerThread?.modelSelection.model,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
+            {checkingConnection
+              ? CHECKING_CONNECTION
+              : [
+                  environment
+                    ? privateLabel("Computer", environment.environmentId, environment.label)
+                    : null,
+                  privacy ? null : headerThread?.branch,
+                  headerThread?.modelSelection.model,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
           </TooltipTrigger>
           <TooltipPopup side="bottom">
             {privacy
@@ -730,7 +754,7 @@ export const ChatHeader = memo(function ChatHeader({
     <div
       ref={breadcrumbContainerRef}
       className={cn(
-        "@container/chat-heading flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
+        "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
         // A split pane's own buttons follow and leave the room themselves. The panel buttons
         // this leaves room for are wider in a narrow window.
         inSplitPane
@@ -745,7 +769,13 @@ export const ChatHeader = memo(function ChatHeader({
     >
       <WorkspaceBreadcrumb
         ariaLabel="Chat breadcrumb"
-        className="flex-1 overflow-clip [overflow-clip-margin:2px]"
+        className={cn(
+          "@container/trail group/trail flex-1 overflow-clip [overflow-clip-margin:2px]",
+          // The steps can use a second line. Measure the space left after the panel buttons.
+          "@max-[45rem]/trail:[&>ol:has([data-result-steps])]:relative @min-[3.75rem]/trail:@max-[45rem]/trail:[&>ol:has([data-result-steps])]:pb-6",
+          "@max-[11rem]/trail:[&>ol:has([data-result-steps])]:gap-1 @max-[6rem]/trail:[&>ol:has([data-result-steps])]:gap-0.5",
+          "@max-[3.75rem]/trail:[&>ol:has([data-result-steps])]:flex-wrap @max-[3.75rem]/trail:[&>ol:has([data-result-steps])>li:last-child]:basis-full",
+        )}
       >
         {/* The project always leads the header: knowing which project a
             thread lives in is priority zero, and the thread title alone
@@ -775,7 +805,7 @@ export const ChatHeader = memo(function ChatHeader({
                   {inSplitPane ? (
                     <span className="sr-only">{activeProjectName}</span>
                   ) : (
-                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/chat-heading:sr-only">
+                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/trail:sr-only group-has-data-result-steps/trail:max-w-[min(10rem,12cqi)]">
                       {activeProjectName}
                     </WorkspaceBreadcrumbText>
                   )}
@@ -784,7 +814,7 @@ export const ChatHeader = memo(function ChatHeader({
               </Tooltip>
             </WorkspaceBreadcrumbItem>
             {inSplitPane ? null : (
-              <WorkspaceBreadcrumbSeparator className="@max-sm/chat-heading:hidden">
+              <WorkspaceBreadcrumbSeparator className="@max-sm/trail:hidden">
                 <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
               </WorkspaceBreadcrumbSeparator>
             )}
@@ -804,7 +834,7 @@ export const ChatHeader = memo(function ChatHeader({
                       {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
                     </span>
                   ) : (
-                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/chat-heading:sr-only">
+                    <WorkspaceBreadcrumbText className="max-w-40 @max-sm/trail:sr-only group-has-data-result-steps/trail:max-w-[min(10rem,12cqi)]">
                       {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
                     </WorkspaceBreadcrumbText>
                   )}
@@ -815,7 +845,7 @@ export const ChatHeader = memo(function ChatHeader({
               </Tooltip>
             </WorkspaceBreadcrumbItem>
             {inSplitPane ? null : (
-              <WorkspaceBreadcrumbSeparator className="@max-sm/chat-heading:hidden">
+              <WorkspaceBreadcrumbSeparator className="@max-sm/trail:hidden">
                 <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
               </WorkspaceBreadcrumbSeparator>
             )}
@@ -853,7 +883,7 @@ export const ChatHeader = memo(function ChatHeader({
                 <TooltipPopup side="top">{parentTitle}</TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
+            <WorkspaceBreadcrumbSeparator className="@max-[11rem]/trail:hidden">
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
           </>
@@ -861,7 +891,7 @@ export const ChatHeader = memo(function ChatHeader({
         <WorkspaceBreadcrumbItem
           current
           className={cn(
-            "min-w-10 flex-1",
+            "min-w-10 flex-1 @max-[6rem]/trail:min-w-0",
             (linkedChatControl || parentThreadLink) && "gap-2 whitespace-nowrap",
           )}
         >
@@ -884,7 +914,7 @@ export const ChatHeader = memo(function ChatHeader({
                 }
                 commitRename(event.currentTarget.value);
               }}
-              onFocus={(event) => event.currentTarget.select()}
+              onFocus={(event) => selectFromStart(event.currentTarget)}
               onKeyDown={handleRenameKeyDown}
             />
           ) : isServerThread && !movedAway ? (
@@ -909,7 +939,7 @@ export const ChatHeader = memo(function ChatHeader({
                 <ChevronDownIcon
                   aria-hidden
                   data-thread-title-chevron
-                  className="size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
+                  className="@max-[11rem]/trail:hidden size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover/thread-title:opacity-100 group-focus-visible/thread-title:opacity-100"
                 />
               </TooltipTrigger>
               <TooltipPopup side="top">{displayThreadTitle}</TooltipPopup>
@@ -924,18 +954,22 @@ export const ChatHeader = memo(function ChatHeader({
               <TooltipPopup side="top">{displayThreadTitle}</TooltipPopup>
             </Tooltip>
           )}
+          {checkingConnection ? (
+            <span
+              role="status"
+              className="ml-2 max-w-1/2 shrink-0 truncate text-xs text-muted-foreground"
+            >
+              {CHECKING_CONNECTION}
+            </span>
+          ) : null}
           {linkedChatControl}
           {parentThreadLink ? (
-            <>
+            <SubagentStepper environmentId={activeThreadEnvironmentId} threadId={activeThreadId}>
               <SubagentChatState
                 environmentId={activeThreadEnvironmentId}
                 threadId={activeThreadId}
               />
-              <SubagentStepper
-                environmentId={activeThreadEnvironmentId}
-                threadId={activeThreadId}
-              />
-            </>
+            </SubagentStepper>
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>

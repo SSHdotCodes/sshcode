@@ -27,7 +27,10 @@ export const setLocalEnvironmentEnabled = makeIpcMethod({
     const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
     const change = yield* appSettings.setLocalEnvironmentEnabled(enabled);
     if (change.changed) {
-      yield* lifecycle.relaunch(`localEnvironmentEnabled=${enabled}`);
+      yield* lifecycle.relaunch(
+        `localEnvironmentEnabled=${enabled}`,
+        appSettings.setLocalEnvironmentEnabled(!enabled).pipe(Effect.asVoid),
+      );
     }
   }),
 });

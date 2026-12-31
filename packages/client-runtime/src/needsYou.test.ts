@@ -273,6 +273,15 @@ describe("needs you rows", () => {
     expect(row!.text).toBe(`${"a".repeat(238)}…`);
   });
 
+  it("keeps the end of a long question that is answered in its row", () => {
+    const text = `${"The soil is heavy. ".repeat(20)}\nShould I add sand first?`;
+    const [row] = needsYouEnvironmentRows(
+      env({ shells: [shell("a")], items: [{ ...question(2), text }] }),
+      now,
+    );
+    expect(row!.text).toBe(text);
+  });
+
   it("offers Approve and Deny only for a live approval, as the provider allows", () => {
     const [live, allowOnly, gone] = needsYouEnvironmentRows(
       env({
@@ -394,6 +403,27 @@ describe("needs you rows", () => {
     expect(row?.actions.map((action) => action.label)).toEqual(["Open"]);
   });
 
+  it("lists a subagent's question only once its lead has left it", () => {
+    const child = subagent("child", "lead", { forkedFrom: { type: "node" } as never });
+    const rowsWith = (leadStatus: "running" | "idle", minutesAgo: number) =>
+      needsYouEnvironmentRows(
+        env({
+          shells: [
+            shell("lead", {
+              runtime: { ...failed(1).runtime, status: leadStatus, lastErrorClass: null },
+            }),
+            child,
+          ],
+          items: [{ ...question(2), at: at(minutesAgo), threadId: child.id }],
+        }),
+        now,
+      );
+    // At work on it, or just being woken by it.
+    expect(rowsWith("running", 5)).toEqual([]);
+    expect(rowsWith("idle", 0)).toEqual([]);
+    expect(rowsWith("idle", 5).map((row) => row.leadTitle)).toEqual(["Chat lead"]);
+  });
+
   it("omits a leftover question on a finished local subagent, matching the sidebar", () => {
     const finishedLocal = subagent("child-done", "lead", {
       forkedFrom: { type: "node" } as never,
@@ -439,6 +469,28 @@ describe("needs you rows", () => {
     expect(rows.map((row) => row.threadId)).toEqual([finishedRemote.id]);
   });
 
+  it("says when a chat that hit its limit goes on by itself", () => {
+    const limited = failed(10, "usage_limit");
+    const { runId } = limited.latestRun!;
+    const resetAt = iso(-30);
+    const text = (autoResume: boolean, stoppedRun = runId) =>
+      needsYouEnvironmentRows(
+        env({
+          shells: [
+            shell("limited", {
+              ...limited,
+              limitRecovery: { runId: stoppedRun, resetAt, autoResume },
+            }),
+          ],
+        }),
+        now,
+      ).map((row) => row.text);
+    expect(text(true)).toEqual(["Hit its usage limit and goes on by itself"]);
+    expect(text(false)).toEqual(["Hit its usage limit"]);
+    // An older stop's choice says nothing about this one.
+    expect(text(true, RunId.make("run-before"))).toEqual(["Hit its usage limit"]);
+  });
+
   it("lists a failure until the chat is opened; Retry only for a limit that has reset", () => {
     const rows = needsYouEnvironmentRows(
       env({
@@ -459,7 +511,7 @@ describe("needs you rows", () => {
       now,
     );
     expect(rows.map((row) => [row.title, row.text, row.actions.map((a) => a.label)])).toEqual([
-      ["Chat broken", "The provider returned an error", ["Open"]],
+      ["Chat broken", "boom", ["Open"]],
       ["Chat limited", "Hit its usage limit", ["Open"]],
       ["Chat reset", "Hit its usage limit", ["Try again", "Open"]],
     ]);
@@ -496,7 +548,7 @@ describe("needs you rows", () => {
         now,
       ).map((row) => [row.title, row.text, row.actions.map((action) => action.label)]);
     expect(rows([provider])).toEqual([
-      ["Chat c", "The provider returned an error", ["Open"]],
+      ["Chat c", "boom", ["Open"]],
       ["Max 2", "Needs you to sign in. 2 chats stopped.", ["Sign in"]],
     ]);
     // Signed in again: a chat that has not gone on is listed by itself.
@@ -594,6 +646,13 @@ describe("needs you rows", () => {
     );
   });
 
+  it("explains a stopped agent without a signal name in Overview", () => {
+    const stopped = failed(1, "transport_error");
+    stopped.runtime.lastError = "Claude was killed by signal SIGKILL.";
+    const rows = needsYouEnvironmentRows(env({ shells: [shell("a", stopped)] }), now);
+    expect(rows.map(needsYouDetailText)).toEqual(["Failed · Claude stopped unexpectedly."]);
+  });
+
   it("lists a failed subagent only while its lead is not working on it", () => {
     const rowsWith = (leadStatus: "running" | "completed") =>
       needsYouEnvironmentRows(
@@ -626,6 +685,7 @@ describe("needs you rows", () => {
       id: ScheduledTaskId.make("task-1"),
       title: "Nightly report",
       enabled: true,
+      schedule: { type: "fixed_time", timeOfDay: "22:00" },
       threadId: ThreadId.make("a"),
       lastRunAt: iso(120),
       lastRunStatus: "failed",
@@ -717,6 +777,7 @@ describe("needs you rows", () => {
             id: ScheduledTaskId.make("report"),
             threadId: running.id,
             title: "Weekly report",
+            schedule: { type: "interval", everyMs: 604800000 },
             enabled: true,
             lastRunStatus: "failed",
             lastRunAt: iso(30),
@@ -729,6 +790,21 @@ describe("needs you rows", () => {
     const digest = overviewDigestByEnvironment(shells, rows, now - 3600000, now);
     expect(digest.finished.map((row) => row.shell.id)).toEqual(["a"]);
     expect(digest.working.map((row) => row.shell.id)).toEqual(["b"]);
+  });
+
+  it("opens failed webhook tasks without offering a run that requires a delivery", () => {
+    const task = {
+      id: ScheduledTaskId.make("build"),
+      title: "Build webhook",
+      enabled: true,
+      schedule: { type: "webhook", signature: null },
+      threadId: null,
+      lastRunAt: iso(60),
+      lastRunStatus: "failed",
+      lastRunError: "Could not open its project.",
+    } as ScheduledTask;
+    const rows = needsYouEnvironmentRows(env({ scheduledTasks: [task] }), now);
+    expect(rows.map((row) => row.actions.map((action) => action.type))).toEqual([["open"]]);
   });
 
   it("tells once of a schedule that turned itself off, not of one the person paused", () => {
@@ -775,7 +851,7 @@ describe("needs you rows", () => {
         needsYouButtons(row).map((action) => action.label),
       ]),
     ).toEqual([
-      ["Secret", "QA deploy token", true, []],
+      ["Needs a key", "QA deploy token", true, []],
       ["API key", "STRIPE_KEY", true, []],
       ["Interrupted", "Stopped by a restart", true, ["Continue"]],
     ]);

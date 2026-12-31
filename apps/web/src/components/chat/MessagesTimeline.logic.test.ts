@@ -61,10 +61,12 @@ import {
   resolveTimelineToolPresentation,
   workEntryDisplayLabel,
   workEntryFileLabel,
+  privateWorkFileLabel,
   workEntryReadOutput,
   workEntryIsVisibleInGroup,
   workGroupOutputImages,
   workGroupViewedImagePaths,
+  unfinishedAnswerLabel,
 } from "./MessagesTimeline.logic";
 import type { WorkLogEntry } from "../../session-logic";
 
@@ -209,11 +211,36 @@ describe("completed turn duration", () => {
     expect(completedTimelineRunDuration({ startedAt, completedAt: startedAt })).toBe(0);
   });
 
+  it("keeps the work clock when a restarted reply finishes in under a second", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const resumed = {
+      id: RunId.make("resumed"),
+      restartContinuationOfRunId: RunId.make("original"),
+      ordinal: 2,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "fixture" },
+      startedAt: DateTime.add(startedAt, { seconds: 26 }),
+      completedAt: DateTime.add(startedAt, { milliseconds: 26_300 }),
+    };
+    const cached = stableTimelineRuns([], [resumed]);
+    expect(completedTimelineRunDuration(cached[0])).toBe(300);
+    const current = stableTimelineRuns(cached, [{ ...resumed, workStartedAt: startedAt }]);
+    expect(completedTimelineRunDuration(current[0])).toBe(26_300);
+    expect(current[0]?.startedAt).toEqual(resumed.startedAt);
+  });
+
   it("omits running, unknown, and backwards timing", () => {
     expect(completedTimelineRunDuration(undefined)).toBeNull();
     expect(completedTimelineRunDuration({})).toBeNull();
     expect(completedTimelineRunDuration({ startedAt, completedAt: null })).toBeNull();
     expect(completedTimelineRunDuration({ startedAt: null, completedAt: startedAt })).toBeNull();
+    expect(
+      completedTimelineRunDuration({
+        startedAt: null,
+        workStartedAt: startedAt,
+        completedAt: startedAt,
+      }),
+    ).toBeNull();
     expect(
       completedTimelineRunDuration({
         startedAt,
@@ -447,6 +474,44 @@ describe("work entry labels", () => {
     expect(liveWorkEntryLabel(browserEntry, undefined, false)).toBe(
       "Clicked in the preview browser",
     );
+  });
+
+  it("keeps only the count and outcome of a subagent report while recording", () => {
+    const label = "2 of 12 subagents failed: First, Second";
+    const source = makeStreamingTimelineFixture().visibleTurnItems.find(
+      (row) => row.item.type === "dynamic_tool",
+    )!;
+    if (source.item.type !== "dynamic_tool") throw new Error("Expected a tool");
+    const notice = {
+      ...entry,
+      label,
+      projectedItem: {
+        ...source,
+        item: {
+          ...source.item,
+          type: "notification",
+          outcome: "failed",
+          source: { kind: "delegated_task", taskIds: [NodeId.make("one"), NodeId.make("two")] },
+          summary: "2 of 12 delegated tasks failed: First, Second",
+        },
+      } satisfies OrchestrationV2ProjectedTurnItem,
+    };
+    expect(privateWorkFileLabel(true, notice, label, undefined)).toBe("2 of 12 subagents failed");
+    expect(privateWorkFileLabel(false, notice, label, undefined)).toBe(label);
+
+    const update = {
+      ...notice,
+      projectedItem: {
+        ...notice.projectedItem,
+        item: {
+          ...notice.projectedItem.item,
+          source: { kind: "monitor", monitorId: "m" },
+          summary: "3 updates · Nightly run for Project Lighthouse",
+        },
+      } as unknown as OrchestrationV2ProjectedTurnItem,
+    };
+    expect(privateWorkFileLabel(true, update, label, undefined)).toBe("3 updates");
+    expect(privateWorkFileLabel(false, update, label, undefined)).toBe(label);
   });
 
   it("separates a file's name from its folder and the count without parsing the name", () => {
@@ -3525,6 +3590,10 @@ describe("deriveMessagesTimelineRows", () => {
 
     expect(initialActivityRow).toMatchObject({ kind: "thinking" });
     expect(runningActivityRow).toMatchObject({ kind: "work-live", active: true });
+    // "Thinking" ends flush with its line. A command in its place must too: a row that is taller
+    // for one frame moves everything above it.
+    expect(runningRows.at(-1)).toBe(runningActivityRow);
+    expect(runningActivityRow).toMatchObject({ continuesWorkLog: true });
     expect(completedRows.find((row) => row.kind === "work-live")).toMatchObject({ active: false });
     expect(completedActivityRow).toMatchObject({ kind: "thinking" });
     expect(failedRows.some((row) => row.kind === "work-live")).toBe(false);
@@ -6962,6 +7031,7 @@ it("keeps the working header in place across worktree setup handoff", () => {
       createdAt: "2026-01-01T00:00:00Z",
       snapshot,
       embedded: false,
+      reasonBelow: false,
     },
   ]);
 
@@ -6981,6 +7051,39 @@ it("keeps the working header in place across worktree setup handoff", () => {
     "message",
     "thinking",
   ]);
+
+  // The failed turn under the card gives the reason and Try again; the card leaves it to that row.
+  const failure = "Git LFS could not download this project's large files.";
+  const failureEntry = (message: string) =>
+    ({
+      id: "failure-entry",
+      kind: "work",
+      createdAt: "2026-01-01T00:00:20Z",
+      entry: {
+        id: "failure-entry",
+        createdAt: "2026-01-01T00:00:20Z",
+        label: "Workspace preparation failed",
+        tone: "error",
+        itemType: "error",
+        projectedItem: {
+          item: { type: "error", status: "failed", parentItemId: null, failure: { message } },
+        } as unknown as OrchestrationV2ProjectedTurnItem,
+      },
+    }) as const;
+  const saysReason = (
+    timelineEntries: Parameters<typeof deriveMessagesTimelineRows>[0]["timelineEntries"],
+  ) =>
+    deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      worktreeSetup: { ...snapshot, phase: "failed", error: failure },
+    }).find((row) => row.kind === "worktree-setup")?.reasonBelow;
+  expect(saysReason([userEntry])).toBe(false);
+  expect(saysReason([userEntry, failureEntry("Something else")])).toBe(false);
+  expect(saysReason([userEntry, failureEntry(failure)])).toBe(true);
 
   // Once the agent stage is done the setup script may still be running in
   // the background: the header owns its progress chip, so no setup row remains.
@@ -7638,7 +7741,7 @@ describe("workGroupViewedImagePaths", () => {
       workGroupViewedImagePaths([
         read(
           "attachment",
-          "/Users/me/.t3/userdata/attachments/thread-1-34e2a8c1-bbc2-4774-8ba1-74624b45019f.png",
+          "/Users/me/.t3/userdata/attachments/thread-1-22222222-2222-4222-8222-222222222222.png",
         ),
         read("screen", "/repo/screen.png"),
       ]),
@@ -8160,5 +8263,186 @@ describe("an error in a turn that goes on", () => {
       "extension-error",
       "live-activity-row",
     ]);
+  });
+});
+
+describe("unfinishedAnswerLabel", () => {
+  it("says in plain words that an answer ends in the middle", () => {
+    expect(unfinishedAnswerLabel("cancelled")).toBe("Cut off");
+    expect(unfinishedAnswerLabel("interrupted")).toBe("Cut off");
+    expect(unfinishedAnswerLabel("failed")).toBe("Failed");
+  });
+
+  it("says nothing about an answer that is complete or still being written", () => {
+    for (const status of ["idle", "pending", "running", "waiting", "completed"] as const) {
+      expect(unfinishedAnswerLabel(status)).toBeNull();
+    }
+  });
+});
+
+describe("history gaps in timeline derivation and decoration", () => {
+  const point = (ordinal: number) => ({
+    id: `item-${ordinal}` as TurnItemId,
+    ordinal,
+  });
+  const msgEntry = (
+    ordinal: number,
+    role: "user" | "assistant",
+    createdAt: string,
+    runId: RunId | null = null,
+    text = `${role} ${ordinal}`,
+  ): Extract<TimelineEntry, { kind: "message" }> => ({
+    id: `msg-${ordinal}`,
+    kind: "message",
+    createdAt,
+    message: {
+      id: MessageId.make(`msg-${ordinal}`),
+      runId,
+      role,
+      text,
+      createdAt,
+      updatedAt: createdAt,
+      streaming: false,
+    },
+    projectedItem: {
+      item: {
+        ...point(ordinal),
+        runId,
+        type: role === "user" ? "user_message" : "assistant_message",
+      },
+    } as never,
+  });
+  const windows = [
+    { first: point(1), next: point(20), cursor: null },
+    { first: point(90), next: null, cursor: "c90" },
+  ];
+
+  it("hides the unread divider when the last visit falls inside an unloaded gap, but shows it when inside a loaded window", () => {
+    const entries = [
+      msgEntry(1, "user", "2026-12-26T10:00:00.000Z"),
+      msgEntry(2, "assistant", "2026-12-26T10:01:00.000Z"),
+      msgEntry(90, "assistant", "2026-12-29T10:00:00.000Z"),
+      msgEntry(91, "assistant", "2026-12-29T10:02:00.000Z"),
+    ];
+    const raw = deriveMessagesTimelineRows({
+      timelineEntries: entries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      historyWindows: windows,
+    });
+    // Visit was on Dec 28 (inside the [20..90) gap): must NOT draw "New" at msg-90.
+    const inGap = decorateMessagesTimelineRows(raw, {
+      now: new Date("2026-12-29T12:00:00.000Z"),
+      lastVisitedAt: "2026-12-28T00:00:00.000Z",
+      openedAt: "2026-12-29T12:00:00.000Z",
+      discord: false,
+      hasMoreHistory: false,
+      timelineEntries: entries,
+      historyWindows: windows,
+    });
+    expect(inGap.filter((row) => row.unreadDivider)).toEqual([]);
+
+    // Visit was at msg-90 (inside the live window): MUST draw "New" at msg-91.
+    const inTail = decorateMessagesTimelineRows(raw, {
+      now: new Date("2026-12-29T12:00:00.000Z"),
+      lastVisitedAt: "2026-12-29T10:00:00.000Z",
+      openedAt: "2026-12-29T12:00:00.000Z",
+      discord: false,
+      hasMoreHistory: false,
+      timelineEntries: entries,
+      historyWindows: windows,
+    });
+    expect(inTail.filter((row) => row.unreadDivider).map((row) => row.id)).toEqual(["msg-91"]);
+  });
+
+  it("does not group a Discord message after a gap into the author before the gap", () => {
+    const entries = [
+      msgEntry(19, "assistant", "2026-12-29T10:00:00.000Z"),
+      msgEntry(90, "assistant", "2026-12-29T10:01:00.000Z"),
+    ];
+    const raw = deriveMessagesTimelineRows({
+      timelineEntries: entries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      historyWindows: windows,
+    });
+    const decorated = decorateMessagesTimelineRows(raw, {
+      now: new Date("2026-12-29T12:00:00.000Z"),
+      lastVisitedAt: null,
+      openedAt: "2026-12-29T12:00:00.000Z",
+      discord: true,
+      hasMoreHistory: false,
+      timelineEntries: entries,
+      historyWindows: windows,
+    });
+    const afterGap = decorated.find((row) => row.id === "msg-90");
+    expect(afterGap?.groupedMessage).toBe(false);
+  });
+
+  it("does not carry message duration or turn-fold timing across a history gap", () => {
+    const runAfterGap = RunId.make("run-after-gap");
+    const v2Entries: TimelineEntry[] = [
+      msgEntry(19, "user", "2026-12-26T10:00:00.000Z"),
+      {
+        id: "work-90",
+        kind: "work",
+        createdAt: "2026-12-29T10:00:00.000Z",
+        entry: {
+          id: "work-90",
+          runId: runAfterGap,
+          createdAt: "2026-12-29T10:00:00.000Z",
+          label: "read",
+          tone: "tool",
+          projectedItem: {
+            item: { ...point(90), runId: runAfterGap, type: "command_execution" },
+          } as never,
+        },
+      },
+      msgEntry(91, "assistant", "2026-12-29T10:00:05.000Z", runAfterGap),
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: v2Entries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      historyWindows: windows,
+    });
+    const fold = rows.find((row) => row.kind === "turn-fold");
+    expect(fold?.kind === "turn-fold" ? fold.label : null).toBe("Worked for 5.0s");
+    const reply = rows.find((row) => row.kind === "message" && row.id === "msg-91");
+    expect(reply?.kind === "message" ? reply.durationStart : null).toBe("2026-12-29T10:00:05.000Z");
+
+    // Runless (imported) work after a gap must not be folded under the pre-gap user message.
+    const runlessRows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        msgEntry(19, "user", "2026-12-26T10:00:00.000Z"),
+        {
+          id: "work-90",
+          kind: "work",
+          createdAt: "2026-12-29T10:00:00.000Z",
+          entry: {
+            id: "work-90",
+            createdAt: "2026-12-29T10:00:00.000Z",
+            label: "read",
+            tone: "tool",
+            projectedItem: {
+              item: { ...point(90), type: "command_execution" },
+            } as never,
+          },
+        },
+        msgEntry(91, "assistant", "2026-12-29T10:00:05.000Z"),
+      ],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+      historyWindows: windows,
+    });
+    expect(runlessRows.some((row) => row.kind === "turn-fold")).toBe(false);
   });
 });

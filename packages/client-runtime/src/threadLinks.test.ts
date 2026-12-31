@@ -339,16 +339,23 @@ describe("remote thread link helpers", () => {
 
   it("says what became of a link that was just made or pasted", () => {
     const link = remoteLink("new-link", "");
-    const outcome = (change: Partial<ThreadLinkRemoteShell>) =>
+    const outcome = (change: Partial<ThreadLinkRemoteShell>, hidden = false) =>
       remoteLinkOutcomeText(
         shell("own", { threadLinks: [{ ...link, remote: { ...link.remote, ...change } }] }),
         "new-link",
+        hidden,
       );
     expect(remoteLinkOutcomeText(shell("own"), "new-link")).toBeNull();
     expect(outcome({ role: "host", state: "invited" })).toBeNull();
     expect(outcome({ role: "dialer", state: "pending" })).toBeNull();
     expect(outcome({ role: "host", state: "pending" })).toContain("Approve the request");
     expect(outcome({ state: "active", peerName: "Studio" })).toBe("Linked with “Studio”");
+    expect(outcome({ state: "active", peerName: "Marble plan" }, true)).toMatch(
+      /^Linked with “Chat \w+”$/,
+    );
+    expect(outcome({ state: "active", peerName: "" }, true)).toBe(
+      "Linked with “The other computer”",
+    );
     expect(outcome({ state: "ended", endedReason: "declined" })).toBe("The other side declined");
   });
 

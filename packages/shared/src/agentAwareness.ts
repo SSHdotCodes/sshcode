@@ -11,7 +11,10 @@ import type {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { backgroundWorkHoldsCompletion } from "./orchestrationV2PendingBackgroundWork.ts";
+import {
+  backgroundWorkHoldsCompletion,
+  hasPausedSubagents,
+} from "./orchestrationV2PendingBackgroundWork.ts";
 
 /** Recheck a finished chat after short gaps between automatic turns. */
 export const COMPLETION_ALERT_SETTLE_MS = 5_000;
@@ -115,7 +118,8 @@ function resolveThreadAwarenessPhaseV2(
       return "running";
     case "completed":
       // Work that will wake the agent keeps the run going; a dev server does not.
-      return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
+      return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+        hasPausedSubagents(thread.pendingBackgroundTasks)
         ? "running"
         : "completed";
     case "failed":

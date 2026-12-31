@@ -14,22 +14,24 @@ const PRELOAD_AFTER_MS = 2_000;
 
 export const DiffPanel = lazyWithPreload<DiffPanelProps>(
   () => import("../DiffPanel").then((module) => module.default),
-  () => <PanelLoading label="Loading changes…" />,
+  { placeholder: <PanelLoading label="Loading changes…" /> },
 );
 
 export const InlineDiff = lazyWithPreload<InlineDiffProps>(
   () => import("./InlineDiff").then((module) => module.InlineDiff),
-  () => <PanelLoading label="Loading code…" />,
+  { placeholder: <PanelLoading label="Loading code…" /> },
 );
 
 export const FilePreviewPanel = lazyWithPreload<FilePreviewPanelProps>(
   () => import("../files/FilePreviewPanel").then((module) => module.default),
-  ({ relativePath }) =>
-    relativePath === null ? (
-      <PanelLoading label="Loading files…" variant="list" />
-    ) : (
-      <PanelLoading label="Loading file…" variant="code" />
-    ),
+  {
+    placeholder: ({ relativePath }) =>
+      relativePath === null ? (
+        <PanelLoading label="Loading files…" variant="list" />
+      ) : (
+        <PanelLoading label="Loading file…" variant="code" />
+      ),
+  },
 );
 
 /** Has the code viewer and its workers there before a click opens the changes. */

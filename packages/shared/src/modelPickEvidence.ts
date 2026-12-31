@@ -11,6 +11,7 @@ import {
   rememberedAccountFailure,
   UsageProviderKind,
   type ServerProvider,
+  type ServerProviderModel,
   type ServerConfig,
   type EnvironmentId,
   type SubagentRankingsSnapshot,
@@ -31,6 +32,8 @@ import {
   benchmarksAtEffort,
   normalizeModelId,
   pickBestModels,
+  MIN_TIMED_OUTPUT_TOKENS,
+  MIN_TIMED_RESPONSES,
   NEAR_FREE_PER_M_OUTPUT_USD,
   PICK_QUALITY_FLOOR,
   realCostForSameWork,
@@ -49,6 +52,7 @@ import {
   type PlanSummary,
   limitWindowApplies,
 } from "./modelPicks.ts";
+import { modelFamilySupersessions, modelRankingSelectionKey } from "./modelRankings.ts";
 import { knownPlan, planName } from "./subscriptionPlans.ts";
 import { formatCount, formatTokens, formatUsd } from "./usageFormat.ts";
 import {
@@ -173,6 +177,21 @@ export function canRunWork(provider: ServerProvider): boolean {
     provider.status !== "error" &&
     provider.status !== "disabled" &&
     rememberedAccountFailure(provider) === null
+  );
+}
+
+export function modelTrainsOnContent(
+  provider: ServerProvider,
+  model?: ServerProviderModel,
+): boolean {
+  if (provider.trainsOnContent === true) return true;
+  const descriptors = model?.capabilities?.optionDescriptors;
+  if (!descriptors) return false;
+  return descriptors.some(
+    (descriptor) =>
+      descriptor.type === "boolean" &&
+      descriptor.trainsOnContent === true &&
+      descriptor.currentValue === true,
   );
 }
 
@@ -307,6 +326,40 @@ const versionKey = (
   model: string,
 ) => `${environmentId ?? ""}\0${instanceId ?? ""}\0${model}`;
 
+function versionCatalogs(
+  providers: ReadonlyArray<ModelPickProvider>,
+  records: ReadonlyArray<PickRoute | PickGrades>,
+  leaveOut?: BuildModelPicksInput["leaveOut"],
+) {
+  // Include the releases that disappeared from a catalog since the work was
+  // done. They can be replaced, but cannot retire a model that is still listed.
+  const past = new Map<ModelPickProvider, Set<string>>();
+  for (const record of records) {
+    const provider = providerOf(providers, record.instanceId, record.environmentId);
+    if (!provider) continue;
+    const ids = past.get(provider) ?? new Set<string>();
+    ids.add(record.model);
+    past.set(provider, ids);
+  }
+  return providers
+    .filter((p) => canRunWork(p) && p.models.length <= MAX_CATALOG_MODELS)
+    .map((provider) => {
+      const previous = past.get(provider);
+      const models = provider.models.filter((model) => {
+        previous?.delete(model.slug);
+        return (
+          !provider.hiddenModels?.includes(model.slug) &&
+          !leaveOut?.(model.slug, provider.instanceId, provider, model) &&
+          model.unavailableReason === undefined
+        );
+      });
+      for (const slug of previous ?? []) {
+        models.push({ slug, name: slug, isLegacy: true, isCustom: false, capabilities: null });
+      }
+      return { ...provider, models };
+    });
+}
+
 /**
  * The newer version each account offers of an older model it also lists
  * (GPT-6.1 Sol beside GPT-6.2 Sol), keyed by machine, account and the older id.
@@ -320,19 +373,19 @@ const versionKey = (
 export function newerVersions(
   providers: ReadonlyArray<ModelPickProvider>,
 ): ReadonlyMap<string, NewerVersion> {
+  return replacementsOnEachAccount(versionCatalogs(providers, []));
+}
+
+function replacementsOnEachAccount(providers: ReadonlyArray<ModelPickProvider>) {
   const newer = new Map<string, NewerVersion>();
   for (const provider of providers) {
-    if (!canRunWork(provider) || provider.models.length > MAX_CATALOG_MODELS) continue;
-    const models = provider.models;
+    const { models } = provider;
     const replaced = supersededModelVersions(
       models.map((model) => model.slug),
       // A user's custom id or an already-retired release never retires a current one.
       new Set(
         models
-          .filter(
-            (model) =>
-              model.isCustom !== true && !model.isLegacy && model.unavailableReason === undefined,
-          )
+          .filter((model) => model.isCustom !== true && !model.isLegacy)
           .map((model) => model.slug),
       ),
     );
@@ -752,7 +805,54 @@ export function effortOfSelection(
   return typeof option?.value === "string" ? option.value : undefined;
 }
 
+interface PickGuidance {
+  readonly leaveOut: readonly string[];
+  readonly leaveOutRoutes: ReadonlyArray<{ readonly instanceId: string; readonly model: string }>;
+  readonly byWork: NonNullable<ModelPicks["byWork"]>;
+}
+
+/** The connected computers share model exclusions. A route exclusion follows just its account. */
+export function modelPickGuidance(
+  reports: ReadonlyArray<PickGuidance | undefined>,
+): Pick<BuildModelPicksInput, "leaveOut" | "byWork"> {
+  const present = reports.filter((report) => report !== undefined);
+  if (present.length === 0) return {};
+  const models = new Set(present.flatMap((report) => report.leaveOut).map(normalizeModelId));
+  const routes = new Set(
+    present.flatMap((report) =>
+      report.leaveOutRoutes.map(({ model, instanceId }) =>
+        routeKey({ model: normalizeModelId(model), instanceId }),
+      ),
+    ),
+  );
+  return {
+    byWork: present.flatMap((report) => report.byWork),
+    leaveOut: (model, instanceId, provider, offered) => {
+      if (provider && modelTrainsOnContent(provider, offered)) return true;
+      return [model, offered?.slug, offered?.aliasFor].some((id) => {
+        if (!id) return false;
+        const key = normalizeModelId(id);
+        const release = key.replace(/-(?:20\d{6}|low|medium|high|xhigh|max|priority)$/, "");
+        return (
+          models.has(key) ||
+          models.has(release) ||
+          (instanceId !== undefined &&
+            (routes.has(routeKey({ instanceId, model: key })) ||
+              routes.has(routeKey({ instanceId, model: release }))))
+        );
+      });
+    },
+  };
+}
+
 export interface BuildModelPicksInput {
+  readonly leaveOut?: (
+    model: string,
+    instanceId: string | undefined,
+    provider?: ServerProvider,
+    offered?: ServerProviderModel,
+  ) => boolean;
+  readonly byWork?: PickGuidance["byWork"];
   /** Every environment that answered for the evidence window. */
   readonly environments: ReadonlyArray<EnvironmentUsage>;
   readonly contractVersion: number;
@@ -775,6 +875,19 @@ export interface BuildModelPicksInput {
   readonly now: number;
 }
 
+// Merge the same release across accounts, never with the one it replaced.
+function workCounts(rows: PickGuidance["byWork"], benchmarks: PickBenchmarks) {
+  const counts = new Map<string, { model: string; work: string; count: number }>();
+  for (const row of rows) {
+    const model = normalizeModelId(benchmarkFor(row.model, benchmarks)?.id ?? row.model);
+    const key = JSON.stringify([model, row.work]);
+    const total = counts.get(key);
+    if (total) total.count += row.count;
+    else counts.set(key, { ...row, model });
+  }
+  return [...counts.values()].sort((a, b) => b.count - a.count || a.work.localeCompare(b.work));
+}
+
 /** The server keeps 28 days of a limit's daily rise; the usage shown beside it covers 30. */
 const RISE_EVIDENCE_DAYS = 28;
 
@@ -785,7 +898,26 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
   const modelsWhere = (keep: (bucket: UsageBucket) => boolean) =>
     mergeUsage(input.environments, input.contractVersion, (bucket) => shown(bucket) && keep(bucket))
       .models;
-  const newer = newerVersions(providers);
+  const usage = routesFromUsage(
+    modelsWhere(() => true),
+    providers,
+    input.providerLabel,
+    1,
+    true,
+  );
+  const ratings = gradesFromSnapshots(input.snapshots);
+  // A gateway can list a separate spelling that scores as the same model.
+  // Apply exclusions to both identities, including when testing a replacement.
+  const excluded = input.leaveOut;
+  const leaveOut: BuildModelPicksInput["leaveOut"] = excluded
+    ? (model, instanceId, provider, offered) => {
+        if (excluded(model, instanceId, provider, offered)) return true;
+        const id = benchmarkFor(model, input.table)?.id;
+        return id !== undefined && id !== model && excluded(id, instanceId);
+      }
+    : undefined;
+  const catalogs = versionCatalogs(providers, [...usage, ...ratings], leaveOut);
+  const newer = replacementsOnEachAccount(catalogs);
   const benchmarks = withStandInFigures(
     benchmarksAtEffort(input.table, input.effort),
     providers,
@@ -796,24 +928,40 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
   for (const version of newer.values()) {
     for (const older of version.replaces) retired.add(normalizeModelId(older));
   }
+  // Another account may be the only one with the successor. It gets
+  // neither the old account's usage nor its timings.
+  const replaced = modelFamilySupersessions(catalogs);
+  for (const { instanceId, models } of catalogs) {
+    for (const model of models) {
+      if (replaced.has(modelRankingSelectionKey({ instanceId, model: model.slug }))) {
+        retired.add(normalizeModelId(model.slug));
+        for (const alias of model.aliases ?? []) retired.add(normalizeModelId(alias));
+      }
+    }
+  }
   const asNewest = (routes: ReadonlyArray<PickRoute>) =>
-    routes.map((route) => onNewerVersion(newer, route));
+    routes.map((route) => {
+      const current = onNewerVersion(newer, route);
+      if (current === route) return route;
+      // Costs and grades can stand in. These answers were timed on a different release.
+      const { timing: _timing, fastTiming: _fastTiming, ...untimed } = current;
+      return untimed;
+    });
   const current = (routes: ReadonlyArray<PickRoute>) =>
-    asNewest(routes).filter((route) => route.local || !retired.has(normalizeModelId(route.model)));
-  const usage = routesFromUsage(
-    modelsWhere(() => true),
-    providers,
-    input.providerLabel,
-    1,
-    true,
-  );
+    asNewest(routes).filter((route) => {
+      if (route.local || retired.size === 0) return true;
+      const id = benchmarkFor(route.model, benchmarks)?.id;
+      return (
+        !retired.has(normalizeModelId(route.model)) && (!id || !retired.has(normalizeModelId(id)))
+      );
+    });
   const usageRoutes = current(
     usage.filter((route) => {
       const provider = providerOf(providers, route.instanceId, route.environmentId);
       return !provider || canRunWork(provider);
     }),
   );
-  const grades = gradesFromSnapshots(input.snapshots).map((grade) => onNewerVersion(newer, grade));
+  const grades = ratings.map((grade) => onNewerVersion(newer, grade));
   const ranRoutes = [...usageRoutes, ...current(routesFromGrades(grades, providers, usageRoutes))];
   const sinceCache = new Map<number, ReadonlyArray<PickRoute>>();
   const sinceDayCache = new Map<string, ReadonlyArray<PickRoute>>();
@@ -821,7 +969,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
   const oldestDay = dayAt(input.now - RISE_EVIDENCE_DAYS * 24 * 60 * 60 * 1000, input.timeZone).day;
   const canStart = (instanceId: string | undefined, model: string, environmentId?: string) => {
     const provider = providerOf(providers, instanceId, environmentId);
-    if (!provider) return true;
+    if (!provider) return !leaveOut?.(model, instanceId);
     if (!canRunWork(provider)) return false;
     const catalog = provider.models;
     // Antigravity still accepts effort-suffixed IDs for families in its current catalog;
@@ -834,6 +982,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
       catalog.find((entry) => entry.slug === model || entry.aliases?.includes(model)) ??
       catalog.find((entry) => entry.slug === family);
     return (
+      !leaveOut?.(model, instanceId, provider, offered) &&
       ![model, family, offered?.slug].some(
         (id) => id !== undefined && provider.hiddenModels?.includes(id),
       ) &&
@@ -844,7 +993,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
   };
   const routeCanStart = (route: Pick<PickRoute, "instanceId" | "environmentId" | "model">) =>
     canStart(route.instanceId, route.model, route.environmentId);
-  return pickBestModels({
+  const picks = pickBestModels({
     usage,
     work: asNewest(usage),
     canStart: routeCanStart,
@@ -925,6 +1074,7 @@ export function buildModelPicks(input: BuildModelPicksInput): ModelPicks {
     },
     now: input.now,
   });
+  return input.byWork ? { ...picks, byWork: workCounts(input.byWork, benchmarks) } : picks;
 }
 
 const TITLES: Record<ModelPickKind, string> = {
@@ -938,9 +1088,17 @@ const RULES: Record<ModelPickKind, string> = {
   quality:
     "Public benchmark scores at the effort you run, each scaled against the best model and weighted by how much it tells models apart. Your subagent ratings then move a model up or down from there, by how far they sit from your average rating. A model with no public benchmark cannot win Quality or Value. The headline shows one benchmark. Percentages compare the overall quality score. Completed unflagged work can contribute an automatic rating. Exact ties share a rank and are listed by model ID.",
   value: `Quality per estimated dollar of benchmark work, among models scoring at least ${PICK_QUALITY_FLOOR.value * 100}% of the leader. We allocate a monthly fee by each model’s share of that account’s priced usage over 30 days, including input and cache costs. For models with no priced output on the account we use another route’s token mix or list rates. Without a plan rate, the API rate is a proxy. Missing benchmark task sizes use the median.`,
-  speed: `Estimated generation time on benchmark tasks among models scoring at least ${PICK_QUALITY_FLOOR.speed * 100}% of the leader. Task output tokens divided by tokens per second. Uses your response timings when available, otherwise public throughput. Models without a comparable task size follow by throughput.`,
+  speed: `Models need ${PICK_QUALITY_FLOOR.speed * 100}% of the top quality score. Your timings come first (at least ${MIN_TIMED_RESPONSES} answers and ${formatCount(MIN_TIMED_OUTPUT_TOKENS)} output tokens). Public estimates fill any gaps. In each group we compare time for the same benchmark tasks. Models without a task size follow, ranked by tokens per second.`,
   frugal: `Among models costing at most $${NEAR_FREE_PER_M_OUTPUT_USD.toFixed(2)} per million output tokens including context, highest quality wins, then throughput. Outside that budget we rank by estimated cost for comparable work. Local inference has no API fee. Plans below 10% remaining are skipped.`,
 };
+
+export function pickEligibility(withAuto: boolean) {
+  const availability =
+    "We skip hidden models. A newer release replaces an older one only when you can use it.";
+  return withAuto
+    ? `${availability} We also skip models Auto avoids, models outside your plan and options that train on your content. The Auto line shows what it chose that model for most often in the last ${PICKS_WINDOW_DAYS} days. Counts don’t affect the rankings.`
+    : availability;
+}
 
 export const pickTitle = (kind: ModelPickKind) => TITLES[kind];
 export const pickRule = (kind: ModelPickKind) => RULES[kind];
@@ -1046,7 +1204,9 @@ export function pickValueText(
         speed.secondsPerTask !== undefined && fastest !== undefined && fastest > 0
           ? `${times(speed.secondsPerTask / fastest)} as long`
           : `${Math.round(speed.tokensPerSecond)} tok/s`;
-      return speed.fast ? `${figure} · Fast` : figure;
+      return [figure, speed.fast && "Fast", speed.basis === "public" && "Public"]
+        .filter(Boolean)
+        .join(" · ");
     }
   }
 }
@@ -1172,7 +1332,12 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
   const winner = pick.winner;
   if (!winner) return null;
   const best = picks.picks.quality.winner;
+  const auto = picks.byWork?.find((row) => row.model === winner.key && row.count > 0 && row.work);
   const lines: string[] = [];
+  if (auto) {
+    const frequency = auto.count === 1 ? "once" : `${formatCount(auto.count)} times`;
+    lines.push(`Auto chose it ${frequency} for ${auto.work}`);
+  }
   let headline: PickHeadline;
   let badge: string | null = null;
 
@@ -1200,7 +1365,7 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
         headline = fixed("Top", "of your models");
       }
       const second = pick.ranked[1];
-      if (second?.quality !== undefined) {
+      if (!auto && second?.quality !== undefined) {
         lines.push(
           second.quality === winner.quality
             ? `${second.label} ties for the top quality score`
@@ -1211,12 +1376,13 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
     }
     case "value": {
       headline = costHeadline(winner);
-      lines.push(
-        winner.tokensPerTask === undefined
-          ? "Highest quality per estimated dollar, assuming typical task length"
-          : "Highest quality per estimated dollar of benchmark work",
-        `${qualityShare(winner)}${cheaperThan(winner, best)}`,
-      );
+      if (!auto)
+        lines.push(
+          winner.tokensPerTask === undefined
+            ? "Highest quality per estimated dollar, assuming typical task length"
+            : "Highest quality per estimated dollar of benchmark work",
+        );
+      lines.push(`${qualityShare(winner)}${cheaperThan(winner, best)}`);
       const basis = costBasisLine(winner);
       if (basis) lines.push(basis);
       const limit = limitLine(winner);
@@ -1225,20 +1391,38 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
     }
     case "speed": {
       const speed = winner.speed!;
-      const reference = best && best.key !== winner.key ? best.speed : undefined;
+      const reference =
+        best && best.key !== winner.key && best.speed?.basis === speed.basis
+          ? best.speed
+          : undefined;
       const sooner =
         speed.secondsPerTask !== undefined && reference?.secondsPerTask !== undefined
           ? reference.secondsPerTask / speed.secondsPerTask
           : undefined;
       const rate = `${formatCount(speed.tokensPerSecond)} tokens a second`;
-      if (sooner !== undefined) {
+      if (auto) {
+        const basis =
+          speed.basis === "yours"
+            ? `measured over ${formatCount(speed.responses ?? 0)} of your answers`
+            : "in public benchmarks";
+        headline = fixed(formatCount(speed.tokensPerSecond), `tokens/s, ${basis}`);
+        const next = pick.ranked[1];
+        const seconds = next?.speed?.secondsPerTask;
+        if (next?.speed?.basis === speed.basis && seconds && speed.secondsPerTask) {
+          lines.push(
+            `Estimated to finish the same benchmark work in ${percentOfLeader((100 * speed.secondsPerTask) / seconds)} of the time ${next.label} takes`,
+          );
+        } else {
+          lines.push(qualityShare(winner));
+        }
+      } else if (sooner !== undefined) {
         headline = fixed(
           times(sooner),
           `as fast as ${best!.label} at generating benchmark output (estimated)`,
         );
         lines.push(
           speed.basis === "yours"
-            ? `${rate}, timed over ${formatCount(speed.responses ?? 0)} of your responses`
+            ? `${rate}, measured over ${formatCount(speed.responses ?? 0)} of your answers`
             : `${rate} in public benchmarks`,
         );
         if (speed.tokensPerTask !== undefined && reference?.tokensPerTask !== undefined) {
@@ -1256,13 +1440,17 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
         headline = fixed(formatCount(speed.tokensPerSecond), "output tokens per second");
         lines.push(
           speed.basis === "yours"
-            ? `Timed over ${formatCount(speed.responses ?? 0)} of your responses`
+            ? `Measured over ${formatCount(speed.responses ?? 0)} of your answers`
             : "Public benchmark throughput",
         );
+        // A winner ranked by time for the same work can write fewer tokens a second than a model
+        // whose task size nobody has measured yet. Their raw speeds would argue against the pick.
         lines.push(
-          reference
+          reference && speed.secondsPerTask === undefined
             ? `${times(speed.tokensPerSecond / reference.tokensPerSecond)} ${best!.label}'s speed, at ${qualityShare(winner)}`
-            : qualityShare(winner),
+            : speed.secondsPerTask === undefined
+              ? qualityShare(winner)
+              : `Finishes the same benchmark work soonest (estimated), at ${qualityShare(winner)}`,
         );
       }
       if (speed.fast) badge = "Fast mode";
@@ -1270,10 +1458,13 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
     }
     case "frugal": {
       headline = costHeadline(winner);
+      if (!auto)
+        lines.push(
+          realCostPerMOutput(winner)! <= NEAR_FREE_PER_M_OUTPUT_USD
+            ? `Highest quality at $${NEAR_FREE_PER_M_OUTPUT_USD.toFixed(2)}/M or less`
+            : "Lowest estimated cost for comparable work",
+        );
       lines.push(
-        realCostPerMOutput(winner)! <= NEAR_FREE_PER_M_OUTPUT_USD
-          ? `Highest quality at $${NEAR_FREE_PER_M_OUTPUT_USD.toFixed(2)}/M or less`
-          : "Lowest estimated cost for comparable work",
         `${qualityShare(winner)}${winner.quality === undefined ? "" : cheaperThan(winner, best)}`,
       );
       const limit = limitLine(winner);
@@ -1285,7 +1476,7 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
     }
   }
 
-  if (!winner.used) lines.push("You have not run it lately");
+  if (!winner.used && !auto) lines.push("You have not run it lately");
   if (winner.figuresFrom !== undefined) {
     lines.push(`Scored as ${winner.figuresFrom} until its own figures are published`);
   }

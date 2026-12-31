@@ -7,6 +7,7 @@
 
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.stat follows links and rounds file times to milliseconds. This check needs lstat and nanoseconds.
 import * as NodeFSP from "node:fs/promises";
+import type { ProviderInstanceId } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   totalTokens,
@@ -39,22 +40,55 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** OpenCode stores uncached input and reasoning separately from input/output. */
-function parseOpenCodeMessage(
-  source: string,
-  fallback: {
-    readonly id?: string;
-    readonly sessionId?: string;
-    readonly timestampMs?: number;
-  } = {},
-): UsageRecord | null {
+interface MessageFallback {
+  readonly id?: string;
+  readonly sessionId?: string;
+  readonly timestampMs?: number;
+}
+
+function parseOpenCodeMessage(source: string, fallback: MessageFallback): UsageRecord | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(source);
   } catch {
     return null;
   }
-  const message = object(parsed);
+  return openCodeRecord(object(parsed), fallback);
+}
+
+/**
+ * What a reply used, without its text: a database holds hundreds of megabytes of answers, which
+ * SQLite skips on its own thread. Null for text that is no JSON.
+ */
+const MESSAGE_FIELDS = `CASE WHEN json_valid(data) THEN json_extract(data, '$.role', '$.tokens',
+  '$.model.id', '$.model.modelID', '$.modelID', '$.time.created', '$.id', '$.sessionID', '$.cost'
+) END`;
+
+function parseMessageFields(source: string, fallback: MessageFallback): UsageRecord | null {
+  if (!source) return null;
+  const [role, used, id, modelReference, modelID, created, messageId, sessionID, cost] = JSON.parse(
+    source,
+  ) as ReadonlyArray<unknown>;
+  return openCodeRecord(
+    {
+      role: role ?? undefined,
+      tokens: used,
+      model: { id, modelID: modelReference },
+      modelID,
+      time: { created: created ?? undefined },
+      id: messageId,
+      sessionID,
+      cost,
+    },
+    fallback,
+  );
+}
+
+/** OpenCode stores uncached input and reasoning separately from input/output. */
+function openCodeRecord(
+  message: Record<string, unknown>,
+  fallback: MessageFallback,
+): UsageRecord | null {
   if (message.role !== undefined && message.role !== "assistant") return null;
   const usage = object(message.tokens);
   const cache = object(usage.cache);
@@ -95,7 +129,7 @@ export interface OpenCodeUsageReadResult {
 }
 
 const isNotFound = (cause: PlatformError.PlatformError) => cause.reason._tag === "NotFound";
-const MESSAGE_PAGE_SIZE = 64;
+const MESSAGE_PAGE_SIZE = 256;
 
 // A chat reads all history. The Usage tab usually asks for a narrower window.
 // Cache only the parsed fields, before cross-database and legacy deduplication:
@@ -146,6 +180,9 @@ async function databaseStamp(file: string): Promise<string | undefined> {
     try {
       const stat = await NodeFSP.lstat(path, { bigint: true });
       if (!stat.isFile()) return undefined;
+      // Opening an idle WAL database read-only can itself create the empty
+      // sidecar. Until it has bytes it contributes no committed frames.
+      if (path === file + "-wal" && stat.size === 0n) return "";
       return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
     } catch (error) {
       return error instanceof Error && "code" in error && error.code === "ENOENT" ? "" : undefined;
@@ -335,7 +372,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
                    LIMIT 1 OFFSET ${MESSAGE_PAGE_SIZE - 1}
                  ), ?) AS through
                )
-               SELECT id, session_id, data, ${timestamp} AS created,
+               SELECT id, session_id, ${MESSAGE_FIELDS} AS data, ${timestamp} AS created,
                  ${sessionCreated} AS session_created, rowid AS cursor, 0 AS boundary
                FROM ${table} NOT INDEXED WHERE ${predicates.join(" AND ")}
                UNION ALL
@@ -346,7 +383,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
             .pipe(Effect.withTracerEnabled(false));
           after = rows.at(-1)?.cursor ?? lastRowId;
           for (const row of rows.slice(0, -1)) {
-            const record = parseOpenCodeMessage(text(row.data), {
+            const record = parseMessageFields(text(row.data), {
               id: text(row.id),
               sessionId: text(row.session_id),
               ...(typeof row.created === "number" ? { timestampMs: row.created } : {}),
@@ -536,25 +573,38 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
     retentionCutoffMs,
     awaitRefresh,
   }) {
-    // Reading back to the retention cutoff lets narrower/wider dashboard windows
-    // reuse one cached database snapshot via lstat alone.
-    const readSinceMs = Math.min(retentionCutoffMs, windowStartMs);
+    // The dashboard and model picks open together, but each computes its
+    // retention cutoff a few milliseconds apart. Round only that prefetch
+    // boundary down so they share the read. Each still filters its own window.
+    const retentionStart = Math.floor(retentionCutoffMs / 60_000) * 60_000;
+    const readSinceMs = Math.min(retentionStart, windowStartMs);
     const sources = [];
-    const seen = new Set<string>();
+    const owners = new Map<string, ProviderInstanceId[]>();
+    const homes = [];
     for (const instance of instances) {
       const roots = yield* resolveOpenCodeDataDirs().pipe(
         Effect.provideService(HostProcess.Environment, instance.environment),
       );
-      const unique = roots.filter((root) => {
-        if (seen.has(root)) return false;
-        seen.add(root);
-        return true;
-      });
-      if (filterInstanceIds && !filterInstanceIds.has(instance.instanceId)) continue;
+      const unique = [];
+      for (const dir of roots) {
+        const shared = owners.get(dir);
+        if (shared) shared.push(instance.instanceId);
+        else {
+          const ids = [instance.instanceId];
+          owners.set(dir, ids);
+          unique.push({ dir, ids });
+        }
+      }
+      homes.push({ instance, unique });
+    }
+    for (const { instance, unique } of homes) {
+      const selected = filterInstanceIds
+        ? unique.filter(({ ids }) => ids.some((id) => filterInstanceIds.has(id)))
+        : unique;
       sources.push(
         ...(yield* Effect.forEach(
-          unique,
-          (dir) =>
+          selected,
+          ({ dir, ids }) =>
             Effect.gen(function* () {
               const result = awaitRefresh
                 ? yield* runSingleFlightOpenCodeRead(dir, readSinceMs)
@@ -577,6 +627,7 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
                     }));
               return {
                 dir,
+                ...(files && ids.length > 1 ? { instanceIds: ids } : {}),
                 instanceId: instance.instanceId,
                 ...(instance.displayName ? { displayName: instance.displayName } : {}),
                 files,
@@ -589,6 +640,11 @@ export const openCodeUsageReader: ProviderUsageReader<OpenCodeSettings, OpenCode
         )),
       );
     }
-    return sources;
+    // A missing store belongs only to its primary instance.
+    return filterInstanceIds
+      ? sources.filter(
+          (source) => source.files !== null || filterInstanceIds.has(source.instanceId),
+        )
+      : sources;
   }),
 };

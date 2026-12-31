@@ -24,6 +24,7 @@ vi.mock("../../state/server", () => {
       settingsValueAtom: () => "settings",
       updateSettings: command,
       agentMcpServers: command,
+      sharedSkillsCommand: command,
       agentTokenCost: () => null,
       toolsList: () => "skills",
     },
@@ -43,7 +44,7 @@ vi.mock("../../state/query", () => ({
       query === "tools"
         ? { tools: [tool], policy: DEFAULT_SERVER_SETTINGS.agentToolPolicy }
         : query === "skills"
-          ? { skills: [{ name: "notes", settingsEnabled: true }], mcpServers: [] }
+          ? { skills: [{ name: "notes", settingsEnabled: true, providers: [] }], mcpServers: [] }
           : null,
     error: null,
     isPending: false,
@@ -54,6 +55,7 @@ vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }
 vi.mock("../../state/environments", () => ({
   usePrimaryEnvironmentId: () => null,
   usePrimaryEnvironment: () => null,
+  useEnvironment: () => null,
 }));
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => true,
@@ -70,7 +72,7 @@ vi.mock("./useScopedSettings", () => ({
   useClearScopedSettings: () => () => undefined,
   useClearProjectOverrides: () => () => undefined,
 }));
-vi.mock("./SharedSkillsSettings", () => ({ SharedSkillsSettings: () => null }));
+vi.mock("../../state/useSharedSkills", () => ({ useSharedSkillsCatalog: () => ({ skills: [] }) }));
 vi.mock("./SettingsScopeSentence", () => ({ SettingsScopeSentence: () => null }));
 vi.mock("@tanstack/react-router", () => ({
   useLocation: () => "",

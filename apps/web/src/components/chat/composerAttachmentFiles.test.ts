@@ -1,6 +1,7 @@
 import { audioInputLabel } from "@t3tools/shared/audioInput";
 import {
   EnvironmentId,
+  getProviderAttachmentLimitError,
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
@@ -11,6 +12,7 @@ import { isVideoAttachment, videoMimeType } from "../../types";
 import {
   attachmentsToReleaseOnUploadCapabilityLoss,
   classifyComposerAttachmentFile,
+  composerFileMimeType,
   composerOtherFilesForPresentation,
   fileAttachmentCapabilityBlockReason,
   fileAttachmentStagingLimit,
@@ -191,6 +193,25 @@ describe("composer attachment files", () => {
     expect(classifyComposerAttachmentFile({ name: file.name, type: "application/pdf" })).toBe(
       "file",
     );
+  });
+
+  it("takes a picture too big to be made smaller as a plain file that counts for no picture limit", () => {
+    for (const [name, type] of [
+      ["scan.png", "image/png"],
+      ["photo.heic", ""],
+    ] as const) {
+      const file = { name, type, size: 82 * 1024 * 1024 };
+      expect(classifyComposerAttachmentFile(file)).toBe("file");
+      expect(classifyComposerAttachmentFile({ ...file, size: 40 * 1024 * 1024 })).toBe("image");
+      expect(
+        getProviderAttachmentLimitError([
+          { type: "file", mimeType: composerFileMimeType(file), sizeBytes: file.size },
+        ]),
+      ).toBeUndefined();
+    }
+    expect(composerFileMimeType({ name: "plan.svg", type: "image/svg+xml" })).toBe("image/svg+xml");
+    expect(composerFileMimeType({ name: "clip.mov", type: "" })).toBe("video/quicktime");
+    expect(composerFileMimeType({ name: "notes", type: "" })).toBe("application/octet-stream");
   });
 
   it("does not infer images for unknown extensions or specific conflicting MIME types", () => {

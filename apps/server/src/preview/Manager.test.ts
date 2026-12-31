@@ -502,6 +502,23 @@ it.layer(layer)("PreviewManager", (it) => {
     }),
   );
 
+  it.effect("a server tab has a short id of its own, which no later server repeats", () =>
+    Effect.gen(function* () {
+      const open = Effect.flatMap(PreviewManager.PreviewManager, (manager) =>
+        manager.open({ threadId: freshThreadId(), runtime: "server" }),
+      );
+      // Two servers after each other: each starts its count at one again.
+      const ids = [
+        (yield* open.pipe(Effect.provide(Layer.fresh(layer)))).tabId,
+        (yield* open.pipe(Effect.provide(Layer.fresh(layer)))).tabId,
+      ];
+      // Agents write this id in every browser call.
+      for (const id of ids) expect(id).toMatch(/^tab_[0-9a-z]+_[0-9a-f]{8}$/);
+      const [first, second] = ids.map((id) => id.split("_")[2]);
+      expect(first).not.toBe(second);
+    }),
+  );
+
   it.effect("open creates an independent tab on every call", () =>
     Effect.gen(function* () {
       const threadId = freshThreadId();

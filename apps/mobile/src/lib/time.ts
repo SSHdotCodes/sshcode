@@ -1,3 +1,5 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
+
 export function relativeTime(input: string): string {
   const timestamp = Date.parse(input);
   if (Number.isNaN(timestamp)) {
@@ -19,12 +21,12 @@ export function relativeTime(input: string): string {
   return `${deltaDays}d`;
 }
 
-const TRANSCRIPT_TIME = new Intl.DateTimeFormat(undefined, {
+const TRANSCRIPT_TIME = localDateTimeFormatter(undefined, {
   hour: "numeric",
   minute: "2-digit",
 });
-const TRANSCRIPT_DAY = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
-const TRANSCRIPT_YEAR = new Intl.DateTimeFormat(undefined, {
+const TRANSCRIPT_DAY = localDateTimeFormatter(undefined, { month: "short", day: "numeric" });
+const TRANSCRIPT_YEAR = localDateTimeFormatter(undefined, {
   month: "short",
   day: "numeric",
   year: "numeric",

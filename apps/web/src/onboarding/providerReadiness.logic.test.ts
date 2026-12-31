@@ -451,6 +451,7 @@ describe("resolveAgentSetupRows", () => {
         "install",
         {
           kind: "install",
+          label: "Copy command",
           command: "curl https://cursor.com/install -fsS | bash",
           docsUrl: "https://cursor.com/cli",
         },
@@ -501,10 +502,23 @@ describe("resolveAgentSetupRows", () => {
     expect(rows?.map((row) => row.action)).toEqual([
       {
         kind: "install",
+        label: "Copy command",
         command: "irm https://x.ai/cli/install.ps1 | iex",
         docsUrl: "https://docs.x.ai/build/overview",
       },
-      { kind: "install", command: null, docsUrl: "https://cursor.com/cli" },
+      { kind: "install", label: "Open guide", command: null, docsUrl: "https://cursor.com/cli" },
+    ]);
+  });
+
+  it("distinguishes installation, clipboard use and a guide on a fresh Mac", () => {
+    const rows = resolveAgentSetupRows(
+      [missing("claudeAgent"), missing("grok"), missing("muse")],
+      "darwin",
+    );
+    expect(rows?.map(({ action }) => action.label)).toEqual([
+      "Install",
+      "Copy command",
+      "Open guide",
     ]);
   });
 });

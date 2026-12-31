@@ -173,6 +173,110 @@ it("reads a working chat up to its newest step while it is on screen", async () 
   chat.close();
 });
 
+it("reads a reply that ends on screen at once, so the Unread count never blinks", async () => {
+  const shell = { ...base, lastVisitedAt: time(0), updatedAt: time(1) };
+  const completed = (second: number) => ({
+    ...shell,
+    lastVisitedAt: time(1),
+    updatedAt: time(second),
+    latestRun: {
+      runId: RunId.make("run"),
+      status: "completed" as const,
+      requestedAt: time(0),
+      startedAt: time(1),
+      completedAt: time(second),
+      assistantMessageId: null,
+    },
+  });
+  const chat = open(shell);
+  try {
+    await chat.draw(true);
+    // A chat only passed through is not read, so the first mark waits until it was drawn.
+    await wait(20);
+    expect(visits).toEqual([]);
+    await wait(80);
+    expect(visits).toEqual([time(1)]);
+    chat.update(completed(2));
+    expect(visits).toEqual([time(1), time(2)]);
+    await wait(20_000);
+    expect(visits).toHaveLength(2);
+  } finally {
+    chat.close();
+  }
+});
+
+it.each(["another chat", "another window"])(
+  "marks what was on screen when the person turns to %s before the next mark is due",
+  async (where) => {
+    const shell = { ...base, lastVisitedAt: time(0), updatedAt: time(1) };
+    const chat = open(shell);
+    try {
+      await chat.draw(true);
+      await wait(100);
+      chat.update({ ...shell, lastVisitedAt: time(1), updatedAt: time(2) });
+      await wait(1_000);
+      if (where === "another chat") await chat.draw(false);
+      else
+        await act(() => {
+          vi.mocked(document.hasFocus).mockReturnValue(false);
+          window.dispatchEvent(new Event("blur"));
+        });
+      expect(visits).toEqual([time(1), time(2)]);
+      // What comes after that was not seen.
+      chat.update({ ...shell, lastVisitedAt: time(2), updatedAt: time(3) });
+      await wait(20_000);
+      expect(visits).toHaveLength(2);
+    } finally {
+      chat.close();
+    }
+  },
+);
+
+it("keeps the last step read when another arrives just as the person leaves", async () => {
+  const shell = { ...base, lastVisitedAt: time(0), updatedAt: time(1) };
+  const chat = open(shell);
+  try {
+    await chat.draw(true);
+    await wait(100);
+    chat.update({ ...shell, lastVisitedAt: time(1), updatedAt: time(2) });
+    await wait(1_000);
+    chat.update({ ...shell, lastVisitedAt: time(1), updatedAt: time(3) });
+    await wait(10);
+    await chat.draw(false);
+    await wait(10_000);
+    expect(visits).toEqual([time(1), time(2)]);
+  } finally {
+    chat.close();
+  }
+});
+
+it("does not read a working chat again that was marked unread before leaving it", async () => {
+  const reply = {
+    runId: RunId.make("run"),
+    status: "completed" as const,
+    requestedAt: time(0),
+    startedAt: time(0),
+    completedAt: time(1),
+    assistantMessageId: null,
+  };
+  const shell = { ...base, lastVisitedAt: time(1), updatedAt: time(1), latestRun: reply };
+  const chat = open(shell);
+  try {
+    await chat.draw(true);
+    chat.update({ ...shell, updatedAt: time(2) });
+    await wait(100);
+    chat.update({ ...shell, lastVisitedAt: time(2), updatedAt: time(3) });
+    await wait(1_000);
+    const unread = new Date(Date.parse(time(1)) - 1).toISOString();
+    chat.update({ ...shell, lastVisitedAt: unread, updatedAt: time(3) });
+    await wait(1_000);
+    await chat.draw(false);
+    expect(visits).toEqual([time(2)]);
+  } finally {
+    chat.close();
+  }
+});
+
 it("keeps the read time here for a computer that does not", async () => {
   const { lastVisitedAt: _, ...shell } = base;
   const chat = open({ ...shell, updatedAt: time(1) });

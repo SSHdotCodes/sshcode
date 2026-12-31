@@ -39,10 +39,14 @@ import {
   taskToDraft,
   duplicateTaskDraft,
   missedRunLabel,
+  connectedFirst,
+  lastRunAttention,
+  scheduledTaskOrder,
   scheduleLabel,
   relativeLabel,
   pastLabel,
   runHistoryLabel,
+  runHistoryGroups,
   scheduledRunJump,
   nextRunLabel,
   onceLabel,
@@ -68,6 +72,40 @@ describe("scheduled task labels", () => {
     expect(scheduleLabel({ type: "fixed_time", timeOfDay: "05:00" }, "12-hour")).toBe(
       "Daily at 5:00 AM",
     );
+  });
+
+  it("names an interval in its largest whole unit", () => {
+    const label = (minutes: number) =>
+      scheduleLabel({ type: "interval", everyMs: minutes * 60_000 }, "12-hour");
+    expect([1, 60, 90, 120, 1440, 2880].map(label)).toEqual([
+      "Every 1 min",
+      "Every hour",
+      "Every 90 min",
+      "Every 2 hours",
+      "Every day",
+      "Every 2 days",
+    ]);
+  });
+
+  it("puts what went wrong first, then what runs next, and paused tasks last", () => {
+    const at = (hour: number) => new Date(2026, 11, 28, hour).toISOString();
+    const entry = (id: string, fields: object = {}) => ({
+      id: ScheduledTaskId.make(id),
+      enabled: true,
+      lastRunStatus: "never" as const,
+      nextRunAt: null,
+      ...fields,
+    });
+    expect(
+      scheduledTaskOrder([
+        entry("paused", { enabled: false, lastRunStatus: "failed" }),
+        entry("webhook"),
+        entry("evening", { nextRunAt: at(20) }),
+        entry("morning", { nextRunAt: at(6), lastRunStatus: "succeeded" }),
+        entry("missed", { nextRunAt: at(23), missedRunAt: at(1) }),
+        entry("failed", { nextRunAt: at(22), lastRunStatus: "failed" }),
+      ]),
+    ).toEqual(["failed", "missed", "morning", "evening", "webhook", "paused"]);
   });
 
   it("adds the time here when the computer that runs it is in another time zone", () => {
@@ -126,6 +164,24 @@ it("distinguishes a due task from a future run while waiting for the next schedu
   expect(nextRunLabel("2026-12-24T22:24:00.000Z", now)).toBe("Due now");
   expect(nextRunLabel("2026-12-24T22:31:00.000Z", now)).toBe("Next run in 7m");
   expect(nextRunLabel(null, now)).toBe("Not scheduled");
+});
+
+it("sets an unanswered question and a failure apart from forty successes, each list by time", () => {
+  const fine = Array.from({ length: 40 }, (_, id) => ({
+    id,
+    dispatchStatus: "dispatched" as const,
+    runStatus: "completed" as const,
+  }));
+  const failed = { id: 40, dispatchStatus: "dispatched", runStatus: "failed" } as const;
+  const open = { ...fine[0]!, id: 41, needs: "input" } as const;
+  const offline = { id: 42, dispatchStatus: "failed", runStatus: null } as const;
+  expect(runHistoryGroups([...fine, failed, open, offline])).toEqual([
+    { title: "Failed or waiting", runs: [failed, open, offline] },
+    { title: "Other runs", runs: fine },
+  ]);
+  expect(runHistoryGroups(fine)).toEqual([{ title: null, runs: fine }]);
+  expect(runHistoryGroups([failed])).toEqual([{ title: null, runs: [failed] }]);
+  expect(runHistoryGroups([])).toEqual([]);
 });
 
 it("opens the selected occurrence in a chat reused by the schedule", () => {
@@ -808,4 +864,64 @@ it("shows interval limits and keeps them through an edit", () => {
     type: "interval",
     everyMs: 900_000,
   });
+});
+
+it("keeps the next hour as the one-time default when clocks go back", () => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.useFakeTimers({ now: Date.parse("2027-11-07T05:30:20Z"), toFake: ["Date"] });
+  try {
+    expect(scheduleFromDraft({ ...createEmptyDraft("project"), scheduleMode: "once" })).toEqual({
+      type: "once",
+      runAt: "2027-11-07T06:30:00.000Z",
+    });
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  }
+});
+
+it("puts computers that are away below those whose tasks can be read, each in its usual order", () => {
+  const computer = (name: string, phase: string) => ({ name, connection: { phase } });
+  const order = connectedFirst([
+    computer("Workstation", "connected"),
+    computer("Basement", "error"),
+    computer("Laptop", "connected"),
+    computer("Attic", "connecting"),
+  ]);
+  expect(order.map(({ name }) => name)).toEqual(["Workstation", "Laptop", "Basement", "Attic"]);
+});
+
+it("says of the latest run what the chat list says of its chat, and nothing while all is well", () => {
+  const chat = (shell: object) =>
+    lastRunAttention({
+      runtime: null,
+      latestRun: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      pendingBackgroundTasks: [],
+      ...shell,
+    } as never);
+  expect(lastRunAttention(null)).toBeNull();
+  expect(chat({ runtime: { status: "idle" }, latestRun: { status: "completed" } })).toBeNull();
+  expect(chat({ runtime: { status: "running" } })).toBeNull();
+  expect(chat({ runtime: { status: "failed" }, latestRun: { status: "failed" } })).toBe(
+    "Last run failed",
+  );
+  expect(chat({ hasPendingApprovals: true })).toBe("Last run needs approval");
+  expect(chat({ hasPendingUserInput: true })).toBe("Last run needs you");
+});
+
+it("puts a task whose latest run needs a look above those that only run next", () => {
+  const task = (id: string, nextRunAt: string) => ({
+    id: id as never,
+    enabled: true,
+    lastRunStatus: "succeeded" as const,
+    nextRunAt,
+  });
+  const tasks = [
+    task("soon", "2026-12-28T06:00:00.000Z"),
+    task("broken", "2026-12-28T09:00:00.000Z"),
+  ];
+  expect(scheduledTaskOrder(tasks, ({ id }) => id === "broken")).toEqual(["broken", "soon"]);
 });

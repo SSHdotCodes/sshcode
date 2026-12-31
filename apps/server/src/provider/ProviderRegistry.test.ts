@@ -4784,6 +4784,9 @@ it.layer(
         assert.strictEqual(status.status, "error");
         assert.strictEqual(status.auth.status, "unauthenticated");
         assert.include(status.message, "`claude auth login`");
+        // Named here, or the registry keeps offering them from the list it made before it
+        // knew the version, and they retire what the user's other accounts can run.
+        assert.isAbove(status.updateRequiredModels?.length ?? 0, 0);
 
         // The plain command would sign in the main account again, not this one.
         const second = yield* checkClaudeProviderStatus(

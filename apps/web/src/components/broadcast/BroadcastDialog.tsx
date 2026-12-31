@@ -11,6 +11,7 @@ import {
   NO_BROADCAST_CHOICES,
   tickEveryone,
   tickRecipient,
+  tickSelected,
   tickTeam,
   type BroadcastChoices,
   type BroadcastListRow,
@@ -54,6 +55,7 @@ import {
 import { ListState } from "../ui/list-state";
 import { Textarea } from "../ui/textarea";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { StashedPromptMenu } from "./StashedPromptMenu";
 import { Spinner } from "../ui/spinner";
 
 const ROW_HEIGHT = 36;
@@ -72,7 +74,6 @@ type RowNames = {
   readonly sharedOf: (recipient: Pick<BroadcastRecipient, "sharedWith">) => string | null;
 };
 
-const { finished: FINISHED } = broadcastWords(false);
 const INDENT = { 0: "ps-2", 1: "ps-8.5", 2: "ps-15" } as const;
 const STATE_CLASS = {
   working: "text-info-foreground/80",
@@ -83,6 +84,8 @@ const STATE_CLASS = {
 const ChatRow = memo(function ChatRow(
   props: {
     readonly row: BroadcastRow;
+    /** Stands in for the state of one that can no longer be sent to. */
+    readonly finishedLabel: string;
     readonly depth: 0 | 2;
     readonly ticked: boolean;
     readonly disabled: boolean;
@@ -131,7 +134,7 @@ const ChatRow = memo(function ChatRow(
             finished ? "text-muted-foreground" : STATE_CLASS[recipient.state],
           )}
         >
-          {finished ? FINISHED : recipient.stateLabel}
+          {finished ? props.finishedLabel : recipient.stateLabel}
         </span>
       </label>
     </li>
@@ -244,14 +247,18 @@ function FailedRows({
   );
 }
 
-/** One message to every working or waiting agent, or to one lead's subagents. */
+/** One message to every working or waiting agent, to one lead's subagents, or to selected chats. */
 export function BroadcastDialog() {
   const request = useBroadcastRequest((state) => state.request);
   const [lead] = useState(() => request?.lead ?? null);
-  const [rowsAtom] = useState(() => createBroadcastRowsAtom(lead));
+  const [chats] = useState(() => request?.chats);
+  const [rowsAtom] = useState(() => createBroadcastRowsAtom(lead, chats));
   const rows = useAtomValue(rowsAtom);
-  const [text, setText] = useState(() => broadcastDraft(lead));
-  const [choices, setChoices] = useState(NO_BROADCAST_CHOICES);
+  const [text, setText] = useState(() => broadcastDraft(lead, chats));
+  const [choices, setChoices] = useState(() =>
+    chats === undefined ? NO_BROADCAST_CHOICES : tickSelected(rows),
+  );
+  const textRef = useRef<HTMLTextAreaElement>(null);
   const [foldsAt] = useState(() => (rows.length > BROADCAST_UNFOLDED_UP_TO ? "closed" : "open"));
   const [flipped, setFlipped] = useState<ReadonlySet<string>>(() => new Set());
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -296,7 +303,7 @@ export function BroadcastDialog() {
 
   const isOpen = (leadKey: string) => (foldsAt === "open") !== flipped.has(leadKey);
   const oneTeam = lead !== null;
-  const words = broadcastWords(oneTeam);
+  const words = broadcastWords(oneTeam, chats);
   const listRows = broadcastListRows(rows, oneTeam, isOpen);
 
   const run = request?.run ?? null;
@@ -305,9 +312,15 @@ export function BroadcastDialog() {
     rows,
     choices,
     oneTeam,
+    selected: chats !== undefined,
     text,
     run,
   });
+
+  const write = (next: string) => {
+    setText(next);
+    setBroadcastDraft(lead, next, chats);
+  };
 
   const send = () => {
     if (!canSend) return;
@@ -318,6 +331,7 @@ export function BroadcastDialog() {
       createBroadcast({
         text,
         targets: ticked.map((row) => row.recipient),
+        wakesIdle: chats !== undefined,
         newId: randomUUID,
         readThread: readThreadShell,
         send: startTurn,
@@ -384,19 +398,27 @@ export function BroadcastDialog() {
           <DialogTitle>{words.title}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
-          <Textarea
-            autoFocus
-            rows={3}
-            aria-label="Message"
-            placeholder={words.placeholder}
-            value={run?.broadcast.text ?? text}
-            // Those who have it got these words, so the rest get the same.
-            readOnly={run !== null}
-            onChange={(event) => {
-              setText(event.currentTarget.value);
-              setBroadcastDraft(lead, event.currentTarget.value);
-            }}
-          />
+          <div className="flex flex-col items-start gap-1">
+            <Textarea
+              ref={textRef}
+              autoFocus
+              rows={3}
+              aria-label="Message"
+              placeholder={words.placeholder}
+              value={run?.broadcast.text ?? text}
+              // Those who have it got these words, so the rest get the same.
+              readOnly={run !== null}
+              onChange={(event) => write(event.currentTarget.value)}
+            />
+            {run === null ? (
+              <StashedPromptMenu
+                textRef={textRef}
+                onPick={(prompt) =>
+                  write(text.trim() === "" ? prompt : `${text.trimEnd()}\n\n${prompt}`)
+                }
+              />
+            ) : null}
+          </div>
           {result !== null ? (
             <FailedRows failed={result.failed} providerOf={providerOf} titleOf={titleOf} />
           ) : rows.length === 0 ? (
@@ -436,6 +458,7 @@ export function BroadcastDialog() {
                     row.kind === "chat" ? (
                       <ChatRow
                         row={row.row}
+                        finishedLabel={words.finished}
                         depth={row.depth}
                         ticked={isBroadcastTicked(row.row, choices)}
                         disabled={sending}

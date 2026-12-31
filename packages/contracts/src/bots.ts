@@ -172,15 +172,22 @@ export const BotOperation = Schema.Union([
     type: Schema.Literal("update"),
     botId: Schema.String,
     name: Schema.optionalKey(Schema.String),
+    expectedName: Schema.optionalKey(Schema.String),
     color: Schema.optionalKey(Schema.String),
     target: Schema.optionalKey(ModelSelection),
     personality: Schema.optionalKey(Schema.String),
+    expectedPersonality: Schema.optionalKey(Schema.String),
     permissions: Schema.optionalKey(BotPermissionsPatch),
   }),
   /** Paused bots hold their updates; resuming delivers them as one note. */
   Schema.Struct({ type: Schema.Literal("pause"), botId: Schema.String, paused: Schema.Boolean }),
   /** Removes the bot, its home chat and its folder. */
-  Schema.Struct({ type: Schema.Literal("delete"), botId: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("delete"),
+    botId: Schema.String,
+    expectedName: Schema.optionalKey(Schema.String),
+    expectedThreadId: Schema.optionalKey(ThreadId),
+  }),
   Schema.Struct({
     type: Schema.Literal("memory"),
     botId: Schema.String,

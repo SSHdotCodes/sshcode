@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   commands: {} as Record<string, (input: unknown) => Promise<unknown>>,
@@ -106,7 +106,7 @@ vi.mock("~/connection/onboarding", () => ({
   connectSshEnvironment: "ssh",
 }));
 vi.mock("~/environments/primary", () => ({
-  createServerPairingCredential: vi.fn(),
+  createServerPairingCredential: vi.fn(async () => ({ id: "new-link", credential: "ABCD" })),
   revokeOtherServerClientSessions: mocks.revokeOthers,
   revokeServerClientSession: mocks.revokeSession,
   revokeServerPairingLink: vi.fn(),
@@ -582,7 +582,12 @@ it("keeps a display-only number out of the saved fallback route", async () => {
     }),
   );
   expect(mocks.toast).toHaveBeenCalledWith(
-    expect.objectContaining({ description: expect.stringContaining("Quartz 2") }),
+    expect.objectContaining({
+      description: expect.stringContaining("Quartz 2"),
+      data: {
+        whenNamesHidden: { description: expect.stringMatching(/^Computer [0-9a-z]{7} falls back/) },
+      },
+    }),
   );
 });
 
@@ -608,6 +613,13 @@ it("names no computer in the message after a route was added while names are hid
     expect.objectContaining({
       title: "Route added",
       description: expect.stringMatching(/^Computer [0-9a-z]{7} now has another way to connect/),
+      data: {
+        whenNamesHidden: {
+          description: expect.stringMatching(
+            /^Computer [0-9a-z]{7} now has another way to connect/,
+          ),
+        },
+      },
     }),
   );
 });
@@ -645,6 +657,7 @@ describe("adding a computer, the rest", () => {
 
   it("reads a whole pairing link pasted into the pairing code", async () => {
     await mount();
+    expect(container.textContent).toContain("SSHCode on another computer");
     await openDialog();
     await type(code(), "https://tower.example/pair#token=ABCD");
     expect([host().value, code().value]).toEqual(["https://tower.example", "ABCD"]);
@@ -674,6 +687,32 @@ it("a cancelled pairing link leaves nothing behind for the next one", async () =
   await click(button("Create link"));
   expect(manage().getAttribute("aria-checked")).toBe(before);
   expect(dialog().querySelector<HTMLInputElement>("input[placeholder]")!.value).toBe("");
+});
+
+it("unfolds the list that holds a new pairing link and brings it into view", async () => {
+  const scrolledTo: string[] = [];
+  // jsdom has no layout, so it does not bring this along.
+  Element.prototype.scrollIntoView = function (this: Element) {
+    scrolledTo.push(this.id);
+  };
+  onTestFinished(() => {
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  });
+  mocks.session = {
+    authenticated: true,
+    scopes: ["orchestration:read", "access:write"],
+    auth: {},
+  };
+  await mount();
+  const heading = () =>
+    [...document.querySelectorAll("button")].find((node) =>
+      node.textContent?.startsWith("Devices and links"),
+    )!;
+  expect(heading().getAttribute("aria-expanded")).toBe("false");
+  await click(button("Create link"));
+  await click(button("Create link", document.querySelector<HTMLElement>('[role="dialog"]')!));
+  expect(heading().getAttribute("aria-expanded")).toBe("true");
+  expect(scrolledTo).toEqual(["authorized-clients"]);
 });
 
 describe("a dialog that is closing", () => {
@@ -777,4 +816,47 @@ it("shows a Tailscale failure at Tailscale, not at network access", async () => 
       .parentElement!;
   expect(row("Tailscale HTTPS").textContent).toContain("Tailscale is stopped.");
   expect(row("Network access").textContent).not.toContain("Tailscale is stopped.");
+});
+
+it("protects a discovered SSH computer and its notice while connecting to its actual alias", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  const target = {
+    alias: "marble-box",
+    hostname: "marble.invalid",
+    username: "marble-team",
+    port: 22,
+  };
+  mocks.queries["ssh-hosts"] = { data: [target] };
+  const resolveSshHost = vi.fn(async () => target);
+  window.desktopBridge = { resolveSshHost } as unknown as NonNullable<typeof window.desktopBridge>;
+  const connect = vi.fn(async () => AsyncResult.success("computer"));
+  mocks.commands.ssh = connect;
+  await mount();
+  await click(button("Add computer"));
+  const dialog = document.querySelector('[role="dialog"]')!;
+  await click(
+    [...dialog.querySelectorAll("button")].find((b) => b.textContent?.startsWith("SSH"))!,
+  );
+  const field = document.querySelector<HTMLInputElement>("#saved-backend-ssh-host")!;
+  await act(async () => {
+    field.focus();
+    field.click();
+  });
+  await type(field, "m");
+  await act(async () => {
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+  expect(field.type).toBe("password");
+  const option = document.querySelector<HTMLElement>("[role=option]")!;
+  expect(option.textContent).not.toContain("marble");
+  expect(option.textContent).toMatch(/Computer \w+/);
+  await click(option);
+  expect(resolveSshHost).toHaveBeenCalledWith(target.alias);
+  expect(connect).toHaveBeenCalledWith(expect.objectContaining({ target }));
+  expect(mocks.toast).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: "Computer connected",
+      data: { whenNamesHidden: { description: expect.stringMatching(/^Computer \w+ is ready/) } },
+    }),
+  );
 });

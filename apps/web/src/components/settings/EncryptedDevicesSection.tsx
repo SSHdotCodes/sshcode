@@ -1,4 +1,4 @@
-import { usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { usePrivateComputers, usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthAccessReadScope,
@@ -52,12 +52,15 @@ const EncryptedDeviceListRow = memo(function EncryptedDeviceListRow({
   readonly isRemoving: boolean;
   readonly onRequestRemove: (device: E2eDeviceRecord) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <div className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex min-h-5 items-center gap-1.5">
-            <h3 className="text-sm font-medium text-foreground">{device.label}</h3>
+            <h3 className="text-sm font-medium text-foreground">
+              {privateLabel("Computer", device.id, device.label)}
+            </h3>
             {device.current ? (
               <span className="text-3xs text-muted-foreground rounded-md border border-border/50 bg-muted/50 px-1 py-0.5">
                 This device
@@ -132,10 +135,8 @@ function EncryptedDevicesSection({
     reportFailure: false,
   });
   const [pendingRemoveDevice, setPendingRemoveDevice] = useState<E2eDeviceRecord | null>(null);
-  const pendingRemoveLabel = useKeptWhileClosing(
-    pendingRemoveDevice !== null,
-    pendingRemoveDevice?.label,
-  );
+  const privateLabel = usePrivacyLabel();
+  const shownDevice = useKeptWhileClosing(pendingRemoveDevice !== null, pendingRemoveDevice);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
 
   const lacksAccess = !canReadAccess || isAuthorizationFailure(e2eDevicesQuery.failure);
@@ -161,6 +162,7 @@ function EncryptedDevicesSection({
             type: "error",
             title: "Could not remove device",
             description: cause instanceof Error ? cause.message : "Try again.",
+            data: { whenNamesHidden: { description: "Error details hidden." } },
           }),
         );
       }
@@ -209,7 +211,9 @@ function EncryptedDevicesSection({
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove {pendingRemoveLabel}?</AlertDialogTitle>
+            <AlertDialogTitle>
+              Remove {shownDevice && privateLabel("Computer", shownDevice.id, shownDevice.label)}?
+            </AlertDialogTitle>
             <AlertDialogDescription>{REMOVE_CONFIRM_DESCRIPTION}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

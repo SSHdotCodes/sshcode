@@ -1,4 +1,5 @@
 import { vi } from "vite-plus/test";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -23,6 +24,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -63,6 +65,13 @@ import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 
 import { type CapturedTurn, makeTestAdapter } from "./ProviderSwitch.testkit.ts";
+
+// Handoff and resume cases only pass conversation history. Use a fresh ordinary
+// folder per test, keeping Git repositories for worktrees, undo, forks and merges.
+const handoffWorkspace = FileSystem.FileSystem.pipe(
+  Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "provider-handoff-" })),
+  Effect.provide(NodeFileSystem.layer),
+);
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -147,7 +156,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("preserves handoffs through %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(`handoff-${scenario}`);
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const reasoningScenario = scenario.includes("reasoning-change");
@@ -501,7 +510,14 @@ describe("orchestration v2 provider switching", () => {
             yield* wait(targetOrdinal + 3);
           }
           const projection = yield* orchestrator.getThreadProjection(threadId);
-          assert.equal(projection.runs.at(-1)?.status, "completed");
+          const last = projection.runs.at(-1)!;
+          assert.equal(last.status, "completed");
+          assert.isTrue(
+            projection.checkpoints.some(
+              (checkpoint) => checkpoint.id === last.checkpointId && checkpoint.runId === last.id,
+            ),
+            "the last run kept its checkpoint in a folder without Git",
+          );
           if (priorImages) {
             const handoff = projection.contextHandoffs.at(-1)!;
             const context = scenario.endsWith("-native")
@@ -633,7 +649,7 @@ describe("orchestration v2 provider switching", () => {
     (failure) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const cwd = yield* checkpointWorkspace(`handoff-retry-${failure}`);
+          const cwd = yield* handoffWorkspace;
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const failOnce = yield* Ref.make(true);
@@ -820,7 +836,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("a Codex chat after a turn that %s", ([name, failure, fresh]) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(`refused-history-${failure.code}-${fresh}`);
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const generation = yield* Ref.make(0);
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -913,7 +929,7 @@ describe("orchestration v2 provider switching", () => {
     (recovery) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const cwd = yield* checkpointWorkspace("codex-resume-dropped-prompt");
+          const cwd = yield* handoffWorkspace;
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
           const switching = recovery.endsWith("on switch");
@@ -1056,7 +1072,7 @@ describe("orchestration v2 provider switching", () => {
   it.live("keeps a native session whose stored prose is far below an unreported window", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("handoff-estimate-headroom");
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const generation = yield* Ref.make(0);
         // About 112 KB of ordinary English is about 25k tokens: a quarter of a 128k window.
@@ -1161,7 +1177,7 @@ describe("orchestration v2 provider switching", () => {
           const rewound = attempts.endsWith("rewound ACP");
           const legacy = attempts.startsWith("legacy");
           const selection = rewound ? GROK_MODEL_SELECTION : CLAUDE_MODEL_SELECTION;
-          const cwd = yield* checkpointWorkspace("resume-fallback-native-turns");
+          const cwd = yield* handoffWorkspace;
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const failResumeOnce = yield* Ref.make(false);
           const generation = yield* Ref.make(0);
@@ -1366,7 +1382,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("keeps the native session after turns refused for %s", ([, reason]) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("refused-start-keeps-native");
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const refuseStarts = yield* Ref.make(0);
         const generation = yield* Ref.make(0);
@@ -1464,7 +1480,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("Stop while the program is starting %s", ([, promptOffered]) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("stopped-start");
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const reached = yield* Queue.unbounded<number>();
         const generation = yield* Ref.make(0);
@@ -1578,7 +1594,7 @@ describe("orchestration v2 provider switching", () => {
       Effect.gen(function* () {
         const invalidated = !scenario.startsWith("reusable");
         const queued = scenario.endsWith("queued");
-        const cwd = yield* checkpointWorkspace("broken-native-history");
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
         const started = yield* Deferred.make<void>();
@@ -1729,7 +1745,7 @@ describe("orchestration v2 provider switching", () => {
     ({ scenario, reply, fresh }) =>
       Effect.scoped(
         Effect.gen(function* () {
-          const cwd = yield* checkpointWorkspace("agy-media-limit");
+          const cwd = yield* handoffWorkspace;
           const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
           const registry = ProviderAdapterRegistry.layerFromAdapters([
             makeTestAdapter({
@@ -1840,7 +1856,7 @@ describe("orchestration v2 provider switching", () => {
   ] as const)("continues on Codex with a nearly full native session after %s", (scenario) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("failed-start-full-native");
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const failStartOnce = yield* Ref.make(false);
         const generation = yield* Ref.make(0);
@@ -2063,7 +2079,7 @@ describe("orchestration v2 provider switching", () => {
   )("hands off %s", ([, { status, queued, returning, native }]) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace(`handoff-${status}-${queued}-${returning}`);
+        const cwd = yield* handoffWorkspace;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const started = yield* Deferred.make<void>();
@@ -2776,7 +2792,7 @@ describe("orchestration v2 provider switching", () => {
   );
 
   const queuedAccountSwitch = (
-    release: "idle" | "roster" | "stop" | "startup" | "mixed" | "session exit",
+    release: "idle" | "roster" | "stop" | "startup" | "mixed" | "paused" | "session exit",
   ) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2785,6 +2801,8 @@ describe("orchestration v2 provider switching", () => {
         const started = yield* Deferred.make<void>();
         const busy = release !== "idle";
         const followup = release === "roster" || release === "mixed";
+        // The person stopped their own message; a schedule queued since goes on without it.
+        const paused = release === "paused";
         const background = yield* Ref.make(busy);
         const alternateSelection: ModelSelection = {
           ...CODEX_MODEL_SELECTION,
@@ -2811,7 +2829,11 @@ describe("orchestration v2 provider switching", () => {
             driver: CODEX_DRIVER,
             capabilities: alternateCapabilities,
             modelSelection: alternateSelection,
-            responseByRunOrdinal: { 2: "Alternate account complete", 3: "Scheduled complete" },
+            responseByRunOrdinal: {
+              2: "Alternate account complete",
+              3: "Scheduled complete",
+              4: "Alternate account complete",
+            },
             capturedTurns,
           }),
         ];
@@ -2895,6 +2917,46 @@ describe("orchestration v2 provider switching", () => {
             ["running", "queued"],
           );
           assert.equal(queued.thread.providerInstanceId, CODEX_MODEL_SELECTION.instanceId);
+          const schedule = orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: queuedThreadId,
+            commandId: CommandId.make("command:queued-account-switch:schedule"),
+            messageId: MessageId.make("message:queued-account-switch:schedule"),
+            scheduledTaskId: ScheduledTaskId.make("schedule:account-switch"),
+            text: "Scheduled follow-up",
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection: alternateSelection,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+          });
+          const personsHold = orchestrator
+            .getThreadProjection(queuedThreadId)
+            .pipe(
+              Effect.map(
+                ({ runs }) =>
+                  runs.find((run) => run.id === queued.runs[1]!.id)?.queueHoldReason?.kind,
+              ),
+            );
+          if (paused) {
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make("event:queued-account-switch:paused"),
+                  type: "run.updated",
+                  threadId: queuedThreadId,
+                  runId: queued.runs[1]!.id,
+                  occurredAt: yield* DateTime.now,
+                  payload: {
+                    ...queued.runs[1]!,
+                    queueHeld: true,
+                    queueHoldReason: { kind: "manual" },
+                  },
+                },
+              ],
+            });
+            yield* schedule;
+          }
           const sourceNativeRef = queued.providerThreads.find(
             (providerThread) => providerThread.id === queued.runs[0]?.providerThreadId,
           )?.nativeThreadRef;
@@ -2963,11 +3025,13 @@ describe("orchestration v2 provider switching", () => {
           yield* orchestrator.resumeQueuedRuns;
           if (busy) {
             const held = yield* orchestrator.getThreadProjection(queuedThreadId);
-            assert.equal(held.runs[1]?.status, "queued");
-            assert.deepEqual(held.runs[1]?.queueHoldReason, {
+            const waiting = held.runs[paused ? 2 : 1];
+            assert.equal(waiting?.status, "queued");
+            assert.deepEqual(waiting?.queueHoldReason, {
               kind: "background_work",
               providerSessionId: owner.providerSessionId!,
             });
+            if (paused) assert.equal(yield* personsHold, "manual");
             assert.equal(held.providerSessions[0]?.status, "ready");
             assert.lengthOf(yield* Ref.get(capturedTurns), 1);
             const refused = yield* orchestrator
@@ -2986,19 +3050,7 @@ describe("orchestration v2 provider switching", () => {
               .pipe(Effect.flip);
             assert.equal(refused.cause, "Wait for background work or press Stop, then resend.");
             if (followup) {
-              yield* orchestrator.dispatch({
-                type: "message.dispatch",
-                threadId: queuedThreadId,
-                commandId: CommandId.make("command:queued-account-switch:schedule"),
-                messageId: MessageId.make("message:queued-account-switch:schedule"),
-                scheduledTaskId: ScheduledTaskId.make("schedule:account-switch"),
-                text: "Scheduled follow-up",
-                createdBy: "user",
-                creationSource: "web",
-                modelSelection: alternateSelection,
-                attachments: [],
-                dispatchMode: { type: "queue_after_active" },
-              });
+              yield* schedule;
               const scheduled = (yield* orchestrator.getThreadProjection(queuedThreadId)).runs[2]!;
               assert.equal(scheduled.status, "queued");
               assert.deepEqual(scheduled.queueHoldReason, held.runs[1]!.queueHoldReason);
@@ -3083,12 +3135,30 @@ describe("orchestration v2 provider switching", () => {
             Stream.filter(
               (event) =>
                 event.event.type === "run.updated" &&
-                event.event.payload.ordinal === (followup ? 3 : 2) &&
+                event.event.payload.ordinal === (followup || paused ? 3 : 2) &&
                 event.event.payload.status === "completed",
             ),
             Stream.runHead,
           );
           yield* worker.drain();
+          if (paused) {
+            assert.equal(yield* personsHold, "manual");
+            yield* orchestrator.dispatch({
+              type: "queue.resume",
+              threadId: queuedThreadId,
+              commandId: CommandId.make("resume-after-pause"),
+            });
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === 4 &&
+                  event.payload.status === "completed",
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+          }
           const delivered = yield* orchestrator.getThreadProjection(queuedThreadId);
           const targetNativeRef = delivered.providerThreads.find(
             (providerThread) => providerThread.id === delivered.runs[1]?.providerThreadId,
@@ -3119,7 +3189,7 @@ describe("orchestration v2 provider switching", () => {
           [
             [CODEX_MODEL_SELECTION.instanceId, "completed"],
             [alternateSelection.instanceId, "completed"],
-            ...(followup ? [[alternateSelection.instanceId, "completed"]] : []),
+            ...(followup || paused ? [[alternateSelection.instanceId, "completed"]] : []),
           ],
         );
         assert.lengthOf(projection.contextHandoffs, 0);
@@ -3127,6 +3197,7 @@ describe("orchestration v2 provider switching", () => {
           (yield* Ref.get(capturedTurns)).map((turn) => turn.text),
           [
             "First account turn",
+            ...(paused ? ["Scheduled follow-up"] : []),
             "Alternate account turn",
             ...(followup ? ["Scheduled follow-up"] : []),
           ],
@@ -3137,7 +3208,7 @@ describe("orchestration v2 provider switching", () => {
   it.live("resumes a queued account switch without requiring a portable handoff", () =>
     queuedAccountSwitch("idle"),
   );
-  it.live.each(["roster", "stop", "startup", "mixed", "session exit"] as const)(
+  it.live.each(["roster", "stop", "startup", "mixed", "paused", "session exit"] as const)(
     "a queued account switch resumes only its own cohort on %s",
     queuedAccountSwitch,
   );

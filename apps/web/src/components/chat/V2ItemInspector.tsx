@@ -1,3 +1,5 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { useAccountName } from "../../hooks/useAccountName";
 import type {
   EnvironmentId,
   OrchestrationV2ProjectedTurnItem,
@@ -294,6 +296,11 @@ function ToolPatch({ text }: { readonly text: string }) {
 }
 
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
+  const privateLabel = usePrivacyLabel();
+  const accountName = useAccountName();
+  const hidden = usePrivacyMode();
+  const fileLabel = (path: string) =>
+    privateLabel("File", path, formatWorkspaceRelativePath(path, props.workspaceRoot));
   // Command rows stream their output, including the final output, from the server.
   const streamsOutput =
     useCommandOutputStreaming(props.environmentId) &&
@@ -343,9 +350,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       {item.type === "file_change" ? (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-muted-foreground">
-              {formatWorkspaceRelativePath(item.fileName, props.workspaceRoot)}
-            </span>
+            <span className="font-mono text-muted-foreground">{fileLabel(item.fileName)}</span>
             {item.additions || item.deletions ? (
               <span>
                 <span className="text-success-foreground">
@@ -379,8 +384,11 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
             <ul className="space-y-1 font-mono text-muted-foreground">
               {item.changes.map((change, index) => (
                 <li key={`${change.operation}:${change.path}:${index}`}>
-                  {change.operation} {change.oldPath ? `${change.oldPath} → ` : ""}
-                  {formatWorkspaceRelativePath(change.path, props.workspaceRoot)}
+                  {change.operation}{" "}
+                  {change.oldPath
+                    ? `${privateLabel("File", change.oldPath, change.oldPath)} → `
+                    : ""}
+                  {fileLabel(change.path)}
                   {change.fileType || change.mimeType
                     ? ` (${[change.fileType, change.mimeType].filter(Boolean).join(", ")})`
                     : ""}
@@ -404,7 +412,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           {item.results.map((result) => (
             <li key={JSON.stringify(result)}>
               <span className="font-mono text-foreground/80">
-                {formatWorkspaceRelativePath(result.fileName, props.workspaceRoot)}
+                {fileLabel(result.fileName)}
                 {result.line === undefined ? "" : `:${result.line}`}
                 {result.column === undefined ? "" : `:${result.column}`}
               </span>
@@ -420,6 +428,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <ul className="space-y-1.5">
           {item.results.map((result) => {
             const safeHref = resolveExternalWebLinkHref(result.url);
+            const title = result.title ?? result.url;
+            const shown = title == null ? null : privateLabel("Site", result.url ?? title, title);
             return (
               <li key={JSON.stringify(result)}>
                 {safeHref ? (
@@ -430,12 +440,10 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                       threadId: props.projectedItem.sourceThreadId,
                     }}
                   >
-                    {result.title ?? result.url}
+                    {shown}
                   </WebSearchResultLink>
                 ) : (
-                  <p className="font-medium text-foreground">
-                    {result.title ?? result.url ?? "Search result"}
-                  </p>
+                  <p className="font-medium text-foreground">{shown ?? "Search result"}</p>
                 )}
                 {result.snippet ? <p className="text-muted-foreground">{result.snippet}</p> : null}
               </li>
@@ -459,7 +467,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       ) : null}
       {item.type === "notification" ? <StructuredValue value={item.detail} /> : null}
       {item.type === "system_notice" ? <StructuredValue value={item.message} /> : null}
-      {item.type === "error" ? <StructuredValue value={item.failure.message} /> : null}
+      {item.type === "error" ? (
+        <StructuredValue value={hidden ? "Error details hidden." : item.failure.message} />
+      ) : null}
       {item.type === "proposed_plan" ? <StructuredValue value={item.markdown} /> : null}
       {item.type === "todo_list" ? (
         <StructuredValue
@@ -509,7 +519,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       {item.type === "handoff" ? (
         <div className="space-y-1 text-muted-foreground">
           <p>
-            {item.fromProviderInstanceIds.join(", ")} → {item.toProviderInstanceId}
+            {item.fromProviderInstanceIds.map((id) => accountName(id, id)).join(", ")} →{" "}
+            {accountName(item.toProviderInstanceId, item.toProviderInstanceId)}
           </p>
           <p>
             {item.strategy.replaceAll("_", " ")} · {support.contextHandoff?.status ?? item.status}

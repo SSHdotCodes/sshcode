@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import {
   worktreeSetupStageLabel,
   type WorktreeSetupSnapshot,
@@ -110,7 +111,9 @@ function headerLabel(snapshot: WorktreeSetupSnapshot): string {
     case "done":
       return snapshot.stages.some((stage) => stage.status === "failed")
         ? "Worktree ready, setup script failed"
-        : "Worktree ready";
+        : snapshot.stages.some((stage) => stage.status === "warning")
+          ? "Worktree ready, setup command not run"
+          : "Worktree ready";
     case "failed":
       return "Worktree setup failed";
     case "cancelled":
@@ -174,18 +177,28 @@ function StageRow({
   nowMs: number;
   scriptName: string | null;
 }) {
+  const hidden = usePrivacyMode();
   const elapsed = stageElapsedMs(stage, nowMs);
   const label =
     stage.id === "setup-script" && scriptName ? scriptName : worktreeSetupStageLabel(stage.id);
   const running = stage.status === "running";
+  // A failed stage may contain the command's last line. Progress and exit codes are safe.
+  const detail =
+    hidden &&
+    (stage.id === "submodules" || stage.status === "failed") &&
+    !/^(?:exited with (?:-?\d+|no exit code)|still running|post-checkout hook failed|\d+ files?)$/.test(
+      stage.detail ?? "",
+    )
+      ? null
+      : stage.detail;
   const trailing =
     stage.status === "pending"
       ? null
       : stage.status === "skipped"
-        ? (stage.detail ?? "skipped")
+        ? (detail ?? "skipped")
         : stage.id === "checkout" && running && stage.percent !== null
           ? `${stage.percent}%`
-          : stage.detail;
+          : detail;
   return (
     <WorkLogRow
       data-worktree-setup-stage={stage.id}
@@ -255,13 +268,17 @@ function OutputTail({ lines, failed }: { lines: ReadonlyArray<string>; failed: b
 }
 
 function SetupDetails({ snapshot }: { snapshot: WorktreeSetupSnapshot }) {
+  const label = usePrivacyLabel();
   return (
     <dl className="mt-1 mb-1.5 ml-8 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
       {snapshot.branch ? (
         <>
           <dt className="text-foreground/80">Branch</dt>
           <dd className="min-w-0 font-mono">
-            <MiddleTruncate value={snapshot.branch} className="flex" />
+            <MiddleTruncate
+              value={label("Branch", snapshot.branch, snapshot.branch)}
+              className="flex"
+            />
           </dd>
         </>
       ) : null}
@@ -269,7 +286,10 @@ function SetupDetails({ snapshot }: { snapshot: WorktreeSetupSnapshot }) {
         <>
           <dt className="text-foreground/80">Base</dt>
           <dd className="min-w-0 font-mono">
-            <MiddleTruncate value={snapshot.baseRef} className="flex" />
+            <MiddleTruncate
+              value={label("Branch", snapshot.baseRef, snapshot.baseRef)}
+              className="flex"
+            />
           </dd>
         </>
       ) : null}
@@ -277,14 +297,19 @@ function SetupDetails({ snapshot }: { snapshot: WorktreeSetupSnapshot }) {
         <>
           <dt className="text-foreground/80">Path</dt>
           <dd className="min-w-0 font-mono">
-            <MiddleTruncate value={snapshot.worktreePath} className="flex" />
+            <MiddleTruncate
+              value={label("Folder", snapshot.worktreePath, snapshot.worktreePath)}
+              className="flex"
+            />
           </dd>
         </>
       ) : null}
       {snapshot.setupScript ? (
         <>
           <dt className="text-foreground/80">Setup</dt>
-          <dd className="truncate font-mono">{snapshot.setupScript.command}</dd>
+          <dd className="truncate font-mono">
+            {label("Tool", snapshot.setupScript.command, snapshot.setupScript.command)}
+          </dd>
         </>
       ) : null}
     </dl>
@@ -294,7 +319,8 @@ function SetupDetails({ snapshot }: { snapshot: WorktreeSetupSnapshot }) {
 /**
  * One-line summary of a settled setup under a live turn. A clean finish is
  * removed from the timeline altogether, so this only renders the outcomes
- * worth keeping: a failed script, a failed setup, or a cancelled one.
+ * worth keeping: a script that failed or was not run, a failed setup, or a
+ * cancelled one.
  */
 function CollapsedSummaryRow({
   snapshot,
@@ -306,9 +332,11 @@ function CollapsedSummaryRow({
   const status: WorktreeSetupStage["status"] =
     snapshot.phase === "failed" || snapshot.phase === "cancelled"
       ? "failed"
-      : snapshot.stages.some((stage) => stage.id === "setup-script" && stage.status === "failed")
-        ? "failed"
-        : "done";
+      : (snapshot.stages.find(
+          (stage) =>
+            stage.id === "setup-script" &&
+            (stage.status === "failed" || stage.status === "warning"),
+        )?.status ?? "done");
   const label = headerLabel(snapshot);
   return (
     <WorkLogRow
@@ -337,6 +365,7 @@ export function WorktreeSetupCard({
   onWorkLocally,
   onOpenTerminal,
   embedded = false,
+  reasonBelow = false,
 }: WorktreeSetupCardProps & {
   /**
    * The agent's turn is live and owns the "Working for" header. The stage
@@ -344,9 +373,12 @@ export function WorktreeSetupCard({
    * failed script that outlives the handoff collapses to a single row.
    */
   embedded?: boolean;
+  /** A row under the card says why it failed. */
+  reasonBelow?: boolean;
 }) {
   const running = snapshot.phase === "running";
   const nowMs = useNowWhile(running);
+  const hidden = usePrivacyMode();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const totalElapsed = (() => {
     const start = Date.parse(snapshot.startedAt);
@@ -367,6 +399,7 @@ export function WorktreeSetupCard({
   // once instead of with each line. A script that ends before printing
   // anything never flashes an empty box.
   const showTail =
+    !hidden &&
     setupStage !== undefined &&
     (setupStage.status === "failed" ||
       (setupStage.status === "running" && setupStage.tail.length > 0));
@@ -383,7 +416,7 @@ export function WorktreeSetupCard({
               <StageRow
                 stage={stage}
                 nowMs={nowMs}
-                scriptName={snapshot.setupScript?.name ?? null}
+                scriptName={hidden ? null : (snapshot.setupScript?.name ?? null)}
               />
               {stage.id === "setup-script" && showTail ? (
                 <OutputTail lines={stage.tail} failed={stage.status === "failed"} />
@@ -393,7 +426,7 @@ export function WorktreeSetupCard({
         </div>
       )}
 
-      {snapshot.phase === "failed" && snapshot.error ? (
+      {snapshot.phase === "failed" && snapshot.error && !reasonBelow && !hidden ? (
         <p className="mt-1 ml-8 text-xs text-muted-foreground">{snapshot.error}</p>
       ) : null}
 

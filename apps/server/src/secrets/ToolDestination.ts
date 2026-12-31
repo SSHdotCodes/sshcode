@@ -2,7 +2,18 @@
 import * as NodeCrypto from "node:crypto";
 import type { ApiKeyConnection, ApiKeyPublicOptions } from "@t3tools/contracts";
 import { publicMcpValue, publicMcpVariable } from "./BoundCommand.ts";
-import { planCommand, validateConnection, validEndpoint } from "./ApiKeyLedger.ts";
+import {
+  isApprovedProgram,
+  planCommand,
+  validateConnection,
+  validEndpoint,
+} from "./ApiKeyLedger.ts";
+
+/** A command line for a POSIX shell that starts exactly this program with exactly these arguments. */
+export const quoteCommand = (command: readonly string[]) =>
+  command
+    .map((arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`))
+    .join(" ");
 
 const ALLOWED_DEVICES = new Set<string>(["Mac", "Remote"]);
 
@@ -46,9 +57,11 @@ function pinnedOptions(
 }
 
 export function pinConnection(
-  proposal: Omit<ApiKeyConnection, "argsDigest" | "optionsDigest">,
+  proposal: Omit<ApiKeyConnection, "argsDigest" | "optionsDigest" | "resolved">,
   args: readonly string[],
   options: ApiKeyPublicOptions = [],
+  /** Where the target leads on this computer. */
+  real = proposal.target,
 ): ApiKeyConnection | undefined {
   if (
     !ALLOWED_DEVICES.has(proposal.device) ||
@@ -60,16 +73,23 @@ export function pinConnection(
   if (optionsDigest === false) return;
   const bound = optionsDigest ? { ...proposal, optionsDigest } : proposal;
   if (validEndpoint(proposal.target)) return args.length ? undefined : bound;
-  if (planCommand([proposal.target, ...args])) return;
-  return { ...bound, argsDigest: argumentDigest(args) };
+  if (planCommand([proposal.target, real, ...args])) return;
+  return {
+    ...bound,
+    ...(real === proposal.target ? {} : { resolved: real }),
+    argsDigest: argumentDigest(args),
+  };
 }
 
-export function destinationMatches(
+/** What keeps an approved connection from starting this command, undefined when nothing does. */
+export function destinationDifference(
   connection: ApiKeyConnection,
   command: readonly string[],
   options: ApiKeyPublicOptions = [],
   keyName = "",
-) {
+  /** Where the typed program leads. */
+  real = command[0] ?? "",
+): "program" | "arguments" | "options" | "refused" | undefined {
   if (
     !ALLOWED_DEVICES.has(connection.device) ||
     !validateConnection(connection, keyName) ||
@@ -77,18 +97,20 @@ export function destinationMatches(
     connection.kind === "api" ||
     command.some((arg) => arg.includes("\0"))
   )
-    return false;
-  if (connection.optionsDigest !== pinnedOptions(connection, options)) return false;
+    return "refused";
+  if (connection.optionsDigest !== pinnedOptions(connection, options)) return "options";
   if (command[0] === "@sshcode-streamable-http")
-    return (
-      connection.kind === "mcp" &&
+    return connection.kind === "mcp" &&
       validEndpoint(connection.target) &&
       command.length === 2 &&
       command[1] === connection.target
-    );
-  return (
-    connection.target === command[0] &&
-    !planCommand(command) &&
-    connection.argsDigest === argumentDigest(command.slice(1))
-  );
+      ? undefined
+      : "program";
+  if (command[0] === undefined || !isApprovedProgram(connection, command[0], real))
+    return "program";
+  if (planCommand([real, ...command])) return "refused";
+  return connection.argsDigest === argumentDigest(command.slice(1)) ? undefined : "arguments";
 }
+
+export const destinationMatches = (...input: Parameters<typeof destinationDifference>) =>
+  destinationDifference(...input) === undefined;

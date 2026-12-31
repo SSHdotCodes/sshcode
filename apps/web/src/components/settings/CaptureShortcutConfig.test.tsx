@@ -23,6 +23,14 @@ vi.mock("react/compiler-runtime", async () => {
   const { reactHookHarness } = await import("../../test/reactHookHarness");
   return { c: reactHookHarness.useMemoCache };
 });
+const privacy = vi.hoisted(() => ({ enabled: false }));
+vi.mock("~/hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyMode: () => privacy.enabled,
+    usePrivacyLabel: () => privacyLabel.bind(null, privacy.enabled),
+  };
+});
 const bridge = vi.hoisted(() => ({
   previewSnapShotConfig: vi.fn(),
   applySnapShotConfig: vi.fn(),
@@ -102,6 +110,7 @@ async function finish(promise: Promise<unknown>) {
 }
 beforeEach(() => {
   hooks.reset();
+  privacy.enabled = false;
   vi.stubGlobal("navigator", { platform: "Linux" });
   bridge.setSnapShotShortcutSuppressed.mockReset().mockResolvedValue(undefined);
   bridge.previewSnapShotConfig.mockReset().mockResolvedValue(preview);
@@ -317,4 +326,23 @@ it("does not finish or claim success when the desktop could not reload", async (
   ).not.toBeNull();
   expect(complete).not.toHaveBeenCalled();
   expect(toastManager.add).not.toHaveBeenCalled();
+});
+
+it("does not expose the settings or linked path while reviewing and applying a shortcut", async () => {
+  const file = { ...preview, path: "/zuqfolder/config.kdl", resolvedPath: "/zuqreal/config.kdl" };
+  bridge.previewSnapShotConfig.mockResolvedValueOnce(file);
+  button(render(), "Review changes").onClick();
+  await finish(bridge.previewSnapShotConfig.mock.results[0]!.value);
+  privacy.enabled = true;
+  const tree = render();
+  const diff = visitElements(tree, (e) => "fileDiff" in e.props);
+  expect(diff?.props.fileDiff).toMatchObject({ name: expect.stringMatching(/^File /) });
+  expect(
+    visitElements(tree, (e) =>
+      [e.props.children].flat().some((c) => typeof c === "string" && /zuq/.test(c)),
+    ),
+  ).toBeNull();
+  button(tree, "Save shortcut").onClick();
+  await finish(bridge.applySnapShotConfig.mock.results[0]!.value);
+  expect(bridge.applySnapShotConfig).toHaveBeenCalledExactlyOnceWith(file.id);
 });

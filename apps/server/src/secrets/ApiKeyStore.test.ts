@@ -1556,3 +1556,84 @@ it.effect(
       "Mac",
     ),
 );
+
+it.effect(
+  "full or refusing store errors never delete, tombstone, or treat listed keys as missing",
+  () => {
+    let readError: ApiKeyError | undefined;
+    let writeError: ApiKeyError | undefined;
+    return withStore(
+      (store) =>
+        Effect.gen(function* () {
+          const saved = yield* store.save({
+            name: "OPENAI_API_KEY",
+            label: "OpenAI",
+            scope: "all",
+            threadId: null,
+            expiresAt: null,
+            value: Redacted.make("fixture-keep-me"),
+          });
+
+          // Full store on read: prepare, readSaved, shared, canUseProjectKey, and snapshot
+          // all report the full-store error; the key stays intact in the list and index.
+          readError = new ApiKeyError({
+            reason: "storage",
+            detail: ApiKeyVault.KEY_STORE_FULL_READ,
+          });
+          for (const err of [
+            yield* store.prepare("OPENAI_API_KEY", thread).pipe(Effect.flip),
+            yield* store.readSaved(saved.id, () => true).pipe(Effect.flip),
+            yield* store.shared("OPENAI_API_KEY").pipe(Effect.flip),
+            yield* store.canUseProjectKey!("OPENAI_API_KEY", saved.id, thread).pipe(Effect.flip),
+            yield* store.peer!.snapshot.pipe(Effect.flip),
+          ]) {
+            assert.equal(err.reason, "storage");
+            assert.equal(err.message, ApiKeyVault.KEY_STORE_FULL_READ);
+          }
+
+          // Refusing / locked store on read: same guarantees.
+          readError = new ApiKeyError({
+            reason: "storage",
+            detail: ApiKeyVault.KEY_STORE_LOCKED,
+          });
+          const lockedErr = yield* store.prepare("OPENAI_API_KEY", thread).pipe(Effect.flip);
+          assert.equal(lockedErr.reason, "storage");
+          assert.equal(lockedErr.message, ApiKeyVault.KEY_STORE_LOCKED);
+
+          // Full store on save: fails with actionable message and leaves existing keys intact.
+          readError = undefined;
+          writeError = new ApiKeyError({
+            reason: "storage",
+            detail: ApiKeyVault.KEY_STORE_FULL_WRITE,
+          });
+          const saveErr = yield* store
+            .save({
+              name: "ANTHROPIC_API_KEY",
+              label: "Anthropic",
+              scope: "all",
+              threadId: null,
+              expiresAt: null,
+              value: Redacted.make("fixture-second"),
+            })
+            .pipe(Effect.flip);
+          assert.equal(saveErr.reason, "storage");
+          assert.equal(saveErr.message, ApiKeyVault.KEY_STORE_FULL_WRITE);
+
+          writeError = undefined;
+          const listed = yield* store.list();
+          assert.deepStrictEqual(
+            listed.map((k) => k.id),
+            [saved.id],
+          );
+          const index = yield* store.peer!.index;
+          assert.isFalse(index[0]?.revision.deleted);
+          const ticket = yield* store.prepare("OPENAI_API_KEY", thread);
+          assert.equal(Redacted.value((yield* store.redeem(ticket)).value), "fixture-keep-me");
+        }),
+      () => (readError ? Effect.fail(readError) : Effect.void),
+      () => (writeError ? Effect.fail(writeError) : Effect.void),
+      undefined,
+      "Remote",
+    );
+  },
+);

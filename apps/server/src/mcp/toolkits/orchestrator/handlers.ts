@@ -2,16 +2,22 @@ import * as MonitorMcpService from "../../MonitorMcpService.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- one id for a link send without a clientRequestId.
 import * as NodeCrypto from "node:crypto";
 import {
+  type ApiKeyConnection,
   ApiKeyError,
+  type ApiKeyMetadata,
+  type ApiKeyProposal,
   type ProjectKeyAccess,
   type CommandId,
   assignedProjectKey,
+  isModalPart,
+  projectProviders,
   requestedKeyProvider,
   suggestedKeyProvider,
   type ThreadMetadataMcpUpdateInput,
   MessageId,
   NodeId,
   OrchestratorMcpFailure,
+  type OrchestratorMcpScheduledTask,
   type OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
@@ -43,6 +49,12 @@ import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { commandDenied } from "../../../secrets/ChatKeyScope.ts";
 import type { ProjectCaller } from "../../../secrets/ProjectCommands.ts";
+import {
+  completeConnection,
+  connectCard,
+  connectedLaunch,
+  proposeFor,
+} from "../../../secrets/ConnectRequest.ts";
 import { choiceUnderName, inScope } from "../../../secrets/ProjectAccess.ts";
 import {
   lacksOnlyProvider,
@@ -50,15 +62,21 @@ import {
   projectListing,
   projectTarget,
 } from "../../../secrets/ProjectKeys.ts";
+import { safeForOneUse } from "../../../secrets/ApiKeyLedger.ts";
+import { quoteCommand } from "../../../secrets/ToolDestination.ts";
 import { requireThreadScope } from "../../McpInvocationContext.ts";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 
 import {
   agentCapabilities,
+  agentScheduledTask,
+  agentTask,
   agentThreadInterrupt,
   agentThreadList,
   agentThreadRead,
@@ -140,7 +158,11 @@ const privateKeyCaller = (scope: McpInvocationContext.McpInvocationScope) =>
       (yield* callerThreadAccess(threads, shell.value)).restricted
     )
       return yield* denied();
-    return { ...scope.thread, projectId: shell.value.projectId };
+    return {
+      ...scope.thread,
+      projectId: shell.value.projectId,
+      subagent: shell.value.lineage.relationshipToParent === "subagent",
+    };
   });
 
 // A paired child may use an inherited grant. It cannot create a new
@@ -165,7 +187,7 @@ const explainKeyError = <A, E, R>(effect: Effect.Effect<A, E | ApiKeyError, R>) 
 
 /** Asking again for a saved key opens no card, so a key its provider refuses needs this way out. */
 const REFUSED_SAVED_KEY =
-  "If the provider refuses it, ask the user to replace it in Settings › API keys.";
+  "If the provider refuses it, ask the user to replace it in Settings › Providers.";
 
 const askAccess = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -175,6 +197,8 @@ const askAccess = (
   Effect.gen(function* () {
     if (caller.peerGrants) return yield* commandDenied();
     const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    // Compared with true: a store a test stands in answers every other field with a function.
+    const alone = (yield* ApiKeyStore.ApiKeyStore).alone === true;
     const otherRoot =
       access.repo && caller.peerRoot ? yield* Effect.promise(caller.peerRoot) : undefined;
     const result = yield* service.requestSecret(scope, {
@@ -182,8 +206,11 @@ const askAccess = (
       reason: "Use saved keys in commands.",
       apiKey: {
         name: access.keys[0]!.name,
+        ...(alone ? { alone } : {}),
         access:
           otherRoot && access.repo ? { ...access, repo: { ...access.repo, otherRoot } } : access,
+        // The card says that commands of this chat get the key itself too.
+        itself: true,
       },
     });
     if (result.status !== "asked")
@@ -201,6 +228,96 @@ const askAccess = (
     };
   });
 
+/** Asks the owner, in this chat, to give a key to exactly one program or address. */
+const askToConnect = (
+  scope: McpInvocationContext.McpInvocationScope,
+  key: ApiKeyMetadata,
+  proposal: ApiKeyProposal,
+  subagent: boolean,
+) =>
+  Effect.gen(function* () {
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+    const alone = (yield* ApiKeyStore.ApiKeyStore).alone === true;
+    const card = connectCard(key, proposal, yield* Clock.currentTimeMillis, alone);
+    const { status } = yield* service.requestSecret(scope, card);
+    if (status !== "asked")
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "The card could not be opened.",
+      });
+    return {
+      status,
+      note: `The owner is asked on a card here: "${card.label}" Keep working on what you can; the answer arrives as a message${proposal.connection.kind === "api" ? "" : ", with the command to run"}.${subagent ? " The card closes if this task ends first." : ""}`,
+    };
+  });
+
+/** The one-use command for keys this chat may use. `direct` keys reach it as themselves. */
+const approvedCommand = Effect.fn("ApiKeys.approvedCommand")(function* (
+  store: ApiKeyStore.ApiKeyStore["Service"],
+  { ticket, direct }: { readonly ticket: string; readonly direct: readonly string[] },
+  command = "<command> [args...]",
+) {
+  const cli = (yield* store.secretRunCommand).replace(/ run$/, " project");
+  const note = direct.length
+    ? `Works with any command in this chat, on this computer, once per call. It gets ${direct.join(", ")}.`
+    : "Run once on this computer. SDK variables are set for this command.";
+  return { command: `${cli} --ticket '${ticket}' -- ${command}  # ${note}` };
+});
+
+/**
+ * What the owner allowed in this chat covers every command here, so a proposal for one needs no
+ * second answer. A command reads the key from its environment: it gets the key itself where the
+ * owner's yes in this chat said so. Undefined when the proposal has to be reviewed.
+ */
+const allowedInChat = Effect.fn("ApiKeys.allowedInChat")(function* (
+  scope: McpInvocationContext.McpInvocationScope,
+  store: ApiKeyStore.ApiKeyStore["Service"],
+  name: string,
+  {
+    kind,
+    device,
+    delivery,
+    variable,
+    target,
+  }: Pick<ApiKeyConnection, "kind" | "device" | "delivery" | "variable" | "target">,
+  args: readonly string[],
+) {
+  const commands = store.projectCommands;
+  if (!commands || device !== commands.machine || (kind !== "command" && kind !== "api")) return;
+  const caller = yield* commandCaller(scope).pipe(Effect.option);
+  if (Option.isNone(caller)) return;
+  const allowed = yield* commands
+    .request(caller.value, [name], true, kind === "command")
+    .pipe(Effect.option);
+  if (Option.isNone(allowed)) return;
+  const { access, ticket, direct } = allowed.value;
+  if (access) {
+    const [key] = access.keys;
+    if (kind === "api" || !key) return;
+    // A key that all chats share and SSHCode keeps behind an address is asked for on the
+    // program's card. A key without an address, and the chat's own, on the chat's access card.
+    const own = (yield* store.list(caller.value.thread)).some(
+      (row) => row.id === key.id && row.scope === "chat",
+    );
+    if (key.endpoint !== null && !own) return;
+    const { status, note } = yield* askAccess(scope, caller.value, access);
+    return { status, note };
+  }
+  if (!ticket || !direct?.length) return;
+  // The command gets the key under its own name. SSHCode writes no line that also puts it into a
+  // setting of the shell or loader, whatever variable the proposal names.
+  if (kind === "api" || delivery !== "env" || !safeForOneUse(variable))
+    return yield* approvedCommand(store, { ticket, direct });
+  const program = quoteCommand([target, ...args]);
+  return yield* approvedCommand(
+    store,
+    { ticket, direct },
+    direct.includes(variable)
+      ? program
+      : `sh -c '${variable}="$${direct[0]}" exec "$@"' sh ${program}`,
+  );
+});
+
 const withBoardCompletion = (
   scope: McpInvocationContext.McpInvocationScope,
   result: OrchestratorMcpDelegateTaskResult,
@@ -213,6 +330,11 @@ const withBoardCompletion = (
       ? { ...result, notice: result.notice ? `${result.notice}\n${note}` : note }
       : result;
   });
+
+const scheduleAnswer = (
+  { thread }: McpInvocationContext.McpInvocationScope,
+  task: OrchestratorMcpScheduledTask,
+) => (thread === undefined ? task : agentScheduledTask(task, thread.threadId));
 
 const updateThread = (input: ThreadMetadataMcpUpdateInput) =>
   Effect.gen(function* () {
@@ -345,7 +467,9 @@ const handlers = {
         input,
         routerActive(),
       );
-      const result = yield* withBoardCompletion(scope, compactDelegateTaskResult(started));
+      const result = agentTask(
+        yield* withBoardCompletion(scope, compactDelegateTaskResult(started)),
+      );
       return feedback?.skipped.length ? { ...result, grades: feedback } : result;
     }),
   ),
@@ -406,8 +530,9 @@ const handlers = {
           rated && (summaryOffset === undefined || status.summary === undefined)
             ? withoutResult
             : status;
-        const withNotice =
-          summaryOffset === undefined ? yield* withBoardCompletion(scope, result) : result;
+        const withNotice = agentTask(
+          summaryOffset === undefined ? yield* withBoardCompletion(scope, result) : result,
+        );
         return feedback.skipped.length ? { ...withNotice, grades: feedback } : withNotice;
       }),
   ),
@@ -452,7 +577,10 @@ const handlers = {
           }
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.scheduleTask(scope, { ...input, prompt, schedule });
+          return scheduleAnswer(
+            scope,
+            yield* service.scheduleTask(scope, { ...input, prompt, schedule }),
+          );
         }),
     ),
     McpToolAccess.writes(
@@ -461,7 +589,7 @@ const handlers = {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.updateScheduledTask(scope, {
+          const updated = yield* service.updateScheduledTask(scope, {
             scheduledTaskId,
             projectId,
             prompt,
@@ -470,6 +598,7 @@ const handlers = {
             enabled,
             bindToCurrentThread,
           });
+          return scheduleAnswer(scope, updated);
         }),
     ),
   ),
@@ -491,7 +620,8 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.listScheduledTasks(scope, input);
+      const { tasks, ...result } = yield* service.listScheduledTasks(scope, input);
+      return { ...result, tasks: tasks.map((task) => scheduleAnswer(scope, task)) };
     }),
   ),
   delete_scheduled_task: McpToolAccess.writes((input) =>
@@ -513,12 +643,19 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       const keyStore = yield* ApiKeyStore.ApiKeyStore;
-      if (input.provider !== undefined && !requestedKeyProvider(input.name, input.provider))
+      // A key works without a provider SSHCode knows, so an unknown one is no reason to refuse.
+      const known = projectProviders.some((p) => p.provider === input.provider);
+      if (known && input.provider && !requestedKeyProvider(input.name, input.provider))
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
-          message: "Use a known provider variable that fits the name, e.g. OPENROUTER_API_KEY.",
+          message: "This provider does not fit the name. Leave provider out.",
         });
-      const provider = input.provider ?? suggestedKeyProvider(input.name);
+      const provider =
+        input.provider === undefined
+          ? suggestedKeyProvider(input.name)
+          : known
+            ? input.provider
+            : requestedKeyProvider(input.name, input.name)?.provider;
       const session = keyStore.projectCommands ? yield* commandCaller(scope) : undefined;
       const caller = session ? { threadId: session.thread } : yield* privateKeyCaller(scope);
       const available = yield* keyStore.list(caller.threadId);
@@ -526,6 +663,12 @@ const handlers = {
       const found =
         projectChoice(available, input.name) ??
         (session && choiceUnderName(available, session, input.name));
+      if (isModalPart(input.name) && !found?.projectKey?.pairId)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "Ask the owner to set the Modal pair in Settings › Providers, then call prepare_api_key.",
+        });
       // A key saved without a provider has nowhere to go. A card asks the owner to name it.
       const match =
         found && (provider === undefined || projectTarget(found, device)) ? found : undefined;
@@ -552,8 +695,8 @@ const handlers = {
           note: `Project key ready. Use prepare_api_key with ${input.name}. ${REFUSED_SAVED_KEY}`,
         };
       }
-      // Rotating older entries preserves their original machine scope.
-      const paired = keyStore.peer?.machine;
+      // Rotating older entries preserves their original machine scope. Alone, nothing syncs.
+      const paired = keyStore.alone === true ? undefined : keyStore.peer?.machine;
       const syncSupported =
         (paired === "Mac" || paired === "Remote") &&
         (yield* keyStore.list().pipe(
@@ -581,6 +724,9 @@ const handlers = {
           ...(input.suggestedExpiresAt === undefined
             ? {}
             : { suggestedExpiresAt: input.suggestedExpiresAt }),
+          // Saving or choosing a key here lets commands of this chat get it, and the card says so
+          // beside the provider it names. A key without one reaches every command as itself.
+          ...(session && provider !== undefined ? { itself: true as const } : {}),
         },
       });
       // A saved API key card answers api_key_saved; only a plain secret has a handle.
@@ -630,36 +776,61 @@ const handlers = {
         });
       const store = yield* ApiKeyStore.ApiKeyStore;
       if (input.connect) {
-        yield* privateKeyCaller(scope);
-        const { args, publicOptions, ...proposal } = input.connect;
+        const { subagent } = yield* privateKeyCaller(scope);
         const key = input.name
           ? projectChoice(
               (yield* store.list()).filter((row) => row.scope === "all"),
               input.name,
             )
           : undefined;
-        if (!key || key.scope !== "all" || input.names || !store.propose)
+        if (!input.name || input.names || !store.propose)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: "Connect one all-chat key by name.",
+            message: "Connect one key by name.",
           });
-        const connection = yield* store.propose(key.id, proposal, args ?? [], publicOptions);
-        const { device, tool, kind } = connection;
-        const managed = kind === "mcp" || kind === "harness" || kind === "api";
-        const installedCli =
-          device === store.peer?.machine
-            ? (yield* store.secretRunCommand).replace(/ run$/, " exec")
-            : "t3 secret exec";
-        const launch =
-          kind === "api"
-            ? "Use prepare_api_key again for an approved provider request."
-            : managed
-              ? "Applied on the next tool launch, once the destination has synced."
-              : `${installedCli} --kind ${kind} --tool ${tool} -- <command> [args...]`;
-        return {
-          proposed: { device, tool },
-          launch: "Pending in Settings › API keys. After approval, " + launch,
-        };
+        const { args = [], publicOptions, ...given } = input.connect;
+        // A computer by itself is the one an agent means, whichever name it picks from the schema.
+        const asked = store.alone === true ? { ...given, device: undefined } : given;
+        const proposal = completeConnection(asked, args, input.name, store.peer?.machine);
+        const allowed = yield* allowedInChat(scope, store, input.name, proposal, args);
+        if (allowed) return allowed;
+        if (!key) {
+          const own = projectChoice(yield* store.list(scope.thread.threadId), input.name);
+          if (!own) return yield* new ApiKeyError({ reason: "unavailable" });
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `${input.name} is saved for this chat only. Call prepare_api_key with {"name":"${input.name}"} and run any command here with it.`,
+          });
+        }
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const connection = yield* proposeFor(
+          store.propose,
+          service.connectRequests(scope, key.id),
+          key,
+          { given, proposal, args, publicOptions },
+        );
+        if (!key.connections?.some((c) => Equal.equals(c, connection))) {
+          const forChat = yield* (
+            store.projectCommands?.coversChat(scope.thread.threadId, key.id, connection) ??
+              Effect.succeed(false)
+          );
+          return yield* askToConnect(
+            scope,
+            key,
+            {
+              connection,
+              args,
+              ...(publicOptions?.length ? { publicOptions } : {}),
+              ...(forChat ? { forChat } : {}),
+            },
+            subagent,
+          );
+        }
+        // An address is connected for the key. Whether this chat may send there is asked below.
+        if (connection.kind !== "api" || connection.device !== store.peer?.machine) {
+          const { next } = yield* connectedLaunch(store, key.name, connection, args);
+          return { launch: `The owner already connected this. ${next}` };
+        }
       }
       if (store.projectCommands) {
         const session = yield* commandCaller(scope);
@@ -673,14 +844,7 @@ const handlers = {
             code: "invalid_request",
             message: "No access for this command.",
           });
-        const cli = (yield* store.secretRunCommand).replace(/ run$/, " project");
-        return {
-          command:
-            cli +
-            " --ticket '" +
-            permission.ticket +
-            "' -- <command> [args...]  # Run once on this computer. SDK variables are set for this command.",
-        };
+        return yield* approvedCommand(store, permission);
       }
       const caller = yield* privateKeyCaller(scope);
       const serverOption = yield* Effect.serviceOption(HttpServer.HttpServer);

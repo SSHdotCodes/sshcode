@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { HarnessComparison } from "./HarnessComparison";
 import { HarnessMascot } from "../HarnessMascot";
@@ -29,6 +30,8 @@ import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 
 const CONFIG = "__harness_config__";
+/** What `harnessDefaultsSummary` says of a harness without a choice of its own. */
+const NOTHING_CHOSEN = "Last used";
 
 export function HarnessDefaultsSettings() {
   const connectedEnvironments = usePrivateComputers(useSettingsScope().connectedEnvironments);
@@ -58,6 +61,40 @@ export function HarnessDefaultsSettings() {
   );
 }
 
+/** What a folded row holds, in words; opens it. */
+function FoldButton({
+  label,
+  summary,
+  changed,
+  open,
+  onToggle,
+}: {
+  readonly label: string;
+  readonly summary: string;
+  readonly changed: boolean;
+  readonly open: boolean;
+  readonly onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      aria-label={`${label}: ${summary}`}
+      onClick={onToggle}
+      className="flex min-w-0 items-center justify-end gap-1.5 rounded-sm text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    >
+      <span className={cn("truncate", changed && "text-foreground")}>{summary}</span>
+      <ChevronDownIcon
+        aria-hidden
+        className={cn("size-3.5 shrink-0 transition-transform", !open && "-rotate-90")}
+      />
+    </button>
+  );
+}
+
+/** More harnesses than this fold into one row, so General starts with its settings. */
+const SHOWN_HARNESSES = 3;
+
 function EnvironmentHarnessDefaults({
   environmentId,
   label,
@@ -84,7 +121,18 @@ function EnvironmentHarnessDefaults({
   const [openHarnesses, setOpenHarnesses] = useState<ReadonlySet<string>>(() => new Set());
   const state = query.data;
   const disabled = !permission || pending || !query.isSuccess;
+  const accountName = useAccountName();
+  const nameFor = (provider: ServerProvider) =>
+    accountName(provider.instanceId, provider.displayName ?? provider.instanceId, provider.driver);
   const available = availableDefaultHarnesses(providers);
+  const folds = available.length > SHOWN_HARNESSES;
+  const [showAll, setShowAll] = useState(false);
+  const changed = state
+    ? available.filter(
+        (provider) =>
+          harnessDefaultsSummary(harnessDefaultsControls(provider, state)) !== NOTHING_CHOSEN,
+      )
+    : [];
   const update = async (patch: HarnessDefaultsPatch) => {
     setPending(true);
     try {
@@ -144,7 +192,7 @@ function EnvironmentHarnessDefaults({
           "Last used",
           available.map((provider) => ({
             id: provider.instanceId,
-            label: provider.displayName ?? provider.instanceId,
+            label: nameFor(provider),
           })),
           (id) => void update({ defaultHarness: id as HarnessDefaultsPatch["defaultHarness"] }),
         )}
@@ -160,10 +208,31 @@ function EnvironmentHarnessDefaults({
           {query.error}
         </p>
       ) : null}
-      {state
+      {folds ? (
+        <SettingsRow
+          title="Model and effort"
+          description="What new chats start with, for each harness."
+          control={
+            <FoldButton
+              label={`Model and effort for each harness on ${label}`}
+              summary={
+                changed.length === 0
+                  ? `${available.length} on last used`
+                  : changed.length <= 2
+                    ? `Set for ${changed.map(nameFor).join(" and ")}`
+                    : `Set for ${changed.length} of ${available.length}`
+              }
+              changed={changed.length > 0}
+              open={showAll}
+              onToggle={() => setShowAll(!showAll)}
+            />
+          }
+        />
+      ) : null}
+      {state && (showAll || !folds)
         ? available.map((provider) => {
             const controls = harnessDefaultsControls(provider, state);
-            const name = provider.displayName ?? provider.instanceId;
+            const name = nameFor(provider);
             const patch = (
               value: NonNullable<HarnessDefaultsPatch["harnesses"]>[typeof provider.instanceId],
             ) => void update({ harnesses: { [provider.instanceId]: value } });
@@ -196,30 +265,19 @@ function EnvironmentHarnessDefaults({
                     ) : null
                   }
                   control={
-                    <button
-                      type="button"
-                      aria-expanded={isOpen}
-                      aria-label={`${name} defaults: ${harnessDefaultsSummary(controls)}`}
-                      onClick={() =>
+                    <FoldButton
+                      label={`${name} defaults`}
+                      summary={harnessDefaultsSummary(controls)}
+                      changed={controls.override !== undefined}
+                      open={isOpen}
+                      onToggle={() =>
                         setOpenHarnesses((current) => {
                           const next = new Set(current);
                           if (!next.delete(provider.instanceId)) next.add(provider.instanceId);
                           return next;
                         })
                       }
-                      className="flex min-w-0 items-center justify-end gap-1.5 rounded-sm text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    >
-                      <span className={cn("truncate", controls.override && "text-foreground")}>
-                        {harnessDefaultsSummary(controls)}
-                      </span>
-                      <ChevronDownIcon
-                        aria-hidden
-                        className={cn(
-                          "size-3.5 shrink-0 transition-transform",
-                          !isOpen && "-rotate-90",
-                        )}
-                      />
-                    </button>
+                    />
                   }
                 />
                 {isOpen ? (

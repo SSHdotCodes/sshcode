@@ -111,14 +111,54 @@ it("keeps restart guidance when a note includes earlier provider loss", () => {
   assert.include(note, "- monitor: CI");
 });
 
-it("mentions durable jobs only when something that can be one was lost", () => {
-  const subagent = { kind: "subagent" as const, label: "Audit" };
-  assert.notInclude(restartCancelledBackgroundWorkNote([subagent]), "Durable jobs");
-  for (const kind of ["shell", "monitor", "task"] as const)
-    assert.include(
-      restartCancelledBackgroundWorkNote([subagent, { kind, label: "build" }]),
-      "Durable jobs",
-    );
+it("says how long a command had run, and how to protect one that cost ten minutes", () => {
+  const shell = (label: string, ranSeconds?: number) => ({
+    kind: "shell" as const,
+    label,
+    ...(ranSeconds === undefined ? {} : { ranSeconds }),
+  });
+  const advice = "Start a long command again with monitor_start and durable:true";
+  const short = restartCancelledBackgroundWorkNote([shell("lint", 40), shell("test", 599)]);
+  assert.include(short, "- shell: lint\n- shell: test (ran 9m)");
+  assert.notInclude(short, advice);
+  const long = restartCancelledBackgroundWorkNote([shell("train", 7_500), shell("crashed")]);
+  assert.include(long, "- shell: train (ran 2h 5m)\n- shell: crashed\n");
+  assert.include(long, advice);
+});
+
+it("lists what still runs apart from what was cut", () => {
+  const cut = { kind: "shell" as const, label: "lint" };
+  const kept = { kind: "shell" as const, label: "train", monitorId: "monitor:1" };
+  const jobs = [
+    { monitorId: "monitor:1", description: "train", logPath: "/jobs/1/output.log" },
+    { monitorId: "monitor:2", description: "Paid run" },
+  ];
+  const running =
+    "Still running. Don't start these again; each wakes you when it ends:\n" +
+    "- train (monitor:1, /jobs/1/output.log)\n- Paid run (monitor:2)";
+  assert.equal(restartCancelledBackgroundWorkNote([kept], false, jobs), running);
+  const both = restartCancelledBackgroundWorkNote([cut, kept], false, jobs);
+  assert.include(both, "- shell: lint\n" + running);
+  assert.notInclude(both, "shell: train");
+  // It ended meanwhile, and its own message says so.
+  assert.equal(restartCancelledBackgroundWorkNote([kept]), "");
+  // Its end wakes the agent, so nothing has to continue the chat before.
+  assert.isFalse(isAwaitedWork({ ...kept, wakesAgent: true }));
+});
+
+it("names a newly kept command even behind ten existing jobs", () => {
+  const existing = Array.from({ length: 10 }, (_, i) => ({
+    monitorId: `monitor:${i}`,
+    description: "Build",
+  }));
+  const kept = { kind: "shell" as const, label: "Train", monitorId: "monitor:train" };
+  const note = restartCancelledBackgroundWorkNote([kept], false, [
+    ...existing,
+    { monitorId: kept.monitorId, description: "Train" },
+  ]);
+  assert.include(note, "Train (monitor:train)");
+  assert.include(note, "monitor_list");
+  assert.include(note, "and 1 more");
 });
 
 it("bounds the note so it cannot crowd out the turn's context", () => {
@@ -127,11 +167,8 @@ it("bounds the note so it cannot crowd out the turn's context", () => {
     label: `sleep ${index}`,
   }));
   const note = restartCancelledBackgroundWorkNote(work);
-  assert.lengthOf(note.split("\n"), 13);
+  assert.lengthOf(note.split("\n"), 12);
   assert.include(note, "- and 15 more");
-  assert.isTrue(
-    note.endsWith("Durable jobs survive: check monitor_list and logPath before relaunching."),
-  );
   const command = cancelledTurnItemWork({
     type: "command_execution",
     input: "x".repeat(10_000),

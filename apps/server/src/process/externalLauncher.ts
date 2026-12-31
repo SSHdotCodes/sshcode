@@ -828,6 +828,17 @@ const launchAndUnref = Effect.fn("externalLauncher.launchAndUnref")(function* (
   );
 });
 
+function isSafeBrowserUrl(target: string): boolean {
+  // oxlint-disable-next-line no-control-regex -- reject control characters in browser launch URLs
+  if (/[\u0000-\u001f\u007f]/.test(target)) return false;
+  try {
+    const parsed = new URL(target);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
   target: string,
 ): Effect.fn.Return<
@@ -835,6 +846,14 @@ const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
   ExternalLauncherError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
 > {
+  if (!isSafeBrowserUrl(target)) {
+    return yield* new ExternalLauncherBrowserSpawnError({
+      target,
+      command: "browser",
+      args: [],
+      cause: new Error("Browser target must be an http(s) URL."),
+    });
+  }
   const launch = yield* resolveBrowserLaunch(target);
   return yield* launchAndUnref(
     launch,

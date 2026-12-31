@@ -2,7 +2,13 @@ import * as ScheduledTaskState from "./ScheduledTaskState.ts";
 import * as ScheduledTaskStateTest from "./ScheduledTaskState.testkit.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
-import { ScheduledTaskUpsertInput, type ScheduledTaskId } from "@t3tools/contracts";
+import {
+  CommandId,
+  ScheduledTaskError,
+  ScheduledTaskUpsertInput,
+  ThreadId,
+  type ScheduledTaskId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -19,128 +25,9 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTasks from "./ScheduledTaskService.ts";
+import { input, makeHarness } from "./ScheduledTaskService.testkit.ts";
 
 const decodeInput = Schema.decodeUnknownSync(ScheduledTaskUpsertInput);
-const input = decodeInput({
-  commandId: "scheduled-message-test",
-  title: "Follow up",
-  prompt: "Review the result.",
-  enabled: true,
-  schedule: { type: "once", runAt: "2027-01-15T14:30:00.000Z" },
-  projectId: "project:test",
-  threadId: "thread:test",
-  workspaceStrategy: { type: "root" },
-  modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-  runtimeMode: "full-access",
-  interactionMode: "default",
-});
-
-const makeHarness = (
-  options: {
-    readonly raceAtClaim?: boolean;
-    readonly targetAlreadyUsed?: boolean;
-    readonly nonGit?: boolean;
-    readonly checkingProject?: Effect.Effect<void>;
-    /** What the project calls its main branch. */
-    readonly mainBranch?: string;
-    /** Runs in place of a send until it is cleared, like a dispatch the server is still working on. */
-    readonly holdSend?: Ref.Ref<Effect.Effect<void> | null>;
-    /** What the target chat holds, for the look at its queue before a repeating send. */
-    readonly records?: Ref.Ref<object>;
-  } = {},
-) =>
-  Effect.gen(function* () {
-    const poll = yield* Ref.make(Effect.void);
-    const sends: Array<
-      Parameters<ThreadManagement.ThreadManagementService["Service"]["sendToThread"]>[0]
-    > = [];
-    const launches: Array<ThreadLaunch.ThreadLaunchInput> = [];
-    let targetReads = 0;
-    const acceptedReceipts = new Set<string>();
-    const rejectedReceipts = new Set<string>();
-    const acceptedMessages = new Set<string>();
-    const dependencies = Layer.mergeAll(
-      NodeCrypto.layer,
-      Layer.succeed(Scheduler.Scheduler, {
-        register: <E, R>(_name: string, work: Effect.Effect<void, E, R>) =>
-          Effect.gen(function* () {
-            const context = yield* Effect.context<R>();
-            yield* Ref.set(poll, work.pipe(Effect.provideContext(context), Effect.ignoreCause));
-          }),
-      }),
-      Layer.mock(SecretRequests.SecretRequests)({}),
-      Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
-      Layer.mock(ThreadManagement.ThreadManagementService)({
-        sendToThread: (send) =>
-          Effect.gen(function* () {
-            const hold = options.holdSend === undefined ? null : yield* Ref.get(options.holdSend);
-            if (hold !== null) yield* hold;
-            sends.push(send);
-            acceptedReceipts.add(send.commandId);
-            acceptedMessages.add(send.messageId);
-            return {} as never;
-          }),
-        getThreadRecords: () =>
-          (options.records === undefined
-            ? Effect.succeed({ runs: [], messages: [] })
-            : Ref.get(options.records)) as never,
-        hasReceipt: (commandId, settings) =>
-          Effect.succeed(
-            acceptedReceipts.has(commandId) ||
-              (settings?.acceptedOnly !== true && rejectedReceipts.has(commandId)),
-          ),
-        getProjectThreadRecords: (target, fields) =>
-          target.projectId !== input.projectId
-            ? Effect.fail(new ThreadManagement.ThreadManagementThreadNotFoundError(target))
-            : Effect.sync(
-                () =>
-                  ({
-                    runs:
-                      options.targetAlreadyUsed ||
-                      (options.raceAtClaim &&
-                        fields.some((field) => field === "runs") &&
-                        targetReads++ > 0)
-                        ? [{}]
-                        : [],
-                  }) as never,
-              ),
-        getMessageCount: () => Effect.succeed(0),
-      }),
-      Layer.mock(ThreadLaunch.ThreadLaunchService)({
-        isNonGitProject: () =>
-          (options.checkingProject ?? Effect.void).pipe(Effect.as(options.nonGit === true)),
-        mainBranch: () => Effect.succeed(options.mainBranch ?? "main"),
-        launch: (launch) =>
-          Effect.sync(() => {
-            launches.push(launch);
-            if (options.raceAtClaim) rejectedReceipts.add(launch.commandId);
-            else {
-              acceptedReceipts.add(launch.commandId);
-              acceptedReceipts.add(`${launch.commandId}:initial-message`);
-              if (launch.initialMessage?.messageId)
-                acceptedMessages.add(launch.initialMessage.messageId);
-            }
-          }).pipe(
-            Effect.andThen(
-              options.raceAtClaim
-                ? Effect.fail(
-                    new ThreadLaunch.ThreadLaunchError({
-                      operation: "update-thread",
-                      commandId: launch.commandId,
-                      projectId: launch.projectId,
-                      cause: "Thread is no longer empty",
-                    }),
-                  )
-                : Effect.succeed({} as never),
-            ),
-          ),
-      }),
-    );
-    const layer = ScheduledTasks.layer.pipe(Layer.provide(dependencies));
-
-    const tick = ScheduledTaskStateTest.runTick(Ref.get(poll).pipe(Effect.flatten));
-    return { layer, tick, sends, launches, acceptedMessages };
-  });
 
 it.effect(
   "delivers overdue one-shot messages once without a client and keeps recurring jobs queued",
@@ -388,6 +275,26 @@ it.effect.each(["edit", "toggle"] as const)(
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );
 
+it.effect("a one-time wake that comes due while its chat asks a question waits in the queue", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness({ questionOpen: true });
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      yield* tasks.upsert(input);
+      yield* TestClock.setTime(Date.parse("2027-01-15T14:30:00.000Z"));
+      yield* h.tick;
+      expect(h.sends.map(({ mode, text }) => ({ mode, text }))).toEqual([
+        { mode: "queue", text: "Review the result." },
+      ]);
+      expect((yield* tasks.list()).tasks[0]).toMatchObject({
+        lastRunStatus: "succeeded",
+        lastRunError: null,
+      });
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
 it.effect("resumes a one-shot that replaced a recurring schedule after history expired", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
@@ -488,6 +395,19 @@ it.effect("runs a task saved with a worktree in a non-Git project at its folder"
       // A task stored with a worktree before this rule still runs in the folder.
       const sql = yield* SqlClient.SqlClient;
       yield* sql`UPDATE scheduled_tasks SET workspace_strategy_json = ${JSON.stringify({ type: "worktree", baseRef: "main" })}`;
+      const previous = (yield* tasks.list()).tasks[0]!;
+      yield* tasks.upsert({
+        ...input,
+        id: previous.id,
+        expectedEditMark: previous.editMark,
+        prompt: "Check the guide",
+        schedule: { type: "once", runAt: "2027-01-15T14:30:00.000Z", prepareWorkspace: true },
+        workspaceStrategy: previous.workspaceStrategy,
+      });
+      expect((yield* tasks.list()).tasks[0]).toMatchObject({
+        prompt: "Check the guide",
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+      });
       yield* TestClock.setTime(Date.parse("2027-01-15T14:30:05.000Z"));
       yield* h.tick;
       expect(h.launches).toHaveLength(1);
@@ -722,6 +642,78 @@ it.effect("records the scheduled time and skipped outcome for a missed fixed-tim
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );
 
+it.effect("a replacement message does not report the previous occurrence's chat as its own", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+    const h = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const { task } = yield* tasks.upsert(input);
+      yield* tasks.runNow({ id: task.id });
+      yield* tasks.upsert({
+        ...input,
+        id: task.id,
+        threadId: null,
+        schedule: { type: "once", runAt: "2027-01-16T14:30:00.000Z" },
+      });
+      const [replacement] = (yield* tasks.list()).tasks;
+      expect(replacement?.lastRunStatus).toBe("never");
+      expect(replacement?.lastRunThreadId).toBeUndefined();
+      expect((yield* tasks.listRuns({ id: task.id })).runs[0]?.threadId).toBe(input.threadId);
+    }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect(
+  "names the chat the latest run started, and none for a task that writes to one chat",
+  () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTasks.ScheduledTaskService;
+        const schedule = { type: "fixed_time", timeOfDay: "12:00" } as const;
+        const save = (id: string, threadId = input.threadId) =>
+          service.upsert({ ...input, commandId: CommandId.make(id), threadId, schedule });
+        const starts = (yield* save("starts", null)).task;
+        const writes = (yield* save("writes")).task;
+        const started = ThreadId.make("thread:started");
+        const chatOf = (id: string) =>
+          Effect.map(
+            service.list(),
+            ({ tasks }) => tasks.find((task) => task.id === id)?.lastRunThreadId,
+          );
+        expect(yield* chatOf(starts.id)).toBeUndefined();
+        yield* service.runNow({ id: starts.id });
+        yield* service.runNow({ id: writes.id });
+        // The harness starts no chat, so name the one a launch would have made.
+        const state = yield* ScheduledTaskState.ScheduledTaskState;
+        yield* state.update((current) => ({
+          ...current,
+          runs: current.runs.map((run) =>
+            run.taskId === starts.id ? { ...run, threadId: started } : run,
+          ),
+        }));
+        expect(yield* chatOf(starts.id)).toBe(started);
+        expect(yield* chatOf(writes.id)).toBeUndefined();
+
+        // A run that never went out has no chat; the one before it says nothing about it.
+        yield* state.update((current) => ({
+          ...current,
+          runs: [
+            {
+              ...current.runs.find((run) => run.taskId === starts.id)!,
+              id: CommandId.make("later"),
+              dispatchStatus: "failed" as const,
+              threadId: null,
+            },
+            ...current.runs,
+          ],
+        }));
+        expect(yield* chatOf(starts.id)).toBeUndefined();
+      }).pipe(Effect.provide(h.layer));
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
 it.effect("a schedule that keeps skipping never pushes its real runs out of the list", () =>
   Effect.gen(function* () {
     const late = DateTime.makeZonedUnsafe(
@@ -809,22 +801,43 @@ it.effect("a message scheduled from a new chat on Auto picks its model when it i
 const daily = { type: "fixed_time", timeOfDay: "09:00" } as const;
 const everyHour = { type: "interval", everyMs: 3_600_000 } as const;
 
+const holdHistory = Effect.gen(function* () {
+  const saving = yield* Deferred.make<void>();
+  const finish = yield* Deferred.make<void>();
+  let delayHistory = false;
+  return {
+    hold: () => {
+      delayHistory = true;
+    },
+    saving: Deferred.await(saving),
+    finish: Deferred.succeed(finish, undefined),
+    install: Effect.updateService(ScheduledTaskState.ScheduledTaskState, (state) => ({
+      ...state,
+      update: (change) =>
+        !delayHistory
+          ? state.update(change)
+          : Deferred.succeed(saving, undefined).pipe(
+              Effect.andThen(Deferred.await(finish)),
+              Effect.andThen(state.update(change)),
+            ),
+    })),
+  };
+});
+
 it.effect.each(["pause", "postpone"] as const)(
   "lets %s win while the scheduler saves the due message to history",
   (action) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
       const h = yield* makeHarness();
-      const saving = yield* Deferred.make<void>();
-      const finish = yield* Deferred.make<void>();
-      let delayHistory = false;
+      const history = yield* holdHistory;
       yield* Effect.gen(function* () {
         const tasks = yield* ScheduledTasks.ScheduledTaskService;
         const { task } = yield* tasks.upsert(input);
         yield* TestClock.setTime(Date.parse(task.nextRunAt!));
-        delayHistory = true;
+        history.hold();
         const tick = yield* h.tick.pipe(Effect.forkScoped);
-        yield* Deferred.await(saving);
+        yield* history.saving;
         const { task: edited } =
           action === "pause"
             ? yield* tasks.setEnabled({ id: task.id, enabled: false })
@@ -833,7 +846,7 @@ it.effect.each(["pause", "postpone"] as const)(
                 id: task.id,
                 schedule: { type: "once", runAt: "2027-01-16T14:30:00.000Z" },
               });
-        yield* Deferred.succeed(finish, undefined);
+        yield* history.finish;
         yield* Fiber.join(tick);
         expect(h.sends).toHaveLength(0);
         expect((yield* tasks.list()).tasks[0]).toMatchObject({
@@ -849,17 +862,105 @@ it.effect.each(["pause", "postpone"] as const)(
         yield* h.tick;
         yield* h.tick;
         expect(h.sends).toHaveLength(1);
+      }).pipe(Effect.provide(h.layer), history.install);
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect.each(["fixed", "window", "once", "catch up"] as const)(
+  "checks the clock after a slow history write before dispatching %s",
+  (kind) =>
+    Effect.gen(function* () {
+      const due = Date.parse("2027-01-15T09:00:00");
+      yield* TestClock.setTime(due - 60_000);
+      const h = yield* makeHarness();
+      const history = yield* holdHistory;
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        const { task } = yield* tasks.upsert(
+          decodeInput({
+            ...input,
+            schedule:
+              kind === "once"
+                ? { type: "once", runAt: DateTime.formatIso(DateTime.makeUnsafe(due)) }
+                : kind === "window"
+                  ? { type: "interval", hours: "09:00-17:00", everyMs: 60_000 }
+                  : { ...daily, runMissed: kind === "catch up" },
+          }),
+        );
+        const id = task.id;
+        yield* TestClock.setTime(due);
+        history.hold();
+        const tick = yield* h.tick.pipe(Effect.forkScoped);
+        yield* history.saving;
+        const now = kind === "once" ? due - 60_000 : due + 9 * 3_600_000;
+        yield* TestClock.setTime(now);
+        yield* history.finish;
+        yield* Fiber.join(tick);
+        const [current] = (yield* tasks.list()).tasks;
+        if (kind === "catch up") {
+          expect(h.sends).toHaveLength(1);
+          expect(current?.lastRunAt).toBe(DateTime.formatIso(DateTime.makeUnsafe(now)));
+        } else {
+          expect(h.sends).toHaveLength(0);
+          if (kind === "once") {
+            expect(current?.nextRunAt).toBe(task.nextRunAt);
+            expect((yield* tasks.listRuns({ id })).runs).toEqual([]);
+            yield* TestClock.setTime(due);
+          } else {
+            expect(current?.missedRunAt).toBe(kind === "fixed" ? task.nextRunAt : undefined);
+            expect((yield* tasks.listRuns({ id })).runs[0]?.dispatchStatus).toBe("skipped");
+            yield* TestClock.setTime(Date.parse("2027-01-16T09:00:00"));
+          }
+        }
+        yield* h.tick;
+        yield* h.tick;
+        expect(h.sends).toHaveLength(1);
+        expect((yield* tasks.listRuns({ id })).runs[0]?.dispatchStatus).toBe("dispatched");
+      }).pipe(Effect.provide(h.layer), history.install);
+    }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect.each(["sent", "lost"] as const)(
+  "a disk that fills up during a run doesn't leave it sending for good (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00.000Z"));
+      const records = yield* Ref.make<object>({ runs: [], messages: [] });
+      const h = yield* makeHarness({ records });
+      let room = Infinity;
+      yield* Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        const { task } = yield* tasks.upsert({ ...input, schedule: everyHour });
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+        // The start is saved, the end isn't.
+        room = 1;
+        yield* h.tick;
+        expect(h.sends).toHaveLength(1);
+        if (outcome === "sent")
+          yield* Ref.set(records, {
+            runs: [
+              {
+                id: "run:1",
+                userMessageId: h.sends[0]!.messageId,
+                status: "running",
+                completedAt: null,
+              },
+            ],
+            messages: [],
+          });
+        expect((yield* tasks.listRuns({ id: task.id })).runs).toMatchObject([
+          outcome === "sent"
+            ? { dispatchStatus: "dispatched", runStatus: "running" }
+            : { dispatchStatus: "interrupted", error: "The end of this run could not be saved." },
+        ]);
       }).pipe(
         Effect.provide(h.layer),
         Effect.updateService(ScheduledTaskState.ScheduledTaskState, (state) => ({
           ...state,
           update: (change) =>
-            !delayHistory
+            room-- > 0
               ? state.update(change)
-              : Deferred.succeed(saving, undefined).pipe(
-                  Effect.andThen(Deferred.await(finish)),
-                  Effect.andThen(state.update(change)),
-                ),
+              : Effect.fail(new ScheduledTaskError({ message: "The disk is full." })),
         })),
       );
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
@@ -1107,5 +1208,51 @@ it.effect("a delayed interval cannot start outside its days or hours, but Run no
       );
       expect(cleared.task.nextRunAt).toBe(DateTime.formatIso(DateTime.toUtc(at(18, 17, 15))));
     }).pipe(Effect.provide(h.layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
+);
+
+it.effect("resuming while another window moves a message uses the new time", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2027-01-15T12:00:00Z"));
+    const h = yield* makeHarness();
+    const reading = yield* Deferred.make<void>();
+    const edited = yield* Deferred.make<void>();
+    let delayRead = false;
+    const origin = Effect.gen(function* () {
+      if (delayRead) {
+        delayRead = false;
+        yield* Deferred.succeed(reading, undefined);
+        yield* Deferred.await(edited);
+      }
+      return { relayHookBaseUrl: null };
+    });
+    yield* Effect.gen(function* () {
+      const tasks = yield* ScheduledTasks.ScheduledTaskService;
+      const { task } = yield* tasks.upsert({ ...input, enabled: false });
+      delayRead = true;
+      const resuming = yield* tasks
+        .setEnabled({ id: task.id, enabled: true })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(reading);
+      const runAt = "2027-01-16T14:30:00.000Z";
+      yield* tasks.upsert({
+        ...input,
+        id: task.id,
+        enabled: false,
+        expectedEditMark: task.editMark,
+        schedule: { type: "once", runAt },
+      });
+      yield* Deferred.succeed(edited, undefined);
+      expect((yield* Fiber.join(resuming)).task.nextRunAt).toBe(runAt);
+      yield* TestClock.setTime(Date.parse("2027-01-15T14:30:00Z"));
+      yield* h.tick;
+      expect(h.sends).toHaveLength(0);
+      yield* TestClock.setTime(Date.parse(runAt));
+      yield* h.tick;
+      expect(h.sends).toHaveLength(1);
+    }).pipe(
+      Effect.provide(h.layer),
+      Effect.provideService(ScheduledTasks.ScheduledTaskWebhookOrigin, origin),
+    );
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, ScheduledTaskStateTest.layer))),
 );

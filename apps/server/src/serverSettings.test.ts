@@ -20,6 +20,8 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { providerInstanceEdit } from "@t3tools/shared/serverSettings";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -34,6 +36,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -44,6 +47,7 @@ import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as ServerSettingsModule from "./serverSettings.ts";
+import { FileWatch } from "./watchFiles.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
 
 const decodeSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
@@ -73,13 +77,12 @@ const layerServerSettings = () =>
 const layerWithReportedWrites = () =>
   layerServerSettings().pipe(
     Layer.provideMerge(
-      Layer.effect(
-        FileSystem.FileSystem,
+      Layer.effectContext(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
           const writes = yield* PubSub.unbounded<string>();
-          return FileSystem.FileSystem.of({
+          const files = FileSystem.FileSystem.of({
             ...fs,
             writeFileString: (file, text, options) =>
               fs
@@ -87,12 +90,20 @@ const layerWithReportedWrites = () =>
                 .pipe(Effect.tap(() => PubSub.publish(writes, file))),
             rename: (from, to) =>
               fs.rename(from, to).pipe(Effect.tap(() => PubSub.publish(writes, to))),
-            watch: (directory) =>
-              Stream.fromPubSub(writes).pipe(
-                Stream.filter((file) => path.dirname(file) === directory),
-                Stream.map((file) => ({ _tag: "Update" as const, path: path.basename(file) })),
-              ),
           });
+          return Context.make(FileSystem.FileSystem, files).pipe(
+            Context.add(FileWatch, (directory, names) =>
+              PubSub.subscribe(writes).pipe(
+                Effect.map((subscription) =>
+                  Stream.fromSubscription(subscription).pipe(
+                    Stream.filter((file) => path.dirname(file) === directory),
+                    Stream.map((file) => path.basename(file)),
+                    Stream.filter((name) => names.includes(name)),
+                  ),
+                ),
+              ),
+            ),
+          );
         }),
       ),
     ),
@@ -563,6 +574,44 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect(
+    "a file replaced just as a settings save finishes reaches the next foreground check",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.start;
+        const changes = yield* service.subscribeChanges;
+        yield* fs.writeFileString(settingsPath + ".next", '{"branchNamePrefix":"outside"}');
+        yield* service.updateSettings({ branchNamePrefix: "saved" });
+        assert.equal(yield* fs.readFileString(settingsPath), '{"branchNamePrefix":"outside"}');
+        yield* service.checkForFileChanges!;
+        assert.equal((yield* service.getSettings).branchNamePrefix, "outside");
+        yield* service.checkForFileChanges!;
+        yield* service.updateSettings({ branchNamePrefix: "after" });
+        const prefixes = yield* changes.pipe(
+          Stream.map((settings) => settings.branchNamePrefix),
+          Stream.take(3),
+          Stream.runCollect,
+        );
+        assert.deepEqual(prefixes, ["saved", "outside", "after"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerServerSettings()),
+        Effect.updateService(FileSystem.FileSystem, (fs) => ({
+          ...fs,
+          rename: (from, to) =>
+            Effect.gen(function* () {
+              yield* fs.rename(from, to);
+              if (to.endsWith("settings.json") && (yield* fs.exists(to + ".next"))) {
+                yield* fs.rename(to + ".next", to);
+              }
+            }),
+        })),
+      ),
+  );
+
   it.effect("a foreground check picks up an outside settings edit even without reports", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
@@ -678,7 +727,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
   it.effect("keeps the last good settings while the file is caught mid-write", () => {
     let parseFailed: Deferred.Deferred<void> | undefined;
     const logger = Logger.make(({ message }) => {
-      if (String(message).includes("failed to parse settings.json") && parseFailed !== undefined)
+      if (
+        String(message).includes("settings.json does not parse; keeping the last good settings") &&
+        parseFailed !== undefined
+      )
         Deferred.doneUnsafe(parseFailed, Exit.void);
     });
     return Effect.scoped(
@@ -716,6 +768,24 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     );
   });
 
+  it.effect("attaches the settings directory watch before start returns", () => {
+    let attached = 0;
+    const watchLayer = Layer.succeed(FileWatch, () =>
+      Effect.sync(() => {
+        attached += 1;
+        return Stream.empty;
+      }),
+    );
+    return Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      yield* service.start;
+      assert.equal(attached, 1);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerServerSettings().pipe(Layer.provideMerge(watchLayer))),
+    );
+  });
+
   it.effect("a file that does not parse at startup still stops resuming threads", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
@@ -733,7 +803,10 @@ it.layer(NodeServices.layer)("server settings", (it) => {
   it.effect("a save refused while the file is mid-write keeps the last good settings", () => {
     let parseFailed: Deferred.Deferred<void> | undefined;
     const logger = Logger.make(({ message }) => {
-      if (String(message).includes("failed to parse settings.json") && parseFailed !== undefined)
+      if (
+        String(message).includes("settings.json does not parse; keeping the last good settings") &&
+        parseFailed !== undefined
+      )
         Deferred.doneUnsafe(parseFailed, Exit.void);
     });
     return Effect.scoped(
@@ -1050,6 +1123,44 @@ it.layer(NodeServices.layer)("server settings", (it) => {
         ...(DEFAULT_RUNTIME_MODE === "full-access"
           ? {}
           : { defaultRuntimeMode: DEFAULT_RUNTIME_MODE }),
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("an older save keeps unknown choices and all readable Overview marks", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const futureChoice = { value: "compact", at: 4 };
+      const newer = { at: 3000 };
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({
+          sharedChoices: {
+            futureChoice,
+            overviewDone: { one: 1000, two: 2000, newer },
+          },
+        }),
+      );
+      assert.deepEqual((yield* service.getSettings).sharedChoices, {
+        overviewDone: { one: 1000, two: 2000 },
+      });
+      yield* service.updateSettings({ sharedChoices: { overviewDone: { one: 900, three: 4000 } } });
+      yield* service.updateSettings({ branchNamePrefix: "work" });
+      const saved = JSON.parse(yield* fs.readFileString(config.settingsPath));
+      assert.deepEqual(saved.sharedChoices, {
+        futureChoice,
+        overviewDone: { one: 1000, two: 2000, newer, three: 4000 },
+      });
+      yield* fs.writeFileString(
+        config.settingsPath,
+        JSON.stringify({ sharedChoices: { futureChoice } }),
+      );
+      yield* service.updateSettings({ sharedChoices: { followUp: { value: "steer", at: 5 } } });
+      assert.deepEqual(JSON.parse(yield* fs.readFileString(config.settingsPath)).sharedChoices, {
+        futureChoice,
+        followUp: { value: "steer", at: 5 },
       });
     }).pipe(Effect.provide(layerServerSettings())),
   );
@@ -3866,13 +3977,39 @@ it.layer(NodeServices.layer)("server settings", (it) => {
   );
 });
 
+// The five-second pause starts after the previous poll's file reads finish. A clock
+// jump during a real stat can skip every check and leave the subscriber waiting forever.
+const startOverlayPolling = Effect.gen(function* () {
+  const service = yield* ServerSettingsModule.ServerSettingsService;
+  const clock = yield* Clock.Clock;
+  const checked = yield* Queue.unbounded<void>();
+  yield* service.start.pipe(
+    Effect.provideService(Clock.Clock, {
+      ...clock,
+      sleep: (duration) =>
+        Duration.toMillis(duration) === 5_000
+          ? Effect.gen(function* () {
+              const timer = yield* Effect.forkChild(clock.sleep(duration), {
+                startImmediately: true,
+              });
+              yield* Queue.offer(checked, undefined);
+              yield* Fiber.join(timer);
+            })
+          : clock.sleep(duration),
+    }),
+  );
+  yield* Queue.take(checked);
+  const tick = TestClock.adjust("5 seconds").pipe(Effect.andThen(Queue.take(checked)));
+  return { tick };
+});
+
 it.effect("reloads the cloud provider overlay and emits additions, changes and removals", () =>
   Effect.gen(function* () {
     const service = yield* ServerSettingsModule.ServerSettingsService;
     const fs = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;
     const filePath = `${config.stateDir}/cloud-provider-instances.json`;
-    yield* service.start;
+    const { tick } = yield* startOverlayPolling;
     const changes = yield* service.subscribeChanges;
     for (const providers of [
       { codex: { driver: "codex", config: { binaryPath: "/nova/codex" } } },
@@ -3889,14 +4026,14 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
         Effect.forkChild,
       );
       yield* writeFileStringAtomically({ filePath, contents: JSON.stringify(providers) });
-      yield* TestClock.adjust("5 seconds");
+      yield* tick;
       const next = Option.getOrThrow(yield* Fiber.join(observed));
       assert.deepEqual(next.providerInstances, providers);
       assert.deepEqual((yield* service.getSettings).providerInstances, providers);
       assert.deepEqual((yield* service.getProviderPolicy).providerInstances, providers);
     }
     yield* fs.writeFileString(filePath, "{broken");
-    yield* TestClock.adjust("5 seconds");
+    yield* tick;
     assert.deepEqual((yield* service.getSettings).providerInstances, {});
   }).pipe(
     Effect.provide(layerServerSettings().pipe(Layer.provideMerge(NodeServices.layer))),

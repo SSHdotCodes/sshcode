@@ -1,7 +1,8 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { beforeEach, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../rightPanelLayout";
 import { selectThreadRightPanelState, useRightPanelStore } from "../rightPanelStore";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { revealThreadTerminal } from "./revealThreadTerminal";
@@ -16,6 +17,38 @@ beforeEach(() => {
   });
   useRightPanelStore.setState({ byThreadKey: {} });
 });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it.each(["maximized", "sheet", "inline"])(
+  "uncovers a running shell with a %s file panel",
+  (mode) => {
+    vi.stubGlobal("window", {
+      matchMedia: (query: string) => ({
+        matches: mode === "sheet" && query === RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY,
+      }),
+    });
+    const panels = useRightPanelStore.getState();
+    panels.open(threadRef, "files");
+    panels.setMaximized(threadRef, mode === "maximized");
+    revealThreadTerminal(threadRef, "running");
+    const next = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef);
+    expect(next.isOpen).toBe(mode !== "sheet");
+    expect(next.maximized).toBeFalsy();
+    expect(next.activeSurfaceId).toBe("files");
+    expect(
+      selectThreadTerminalUiState(
+        useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
+        threadRef,
+      ),
+    ).toMatchObject({
+      activeTerminalId: "running",
+      terminalOpen: true,
+    });
+  },
+);
 
 it("reveals a server-created setup terminal without adding a default shell", () => {
   revealThreadTerminal(threadRef, "setup-install");

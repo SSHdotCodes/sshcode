@@ -1,5 +1,5 @@
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   formatProviderResetTime,
@@ -188,4 +188,18 @@ describe("providerProblem", () => {
       "Codex is not installed.",
     );
   });
+});
+
+it("names a reset on the clock of the zone the device is in now", () => {
+  const reset = () =>
+    formatProviderResetTime("2026-11-04T04:30:00.000Z", now).replace(/\u202f/g, " ");
+  try {
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(reset()).toBe("8:30 PM");
+    // Kiritimati is 14 hours ahead of UTC, so no zone these tests start in has its times.
+    vi.stubEnv("TZ", "Pacific/Kiritimati");
+    expect(reset()).toBe("6:30 PM");
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

@@ -60,6 +60,44 @@ describe("add project shared logic", () => {
     );
   });
 
+  it("recognizes an owner with an enterprise suffix in repository shorthand", () => {
+    expect(normalizePastedCloneUrl("developer_team/repo")).toBe(
+      "https://github.com/developer_team/repo.git",
+    );
+    expect(normalizePastedCloneUrl("_local/repo")).toBe("_local/repo");
+    expect(normalizePastedCloneUrl("local_/repo")).toBe("local_/repo");
+  });
+
+  it("takes just the remote from a pasted git clone command", () => {
+    for (const url of [
+      "https://example.test/group/app.git",
+      "ssh://git@example.test/group/app",
+      "git@example.test:group/app.git",
+    ]) {
+      expect(normalizePastedCloneUrl(`  git clone ${url}  `)).toBe(url);
+    }
+    for (const other of [
+      "git clone ./local",
+      "git clone --bare https://example.test/a",
+      "git clone https://example.test/a dest",
+      "git clone https://example.test/a&&more",
+    ])
+      expect(normalizePastedCloneUrl(other)).toBe(other);
+  });
+
+  it("extracts the repository from a pasted gh repo clone command", () => {
+    expect(normalizePastedCloneUrl("gh repo clone org/app")).toBe("https://github.com/org/app.git");
+    const url = "https://example.test/org/app.git";
+    expect(normalizePastedCloneUrl(`gh repo clone ${url}`)).toBe(url);
+    expect(normalizePastedCloneUrl(`gh repo clone ${url} dest`)).toBe(`gh repo clone ${url} dest`);
+    expect(normalizePastedCloneUrl("gh repo clone org/app dest")).toBe(
+      "gh repo clone org/app dest",
+    );
+    expect(normalizePastedCloneUrl("gh repo clone org/app -- --depth=1")).toBe(
+      "gh repo clone org/app -- --depth=1",
+    );
+  });
+
   it("keeps explicit clone URLs and local paths unchanged", () => {
     expect(normalizePastedCloneUrl("https://gitlab.com/group/project.git")).toBe(
       "https://gitlab.com/group/project.git",
@@ -117,6 +155,24 @@ describe("add project shared logic", () => {
     expect(getCloneDirectoryName("https://github.com/acme/123.git")).toBe("123");
     expect(getCloneDirectoryName("https://github.com/acme/123")).toBe("123");
     expect(getCloneDirectoryName("git@github.com:acme/123.git")).toBe("123");
+  });
+
+  it("suggests the checkout name for a clone of its .git directory", () => {
+    expect(getCloneDirectoryName("/work/tool/.git")).toBe("tool");
+    expect(getCloneDirectoryName("C:\\work\\tool\\.git\\")).toBe("tool");
+    expect(getCloneDirectoryName("ssh://git@example.test:2222/123/.git/")).toBe("123");
+    expect(getCloneDirectoryName("git@example.test:tool/.git")).toBe("tool");
+    expect(getCloneDirectoryName("file:///work/tool/.git")).toBe("tool");
+    for (const path of [
+      "./.git",
+      "../.git",
+      "~/.git",
+      "C:\\.git",
+      "example.test:.git",
+      "https://example.test:2222/.git",
+    ]) {
+      expect(getCloneDirectoryName(path)).toBe("");
+    }
   });
 
   it("proposes no clone folder for a link that names no repository", () => {

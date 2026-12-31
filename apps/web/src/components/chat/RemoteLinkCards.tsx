@@ -16,7 +16,6 @@ import {
   remoteThreadLinkEntries,
   supportsRemoteThreadLinks,
 } from "@t3tools/client-runtime/thread-links";
-import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { useConnectedEnvironmentIds } from "~/state/environments";
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
@@ -65,8 +64,8 @@ export function RemoteLinkRequestCard({
   const [busy, setBusy] = useState<"approve" | "decline" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ended = remote.state === "ended";
-  const privateLabel = usePrivacyLabel();
-  const name = privateLabel("Chat", linkId, remoteLinkPeerName(remote));
+  // Whoever answers needs the real names, also while names are hidden elsewhere.
+  const name = remoteLinkPeerName(remote);
 
   const answer = async (action: "approve" | "decline") => {
     setBusy(action);
@@ -104,7 +103,7 @@ export function RemoteLinkRequestCard({
         </p>
         <p className="text-sm text-muted-foreground">
           {remote.peerFolder
-            ? `Their folder: “${privateLabel("Folder", remote.peerFolder.label, remote.peerFolder.label)}” (${remoteLinkFolderAccess(remote.peerFolder)})`
+            ? `Their folder: “${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
             : "Their folder: not shared"}
         </p>
       </div>
@@ -176,8 +175,8 @@ export function RemoteLinkHeldMessageCard({
   const [busy, setBusy] = useState<"deliver" | "discard" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ended = remote.state === "ended";
-  const privateLabel = usePrivacyLabel();
-  const name = privateLabel("Chat", linkId, remoteLinkPeerName(remote));
+  // Whoever answers needs the real names, also while names are hidden elsewhere.
+  const name = remoteLinkPeerName(remote);
   const visible = visibleGuestPrompt(held.text);
 
   const answer = async (action: "deliver-held" | "discard-held") => {
@@ -269,7 +268,6 @@ type ComposerCardDescriptor =
 /** Remote request/review cards docked directly above the composer. */
 export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const thread = useThreadShell(threadRef);
-  const privateLabel = usePrivacyLabel();
   const configs = useServerConfigs();
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote, {
     reportFailure: false,
@@ -434,7 +432,7 @@ export function RemoteLinkComposerCards({ threadRef }: { readonly threadRef: Sco
     >
       {cards.map((card, cardIndex) => {
         const expanded = expandedIds.has(card.id);
-        const from = privateLabel("Chat", card.entry.link.id, remoteLinkPeerName(card.remote));
+        const from = remoteLinkPeerName(card.remote);
         const collapsedLabel =
           card.kind === "request"
             ? `Link request from “${from}”`

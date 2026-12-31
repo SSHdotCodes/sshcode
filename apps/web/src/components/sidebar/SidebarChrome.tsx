@@ -179,8 +179,8 @@ function SidebarUtilityItem({
 
 /**
  * Settings, pull requests, usage and the update button. `inline` is the chat list's bottom
- * bar, where they follow the bell in the mock's order and the Back of a utility page is an
- * icon among them.
+ * bar, where they follow the bell in the mock's order. The chat list stays beside a utility
+ * page there, so they stay too, after an icon for Back.
  */
 export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   inline = false,
@@ -196,6 +196,9 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
   });
   const isOnUsagePage = useLocation({
     select: (location) => location.pathname === "/usage",
+  });
+  const isOnPullRequestsPage = useLocation({
+    select: (location) => location.pathname === "/pull-requests",
   });
   const pullRequestsSupported = usePullRequestsSupported();
   const closeMobileSidebar = useCallback(() => {
@@ -232,28 +235,26 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
       <SidebarMenu className="w-auto max-w-full shrink-0 flex-row flex-wrap items-center justify-end">
         {isOnUtilityPage ? (
           <SidebarUtilityItem icon={<ArrowLeftIcon />} label="Back" onClick={handleBackClick} />
-        ) : (
-          <>
-            {pullRequestsSupported ? (
-              <SidebarUtilityItem
-                icon={<PullRequestGlyph.pullRequest />}
-                label="Pull requests"
-                onClick={handlePullRequestsClick}
-              />
-            ) : null}
-            <SidebarUtilityItem
-              icon={<ChartNoAxesColumnIcon />}
-              label="Usage"
-              isActive={isOnUsagePage}
-              onClick={handleUsageClick}
-            />
-            <SidebarUtilityItem
-              icon={<SettingsIcon />}
-              label="Settings"
-              onClick={handleSettingsClick}
-            />
-          </>
-        )}
+        ) : null}
+        {pullRequestsSupported ? (
+          <SidebarUtilityItem
+            icon={<PullRequestGlyph.pullRequest />}
+            label="Pull requests"
+            isActive={isOnPullRequestsPage}
+            onClick={handlePullRequestsClick}
+          />
+        ) : null}
+        <SidebarUtilityItem
+          icon={<ChartNoAxesColumnIcon />}
+          label="Usage"
+          isActive={isOnUsagePage}
+          onClick={handleUsageClick}
+        />
+        <SidebarUtilityItem
+          icon={<SettingsIcon />}
+          label="Settings"
+          onClick={handleSettingsClick}
+        />
         <SidebarUpdatePill />
       </SidebarMenu>
     );

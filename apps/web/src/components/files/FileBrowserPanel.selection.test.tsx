@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { FileTree as FileTreeModel } from "@pierre/trees";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { act } from "react";
+import { type ContextMenuItem, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { act, Activity } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -48,24 +48,27 @@ vi.mock("~/composerHandleContext", () => ({ useComposerHandleContext: () => null
 vi.mock("~/fileContextMenu", () => ({ useFileContextMenu: () => ({}) }));
 
 import FileBrowserPanel from "./FileBrowserPanel";
+import * as changes from "./projectEntryChanges";
 
 const model = () => mocks.model as FileTreeModel;
 const onOpenFile = vi.fn();
 let root: Root;
 let host: HTMLElement;
-const show = (selectedPath: string | null, revealId = 0) =>
+const show = (selectedPath: string | null, revealId = 0, chat: "visible" | "hidden" = "visible") =>
   act(async () =>
     root.render(
-      <FileBrowserPanel
-        environmentId={EnvironmentId.make("local")}
-        threadId={ThreadId.make("thread")}
-        cwd="/repo"
-        projectName="Project"
-        selectedPath={selectedPath}
-        selectedPathRevealId={revealId}
-        onOpenFile={onOpenFile}
-        workspaceMutationId={null}
-      />,
+      <Activity mode={chat}>
+        <FileBrowserPanel
+          environmentId={EnvironmentId.make("local")}
+          threadId={ThreadId.make("thread")}
+          cwd="/repo"
+          projectName="Project"
+          selectedPath={selectedPath}
+          selectedPathRevealId={revealId}
+          onOpenFile={onOpenFile}
+          workspaceMutationId={null}
+        />
+      </Activity>,
     ),
   );
 /** What the tree does with a click on a row. */
@@ -138,6 +141,34 @@ it("opens a file again after the panel went on to something the list has no row 
   expect(onOpenFile).toHaveBeenCalledWith("a.ts");
 });
 
+it("opens files and follows the folder after its chat was behind another one", async () => {
+  const listed = mocks.directory;
+  try {
+    await click("a.ts");
+    await show("a.ts", 0, "hidden");
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+    await show("a.ts");
+    await click("b.ts");
+    expect(onOpenFile).toHaveBeenCalledWith("b.ts");
+    await show("b.ts");
+
+    mocks.directory = {
+      ...listed,
+      entries: [
+        { path: "lib", kind: "directory" },
+        { path: "c.ts", kind: "file" },
+      ],
+    };
+    await show("b.ts");
+    expect(model().getItem("src/")).toBeNull();
+    await act(async () => model().getItem("lib/")!.select());
+    await click("c.ts");
+    expect(onOpenFile).toHaveBeenCalledWith("c.ts");
+  } finally {
+    mocks.directory = listed;
+  }
+});
+
 it("opens nothing by itself when several rows were marked", async () => {
   await click("a.ts");
   await show("a.ts");
@@ -154,6 +185,37 @@ it("leaves a marked folder alone", async () => {
   await act(async () => model().getItem("src/")!.select());
   await show(null);
   expect(model().getSelectedPaths()).toEqual(["src/"]);
+});
+
+it("undoes the delete named in the open menu even if another window deletes a file", async () => {
+  const first = { project: "repo", path: "first.txt", deletedId: "first", at: 1 };
+  const second = { ...first, path: "second.txt", deletedId: "second" };
+  const allowed = vi.spyOn(changes, "canChangeEntries").mockReturnValue(true);
+  const latest = vi.spyOn(changes, "lastDeletedEntry").mockReturnValue(first);
+  const restored: string[] = [];
+  const restore = vi.spyOn(changes, "restoreEntry").mockImplementation(async (_, entry) => {
+    restored.push(entry.deletedId);
+  });
+  vi.stubGlobal("desktopBridge", {
+    showContextMenu: async (items: ContextMenuItem[]) => {
+      latest.mockReturnValue(second);
+      return items.find((item) => item.label === "Undo delete of “first.txt”")?.id;
+    },
+  });
+  try {
+    await act(async () => {
+      host
+        .querySelector("[data-file-browser-panel]")!
+        .lastElementChild!.dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+        );
+    });
+    expect(restored).toEqual(["first"]);
+  } finally {
+    restore.mockRestore();
+    latest.mockRestore();
+    allowed.mockRestore();
+  }
 });
 
 const searchBox = () => host.querySelector("input")!;

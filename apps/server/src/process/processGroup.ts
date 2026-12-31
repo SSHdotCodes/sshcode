@@ -15,8 +15,8 @@ const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 export const ProcessGroup = Schema.Struct({ pid: Schema.Number, startTime: Schema.String });
 export type ProcessGroup = typeof ProcessGroup.Type;
 
-/** When the process group that `pid` leads started, across reboots. Undefined when it is gone. */
-export const linuxGroupStartTime = async (pid: number) => {
+/** When this member of a process group started, across reboots. Defaults to its leader. */
+export const linuxGroupStartTime = async (pid: number, group = pid) => {
   const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
     // The process can disappear either before opening stat or during the read.
     if (
@@ -29,10 +29,32 @@ export const linuxGroupStartTime = async (pid: number) => {
   });
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   const boot = await NodeFSP.readFile("/proc/sys/kernel/random/boot_id", "utf8");
-  return fields[0] === "Z" || Number(fields[2]) !== pid || fields[19] === undefined
+  return fields[0] === "Z" || Number(fields[2]) !== group || fields[19] === undefined
     ? undefined
     : `${boot.trim()}:${fields[19]}`;
 };
+
+/** A shell can die on TERM before a worker in its group. Remember those workers
+ * while the leader still proves which group we own, so escalation stays safe. */
+export async function linuxGroupWorkers(group: number) {
+  const workers = new Map<number, string>();
+  const parents = new Set([group]);
+  for (const parent of parents) {
+    const children = await NodeFSP.readFile(
+      `/proc/${parent}/task/${parent}/children`,
+      "utf8",
+    ).catch(() => "");
+    for (const child of children.trim().split(/\s+/u)) {
+      const pid = Number(child);
+      if (pid <= 1 || parents.has(pid)) continue;
+      const started = await linuxGroupStartTime(pid, group).catch(() => undefined);
+      if (!started) continue;
+      workers.set(pid, started);
+      parents.add(pid);
+    }
+  }
+  return workers;
+}
 
 const darwinGroupStartTime = async (pid: number) => {
   const { stdout } = await execFile("/bin/ps", ["-p", String(pid), "-o", "pgid=,lstart="], {

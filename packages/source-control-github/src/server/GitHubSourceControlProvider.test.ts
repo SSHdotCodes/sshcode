@@ -8,7 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
@@ -78,6 +78,7 @@ const node = (number: number, headRefName: string, owner = "acme") => ({
 function harness(input: {
   readonly remotes: string;
   readonly api: Partial<GitHubApi.GitHubApi["Service"]>;
+  readonly execute?: SourceControlHost.SourceControlHost["Service"]["git"]["execute"];
   readonly localBranches?: ReadonlyArray<string>;
   readonly resolved?: string;
   /** Fails the local branch listing, the first git read a checkout makes. */
@@ -92,11 +93,13 @@ function harness(input: {
         return value;
       });
   const hostGit: Partial<SourceControlHost.SourceControlHost["Service"]["git"]> = {
-    execute: (args) =>
-      Effect.sync(() => {
-        git.push(["execute", args.args]);
-        return processOutput("");
-      }),
+    execute:
+      input.execute ??
+      ((args) =>
+        Effect.sync(() => {
+          git.push(["execute", args.args]);
+          return processOutput("");
+        })),
     resolvePrimaryRemoteName: () => Effect.succeed("origin"),
     readConfigValue: () => Effect.succeed("git@github.com:acme/web.git"),
     ensureRemote: (args) =>
@@ -716,7 +719,7 @@ describe("GitHubSourceControlProvider.checkoutChangeRequest", () => {
           "fetchRemoteTrackingBranch",
           { cwd: "/repo", remoteName: "origin", remoteBranch: "feature/x" },
         ],
-        ["execute", ["branch", "feature/x", "refs/remotes/origin/feature/x"]],
+        ["execute", ["branch", "--", "feature/x", "refs/remotes/origin/feature/x"]],
         ["switchRef", { cwd: "/repo", refName: "feature/x" }],
         [
           "setBranchUpstream",
@@ -725,6 +728,61 @@ describe("GitHubSourceControlProvider.checkoutChangeRequest", () => {
       ]);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect("fast-forwarding a previously checked out PR keeps an ignored file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "pr-ignored-" });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const git = (args: ReadonlyArray<string>) =>
+        spawner.exitCode(ChildProcess.make("git", args, { cwd })).pipe(
+          Effect.orDie,
+          Effect.flatMap((code) =>
+            code === 0
+              ? Effect.succeed(processOutput(""))
+              : Effect.fail(
+                  new GitCommandError({
+                    cwd,
+                    operation: "test",
+                    command: "git",
+                    detail: "Git refused.",
+                  }),
+                ),
+          ),
+        );
+      yield* git(["init", "-b", "feature/x"]);
+      yield* git(["config", "user.name", "Test"]);
+      yield* git(["config", "user.email", "test@example.com"]);
+      yield* git(["commit", "--allow-empty", "-m", "Base"]);
+      yield* fs.writeFileString(`${cwd}/.env`, "defaults");
+      yield* git(["add", "-f", ".env"]);
+      yield* git(["commit", "-m", "Add defaults"]);
+      yield* git(["update-ref", "refs/remotes/origin/feature/x", "HEAD"]);
+      yield* git(["reset", "--hard", "HEAD~1"]);
+      yield* fs.writeFileString(`${cwd}/.git/info/exclude`, ".env\n");
+      yield* fs.writeFileString(`${cwd}/.env`, "mine");
+      const { layer } = harness({
+        remotes: remotesOutput(["origin", "git@github.com:acme/web.git"]),
+        localBranches: ["feature/x"],
+        execute: ({ args }) => git(args),
+        api: {
+          graphql: () =>
+            Effect.succeed(
+              encodeJson({ data: { repository: { pullRequest: node(5, "feature/x") } } }),
+            ),
+        },
+      });
+      const gh = yield* GitHubSourceControlProvider.make.pipe(Effect.provide(layer));
+      const attempt = yield* Effect.exit(gh.checkoutChangeRequest({ cwd, reference: "5" }));
+      assert.equal(yield* fs.readFileString(`${cwd}/.env`), "mine");
+      assert.equal(attempt._tag, "Failure");
+      yield* fs.remove(`${cwd}/.env`);
+      yield* git(["config", "branch.feature/x.mergeOptions", "--squash"]);
+      yield* gh.checkoutChangeRequest({ cwd, reference: "5" });
+      assert.equal(yield* fs.readFileString(`${cwd}/.env`), "defaults");
+      yield* git(["diff", "--quiet", "refs/remotes/origin/feature/x", "HEAD"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect("refuses a fork checkout when the base's default branch cannot be read", () => {
     const { layer, git } = harness({

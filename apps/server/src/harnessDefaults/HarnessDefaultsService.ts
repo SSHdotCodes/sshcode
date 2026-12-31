@@ -23,6 +23,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerConfig from "../config.ts";
+import { watchFiles } from "../watchFiles.ts";
 import { patchHarnessDefaults, mergeModelEfforts } from "@t3tools/shared/harnessDefaults";
 
 export class HarnessDefaultsService extends Context.Service<
@@ -199,8 +200,7 @@ const make = Effect.gen(function* () {
       );
   });
   if (onRemote) {
-    yield* fs.watch(config.stateDir).pipe(
-      Stream.filter((event) => path.resolve(config.stateDir, event.path) === filePath),
+    yield* watchFiles(path.dirname(filePath), [path.basename(filePath)]).pipe(
       Stream.runForEach(() => refresh),
       Effect.ignore,
       Effect.forkScoped,

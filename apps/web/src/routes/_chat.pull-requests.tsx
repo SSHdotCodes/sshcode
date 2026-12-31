@@ -1,4 +1,4 @@
-import { usePrivateComputers } from "../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivateComputers } from "../hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
   PullRequestSpeedMode,
@@ -406,6 +406,7 @@ function PullRequestsRouteView() {
     sort === "ready" || sort === "largest" || sort === "smallest" ? "eager" : "visible";
   const navigate = useNavigate({ from: Route.fullPath });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const privateLabel = usePrivacyLabel();
   const environments = usePrivateComputers(useEnvironments().environments);
   // Every connected environment that has said it can list pull requests. Sorted, so the query
   // keys, the scope key and the stored snapshot all read the same whichever order the
@@ -456,12 +457,22 @@ function PullRequestsRouteView() {
   const projectsKnown = useAllEnvironmentShellsBootstrapped();
   // Only the projects the page can actually read: one on an environment that cannot list pull
   // requests could neither be listed nor acted on, and the Scratch folder is never a repository.
-  const projects = useMemo(
+  const reviewProjects = useMemo(
     () =>
       allProjects.filter(
-        (project) => !project.isScratch && environmentIds.includes(project.environmentId),
+        (project) =>
+          !project.isScratch &&
+          capableEnvironments.some((env) => env.environmentId === project.environmentId),
       ),
-    [allProjects, environmentIds],
+    [allProjects, capableEnvironments],
+  );
+  // Filtering the list must not change the checkout of a review already open beside it.
+  const projects = useMemo(
+    () =>
+      scopedEnvironmentId === null
+        ? reviewProjects
+        : reviewProjects.filter((project) => project.environmentId === scopedEnvironmentId),
+    [reviewProjects, scopedEnvironmentId],
   );
   const environmentLabels = useMemo(
     () =>
@@ -484,39 +495,50 @@ function PullRequestsRouteView() {
     [environmentLabels, projects, scopedProject],
   );
 
-  // A link from a thread or the sidebar only knows the repository, so the owning project is
-  // resolved here; an explicit `projectId` in the URL still wins.
-  const selectedHost = search.selectedHost ?? search.host;
-  const projectIdForRepository = useMemo(() => {
-    const repository = search.repository?.toLowerCase();
-    if (repository === undefined) return undefined;
-    const identity = projects.find(
-      (project) =>
-        project.repositoryIdentity?.owner &&
-        project.repositoryIdentity.name &&
-        `${project.repositoryIdentity.owner}/${project.repositoryIdentity.name}`.toLowerCase() ===
-          repository &&
-        // The same `owner/name` can exist on two hosts. Without this the first match wins, and
-        // a link that named its host opens the pull request from the other one.
-        (selectedHost === undefined ||
-          pullRequestHostOf(
-            project.repositoryIdentity,
-            project.repositoryIdentity.provider as SourceControlProviderKind,
-          ) === selectedHost.toLowerCase()),
-    );
-    return identity?.id;
-  }, [projects, selectedHost, search.repository]);
-
-  // The selection is resolved the same way the scope is: an id no connected environment has can
-  // never be read here, and one that arrived before the projects did is not yet wrong.
-  const linkedProjectId = useMemo(
-    () => resolveProjectScope(search.selectedProjectId, projects, projectsKnown),
-    [projects, projectsKnown, search.selectedProjectId],
+  // Clicking a row and following its URL must resolve the same tab, even when a host
+  // search omitted the project or a cached row names a checkout that has gone away.
+  const selectionProjectId = useCallback(
+    (
+      environmentId: EnvironmentId | null,
+      projectId: ProjectId | undefined,
+      repository: string | undefined,
+      host: string | undefined,
+    ) => {
+      if (
+        projectId &&
+        (!projectsKnown ||
+          reviewProjects.some(
+            (project) =>
+              project.id === projectId &&
+              (environmentId === null || project.environmentId === environmentId),
+          ))
+      ) {
+        return projectId;
+      }
+      const name = repository?.toLowerCase();
+      const match =
+        name &&
+        reviewProjects.find((project) => {
+          if (environmentId !== null && project.environmentId !== environmentId) return false;
+          const identity = project.repositoryIdentity;
+          return (
+            identity?.owner &&
+            identity.name &&
+            `${identity.owner}/${identity.name}`.toLowerCase() === name &&
+            (host === undefined ||
+              pullRequestHostOf(identity, identity.provider as SourceControlProviderKind) ===
+                host.toLowerCase())
+          );
+        });
+      if (match) return match.id;
+      // A scoped link may name a project whose repository identity is not known.
+      return environmentId === null || scopedProject?.environmentId === environmentId
+        ? scopedProjectId
+        : undefined;
+    },
+    [reviewProjects, projectsKnown, scopedProject, scopedProjectId],
   );
-  // The scope filter stands in as a last resort: a link can carry `projectId` with a repository
-  // whose identity the inference above cannot match, and refusing to open it because of the
-  // weaker signal would ignore the stronger one the URL spelled out.
-  const selectedProjectId = linkedProjectId ?? projectIdForRepository ?? scopedProjectId;
+  const selectedHost = search.selectedHost ?? search.host;
   // Which server the selection belongs to. Named by the URL where a link had one to give;
   // otherwise the project id decides, and only where exactly one server has that project.
   // A named server still connecting is kept named rather than falling back: falling back while
@@ -531,9 +553,25 @@ function PullRequestsRouteView() {
     scopedEnvironmentId ??
       (capableEnvironments.length === 1 ? capableEnvironments[0]!.environmentId : null),
   );
+  const selectedProjectId = useMemo(
+    () =>
+      selectionProjectId(
+        selectedEnvironmentId,
+        search.selectedProjectId,
+        search.repository,
+        selectedHost,
+      ),
+    [
+      selectionProjectId,
+      selectedEnvironmentId,
+      search.selectedProjectId,
+      search.repository,
+      selectedHost,
+    ],
+  );
   const selectedProject = useMemo(
-    () => findScopedProject(projects, selectedEnvironmentId, selectedProjectId),
-    [projects, selectedEnvironmentId, selectedProjectId],
+    () => findScopedProject(reviewProjects, selectedEnvironmentId, selectedProjectId),
+    [reviewProjects, selectedEnvironmentId, selectedProjectId],
   );
   // One panel for the page rather than one per server: the surfaces carry the server they were
   // read from, so tabs from two of them sit side by side instead of replacing each other. Its ref
@@ -1875,11 +1913,11 @@ function PullRequestsRouteView() {
       number: search.number,
       // A tab is known by its project too. Named already while the projects are still arriving,
       // so the same pull request does not open a second tab once they have.
-      projectId: selectedProject?.id ?? linkedProjectId,
+      projectId: selectedProjectId,
       ...(selectedHost ? { host: selectedHost } : {}),
     };
   }, [
-    linkedProjectId,
+    selectedProjectId,
     search.number,
     search.repository,
     selectedProject,
@@ -1989,16 +2027,22 @@ function PullRequestsRouteView() {
     (entry: PullRequestRowTarget) => {
       // The surface carries the row's own server, which is what its detail reads and acts on.
       if (rightPanelRef === null) return;
-      useRightPanelStore.getState().openPullRequest(rightPanelRef, entry);
+      const projectId = selectionProjectId(
+        entry.environmentId,
+        entry.projectId,
+        entry.repository,
+        entry.host,
+      );
+      useRightPanelStore.getState().openPullRequest(rightPanelRef, { ...entry, projectId });
       updateSearch({
         repository: entry.repository,
         number: entry.number,
-        selectedProjectId: entry.projectId,
+        selectedProjectId: projectId,
         selectedEnvironmentId: entry.environmentId,
         selectedHost: entry.host,
       });
     },
-    [rightPanelRef, updateSearch],
+    [rightPanelRef, selectionProjectId, updateSearch],
   );
 
   const searchInput = (
@@ -2192,10 +2236,11 @@ function PullRequestsRouteView() {
     ...hostEntries.map((entry) => {
       // `expectedHosts` stands in before the server has answered, and nothing is known to be
       // unreadable yet; once the summaries arrive they carry whether each one could be read.
+      const name = pullRequestHostLabel(hostEntries, entry);
       const summary = hosts.find((host) => host.host === entry.host);
       return {
         value: entry.host,
-        label: pullRequestHostLabel(hostEntries, entry),
+        label: name === entry.host ? privateLabel("Site", entry.host, name) : name,
         Icon: getSourceControlPresentationForKind(entry.kind).Icon,
         ...(summary === undefined || summary.configured
           ? {}
@@ -2370,7 +2415,11 @@ function PullRequestsRouteView() {
     void writeTextToClipboard(url, "pull request link").then(
       (didCopy) => {
         if (didCopy)
-          toastManager.add({ type: "success", title: "PR link copied", description: url });
+          toastManager.add({
+            type: "success",
+            title: "PR link copied",
+            description: privateLabel("PR", url, url),
+          });
       },
       (error) => {
         toastManager.add({

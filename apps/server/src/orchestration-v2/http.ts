@@ -1,3 +1,5 @@
+import * as AssetAccess from "../assets/AssetAccess.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ThreadAppearance from "../assets/ThreadAppearance.ts";
 import {
   AuthFilesystemReadScope,
@@ -13,6 +15,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -120,6 +123,8 @@ export const layer = HttpApiBuilder.group(
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
+    const imageContext =
+      yield* Effect.context<Effect.Services<ReturnType<typeof AssetAccess.openingImageSizes>>>();
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
 
     const enrichProjectShells = Effect.fn("http.orchestration.enrichProjectShells")(
@@ -143,6 +148,7 @@ export const layer = HttpApiBuilder.group(
 
     const loadShellSnapshot = Effect.fn("http.orchestration.loadShellSnapshot")(function* (
       omitIdleSubagents: IdleSubagentOmission | undefined,
+      itemCountLimit: 1 | undefined,
     ) {
       const decorationCursor = shellDecorationCursor();
       const base = buildActiveShellSnapshot(
@@ -151,6 +157,7 @@ export const layer = HttpApiBuilder.group(
           readThreads: threadManagement.readShellSnapshot({
             location: "active",
             omitIdleSubagents,
+            itemCountLimit,
             leaveOutUnreadable: true,
           }),
           listProjects: projectStore.listShells(),
@@ -231,7 +238,10 @@ export const layer = HttpApiBuilder.group(
               : args.query.omitIdleSubagents === "1"
                 ? "provider"
                 : undefined;
-          return yield* loadShellSnapshot(omission).pipe(
+          return yield* loadShellSnapshot(
+            omission,
+            args.query.itemCountLimit === "1" ? 1 : undefined,
+          ).pipe(
             traceLocalHandlerWork,
             // The projection builds the wire shape from validated records.
             // Its DateTime values serialize as ISO strings. Avoid rewalking
@@ -312,7 +322,7 @@ export const layer = HttpApiBuilder.group(
         "threadBoundedSnapshot",
         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const snapshotUserTurnLimit = clampSnapshotUserTurnLimit(
             args.query.snapshotUserTurnLimit === undefined
               ? undefined
@@ -327,10 +337,22 @@ export const layer = HttpApiBuilder.group(
             snapshotSequence: snapshot.snapshotSequence,
             policy: { ...THREAD_HISTORY_PAGE_POLICY, maxUserTurns: snapshotUserTurnLimit },
           });
+          // Only a session already able to open these files without a separate path grant.
+          const openingImages =
+            args.query.imageSizes === "1" &&
+            session.scopes.has(AuthFilesystemReadScope) &&
+            session.scopes.has(AuthOrchestrationOperateScope)
+              ? yield* AssetAccess.openingImageSizes(bounded.projection).pipe(
+                  Effect.provide(imageContext),
+                )
+              : [];
           const payload = {
             snapshotSequence: snapshot.snapshotSequence,
             ...boundedSnapshotResponseFields({
-              bounded,
+              bounded:
+                openingImages.length > 0
+                  ? { ...bounded, projection: { ...bounded.projection, openingImages } }
+                  : bounded,
               compactTurnItems: args.query.compactTurnItems === "1",
               dedupeBodies: args.query.dedupeBodies === "1",
               compactIds: args.query.compactIds === "1",
@@ -405,9 +427,13 @@ export const layer = HttpApiBuilder.group(
               args.params.threadId,
               args.query.cursor,
               args.query.throughEntryId,
-              args.query.view === "conversation" && args.query.includeActivityOnMiss === "1"
-                ? "if-target"
-                : args.query.view === "conversation",
+              args.query.around === "2" && args.query.throughEntryId !== undefined
+                ? "around"
+                : args.query.around === "1" && args.query.throughEntryId !== undefined
+                  ? "around-local"
+                  : args.query.view === "conversation" && args.query.includeActivityOnMiss === "1"
+                    ? "if-target"
+                    : args.query.view === "conversation",
             )
             .pipe(
               Effect.map((page) =>
@@ -434,4 +460,4 @@ export const layer = HttpApiBuilder.group(
         }),
       );
   }),
-);
+).pipe(Layer.provide(WorkspacePaths.layer));

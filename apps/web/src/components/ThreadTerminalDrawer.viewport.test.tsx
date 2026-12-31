@@ -1,4 +1,9 @@
-import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  AuthFilesystemReadScope,
+  EnvironmentId,
+  TerminalSessionLookupError,
+  ThreadId,
+} from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import {
@@ -57,7 +62,7 @@ vi.mock("../state/terminal", () => ({ terminalEnvironment: { resize: "resize", w
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand: (command: string) => async (request: { input: unknown }) => {
     if (command === "resize") state.resize(request.input);
-    if (command === "write") state.write(request.input);
+    if (command === "write") return (await state.write(request.input)) ?? AsyncResult.success(1);
     return AsyncResult.success(undefined);
   },
 }));
@@ -490,6 +495,18 @@ it.each([
   },
 );
 
+it("reports a remote close even if it follows a normal exit in the same turn", async () => {
+  vi.useFakeTimers();
+  const session = { ...running(["$ "]), shellId: "original" };
+  await show(session);
+  await show({ ...session, status: "exited", exitCode: 0 });
+  await show({ ...session, status: "closed" });
+  await act(async () => {
+    await vi.runAllTimersAsync();
+  });
+  expect(state.close).toHaveBeenCalledExactlyOnceWith({ status: "closed", shellId: "original" });
+});
+
 it.each([
   { how: "successful exit", typed: "", exitCode: 0 },
   // A bare `exit` takes over the code of the command before it.
@@ -628,7 +645,52 @@ it("replays catch-up and reconnect snapshots into one surface until the shell ch
   expect(shown).toBe("new");
 });
 
-it("addresses only automatic replies to the shell that asked, including after reconnect", async () => {
+it.each(["before", "after"])(
+  "says that typing was lost when the refusal arrives %s the next shell",
+  async (when) => {
+    const refusals: Array<() => void> = [];
+    const refuse = () =>
+      act(async () => {
+        for (const answer of refusals.splice(0)) answer();
+      });
+    await show({ ...running(["$ "]), shellId: "first" });
+    const first = state.createSurface.mock.calls.at(-1)![1];
+    state.write.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          refusals.push(() =>
+            resolve(
+              AsyncResult.failure(
+                Cause.fail(
+                  new TerminalSessionLookupError({ threadId: "chat", terminalId: "term-1" }),
+                ),
+              ),
+            ),
+          );
+        }),
+    );
+    first.onReply("\x1b[0n");
+    await refuse();
+    first.onData("l");
+    first.onData("s");
+    if (when === "before") await refuse();
+    expect(state.notice).not.toHaveBeenCalled();
+    await show({ ...running(["$ "]), shellId: "second" });
+    await refuse();
+    expect(new Set(state.notice.mock.calls.map(([notice]) => notice.id)).size).toBe(1);
+    expect(state.notice).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "The terminal restarted" }),
+    );
+    // Told once. The next restart has lost nothing.
+    state.notice.mockReset();
+    state.write.mockReset();
+    state.createSurface.mock.calls.at(-1)![1].onData("ls");
+    await show({ ...running(["$ "]), shellId: "third" });
+    expect(state.notice).not.toHaveBeenCalled();
+  },
+);
+
+it("distinguishes typing from automatic replies and keeps both with their shell across reconnect", async () => {
   const data = "\x1b[0n";
   const write = { threadId: threadRef.threadId, terminalId: "term-1", data };
   await show(EMPTY_TERMINAL_SESSION_STATE);
@@ -636,11 +698,16 @@ it("addresses only automatic replies to the shell that asked, including after re
   const initial = state.createSurface.mock.calls.at(-1)![1];
   initial.onData(data);
   initial.onReply(data);
+  await show(EMPTY_TERMINAL_SESSION_STATE);
+  initial.onData("while reconnecting");
+  initial.onReply(data);
   await show({ ...running(["$ "]), shellId: "second" });
   initial.onReply(data);
   state.createSurface.mock.calls.at(-1)![1].onReply(data);
   expect(state.write.mock.calls).toEqual([
-    [write],
+    [{ ...write, expectedShellId: "first" }],
+    [{ ...write, replyToShellId: "first" }],
+    [{ ...write, data: "while reconnecting", expectedShellId: "first" }],
     [{ ...write, replyToShellId: "first" }],
     [{ ...write, replyToShellId: "second" }],
   ]);

@@ -72,7 +72,22 @@ const couldBeOffline = (snapshot: ServerProvider) =>
  * What to show after a check without internet. It says nothing about the account, so the last
  * working status, its account and its models stay. With none to keep, the sign-in is unknown.
  */
-const withoutInternet = (last: ServerProvider, checked: ServerProvider): ServerProvider => {
+const withoutInternet = (
+  last: ServerProvider,
+  checked: ServerProvider,
+  isVersionTooOld?: (version: string) => boolean,
+): ServerProvider => {
+  // The check finished. The connection watcher owns the next try, so clients
+  // can show the result instead of waiting for another status while offline.
+  const { refreshing: _refreshing, ...settled } = checked;
+  if (
+    inError(checked) &&
+    checked.auth.status === "unknown" &&
+    checked.version &&
+    isVersionTooOld?.(checked.version)
+  ) {
+    return settled;
+  }
   const worked =
     last.enabled &&
     last.installed &&
@@ -91,7 +106,7 @@ const withoutInternet = (last: ServerProvider, checked: ServerProvider): ServerP
       message: NO_INTERNET_MESSAGE,
     };
   return {
-    ...checked,
+    ...settled,
     ...(checked.auth.status === "unauthenticated" ? { auth: { status: "unknown" as const } } : {}),
     message: NO_INTERNET_MESSAGE,
   };
@@ -180,6 +195,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly haveSettingsChanged: (previous: Settings, next: Settings) => boolean;
   readonly initialSnapshot: (settings: Settings) => Effect.Effect<ServerProvider>;
   readonly checkProvider: Effect.Effect<ServerProvider, ServerSettingsError>;
+  /** A known startup failure that reconnecting cannot fix. */
+  readonly isVersionTooOld?: (version: string) => boolean;
   /** Runs after status publication, on the same refresh cadence and with the same cancellation. */
   readonly checkUsageLimits?: Effect.Effect<ServerProviderUsageLimits | undefined>;
   readonly enrichSnapshot?: (input: {
@@ -577,6 +594,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           // Changed settings can name another account or program: nothing to keep.
           forceRefresh ? lastSnapshot : { ...lastSnapshot, installed: false },
           checkedSnapshot,
+          input.isVersionTooOld,
         );
     const nextProbedFindings = snapshotFindings(probedSnapshot);
     const keepRunningEnrichment =

@@ -1242,6 +1242,7 @@ export const make = Effect.gen(function* () {
             Option.getOrNull(route.profile),
           ]),
         );
+        const changedProfiles: ConnectionProfile[] = [];
         for (const route of routes) {
           const profile = Option.getOrNull(route.profile);
           if (
@@ -1250,9 +1251,15 @@ export const make = Effect.gen(function* () {
           ) {
             continue;
           }
-          yield* profiles.put(profile);
+          changedProfiles.push(profile);
         }
-        yield* registrations.setRoutes(input.environmentId, persistedRoutes(next));
+        yield* Persistence.saveLearnedRoutes(
+          registrations,
+          profiles,
+          input.environmentId,
+          persistedRoutes(next),
+          changedProfiles,
+        );
         // Update the lease in place: the live session already works, and
         // `installEntryLocked` would replace it for a route list change.
         const lease = (yield* SubscriptionRef.get(serviceScopes)).get(input.environmentId);

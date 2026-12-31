@@ -260,6 +260,7 @@ export const useSubagentInlineOpen = (details: SubagentInlineDetails | undefined
 /** What a harness's own subagent was asked and has said, under its card. Text stays selectable. */
 export function SubagentInlinePanel(props: {
   readonly details: SubagentInlineDetails;
+  readonly detailEntryId?: string | undefined;
   readonly status: OrchestrationV2TurnItem["status"] | null;
 }) {
   const idle = props.status === "idle";
@@ -284,7 +285,10 @@ export function SubagentInlinePanel(props: {
       <div>
         <p className="text-2xs font-medium text-muted-foreground">{outputLabel}</p>
         {props.details.output !== null ? (
-          <p className={cn(block, "max-h-72", props.status === "failed" && "text-destructive")}>
+          <p
+            className={cn(block, "max-h-72", props.status === "failed" && "text-destructive")}
+            {...threadFindEntryProps(props.detailEntryId)}
+          >
             {props.details.output}
           </p>
         ) : (
@@ -343,6 +347,8 @@ export function SubagentCard(
       ? subagentStatusVisual(status).textClass
       : "text-muted-foreground";
   const inlineShown = hasSubagentInlineDetails(props.inline);
+  const errorInPanel =
+    failed && open && props.threadId === null && props.detail === props.inline?.output;
   const content = (
     <>
       <SubagentAvatar
@@ -392,7 +398,7 @@ export function SubagentCard(
             </>
           )}
         </span>
-        {!paused && props.detail ? (
+        {!paused && !errorInPanel && props.detail ? (
           <span
             className={cn(
               "block truncate text-xs leading-snug transition-colors duration-160 ease-motion motion-reduce:transition-none",
@@ -463,7 +469,13 @@ export function SubagentCard(
         ) : (
           header
         )}
-        {open ? <SubagentInlinePanel details={props.inline!} status={props.status} /> : null}
+        {open ? (
+          <SubagentInlinePanel
+            details={props.inline!}
+            status={props.status}
+            detailEntryId={errorInPanel ? props.detailEntryId : undefined}
+          />
+        ) : null}
       </div>
     );
   }

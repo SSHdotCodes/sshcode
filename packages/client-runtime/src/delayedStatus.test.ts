@@ -39,6 +39,32 @@ describe("createDelayedStatus", () => {
     expect(changes.at(-1)?.value).toBe("next failure");
   });
 
+  it("times a new phase separately before showing it, then keeps a visible row in place", () => {
+    const changes: Array<ShownStatus<string> | null> = [];
+    const status = createDelayedStatus<string>((shown) => changes.push(shown), 600, {
+      delayEachValue: true,
+    });
+
+    status.update("a", "loading");
+    vi.advanceTimersByTime(550);
+    status.update("a", "syncing");
+    vi.advanceTimersByTime(150);
+    status.update("a", null);
+    vi.runAllTimers();
+    expect(changes).toEqual([]);
+
+    status.update("a", "loading");
+    vi.advanceTimersByTime(600);
+    expect(changes.at(-1)?.value).toBe("loading");
+    status.update("a", "syncing");
+    expect(changes.at(-1)?.value).toBe("syncing");
+    status.update("a", null);
+    vi.advanceTimersByTime(STATUS_MIN_VISIBLE_MS - 1);
+    expect(changes.at(-1)?.value).toBe("syncing");
+    vi.advanceTimersByTime(1);
+    expect(changes.at(-1)).toBeNull();
+  });
+
   it("never shows a status that clears before the show delay", () => {
     const { changes, status } = track();
     status.update("a", "syncing");

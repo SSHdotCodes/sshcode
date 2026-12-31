@@ -861,6 +861,31 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(openLink.mock.calls.map(([text]) => text)).toEqual(target === null ? [] : [target]);
   });
 
+  it("shows the real OSC 8 target on hover so spoofed link labels are visible before clicking", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write(
+      "\x1b]8;;https://evil.example/phish\x1b\\https://github.com/org/repo\x1b]8;;\x1b\\  plain",
+    );
+    harness.flushFrame();
+    harness.pointer("pointermove", 5, 0);
+    expect(surface.canvas.title).toBe("https://evil.example/phish");
+    harness.pointer("pointerleave", 0, 0);
+    expect(surface.canvas.title).toBe("");
+  });
+
+  it("adds no tooltip to an address that is written out", async () => {
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const harness = createHarness();
+    const surface = await harness.create();
+    surface.write("https://github.com/org/repo  plain");
+    harness.flushFrame();
+    harness.pointer("pointermove", 5, 0);
+    expect(surface.canvas.style.cursor).toBe("pointer");
+    expect(surface.canvas.title).toBe("");
+  });
+
   it("keeps earlier output readable when the terminal starts out of sight", async () => {
     const harness = createHarness();
     harness.mount.clientWidth = 0;

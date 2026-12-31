@@ -1,3 +1,4 @@
+import { usePullRequestNames } from "./pullRequestNames";
 /**
  * Loading states specific to the pull request surface — the first list, a search under way,
  * and a detail panel opening — use bars in the geometry of the content they stand for, pulsing
@@ -128,6 +129,7 @@ export function PullRequestDetailGhost({
         isDraft: summary.isDraft ?? entry?.isDraft,
       }
     : entry;
+  const names = usePullRequestNames(seed);
   const statePresentation = seed
     ? resolvePullRequestState({
         state: seed.state,
@@ -169,7 +171,7 @@ export function PullRequestDetailGhost({
             ) : null}
             {seed ? (
               <>
-                <span className="min-w-0 truncate font-medium">{seed.repository}</span>
+                <span className="min-w-0 truncate font-medium">{names.repository}</span>
                 <InlineButton
                   onClick={() => void readLocalApi()?.shell.openExternal(seed.url)}
                   aria-label={`Open pull request #${seed.number} on host`}
@@ -209,7 +211,7 @@ export function PullRequestDetailGhost({
               title={
                 <PullRequestDetailTitleRow>
                   {seed ? (
-                    <h1 className="truncate text-base font-semibold leading-snug">{seed.title}</h1>
+                    <h1 className="truncate text-base font-semibold leading-snug">{names.title}</h1>
                   ) : (
                     <GhostBar className="h-5 w-4/5 max-w-md" />
                   )}
@@ -252,7 +254,7 @@ export function PullRequestDetailGhost({
                 <span className="inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1">
                   {seed ? (
                     <code className="flex min-w-0">
-                      <MiddleTruncate value={seed.baseBranch} />
+                      <MiddleTruncate value={names.base} />
                     </code>
                   ) : (
                     <GhostBar className="h-3 w-12" />
@@ -264,6 +266,7 @@ export function PullRequestDetailGhost({
                   <PullRequestCopyableCode
                     key={seed.headBranch}
                     value={seed.headBranch}
+                    shown={names.head}
                     target="branch name"
                     copyLabel="Copy pull request branch"
                     copiedLabel="Branch name copied"

@@ -12,6 +12,7 @@ import {
   broadcastDraft,
   closeBroadcast,
   openBroadcast,
+  openMessageToChats,
   runBroadcast,
   setBroadcastDraft,
   useBroadcastRequest,
@@ -109,5 +110,27 @@ describe("runBroadcast", () => {
     expect(toasts.add).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ type: "info", title: "Nothing sent" }),
     );
+  });
+
+  it("bumps the dialog session when another selection or failure toast replaces an open dialog", async () => {
+    const firstChats = [lead];
+    const otherChats = [{ environmentId: EnvironmentId.make("mac"), threadId: ThreadId.make("b") }];
+    openMessageToChats(firstChats);
+    const firstSession = useBroadcastRequest.getState().sessionId;
+    const sending = broadcast();
+    const running = runBroadcast(sending, titleOf);
+    expect(useBroadcastRequest.getState().sessionId).toBe(firstSession);
+    closeBroadcast();
+    openMessageToChats(otherChats);
+    const otherSession = useBroadcastRequest.getState().sessionId;
+    expect(otherSession).toBeGreaterThan(firstSession);
+    sending.end(failed);
+    await running;
+    const [[toast]] = toasts.add.mock.calls as unknown as [
+      [{ actionProps: { onClick: () => void } }],
+    ];
+    toast.actionProps.onClick();
+    expect(useBroadcastRequest.getState().sessionId).toBeGreaterThan(otherSession);
+    expect(request()?.chats).toBe(firstChats);
   });
 });

@@ -276,6 +276,8 @@ export interface SupervisorConnectionState {
   readonly stage: ConnectionAttemptStage | null;
   readonly attempt: number;
   readonly generation: number;
+  /** Nothing came in for `silenceCheckMs`. The session and its subscriptions are still live. */
+  readonly checking?: boolean;
   readonly lastFailure: ConnectionAttemptError | null;
   /** Last failed check or connection per route, retained through retries until recovery or disconnect. */
   readonly routeFailures: ReadonlyMap<string, ConnectionAttemptError>;
@@ -304,6 +306,19 @@ export function connectionProjectionPhase(
       return "disconnected";
   }
 }
+
+/**
+ * Whether both states are the same live session. It changes what the screen says while a silent
+ * socket is checked, and its subscriptions go on: a list or chat that took each for a new connection
+ * would drop its error and wait for a synchronization nobody sends.
+ */
+export const isSameLiveSession = (
+  previous: SupervisorConnectionState,
+  next: SupervisorConnectionState,
+): boolean =>
+  previous.phase === "connected" &&
+  next.phase === "connected" &&
+  previous.generation === next.generation;
 
 export const AVAILABLE_CONNECTION_STATE: SupervisorConnectionState = Object.freeze({
   desired: false,

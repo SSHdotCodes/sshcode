@@ -112,6 +112,21 @@ describe("thread links", () => {
     expect(relabelThreadLinks(markdown, () => "New")).toBe(markdown.replace("[old]", "[New]"));
   });
 
+  it.each(["\r", "\r\n", "\n"])(
+    "checks for a paragraph break after the whole indent with %j",
+    (eol) => {
+      const indent = " ".repeat(700);
+      const markdown = [
+        "Use `example",
+        indent + hidden + " end`",
+        "Stray ` tick",
+        indent + "1. " + after,
+        "and `code`",
+      ].join(eol);
+      expect(relabelThreadLinks(markdown, () => "New")).toBe(markdown.replace("[old]", "[New]"));
+    },
+  );
+
   it("keeps a link literal in a code span right after an escaped backtick", () => {
     for (const ticks of ["`", "``"]) {
       const markdown = "\\`" + ticks + hidden + ticks + " " + after;

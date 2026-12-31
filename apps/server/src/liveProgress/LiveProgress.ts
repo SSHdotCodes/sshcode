@@ -244,7 +244,12 @@ export const layerReactor = Layer.effectDiscard(
             const run = event.payload;
             if (LIVE_RUN_STATUSES.has(run.status)) {
               const workStartedAt = DateTime.toEpochMillis(orchestrationV2RunWorkStartedAt(run));
-              beginLiveProgressWork(run.threadId, workStartedAt);
+              beginLiveProgressWork(
+                run.threadId,
+                workStartedAt,
+                run.providerRetryContinuationOfRunId !== undefined &&
+                  run.automaticProviderRetry?.networkDeadline !== undefined,
+              );
               liveRuns.set(run.threadId, { runId: run.id, workStartedAt });
             } else if (liveRuns.get(run.threadId)?.runId === run.id) {
               liveRuns.delete(run.threadId);

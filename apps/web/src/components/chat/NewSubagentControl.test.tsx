@@ -2,6 +2,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
+import { deferred } from "../../test/deferred";
 import { NewSubagentControl } from "./NewSubagentControl";
 
 const { start } = vi.hoisted(() => ({ start: vi.fn() }));
@@ -42,25 +43,29 @@ vi.mock("../ui/popover", () => ({
   PopoverPopup: ({ children }: { children: ReactNode }) => children,
 }));
 
+function control() {
+  return (
+    <NewSubagentControl
+      environmentId={EnvironmentId.make("env")}
+      threadId={ThreadId.make("thread")}
+      projectId={null}
+      providers={[]}
+      subagents={[]}
+    />
+  );
+}
+
 it("submits once when the popover is dismissed and reopened before the reply", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   let acknowledge!: () => void;
-  start.mockReturnValue(
+  start.mockReset().mockReturnValue(
     new Promise((resolve) => {
       acknowledge = () => resolve({ _tag: "Success" });
     }),
   );
   let view!: ReactTestRenderer;
   act(() => {
-    view = create(
-      <NewSubagentControl
-        environmentId={EnvironmentId.make("env")}
-        threadId={ThreadId.make("thread")}
-        projectId={null}
-        providers={[]}
-        subagents={[]}
-      />,
-    );
+    view = create(control());
   });
   const toggle = () => act(() => view.root.findAllByType("button")[0]!.props.onClick());
   const submit = () =>
@@ -81,5 +86,47 @@ it("submits once when the popover is dismissed and reopened before the reply", a
   } finally {
     await act(async () => acknowledge());
     act(() => view.unmount());
+  }
+});
+
+it("keeps a new task typed after leaving the chat while the previous one starts", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const reply = deferred<{ _tag: "Success" }>();
+  start.mockReset().mockReturnValue(reply.promise);
+  let view!: ReactTestRenderer;
+  act(() => {
+    view = create(control());
+  });
+  const field = () => view.root.findByType("textarea").props;
+  const openAndWrite = (value: string) => {
+    act(() => view.root.findAllByType("button")[0]!.props.onClick());
+    act(() => field().onChange({ currentTarget: { value } }));
+  };
+  try {
+    openAndWrite("Check the tests");
+    act(() =>
+      field().onKeyDown({
+        key: "Enter",
+        metaKey: true,
+        nativeEvent: { isComposing: true },
+        preventDefault() {},
+        currentTarget: { tagName: "TEXTAREA" },
+        target: { tagName: "TEXTAREA" },
+      }),
+    );
+    expect(start).not.toHaveBeenCalled();
+    act(() => view.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    expect(start).toHaveBeenCalledOnce();
+    act(() => view.update(<p>Elsewhere</p>));
+    act(() => view.update(control()));
+    openAndWrite("Check the docs");
+    await act(async () => reply.resolve({ _tag: "Success" }));
+    expect(field().value).toBe("Check the docs");
+    await act(async () => view.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    act(() => view.root.findAllByType("button")[0]!.props.onClick());
+    expect(field().value).toBe("");
+  } finally {
+    act(() => view.unmount());
+    vi.unstubAllGlobals();
   }
 });

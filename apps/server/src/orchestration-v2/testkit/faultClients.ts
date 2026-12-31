@@ -40,10 +40,11 @@ const connect = Effect.fnUntraced(function* (
   server: FaultServer,
   client: Client,
   updates: number | "until caught up",
+  legacy = false,
 ) {
   const items = yield* subscribeOrchestrationV2Thread({
     threadId: client.threadId,
-    requestCompletionMarker: true,
+    ...(legacy ? {} : { requestCompletionMarker: true }),
     ...(client.cursor === undefined ? {} : { afterSequence: client.cursor }),
   });
   let left = updates === "until caught up" ? Infinity : updates;
@@ -96,7 +97,10 @@ const textOf = (row: unknown) =>
         : value,
   );
 
-const differences = (seen: OrchestrationV2ThreadProjection, now: OrchestrationV2ThreadProjection) =>
+export const differences = (
+  seen: OrchestrationV2ThreadProjection,
+  now: OrchestrationV2ThreadProjection,
+) =>
   lists.flatMap((list) => {
     const byId = (rows: ReadonlyArray<{ readonly id: string }>) =>
       new Map(rows.map((row) => [row.id, textOf(row)]));
@@ -119,6 +123,7 @@ export const watchChats = (
   commits: Queue.Queue<void>,
   updates: number,
   away: () => Duration.Input = () => "1 second",
+  legacy = false,
 ) =>
   Effect.gen(function* () {
     const following = new Set<string>();
@@ -135,7 +140,7 @@ export const watchChats = (
           cursor: undefined,
         };
         clients.set(id, client);
-        yield* connect(server, client, updates).pipe(
+        yield* connect(server, client, updates, legacy).pipe(
           Effect.ignore,
           // Away for a moment, so it misses what happens meanwhile.
           Effect.andThen(Effect.suspend(() => Effect.sleep(away()))),

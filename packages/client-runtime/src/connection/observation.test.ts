@@ -41,6 +41,13 @@ it("tracks one outage across attempts and starts over after recovery and switch-
     expect(publish(20, "backoff", service)).toEqual({ kind: "relay", since: 20 });
     expect(publish(30, "connecting", service)).toEqual({ kind: "relay", since: 20 });
     expect(publish(40, "backoff", away)).toEqual({ kind: "unreachable", since: 20 });
+    const timedOut = new ConnectionTransientError({
+      reason: "timeout",
+      source: "relay",
+      relayCode: "environment_endpoint_timed_out",
+      detail: "The computer did not answer T3 Connect in time.",
+    });
+    expect(publish(45, "backoff", timedOut)).toEqual({ kind: "unreachable", since: 20 });
     expect(publish(50, "offline", service)).toEqual({ kind: "offline", since: 20 });
     expect(publish(60, "connected")).toBeNull();
     const expired = new ConnectionBlockedError({
@@ -51,6 +58,19 @@ it("tracks one outage across attempts and starts over after recovery and switch-
     expect(publish(70, "blocked", expired)).toEqual({ kind: "expired", since: 70 });
     expect(publish(80, "available")).toBeNull();
     expect(publish(90, "backoff", away)).toEqual({ kind: "unreachable", since: 90 });
+    const signInTimeout = new ConnectionTransientError({
+      reason: "network",
+      source: "cloud-session",
+      detail: "T3 Connect did not answer in time.",
+    });
+    expect(publish(100, "backoff", signInTimeout)).toEqual({ kind: "relay", since: 90 });
+    const computerTimeout = new ConnectionTransientError({
+      reason: "timeout",
+      source: "relay",
+      relayCode: "environment_endpoint_timed_out",
+      detail: "Computer did not answer.",
+    });
+    expect(publish(110, "backoff", computerTimeout)).toEqual({ kind: "unreachable", since: 90 });
   } finally {
     unmount();
     registry.dispose();

@@ -1,4 +1,6 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { gotNoAnswer } from "@t3tools/client-runtime/errors";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import {
   type OrchestrationV2Run,
   type OrchestrationV2AppThread,
@@ -79,6 +81,18 @@ export function ReplaceProviderCredentialButton(props: {
   );
 }
 
+// Never display the error itself here. It can include the key.
+function recoveryFailure(keySaved: boolean, unanswered: boolean) {
+  if (keySaved) {
+    return unanswered
+      ? "“Continue” may have arrived. Check the chat before trying again."
+      : "The key is saved, but the message was not sent again. Try again.";
+  }
+  return unanswered
+    ? "SSHCode couldn’t confirm that the key was saved. Try again with the same key."
+    : "Could not save the API key. Try again.";
+}
+
 function ReplaceCredentialDialog(props: {
   readonly threadRef: ScopedThreadRef;
   readonly run: OrchestrationV2Run;
@@ -124,7 +138,7 @@ function ReplaceCredentialDialog(props: {
           input: { credentialRef: props.recovery.credentialRef, value: value.trim() },
         });
         if (result._tag !== "Success") {
-          setError("Could not save the API key. Try again.");
+          setError(recoveryFailure(false, isUnanswered(result)));
           return;
         }
         keySaved = true;
@@ -149,16 +163,11 @@ function ReplaceCredentialDialog(props: {
           },
         });
       });
-      if (result._tag !== "Success")
-        setError("The key is saved, but the message was not sent again. Try again.");
+      if (result._tag !== "Success") setError(recoveryFailure(true, isUnanswered(result)));
       // Closed by hand, it may have been opened again since.
       else if (active.current) close();
-    } catch {
-      setError(
-        keySaved
-          ? "The key is saved, but the message was not sent again. Try again."
-          : "Could not save the API key. Try again.",
-      );
+    } catch (cause) {
+      setError(recoveryFailure(keySaved, gotNoAnswer(cause)));
     } finally {
       inFlight.current = false;
       setBusy(false);

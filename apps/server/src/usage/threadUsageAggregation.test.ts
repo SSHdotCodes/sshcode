@@ -82,6 +82,49 @@ describe("chat usage attribution", () => {
       expect(result.weeklyShare?.percent).toBe(100);
     }),
   );
+  it.effect("says what each subagent used, with everything under it, and nothing of the lead", () =>
+    Effect.gen(function* () {
+      const bindings = [
+        binding("chat", "main"),
+        binding("child", "child", "chat"),
+        binding("child", "child-resumed", "chat"),
+        binding("nested", "nested", "child"),
+        binding("deeper", "deeper", "nested"),
+        binding("sibling", "sibling", "chat"),
+        binding("other", "other"),
+      ];
+      const usage = (threadId: string) =>
+        aggregateThreadUsage({
+          ...options,
+          threadId: ThreadId.make(threadId),
+          bindings,
+          sources: [
+            {
+              instanceId: instance,
+              files: [
+                { path: "/main", records: [record("main", 1000)] },
+                { path: "/child", records: [record("child", 1)] },
+                { path: "/child-resumed", records: [record("child-resumed", 2)] },
+                { path: "/nested", records: [record("nested", 4)] },
+                { path: "/deeper", records: [record("deeper", 8)] },
+                { path: "/sibling", records: [record("sibling", 16)] },
+                { path: "/other", records: [record("other", 32)] },
+              ],
+            },
+          ],
+        });
+      const lead = yield* usage("chat");
+      expect(lead.perSubagent).toEqual([
+        { threadId: "child", costUsd: 15, unpricedTokens: 0 },
+        { threadId: "sibling", costUsd: 16, unpricedTokens: 0 },
+      ]);
+      expect(lead.allTime.costUsd).toBe(1031);
+      // Opened itself, the subagent leads what is under it.
+      expect((yield* usage("child")).perSubagent).toEqual([
+        { threadId: "nested", costUsd: 12, unpricedTokens: 0 },
+      ]);
+    }),
+  );
   it.effect("prices only records contributing to the chat or the account's weekly share", () =>
     Effect.gen(function* () {
       const priceOverrides = new Map(options.rates);

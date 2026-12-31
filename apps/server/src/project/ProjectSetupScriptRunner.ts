@@ -8,7 +8,6 @@ import {
   setupProjectScript,
 } from "@t3tools/shared/projectScripts";
 import { TERMINAL_SIZE_MARK } from "@t3tools/shared/terminalModes";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -23,6 +22,12 @@ import * as Schema from "effect/Schema";
 
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  declaredSetupScript,
+  holdsStrangersPullRequest,
+  isOwnSetupCommand,
+} from "./ownSetupCommand.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 export interface ProjectSetupScriptRunnerResultNoScript {
@@ -47,6 +52,21 @@ export interface ProjectSetupScriptRunnerResultStarted {
   readonly completion?: Effect.Effect<ProjectSetupScriptCompletion>;
 }
 
+/**
+ * The worktree's own t3.json declares another setup command than the project has, as a stranger's
+ * pull request can, or the worktree holds a pull request from another repository, whose files the
+ * command would run. It did not run. It waits in the terminal, typed but not entered.
+ */
+export interface ProjectSetupScriptRunnerResultDiffers {
+  readonly status: "differs";
+  /** The command is the project's own; the checkout is a pull request from another repository. */
+  readonly otherRepository?: true;
+  readonly scriptName: string;
+  readonly scriptCommand: string;
+  /** Null in a subagent's worktree, where nobody looks, and when no terminal opened. */
+  readonly terminalId: string | null;
+}
+
 export interface ProjectSetupScriptCompletion {
   readonly exitCode: number | null;
   readonly durationMs: number;
@@ -58,6 +78,7 @@ export interface ProjectSetupScriptOutputLine {
 
 export type ProjectSetupScriptRunnerResult =
   | ProjectSetupScriptRunnerResultNoScript
+  | ProjectSetupScriptRunnerResultDiffers
   | ProjectSetupScriptRunnerResultStarted;
 
 export interface ProjectSetupScriptRunnerInput {
@@ -71,9 +92,12 @@ export interface ProjectSetupScriptRunnerInput {
   /**
    * For a worktree just created: when the project inherits its scripts and
    * none is a setup script, run the setup script from the worktree's own
-   * t3.json, so a repository's setup applies without importing it first.
+   * t3.json, so a repository's setup applies without importing it first. Only
+   * a command the project or the repository's main checkout has runs without asking.
    */
   readonly useWorktreeProjectFile?: boolean;
+  /** The project's own folder, when `project.workspaceRoot` is the checkout a worktree came from. */
+  readonly projectRoot?: string;
   /** Allows setup scripts to defer optional work in a subagent's worktree. */
   readonly subagentWorktree?: boolean;
   readonly project?: {
@@ -227,6 +251,7 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const git = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
   const completionShell = resolveCompletionShell(
     yield* HostProcess.Platform,
     yield* HostProcess.Environment,
@@ -346,9 +371,7 @@ export const make = Effect.gen(function* () {
   const worktreeProjectFileSetupScript = (worktreePath: string) =>
     fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
       Effect.map((contents): ProjectScript | null => {
-        const declared = parseT3ProjectFile(contents)?.scripts?.find(
-          (script) => script.runOnWorktreeCreate === true,
-        );
+        const declared = declaredSetupScript(contents);
         return declared === undefined
           ? null
           : { ...declared, id: "t3json", icon: declared.icon ?? "play", runOnWorktreeCreate: true };
@@ -414,17 +437,64 @@ export const make = Effect.gen(function* () {
     );
     const trigger = input.trigger ?? "setup";
     const scripts = resolveProjectScripts(settings, project);
+    const configured =
+      trigger === "settle" ? settleProjectScript(scripts) : setupProjectScript(scripts);
     const script =
-      trigger === "settle"
-        ? settleProjectScript(scripts)
-        : (setupProjectScript(scripts) ??
-          (input.useWorktreeProjectFile === true && projectScriptsInheritDefaults(settings, project)
-            ? yield* worktreeProjectFileSetupScript(input.worktreePath)
-            : null));
+      configured ??
+      (trigger === "setup" &&
+      input.useWorktreeProjectFile === true &&
+      projectScriptsInheritDefaults(settings, project)
+        ? yield* worktreeProjectFileSetupScript(input.worktreePath)
+        : null);
     if (!script) {
       return {
         status: "no-script",
       } as const;
+    }
+    const projectRoot = input.projectRoot ?? project.workspaceRoot;
+    const askGit = (cwd: string, args: ReadonlyArray<string>) =>
+      Option.isNone(git)
+        ? Effect.succeed("")
+        : git.value
+            .execute({
+              operation: "ProjectSetupScriptRunner.ownSetupCommand",
+              cwd,
+              args,
+              allowNonZeroExit: true,
+              timeoutMs: 5_000,
+            })
+            .pipe(
+              Effect.map((result) => (result.exitCode === 0 ? result.stdout : "")),
+              Effect.orElseSucceed(() => ""),
+            );
+    // In a pull request from another repository the files a command runs are a stranger's, for
+    // both setup and settle commands.
+    const otherRepository = yield* holdsStrangersPullRequest({
+      checkout: input.worktreePath,
+      git: askGit,
+    }).pipe(Effect.provideService(Path.Path, path));
+    const differs =
+      otherRepository ||
+      (configured === null &&
+        !(yield* isOwnSetupCommand({
+          command: script.command,
+          projectRoot,
+          checkout: input.worktreePath,
+          git: askGit,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        )));
+    const offered = {
+      status: "differs",
+      scriptName: script.name,
+      scriptCommand: script.command,
+      ...(otherRepository ? ({ otherRepository: true } as const) : {}),
+    } as const;
+    // Subagent worktrees and automatic settles have nobody waiting at a terminal to review the
+    // command, and opening a new shell during settlement would hold the worktree open.
+    if (differs && (input.subagentWorktree || trigger === "settle")) {
+      return { ...offered, terminalId: null };
     }
 
     // A thread settles again after it is resumed, and an earlier settle shell
@@ -446,6 +516,36 @@ export const make = Effect.gen(function* () {
       // Keep TERM's 256-color support without advertising truecolor here.
       COLORTERM: "",
     };
+    const openTerminal = terminalManager.open({
+      threadId: input.threadId,
+      terminalId,
+      cwd,
+      worktreePath: input.worktreePath,
+      // Setup may run before a terminal client attaches to answer color probes.
+      env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" },
+    });
+    if (differs) {
+      const opened = yield* openTerminal.pipe(
+        // Any control character could enter the line, or show it as something it is not.
+        Effect.andThen(
+          /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(script.command)
+            ? Effect.void
+            : terminalManager.write({
+                threadId: input.threadId,
+                terminalId,
+                data: script.command,
+              }),
+        ),
+        Effect.as(true),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not offer the worktree's setup command", {
+            ...errorContext,
+            cause,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+      return { ...offered, terminalId: opened ? terminalId : null };
+    }
     const observe = input.observeCompletion;
     const trackSetup = trigger === "setup";
     const completionToken =
@@ -461,25 +561,16 @@ export const make = Effect.gen(function* () {
         )
       : script.command;
 
-    yield* terminalManager
-      .open({
-        threadId: input.threadId,
-        terminalId,
-        cwd,
-        worktreePath: input.worktreePath,
-        // Setup may run before a terminal client attaches to answer color probes.
-        env: { ...env, NO_COLOR: "1", FORCE_COLOR: "0" },
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new ProjectSetupScriptOperationError({
-              ...errorContext,
-              operation: "openTerminal",
-              cause,
-            }),
-        ),
-      );
+    yield* openTerminal.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProjectSetupScriptOperationError({
+            ...errorContext,
+            operation: "openTerminal",
+            cause,
+          }),
+      ),
+    );
     // Subscribe before writing so the sentinel cannot race past the listener.
     const observed = completionToken
       ? yield* observeTerminalCompletion({

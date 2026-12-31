@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -86,6 +87,9 @@ describe("native side chat mechanisms", () => {
         const fileSystem = yield* FileSystem.FileSystem;
         let opens = 0;
         const questions: Array<unknown> = [];
+        const asking = yield* Deferred.make<void>();
+        const tightened = yield* Deferred.make<void>();
+        let closes = 0;
         let options: ClaudeAdapter.ClaudeAgentSdkQueryOptions | undefined;
         const adapter = yield* ClaudeAdapter.makeClaudeAdapterV2({
           instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -114,17 +118,28 @@ describe("native side chat mechanisms", () => {
                   backgroundTasks: () => Effect.succeed(false),
                   stopTask: () => Effect.void,
                   interrupt: Effect.void,
-                  close: Effect.void,
+                  close: Effect.sync(() => {
+                    closes++;
+                  }),
                   askSideQuestion: (question, history) =>
-                    Effect.sync(() => {
-                      questions.push({ question, history });
-                      return { response: `answer: ${question}`, synthetic: false };
-                    }),
+                    question === "pending"
+                      ? Deferred.succeed(asking, undefined).pipe(Effect.andThen(Effect.never))
+                      : Effect.sync(() => {
+                          questions.push({ question, history });
+                          return { response: `answer: ${question}`, synthetic: false };
+                        }),
                 };
               }),
           },
         });
-        const chat = yield* adapter.openSideChat!(yield* inputFor("claudeAgent"));
+        const input = yield* inputFor("claudeAgent");
+        const chat = yield* adapter.openSideChat!({
+          ...input,
+          current: Effect.succeed({
+            providerThread: input.providerThread,
+            permissionsTightened: Deferred.await(tightened),
+          }),
+        });
         assert.equal(
           yield* chat.ask({ prompt: "first", onUpdate: () => Effect.void }),
           "answer: first",
@@ -142,6 +157,14 @@ describe("native side chat mechanisms", () => {
         assert.equal(options?.forkSession, true);
         assert.equal(options?.cwd, "/workspace");
         assert.equal(options?.model, "test-model");
+
+        const pending = yield* chat
+          .ask({ prompt: "pending", onUpdate: () => Effect.void })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Deferred.await(asking);
+        yield* Deferred.succeed(tightened, undefined);
+        assert.include(String(yield* Fiber.join(pending)), "permissions changed");
+        assert.equal(closes, 1);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
@@ -448,7 +471,10 @@ describe("native side chat mechanisms", () => {
           providerThread: input.providerThread,
           modelSelection: {
             ...input.modelSelection,
-            options: [{ id: "reasoningEffort", value: turns === 0 ? "xhigh" : "low" }],
+            options: [
+              { id: "reasoningEffort", value: turns === 0 ? "xhigh" : "low" },
+              ...(turns === 0 ? [{ id: "serviceTier", value: "priority" }] : []),
+            ],
           },
         })),
       });
@@ -514,6 +540,9 @@ describe("native side chat mechanisms", () => {
       assert.equal(starts.length, 2);
       assert.deepInclude(starts[0]?.params, { effort: "xhigh" });
       assert.deepInclude(starts[1]?.params, { effort: "low" });
+      assert.deepInclude(starts[0]?.params, { serviceTier: "priority" });
+      // Codex stays on Fast if the next turn omits the tier.
+      assert.deepInclude(starts[1]?.params, { serviceTier: null });
       assert.equal(
         requests.some((request) => request.method === "thread/start"),
         false,
@@ -531,6 +560,270 @@ describe("native side chat mechanisms", () => {
     ),
   );
 
+  const makeCodexSide = Effect.fnUntraced(function* (
+    reply?: (
+      turnId: string,
+      emit: (method: string, params: object) => Effect.Effect<void>,
+    ) => Effect.Effect<void>,
+  ) {
+    const turnStarts: Array<{
+      readonly sandboxPolicy: { readonly type: string };
+      readonly approvalPolicy: unknown;
+      readonly approvalsReviewer: string;
+      readonly additionalContext?: Record<string, { readonly value: string }>;
+    }> = [];
+    const handlers = new Map<
+      string,
+      (payload: never) => Effect.Effect<void, CodexError.CodexAppServerError>
+    >();
+    const client = yield* CodexClient.CodexAppServerClient.pipe(
+      Effect.provide(
+        Layer.mock(CodexClient.CodexAppServerClient)({
+          raw: {} as never,
+          request: (method, params) =>
+            Effect.gen(function* () {
+              if (method === "thread/fork") return { thread: { id: "ephemeral-fork" } } as never;
+              if (method === "config/read")
+                return { config: { model_reasoning_effort: "high" } } as never;
+              if (method === "turn/start") {
+                turnStarts.push(params as never);
+                const turnId = `turn-${turnStarts.length}`;
+                if (reply) {
+                  yield* reply(
+                    turnId,
+                    (method, params) =>
+                      handlers
+                        .get(method)?.({
+                          threadId: "ephemeral-fork",
+                          turnId,
+                          ...params,
+                        } as never)
+                        .pipe(Effect.orDie) ?? Effect.void,
+                  );
+                  return { turn: { id: turnId, status: "inProgress", items: [] } } as never;
+                }
+                yield* handlers.get("turn/completed")!({
+                  threadId: "ephemeral-fork",
+                  turn: { status: "completed" },
+                } as never).pipe(Effect.orDie);
+              }
+              return {} as never;
+            }),
+          notify: () => Effect.void,
+          handleServerRequest: () => Effect.void,
+          handleServerNotification: (method, handler) =>
+            Effect.sync(() => {
+              handlers.set(method, handler);
+            }),
+        }),
+      ),
+    );
+    const crypto = yield* Crypto.Crypto;
+    const adapter = yield* CodexAdapter.makeCodexAdapterV2({
+      instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+      settings: yield* decodeCodexSettings({}),
+      environment: {},
+      clientFactory: { open: () => Effect.succeed(client) },
+      crypto,
+      fileSystem: yield* FileSystem.FileSystem,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      serverConfig: yield* ServerConfig.ServerConfig,
+    });
+    const input = yield* inputFor("codex");
+    yield* (yield* McpProviderSessions.McpProviderSessions).set({
+      environmentId: EnvironmentId.make("test"),
+      threadId: input.threadId,
+      providerSessionId: "side-context-session",
+      providerInstanceId: input.providerThread.providerInstanceId,
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: true,
+    });
+    return { adapter, crypto, input, turnStarts };
+  });
+
+  it.effect.each(["summary", "late events"] as const)(
+    "keeps the right final answer on each Codex side question (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { adapter, input } = yield* makeCodexSide((id, emit) =>
+          Effect.gen(function* () {
+            const first = id === "turn-1";
+            const reply = {
+              type: "agentMessage",
+              id: `answer-${id}`,
+              phase: "final_answer",
+              text: first ? "First" : "Second \ue200cite\ue202turn1search1\ue201.",
+            };
+            if (!first && scenario === "late events") {
+              yield* emit("item/agentMessage/delta", {
+                turnId: "turn-1",
+                itemId: "stale",
+                delta: "Stale",
+              });
+              yield* emit("turn/completed", {
+                turn: { id: "turn-1", status: "completed", items: [] },
+              });
+            }
+            if (first || scenario === "late events") {
+              yield* emit("item/completed", { item: reply });
+            } else {
+              yield* emit("item/agentMessage/delta", { itemId: "draft", delta: "Sec" });
+            }
+            yield* emit("turn/completed", {
+              turn: { id, status: "completed", itemsView: "summary", items: [reply] },
+            });
+          }),
+        );
+        const chat = yield* adapter.openSideChat!(input);
+        assert.equal(yield* chat.ask({ prompt: "One", onUpdate: () => Effect.void }), "First");
+        const shown: string[] = [];
+        const answer = yield* chat.ask({
+          prompt: "Two",
+          onUpdate: (update) =>
+            Effect.sync(() => {
+              if (update.type === "text") shown.push(update.text);
+            }),
+        });
+        assert.equal(answer, "Second.");
+        assert.notInclude(shown.join(" "), "Stale");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            testLayer,
+            ServerConfig.layerTest(process.cwd(), { prefix: "side-summary-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("shows MCP progress in a side chat and closes every step when the answer arrives", () =>
+    Effect.gen(function* () {
+      const { adapter, input } = yield* makeCodexSide((id, emit) =>
+        Effect.gen(function* () {
+          const item = {
+            id: "report",
+            type: "mcpToolCall",
+            server: "reports",
+            tool: "build",
+            status: "inProgress",
+            arguments: {},
+          };
+          yield* emit("item/started", { item });
+          yield* emit("item/mcpToolCall/progress", { itemId: item.id, message: "Page 1" });
+          yield* emit("item/mcpToolCall/progress", { itemId: item.id, message: "Page 2" });
+          yield* emit("item/started", { item: { ...item, id: "other" } });
+          yield* emit("item/started", { item: { ...item, id: "lost" } });
+          yield* emit("item/completed", { item: { ...item, id: "other", status: "failed" } });
+          yield* emit("item/mcpToolCall/progress", { itemId: "other", message: "Too late" });
+          yield* emit("turn/completed", {
+            turn: {
+              id,
+              status: "completed",
+              itemsView: "full",
+              items: [
+                { ...item, status: "completed" },
+                { type: "agentMessage", id: "answer", text: "Finished." },
+              ],
+            },
+          });
+        }),
+      );
+      const chat = yield* adapter.openSideChat!(input);
+      const updates: ProviderAdapter.ProviderAdapterV2SideChatUpdate[] = [];
+      yield* chat.ask({
+        prompt: "Build a report",
+        onUpdate: (update) =>
+          Effect.sync(() => {
+            updates.push(update);
+          }),
+      });
+      const steps = (id: string) =>
+        updates.flatMap((update) =>
+          update.type === "activity" && update.activity.id === id ? [update.activity] : [],
+        );
+      assert.deepEqual(
+        steps("report").map((step) => step.label),
+        [
+          "Used reports build",
+          "Used reports build · Page 1",
+          "Used reports build · Page 2",
+          "Used reports build",
+        ],
+      );
+      assert.equal(steps("report").at(-1)?.status, "completed");
+      assert.equal(steps("other").at(-1)?.status, "failed");
+      assert.equal(steps("lost").at(-1)?.status, "failed");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(
+          testLayer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "side-steps-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("each Codex side question takes the main chat's current permissions", () =>
+    Effect.gen(function* () {
+      const { adapter, input, turnStarts } = yield* makeCodexSide();
+      let policy = runtimePolicy;
+      const chat = yield* adapter.openSideChat!({
+        ...input,
+        current: Effect.sync(() => ({
+          providerThread: input.providerThread,
+          runtimePolicy: policy,
+        })),
+      });
+      for (const runtimeMode of [
+        "full-access",
+        "approval-required",
+        "auto",
+        "auto-accept-edits",
+        "full-access",
+      ] as const) {
+        policy = { ...runtimePolicy, runtimeMode };
+        yield* chat.ask({ prompt: "Which color?", onUpdate: () => Effect.void });
+      }
+      assert.deepEqual(
+        turnStarts.map(({ sandboxPolicy, approvalPolicy, approvalsReviewer }) => [
+          sandboxPolicy.type,
+          typeof approvalPolicy === "string" ? approvalPolicy : "granular",
+          approvalsReviewer,
+        ]),
+        [
+          ["dangerFullAccess", "granular", "user"],
+          ["readOnly", "untrusted", "user"],
+          ["workspaceWrite", "on-request", "auto_review"],
+          ["workspaceWrite", "on-request", "user"],
+          ["dangerFullAccess", "granular", "user"],
+        ],
+      );
+      // Full access at fork suppressed Codex's own permission instructions.
+      const access = (index: number) =>
+        turnStarts[index]?.additionalContext?.t3_code_access?.value ?? "";
+      assert.include(access(1), "can read files but not write them");
+      assert.include(access(2), "only in the workspace");
+      assert.include(access(4), "full disk and network access");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(
+          testLayer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "side-modes-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
+
   it.effect.each([
     { isSubagent: true, parentHasContext: false },
     { isSubagent: false, parentHasContext: true },
@@ -538,62 +831,7 @@ describe("native side chat mechanisms", () => {
     "Codex side chat sends its thread's instructions on the first ask only (subagent: $isSubagent, thread delivered: $parentHasContext)",
     ({ isSubagent, parentHasContext }) =>
       Effect.gen(function* () {
-        const turnStarts: Array<{
-          readonly additionalContext?: Record<string, { readonly value: string }>;
-        }> = [];
-        const handlers = new Map<
-          string,
-          (payload: never) => Effect.Effect<void, CodexError.CodexAppServerError>
-        >();
-        const client = yield* CodexClient.CodexAppServerClient.pipe(
-          Effect.provide(
-            Layer.mock(CodexClient.CodexAppServerClient)({
-              raw: {} as never,
-              request: (method, params) =>
-                Effect.gen(function* () {
-                  if (method === "thread/fork")
-                    return { thread: { id: "ephemeral-fork" } } as never;
-                  if (method === "config/read")
-                    return { config: { model_reasoning_effort: "high" } } as never;
-                  if (method === "turn/start") {
-                    turnStarts.push(params as never);
-                    yield* handlers.get("turn/completed")!({
-                      threadId: "ephemeral-fork",
-                      turn: { status: "completed" },
-                    } as never).pipe(Effect.orDie);
-                  }
-                  return {} as never;
-                }),
-              notify: () => Effect.void,
-              handleServerRequest: () => Effect.void,
-              handleServerNotification: (method, handler) =>
-                Effect.sync(() => {
-                  handlers.set(method, handler);
-                }),
-            }),
-          ),
-        );
-        const crypto = yield* Crypto.Crypto;
-        const adapter = yield* CodexAdapter.makeCodexAdapterV2({
-          instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
-          settings: yield* decodeCodexSettings({}),
-          environment: {},
-          clientFactory: { open: () => Effect.succeed(client) },
-          crypto,
-          fileSystem: yield* FileSystem.FileSystem,
-          idAllocator: yield* IdAllocator.IdAllocatorV2,
-          serverConfig: yield* ServerConfig.ServerConfig,
-        });
-        const input = yield* inputFor("codex");
-        yield* (yield* McpProviderSessions.McpProviderSessions).set({
-          environmentId: EnvironmentId.make("test"),
-          threadId: input.threadId,
-          providerSessionId: "side-context-session",
-          providerInstanceId: input.providerThread.providerInstanceId,
-          endpoint: "http://127.0.0.1:43123/mcp",
-          authorizationHeader: "Bearer test",
-          browserToolsAvailable: true,
-        });
+        const { adapter, input, crypto, turnStarts } = yield* makeCodexSide();
         // What the thread itself delivered, with the same settings.
         const threadContext = (yield* CodexAdapter.buildCodexTurnStartParams({
           isSubagent,
@@ -757,6 +995,103 @@ describe("native side chat mechanisms", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each(["draft", "replacement"])(
+    "Codex side answers replace a draft cut off by a reconnect (next id %s)",
+    (id) =>
+      Effect.gen(function* () {
+        const handlers = new Map<
+          string,
+          (payload: never) => Effect.Effect<void, CodexError.CodexAppServerError>
+        >();
+        const threadId = "ephemeral-fork";
+        const emit = (method: string, payload: object) =>
+          handlers.get(method)!({ threadId, turnId: "turn", ...payload } as never).pipe(
+            Effect.orDie,
+          );
+        const client = yield* CodexClient.CodexAppServerClient.pipe(
+          Effect.provide(
+            Layer.mock(CodexClient.CodexAppServerClient)({
+              raw: {} as never,
+              request: (method) =>
+                Effect.gen(function* () {
+                  if (method === "thread/fork") return { thread: { id: threadId } } as never;
+                  if (method === "config/read") return { config: {} } as never;
+                  if (method === "turn/start") {
+                    const intro = {
+                      type: "agentMessage",
+                      id: "intro",
+                      text: "Checking \ue200cite\ue202turn0search0\ue201.",
+                    };
+                    yield* emit("item/completed", { item: intro });
+                    const draft = { type: "agentMessage", id: "draft", text: "" };
+                    yield* emit("item/started", { item: draft });
+                    yield* emit("item/agentMessage/delta", {
+                      itemId: draft.id,
+                      delta: "The answer is mos",
+                    });
+                    // Codex 0.180 never completed the first item after a dropped connection.
+                    const reply = { type: "agentMessage", id, text: "The answer is moss green." };
+                    yield* emit("item/started", { item: { ...reply, text: "" } });
+                    yield* emit("item/agentMessage/delta", {
+                      itemId: reply.id,
+                      delta: "The answer is moss",
+                    });
+                    yield* emit("item/agentMessage/delta", {
+                      itemId: reply.id,
+                      delta: " green \ue200cite\ue202turn1",
+                    });
+                    yield* emit("item/completed", { item: reply });
+                    yield* emit("turn/completed", {
+                      turn: { status: "completed", items: [intro, reply] },
+                    });
+                  }
+                  return {} as never;
+                }),
+              notify: () => Effect.void,
+              handleServerRequest: () => Effect.void,
+              handleServerNotification: (method, handler) =>
+                Effect.sync(() => {
+                  handlers.set(method, handler);
+                }),
+            }),
+          ),
+        );
+        const adapter = yield* CodexAdapter.makeCodexAdapterV2({
+          instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+          settings: yield* decodeCodexSettings({}),
+          environment: {},
+          clientFactory: { open: () => Effect.succeed(client) },
+          crypto: yield* Crypto.Crypto,
+          fileSystem: yield* FileSystem.FileSystem,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          serverConfig: yield* ServerConfig.ServerConfig,
+        });
+        const chat = yield* adapter.openSideChat!(yield* inputFor("codex"));
+        const shown: string[] = [];
+        const answer = yield* chat.ask({
+          prompt: "What color?",
+          onUpdate: (event) =>
+            Effect.sync(() => {
+              if (event.type === "text") shown.push(event.text);
+            }),
+        });
+        assert.equal(answer, "Checking.\n\nThe answer is moss green.");
+        assert.include(shown, "Checking.\n\nThe answer is moss");
+        assert.notInclude(shown.join(" "), "mos\n\nThe answer");
+        assert.notInclude(shown.join(" "), "\ue200", "side answers hide even partial app marks");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            testLayer,
+            ServerConfig.layerTest(process.cwd(), { prefix: "side-retry-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect("Codex fails a side answer when its app-server exits mid-turn", () =>

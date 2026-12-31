@@ -9,8 +9,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
 import { useThreadSelectionStore } from "../threadSelectionStore";
+import { onChatIntent } from "./chat/chatIntent";
 import { ThreadSidebarPane } from "./sidebar/ThreadSidebarPane";
 import { settleAndAdvance } from "../settleAndAdvance";
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
@@ -439,6 +441,54 @@ const highlighted = () =>
     ?.closest("[data-thread-item]")
     ?.getAttribute("data-thread-item");
 
+it("advances row times without sorting again once the last reply has settled", async () => {
+  vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
+  const other = chat("other", {
+    latestUserMessageAt: "2026-01-02T00:10:18.000Z",
+  });
+  const done = chat("done", {
+    latestUserMessageAt: "2026-01-02T00:05:00.000Z",
+    lastVisitedAt: "2026-01-02T00:10:16.000Z",
+    latestRun: {
+      runId: RunId.make("run"),
+      status: "completed",
+      requestedAt: null,
+      startedAt: null,
+      completedAt: "2026-01-02T00:10:15.000Z",
+      assistantMessageId: null,
+    },
+  });
+  world.set({ threads: [other, done] });
+  await mount();
+  expect(rows()).toEqual(["mac:done", "mac:other"]);
+  await act(async () => vi.advanceTimersByTimeAsync(160_000));
+  expect(rows()).toEqual(["mac:other", "mac:done"]);
+  const time = () => rowOf("mac:done").querySelector("[data-row-time]")?.textContent;
+  const before = time();
+  vi.mocked(useSortable).mockClear();
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(time()).not.toBe(before);
+  expect(useSortable).not.toHaveBeenCalled();
+});
+
+it("keeps the sorted list when moving between chats that need no answer", async () => {
+  const sort = vi.spyOn(await import("./Sidebar.logic"), "sortSidebarSessions");
+  try {
+    world.set({ threads: [chat("one"), chat("two")] });
+    await mount();
+    await open("mac", "one");
+    expect(sort).toHaveBeenCalled();
+    sort.mockClear();
+    await open("mac", "two");
+    expect(sort).not.toHaveBeenCalled();
+    await update({ threads: [asking("one", 20), chat("two")] });
+    expect(rows()).toEqual(["mac:one", "mac:two"]);
+    expect(sort).toHaveBeenCalled();
+  } finally {
+    sort.mockRestore();
+  }
+});
+
 it("moves the current chat marker without recomputing drag positions for unrelated chats", async () => {
   vi.mocked(useSortable).mockClear();
   world.set({ threads: [chat("one"), chat("two"), chat("other")] });
@@ -526,8 +576,39 @@ it("finds a local folder's chats by the project name shown in the sidebar", asyn
     await mount();
     await search("Greenhouse");
     expect(rows()).toEqual(["mac:one"]);
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+    });
+    const alias = privacyLabel(true, "Project", local.projectId, "");
+    await search(alias);
+    expect(rows()).toEqual(["mac:one"]);
+    expect(rowOf("mac:one").getAttribute("aria-label")).toContain(alias);
+    expect(rowOf("mac:one").getAttribute("aria-label")).not.toContain("Greenhouse");
+    await search("Greenhouse");
+    expect(rows()).toEqual(["mac:one"]);
   } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
     PROJECTS.pop();
+  }
+});
+
+it("finds a chat by the name on screen and by its original title while recording", async () => {
+  const local = chat("one", { title: "Notebook review" });
+  world.set({ threads: [local, chat("two")] });
+  await mount();
+  try {
+    await act(async () => {
+      await persistClientSettingsPatch({ screenRecordingPrivacy: true });
+    });
+    const chatName = privacyLabel(true, "Chat", local.id, local.title);
+    await search(chatName);
+    expect(rows()).toEqual(["mac:one"]);
+    await search(local.title);
+    expect(rows()).toEqual(["mac:one"]);
+    expect(rowOf("mac:one").textContent).toContain(chatName);
+    expect(rowOf("mac:one").textContent).not.toContain(local.title);
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   }
 });
 
@@ -855,6 +936,47 @@ it.each([
     expect(scroll).not.toHaveBeenCalled();
   },
 );
+
+it("prepares a chat on a real hover or press, not when opening a shelf moves a row under the mouse", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  world.set({ threads: [chat("one"), chat("old", settled)] });
+  await mount();
+  const release = vi.fn();
+  const prepare = vi.fn(() => release);
+  const stop = onChatIntent(prepare);
+  try {
+    const toggle = container.querySelector('[data-testid="sidebar-settled-shelf-toggle"]')!;
+    await click(toggle);
+    const row = rowOf("mac:old");
+    const mouse = (type: string) =>
+      act(async () => {
+        row.dispatchEvent(
+          Object.assign(new MouseEvent(type, { bubbles: true, relatedTarget: document.body }), {
+            pointerType: "mouse",
+          }),
+        );
+      });
+    // Scrolling the first row into view sends pointerover without pointermove.
+    await mouse("pointerover");
+    await act(async () => vi.advanceTimersByTimeAsync(150));
+    expect(prepare).not.toHaveBeenCalled();
+
+    await mouse("pointermove");
+    await mouse("pointermove");
+    await act(async () => vi.advanceTimersByTimeAsync(150));
+    expect(prepare).toHaveBeenCalledExactlyOnceWith("mac:old");
+    await mouse("pointerout");
+    expect(release).toHaveBeenCalledOnce();
+
+    await mouse("pointerover");
+    await pointer(row, "pointerdown", 100);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    await mouse("pointerout");
+    expect(release).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+  }
+});
 
 it("drags only the selected chats whose rows it draws", async () => {
   localStorage.setItem("t3code:sidebar:settled-expanded", "true");
@@ -1304,6 +1426,29 @@ it("marks other tabs for ready plans and unseen failures, then clears a failure 
   expect([marked("Docs"), marked("Build")]).toEqual([true, false]);
 });
 
+it("lets an unopened failure stop asking after a day even without a completion time", async () => {
+  vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
+  const updatedAt = "2026-01-01T00:10:40.000Z";
+  const failed = chat("build", {
+    runtime: {
+      status: "failed",
+      activeRunId: null,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: null,
+      lastError: "Stopped",
+      updatedAt,
+    },
+    updatedAt,
+    lastVisitedAt: null,
+  });
+  world.set({ threads: [inTab(failed, "Build")] });
+  await mount();
+  const mark = () => chatTab("Build").querySelector('[aria-label="A chat needs you"]');
+  expect(mark()).not.toBeNull();
+  await act(async () => vi.advanceTimersByTimeAsync(40_000));
+  expect(mark()).toBeNull();
+});
+
 it("keeps a sleeping chat from marking a tab as needing you", async () => {
   vi.useFakeTimers({ now: Date.parse("2026-01-02T00:10:20.000Z") });
   world.set({
@@ -1331,6 +1476,34 @@ it("keeps the rows still under the pointer in a tab picked while it was there", 
   expect(rows()).toEqual(["mac:a", "mac:b", "mac:c"]);
   await hover("pointerout");
   expect(rows()).toEqual(["mac:c", "mac:a", "mac:b"]);
+});
+
+it("keeps the place of a chat opened again before the pointer left the list", async () => {
+  const seen = (thread: ReturnType<typeof chat>) => ({
+    ...thread,
+    lastVisitedAt: "2026-01-02T01:00:00.000Z",
+  });
+  const [a, b, c] = [unread("a", 40), unread("b", 30), unread("c", 20)] as const;
+  const read = [seen(unread("newer", 50)), seen(unread("older", 10))];
+  world.set({ threads: [a, b, c, ...read] });
+  await mount();
+  await hover("pointerover");
+  await open("mac", "a");
+  await update({ threads: [seen(a), b, c, ...read] });
+  await open("mac", "b");
+  await update({ threads: [seen(a), seen(b), c, ...read] });
+  await open("mac", "a");
+  await hover("pointerout");
+  expect(rows()).toEqual(["mac:a", "mac:c", "mac:newer", "mac:b", "mac:older"]);
+
+  // Left with the pointer elsewhere, it has gone to its place and stays there.
+  await open("mac", "c");
+  await update({ threads: [seen(a), seen(b), seen(c), ...read] });
+  expect(rows()).toEqual(["mac:c", "mac:newer", "mac:a", "mac:b", "mac:older"]);
+  await hover("pointerover");
+  await open("mac", "a");
+  await hover("pointerout");
+  expect(rows()).toEqual(["mac:newer", "mac:a", "mac:b", "mac:c", "mac:older"]);
 });
 
 it("lets go of the order when the pointer is elsewhere and nothing said that it left", async () => {
@@ -1559,6 +1732,24 @@ it("returns focus to the open chat row when the focused row leaves the list", as
   expect(document.activeElement).toBe(rowOf("mac:one"));
 });
 
+it("keeps chat Undo available after settling a filtered row from its menu", async () => {
+  const a = asking("a", 40);
+  const b = asking("b", 30);
+  world.set({
+    threads: [a, b],
+    menu: vi.fn(async () => "settle"),
+    settle: vi.fn(async () => {
+      world.set({ threads: [b] });
+      return { _tag: "Success" as const, value: undefined };
+    }),
+  });
+  await mount();
+  await click(button("Needs you")!);
+  await rightClick("mac:a");
+  expect(rows()).toEqual(["mac:b"]);
+  expect(document.activeElement).toBe(rowOf("mac:b"));
+});
+
 it("settles one chat on a double click, not the one that moves under the pointer", async () => {
   world.set({ threads: [chat("one"), chat("two"), chat("three")] });
   await mount();
@@ -1670,6 +1861,46 @@ it("goes on to a chat that stays when two are settled in a row on a slow line", 
   expect(world.state.params.threadId).toBe("c");
 });
 
+it("keeps working boxes in place when one computer stops answering", async () => {
+  localStorage.setItem("t3code:sidebar-layout:v2", JSON.stringify("boxes"));
+  const remote = PRESENTATIONS.get(TOWER)!;
+  const working = (id: string, environmentId: EnvironmentId, updatedAt: string) =>
+    chat(id, {
+      environmentId,
+      updatedAt,
+      latestUserMessageAt: updatedAt,
+      runtime: {
+        status: "running",
+        activeRunId: RunId.make(id),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerName: null,
+        lastError: null,
+        updatedAt,
+      },
+    });
+  const threads = [
+    working("newer", TOWER, "2026-01-02T00:03:00.000Z"),
+    working("older", MAC, "2026-01-02T00:02:00.000Z"),
+    asking("question", 10),
+  ];
+  world.set({ threads });
+  await mount();
+  const order = ["mac:question", "tower:newer", "mac:older"];
+  expect(rows()).toEqual(order);
+  try {
+    for (const phase of ["reconnecting", "offline", "connected"]) {
+      remote.connection.phase = phase;
+      await update({ threads: threads.map((thread) => ({ ...thread })) });
+      expect(rows(), phase).toEqual(order);
+      expect(container.textContent).toContain(
+        phase === "connected" ? "Working" : "Working and away",
+      );
+    }
+  } finally {
+    remote.connection.phase = "connected";
+  }
+});
+
 it("keeps the boxes still under the pointer too", async () => {
   localStorage.setItem("t3code:sidebar-layout:v2", JSON.stringify("boxes"));
   const at = (id: string, updatedAt: string, more = {}) =>
@@ -1745,6 +1976,96 @@ it("reveals the current chat when picked again in the palette after filtering it
   expect(rows()).toEqual([]);
   await update({ locationKey: "new-visit" });
   expect(rows()).toEqual(["mac:current"]);
+});
+
+it("brings the row of a chat opened outside the list into view once, not under the pointer", async () => {
+  // The first 5 rows fit; each row is 40 high.
+  const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    const item = this.closest("[data-thread-item]");
+    return item
+      ? new DOMRect(0, rows().indexOf(item.getAttribute("data-thread-item")) * 40, 200, 40)
+      : new DOMRect(0, 0, 200, 200);
+  });
+  const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
+  const minute = (id: string, at: number) =>
+    chat(id, { latestUserMessageAt: `2026-01-02T00:${at}:00.000Z` });
+  const chats = Array.from({ length: 12 }, (_, index) => minute(`n${index}`, 50 - index));
+  try {
+    world.set({ threads: chats });
+    await mount();
+    await open("mac", "n2");
+    expect(scroll).not.toHaveBeenCalled();
+    await open("mac", "n9");
+    expect(scroll.mock.contexts).toEqual([rowOf("mac:n9")]);
+
+    // The row moves while its chat stays open, or another page of it opens.
+    scroll.mockClear();
+    await update({ threads: [...chats.slice(0, 9), ...chats.slice(10), minute("n9", 20)] });
+    await update({ locationKey: "changes" });
+    expect(scroll).not.toHaveBeenCalled();
+
+    // A new chat has no row until it is sent.
+    await open("mac", "late");
+    expect(scroll).not.toHaveBeenCalled();
+    await hover("pointerover");
+    await update({ threads: [...chats, minute("late", 10)] });
+    expect(scroll).not.toHaveBeenCalled();
+    await hover("pointerout");
+    await vi.waitFor(() => expect(scroll.mock.contexts).toEqual([rowOf("mac:late")]));
+  } finally {
+    rect.mockRestore();
+  }
+});
+
+it("gives up a deferred reveal after scrolling or clicking a row directly in the list", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const rect = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    const item = this.closest("[data-thread-item]");
+    return item
+      ? new DOMRect(0, rows().indexOf(item.getAttribute("data-thread-item")) * 40, 200, 40)
+      : new DOMRect(0, 0, 200, 200);
+  });
+  const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
+  const minute = (id: string, at: number) =>
+    chat(id, { latestUserMessageAt: `2026-01-02T00:${at}:00.000Z` });
+  const chats = Array.from({ length: 12 }, (_, index) => minute(`n${index}`, 50 - index));
+  try {
+    world.set({ threads: chats });
+    await mount();
+
+    // Scrolling the list gives up any pending reveal so leaving the list never snaps back.
+    await open("mac", "scrolled");
+    await hover("pointerover");
+    await update({ threads: [...chats, minute("scrolled", 11)] });
+    await act(async () => {
+      container
+        .querySelector('[data-slot="sidebar-content"]')!
+        .dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 120 }));
+    });
+    await hover("pointerout");
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(scroll).not.toHaveBeenCalled();
+
+    // Clicking a row already in the list (even near its bottom edge) never jumps on pointer leave.
+    scroll.mockClear();
+    await hover("pointerover");
+    await click(rowOf("mac:n5"));
+    await open("mac", "n5");
+    await hover("pointerout");
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(scroll).not.toHaveBeenCalled();
+  } finally {
+    rect.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it("reveals a matching external chat past the first page and keeps its filter", async () => {
@@ -1943,6 +2264,36 @@ it("keeps Unread and Needs you filters active when opening or settling a chat", 
   expect(rows()).toEqual(["mac:b"]);
 });
 
+it("keeps answered chats in Needs you until the pointer leaves the list", async () => {
+  const [a, b, c] = [asking("a", 40), asking("b", 30), asking("c", 20)] as const;
+  const answered = (thread: ReturnType<typeof chat>) => ({
+    ...thread,
+    hasPendingUserInput: false,
+    lastVisitedAt: "2026-01-02T01:00:00.000Z",
+  });
+  world.set({ threads: [a, b, c] });
+  await mount();
+  await click(button("Needs you")!);
+  await hover("pointerover");
+  await click(rowOf("mac:a"));
+  await hover("pointerout");
+  await update({ threads: [answered(a), b, c] });
+  expect(rows()).toEqual(["mac:a", "mac:b", "mac:c"]);
+
+  // The pointer comes back for the next one, which must not slip away as it is pressed.
+  await hover("pointerover");
+  await click(rowOf("mac:b"));
+  await update({ threads: [answered(a), answered(b), c] });
+  expect(rows()).toEqual(["mac:a", "mac:b", "mac:c"]);
+  await click(rowOf("mac:c"));
+  expect(rows()).toEqual(["mac:a", "mac:b", "mac:c"]);
+
+  await hover("pointerout");
+  expect(rows()).toEqual(["mac:c"]);
+  await hover("pointerover");
+  expect(rows()).toEqual(["mac:c"]);
+});
+
 it("leaves arrow keys on a filtered row's Settle button with that chat", async () => {
   world.set({ threads: [asking("a", 40), asking("b", 30)] });
   await mount();
@@ -1958,6 +2309,49 @@ it("leaves arrow keys on a filtered row's Settle button with that chat", async (
   await click(document.activeElement!);
   expect(world.state.settle).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
 });
+
+/** Presses as a browser does, which leaves out mousedown when pointerdown is prevented. */
+const mouseDown = (target: Element) =>
+  act(async () => {
+    const init = { bubbles: true, cancelable: true, button: 0, detail: 1 };
+    if (target.dispatchEvent(new MouseEvent("pointerdown", init)))
+      target.dispatchEvent(new MouseEvent("mousedown", init));
+  });
+
+it.each(["mac:a", "mac:b"])(
+  "opens a filtered row's Snooze menu and lets the mouse into the name being changed on %s",
+  async (key) => {
+    const threads = [asking("a", 40)];
+    if (key === "mac:b") threads.push(asking("b", 30));
+    world.set({ threads, menu: vi.fn(async () => "rename") });
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    const frame = () =>
+      act(async () => {
+        vi.advanceTimersToNextFrame();
+      });
+    await mount();
+    await click(button("Needs you")!);
+    await mouseDown(rowOf("mac:a").querySelector('[aria-label="Snooze chat"]')!);
+    // Base UI opens the menu and focuses it in consecutive frames. Our context menu
+    // answers immediately, so make sure Snooze has focus before choosing Rename.
+    await frame();
+    const menu = document.querySelector('[role="menu"]');
+    expect(menu?.textContent).toContain("Custom…");
+    await frame();
+    expect(menu?.contains(document.activeElement)).toBe(true);
+
+    await rightClick(key);
+    const name = rowOf(key).querySelector<HTMLInputElement>('[aria-label="Chat title"]')!;
+    expect(name).toBe(document.activeElement);
+    await frame();
+    expect(name).toBe(document.activeElement);
+    expect([name.selectionStart, name.selectionEnd]).toEqual([0, name.value.length]);
+    const pressed = vi.fn();
+    name.addEventListener("mousedown", pressed);
+    await mouseDown(name);
+    expect(pressed).toHaveBeenCalledOnce();
+  },
+);
 
 it("keeps keyboard navigation working in a filter after cancelling or finishing inline rename", async () => {
   world.set({

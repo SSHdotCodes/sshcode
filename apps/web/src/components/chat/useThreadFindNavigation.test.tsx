@@ -101,6 +101,49 @@ describe("find result navigation", () => {
     expect(onLoadEarlier).toHaveBeenLastCalledWith("different");
   });
 
+  it("keeps loading pages for a match inside a gap even when the earliest loaded row stays unchanged", async () => {
+    const onLoadEarlier = vi.fn();
+    const base = {
+      ...props,
+      rowIndex: -1,
+      match: { entryId: "mid-50", runId: null, occurrence: 0 },
+    };
+    await act(async () =>
+      root.render(
+        <Probe
+          {...base}
+          entries={[{ id: "old-1" }, { id: "tail-90" }]}
+          historyControls={{
+            hasMoreHistory: true,
+            historyCursor: "c90",
+            loading: false,
+            error: null,
+            onLoadEarlier,
+          }}
+        />,
+      ),
+    );
+    expect(onLoadEarlier).toHaveBeenCalledTimes(1);
+    // A page prepends into the tail window: historyCursor moves to c70, while entries[0] is still old-1.
+    await act(async () =>
+      root.render(
+        <Probe
+          {...base}
+          entries={[{ id: "old-1" }, { id: "tail-70" }, { id: "tail-90" }]}
+          historyControls={{
+            hasMoreHistory: true,
+            historyCursor: "c70",
+            loading: false,
+            error: null,
+            onLoadEarlier,
+          }}
+        />,
+      ),
+    );
+    expect(onLoadEarlier).toHaveBeenCalledTimes(2);
+    expect(onLoadEarlier).toHaveBeenLastCalledWith("mid-50");
+  });
+
   it("retargets a pending first jump when progressive history moves the matching row", async () => {
     container.replaceChildren();
     let first!: () => void;

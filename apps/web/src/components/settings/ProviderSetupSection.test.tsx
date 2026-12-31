@@ -25,10 +25,18 @@ const setup = vi.hoisted(() => ({
   startInstall: vi.fn(),
   cancelInstall: vi.fn(),
   removeInstall: vi.fn(),
+  hidden: false,
   confirm: vi.fn(),
   openExternal: vi.fn(),
 }));
 
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyLabel: () => privacyLabel.bind(null, setup.hidden),
+    usePrivacyMode: () => setup.hidden,
+  };
+});
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
   useAtomValue: () => true,
@@ -39,6 +47,7 @@ vi.mock("react", async (importOriginal) => {
   return {
     ...actual,
     useEffect: reactHookHarness.useEffect,
+    useCallback: reactHookHarness.useCallback,
     useRef: reactHookHarness.useRef,
     useState: reactHookHarness.useState,
   };
@@ -242,6 +251,7 @@ describe("Antigravity setup", () => {
     ]) {
       command.mockReset().mockResolvedValue({ _tag: "Success", value: undefined });
     }
+    setup.hidden = false;
     setup.confirm.mockReset().mockResolvedValue(false);
   });
 
@@ -506,6 +516,18 @@ describe("Antigravity setup", () => {
     expect(setup.removeInstall).toHaveBeenCalledWith({ environmentId, input: { instanceId } });
   });
 
+  it("omits the custom account name from the sign-out question but keeps the instance", async () => {
+    setup.hidden = true;
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    setup.confirm.mockResolvedValue(true);
+    const view = renderSetup({
+      provider: { ...provider, displayName: "Zuqaccount", auth: { status: "authenticated" } },
+    });
+    click(view, "Sign out");
+    await flushPromises();
+    expect(setup.confirm.mock.lastCall?.[0]).not.toContain("Zuqaccount");
+    expect(setup.logoutAuth).toHaveBeenCalledWith({ environmentId, input: { instanceId } });
+  });
   it.each([true, false])(
     "can sign out a verified account when its instance is enabled=%s",
     async (enabled) => {

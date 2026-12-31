@@ -492,21 +492,24 @@ describe("getStartedThreadModelChangeBlockReason", () => {
 });
 
 it("confirms the time the computer saved, not a new time picked after a lost reply", () => {
+  vi.useFakeTimers({ now: Date.parse("2027-01-07T14:00:00.000Z"), toFake: ["Date"] });
   const nextRunAt = "2027-01-08T14:00:00.000Z";
   const task = {
     schedule: { type: "once" as const, runAt: nextRunAt },
     enabled: true,
     nextRunAt,
   };
-  const saved = scheduledMessageConfirmation(task, nextRunAt, "Workshop");
+  const saved = scheduledMessageConfirmation(task, nextRunAt, "Workshop", "24-hour");
   expect(saved.type).toBe("success");
-  expect(saved.description).toContain("Workshop");
-  const changed = scheduledMessageConfirmation(task, "2027-01-08T16:00:00Z", "Workshop");
+  expect(saved.description).toMatch(/^Workshop · tomorrow \d\d:00$/);
+  const changed = scheduledMessageConfirmation(task, "2027-01-08T16:00:00Z", "Workshop", "24-hour");
   expect(changed.type).toBe("warning");
   expect(changed.description).toContain(saved.description);
   expect(
-    scheduledMessageConfirmation({ ...task, nextRunAt: null }, nextRunAt, "Workshop").type,
+    scheduledMessageConfirmation({ ...task, nextRunAt: null }, nextRunAt, "Workshop", "24-hour")
+      .type,
   ).toBe("warning");
+  vi.useRealTimers();
 });
 
 describe("resolveSendEnvMode", () => {

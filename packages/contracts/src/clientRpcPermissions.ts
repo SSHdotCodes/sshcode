@@ -23,12 +23,15 @@ import { WS_METHODS } from "./rpc.ts";
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverGetUsageContributors]: AuthDiagnosticsReadScope,
+  [WS_METHODS.projectsChangeEntry]: AuthFilesystemWriteScope,
   [WS_METHODS.overviewGetSummary]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverRecordAutoModelFeedback]: AuthSettingsWriteScope,
   [WS_METHODS.serverPrepareAutoModel]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverGetAutoModelReport]: AuthSettingsWriteScope,
   [WS_METHODS.serverDecideAutoModelTask]: AuthSettingsWriteScope,
   [WS_METHODS.toolsAgentMcpServers]: AuthProvidersManageScope,
+  // Starts the command a chat would start, so it asks for what changing that command asks for.
+  [WS_METHODS.toolsCheckMcpServer]: AuthProvidersManageScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   // Shared-key and provider environment settings use the provider-management grant.
@@ -113,6 +116,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.vcsRemoveWorktree]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsCreateRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsSwitchRef]: AuthSourceControlWriteScope,
+  [WS_METHODS.vcsUndoCommit]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsInit]: AuthSourceControlWriteScope,
 
   [WS_METHODS.scheduledTasksUpsert]: AuthOrchestrationOperateScope,

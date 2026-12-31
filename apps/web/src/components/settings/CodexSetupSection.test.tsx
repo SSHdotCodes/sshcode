@@ -36,7 +36,7 @@ vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => false }));
 vi.mock("../../state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/session")>()),
   useEnvironmentScope: () => true,
-  useOwnerActionsRefused: () => false,
+  useOwnerActionsRefusal: () => null,
 }));
 vi.mock("../../hooks/useNowMinute", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../hooks/useNowMinute")>()),

@@ -79,6 +79,17 @@ export function callerIgnoresOutputSchema(
   );
 }
 
+/**
+ * Claude Code shows its model `structuredContent` in place of the text of an answer. It gets no
+ * output schemas (above), so an answer may also come without `structuredContent`.
+ */
+export const callerShowsStructuredContent = (
+  instances: Readonly<Record<string, McpProviderInstanceLike | undefined>>,
+  instanceId: string | undefined,
+): boolean =>
+  instanceId !== undefined &&
+  (resolveMcpProviderInstance(instances, instanceId)?.driver ?? instanceId) === "claudeAgent";
+
 /** Drop wire `outputSchema` while leaving every model-facing field byte-identical. */
 export const withoutOutputSchema: ToolsListTransform = (tool) => {
   if (!("outputSchema" in tool)) return tool;
@@ -111,6 +122,26 @@ export function callerUsesCompactCatalog(
     /(?:^|[/\\])(?:devin|hermes(?:-acp)?|kimi(?:-(?:code|steer))?)(?:\.exe)?$/iu.test(
       config.commandPath.trim(),
     )
+  );
+}
+
+/**
+ * MiniMax Code writes every MCP tool into the description of its own `run_code` tool, on every
+ * request. It gets the short texts of the compact catalog, and still every tool.
+ */
+export function callerReadsShortTexts(
+  instances: Readonly<Record<string, McpProviderInstanceLike | undefined>>,
+  instanceId: string | undefined,
+): boolean {
+  const instance = resolveMcpProviderInstance(instances, instanceId);
+  const config = instance?.config;
+  if (instance?.driver !== "acpRegistry" || typeof config !== "object" || config === null)
+    return false;
+  return (
+    ("agentId" in config && config.agentId === "minimax-code") ||
+    ("commandPath" in config &&
+      typeof config.commandPath === "string" &&
+      /(?:^|[/\\])code-acp(?:\.exe)?$/iu.test(config.commandPath.trim()))
   );
 }
 
@@ -154,7 +185,7 @@ const descriptions: Readonly<Record<string, string>> = {
   computer_action: "Act on desktop lease via snapshot refs (clickAt needs captureId).",
   computer_open: "Lease desktop control for GUI testing.",
   council: "Ask 2-4 read-only subagents one blind question and compare.",
-  device_list: "List device hosts, simulators and emulators.",
+  device_list: "List device hosts, simulators, emulators.",
   device_open: "Open simulator/emulator and get agent-device command.",
   create_threads: "Create top-level chats only when asked; delegate_task for subagents.",
   delegate_task:
@@ -162,11 +193,11 @@ const descriptions: Readonly<Record<string, string>> = {
     AGENT_EFFORT_GUIDANCE,
   list_api_keys: "List project defaults and keys.",
   message_bot: "Tell the user's bot.",
-  list_scheduled_tasks: "Project schedules. scheduledTaskId adds prompt.",
+  list_scheduled_tasks: "Schedules, on and never run unless said. scheduledTaskId adds prompt.",
   model_preferences: "User model rankings for a task, resolved to current IDs.",
-  monitor_list: "List thread monitors (includeOutput adds tail). Don't poll.",
+  monitor_list: "Watchers use includeOutput, jobs use logPath. Don't poll.",
   monitor_start:
-    "Background command with output/exit wakes (full-access/default). Own process >10m: durable; external check: restartable.",
+    "Paid/10m+ commands here (durable wakes on exit), never in shell. Full-access/default. External waits use restartable.",
   monitor_stop: "Stop monitor and process group.",
   orchestrator_capabilities:
     "Models. Check recentFailure, yourRuns(taskKind). modelSearch, nextCursor. audio via attachmentPaths. " +
@@ -174,29 +205,29 @@ const descriptions: Readonly<Record<string, string>> = {
   prepare_api_key:
     "Prepare key(s) for SDK env after approval; name + connect for tools; never expose.",
   preview_act: "Act on tab via aria-ref from preview_snapshot or x/y.",
-  preview_dialog: "Accept/dismiss preview_status dialog (promptText for prompts).",
+  preview_dialog: "Accept/dismiss tab dialog by id.",
   preview_evaluate: "Run JS in controlled tab and return JSON (preview_snapshot on user tabs).",
   preview_navigate: "Navigate tab via url or target ({kind:'environment-port',port}).",
   preview_open: "Open shared tab (parallel subagents: reuseExistingTab=false + own tabId).",
   preview_recording_start: "Record a shared tab.",
-  preview_recording_stop: "Stop and save tab recording locally.",
+  preview_recording_stop: "Stop and save tab recording.",
   preview_resize: "Resize viewport: fill, freeform(width,height), or preset.",
   preview_snapshot:
-    "Semantic tree with aria-ref; since returns reverse-order patches; save writes PNG.",
+    "Tree with aria-ref; since returns `@line -removed`, new lines; save writes PNG.",
   preview_wait_for: "Wait for tab conditions.",
   qa_sandbox: "Start/status/stop isolated app QA with fake models.",
   report_progress: "Update the user's progress card.",
   request_api_key: "Use project default or private key card; never ask in chat.",
   request_secret: "Private secret card; returns a file, never print it.",
-  schedule_task: "Create. Patch with scheduledTaskId. enabled=false pauses.",
+  schedule_task: "Create, or patch scheduledTaskId; enabled=false pauses.",
   show_card: "Show native card (text, chats, stats, progress, chart, image, actions, inputs).",
   t3_queue:
     "List/read/edit/cancel/reorder your queued sends on either computer; promote_to_steer delivers now.",
   search_x: "Search X posts (default 7d; deep=all dates; read_x_post for URLs).",
   team_board: TEAM_BOARD_DESCRIPTION,
   t3_link_files: "List, read, search, write or delete files in a linked chat's folder.",
-  t3_pending_request_list: "List pending user questions in a thread.",
-  t3_pending_request_read: "Read pending user question and options.",
+  t3_pending_request_list: "List a thread's pending questions.",
+  t3_pending_request_read: "Read pending question and options.",
   t3_pending_request_respond: "Answer pending question card by requestId.",
   t3_thread_organize: "Pin, archive, settle, or snooze a thread (snooze needs snoozedUntil).",
   t3_thread_list: "Chats and task IDs; filter by project; cursor=nextCursor.",
@@ -260,7 +291,7 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     secretRef: "One-use request_secret ref.",
     signature: "HMAC-SHA256 of raw body.",
     schedule:
-      "interval everyMs (hours 09:00-17:00), fixed_time timeOfDay (HH:mm, runMissed catches up once), once runAt (ISO), webhook.",
+      "interval everyMs (hours 09:00-17:00), fixed_time timeOfDay (HH:mm, runMissed), once runAt (UTC ISO, catches up), webhook.",
     weekdays: "0=Sun..6=Sat, default daily.",
   },
   t3_link_files: {

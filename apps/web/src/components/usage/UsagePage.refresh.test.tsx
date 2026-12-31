@@ -34,6 +34,7 @@ vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.ref
 vi.mock("../../env", () => ({ isElectron: false }));
 vi.mock("../../hooks/useSettings", () => ({
   usePrimarySettings: () => "24h",
+  useUpdatePrimarySettings: () => () => undefined,
   useClientSettings: () => false,
   useClientSettingsHydrated: () => true,
 }));

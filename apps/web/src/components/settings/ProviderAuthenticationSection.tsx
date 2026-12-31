@@ -1,3 +1,5 @@
+import { useAccountName } from "~/hooks/useAccountName";
+import { usePrivacyMode, usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { lazyChunk } from "~/lib/lazyWithPreload";
 import { signedOutByRun } from "@t3tools/client-runtime/providerHealth";
 import {
@@ -19,7 +21,7 @@ import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { useOwnerActionsRefused } from "../../state/session";
+import { useOwnerActionsRefusal } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -33,7 +35,7 @@ const ProviderAuthTerminal = lazyChunk(() => import("./ProviderAuthTerminal"));
 /** All actions target the provider's environment, even when the browser is on another device. */
 export function ProviderAuthenticationSection({
   environmentId,
-  environmentLabel,
+  environmentLabel: computer,
   instanceId,
   provider,
   readOnly,
@@ -44,6 +46,10 @@ export function ProviderAuthenticationSection({
   readonly provider: ServerProvider;
   readonly readOnly: boolean;
 }) {
+  const hidden = usePrivacyMode();
+  const environmentLabel = usePrivacyLabel()("Computer", environmentId, computer);
+  const name = useAccountName();
+  const account = name(instanceId, provider.displayName ?? provider.driver, provider.driver);
   const target = { environmentId, input: { instanceId } };
   const query = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
   const commands = { reportFailure: false, reportDefect: false };
@@ -61,10 +67,10 @@ export function ProviderAuthenticationSection({
   const terminalSending = useRef(false);
   const openedOnboardingFlow = useRef<string | null>(null);
   const autoOpenedUrl = useRef<string | null>(null);
-  const ownerActionsRefused = useOwnerActionsRefused(environmentId);
+  const refusal = useOwnerActionsRefusal(environmentId, environmentLabel);
   const queryError =
-    query.error !== null && ownerActionsRefused
-      ? `Sign in from the SSHCode desktop app, or with this provider's own command in a terminal on ${environmentLabel}.`
+    query.error !== null && refusal !== null
+      ? `${refusal} This provider's own command in a terminal on ${environmentLabel} works too.`
       : query.error;
   const auth = query.data;
   const interaction = auth?.interaction;
@@ -112,7 +118,7 @@ export function ProviderAuthenticationSection({
     interaction.acceptsCallback === false;
   const accountDescription = active
     ? auth?.phase === "starting"
-      ? (auth.message ?? (usesCredentials ? "Connecting…" : "Starting sign-in…"))
+      ? ((hidden ? null : auth.message) ?? (usesCredentials ? "Connecting…" : "Starting sign-in…"))
       : auth?.phase === "verifying"
         ? usesCredentials
           ? "Checking credentials and loading models…"
@@ -123,7 +129,7 @@ export function ProviderAuthenticationSection({
             ? "Enter your credentials below."
             : interaction?.type === "deviceCode"
               ? "Open the link and enter this code."
-              : localAntigravitySignIn && auth?.message
+              : !hidden && localAntigravitySignIn && auth?.message
                 ? auth.message
                 : "Finish signing in with your browser."
     : signedOut
@@ -143,7 +149,12 @@ export function ProviderAuthenticationSection({
                   : muse && !canSignIn
                     ? "Muse is installed."
                     : `Sign in on ${environmentLabel}.`;
-  const statusMessage = auth?.phase === "failed" ? auth.message : null;
+  const statusMessage =
+    auth?.phase === "failed"
+      ? hidden && auth.message
+        ? "Sign-in failed. Try again."
+        : auth.message
+      : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
@@ -378,7 +389,7 @@ export function ProviderAuthenticationSection({
                   if (!works) return signInNow();
                   void ensureLocalApi()
                     .dialogs.confirm(
-                      `Start a new sign-in for ${provider.displayName ?? provider.driver} on ${environmentLabel}? This stops running chats that share this sign-in. Chat history is kept.`,
+                      `Start a new sign-in for ${account} on ${environmentLabel}? This stops running chats that share this sign-in. Chat history is kept.`,
                     )
                     .then((confirmed) => {
                       if (confirmed) signInNow();
@@ -405,7 +416,7 @@ export function ProviderAuthenticationSection({
                 onClick={() => {
                   void ensureLocalApi()
                     .dialogs.confirm(
-                      `Sign out of ${provider.displayName ?? provider.driver} on ${environmentLabel}? This stops running chats that share this sign-in. Chat history is kept.`,
+                      `Sign out of ${account} on ${environmentLabel}? This stops running chats that share this sign-in. Chat history is kept.`,
                     )
                     .then((confirmed) => {
                       if (confirmed) void run(() => logout(target));
@@ -575,7 +586,7 @@ export function ProviderAuthenticationSection({
           ) : null}
           {error || query.error ? (
             <p role="alert" className="py-2 text-xs text-destructive">
-              {error ?? queryError}
+              {hidden ? "Could not update this account. Try again." : (error ?? queryError)}
             </p>
           ) : null}
         </>

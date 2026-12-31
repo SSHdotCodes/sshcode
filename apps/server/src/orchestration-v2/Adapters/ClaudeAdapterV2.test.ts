@@ -2313,6 +2313,57 @@ describe("ClaudeAdapterV2 attachments", () => {
     expect(message.message.content).toBe('log: x  "y"');
   });
 
+  // Claude attaches the whole file for each `@path` in a prompt's last text block.
+  it.each([
+    {
+      name: "keeps history that names files apart from the request",
+      lead: "Earlier: look at @src/old.ts.\n\n",
+      request: "Now read @src/new.ts.",
+      blocks: ["Earlier: look at @src/old.ts.", "Now read @src/new.ts."],
+    },
+    {
+      name: "ends a report that names files in a block without one",
+      lead: "It changed @src/a.ts and @src/b.ts.\nAll tests pass.",
+      request: "",
+      blocks: ["It changed @src/a.ts and @src/b.ts.", "All tests pass."],
+    },
+    {
+      name: "takes the @ away from a path that ends a report",
+      lead: "It changed @src/a.ts",
+      request: "",
+      blocks: ["It changed @", "src/a.ts"],
+    },
+    {
+      name: "sends no empty block when a report ends with a lone @",
+      lead: "It changed @src/a.ts @",
+      request: "",
+      blocks: ["It changed @src/a.ts", "@"],
+    },
+    {
+      name: "never makes a command of a request behind history",
+      lead: "Earlier: look at @/tmp/old.ts\n\n",
+      request: "/context",
+      blocks: ["Earlier: look at @/", "tmp/old.ts\n\n/context"],
+    },
+    {
+      name: "leaves history without files in one text",
+      lead: "Earlier: me@example.com asked.\n\n",
+      request: "Now read @src/new.ts.",
+      blocks: "Earlier: me@example.com asked.\n\nNow read @src/new.ts.",
+    },
+  ])("$name", ({ lead, request, blocks }) => {
+    const text = lead + request;
+    const content = ClaudeAdapterV2.makeClaudeUserMessage({ text, request }).message.content;
+    expect(content).toEqual(
+      typeof blocks === "string" ? blocks : blocks.map((part) => ({ type: "text", text: part })),
+    );
+    // Claude reads no files for a message that joins a running turn, and puts lines between blocks.
+    expect(
+      ClaudeAdapterV2.makeClaudeUserMessage({ text, request, priority: "next" }).message.content,
+    ).toBe(text);
+    expect(ClaudeAdapterV2.makeClaudeUserMessage({ text }).message.content).toBe(text);
+  });
+
   it.effect.each([
     ...[
       "retained-images",
@@ -4197,6 +4248,116 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
 
+  it.effect.each([
+    ["full-access", "approval-required", "default"],
+    ["approval-required", "full-access", "bypassPermissions"],
+  ] as const)(
+    "uses the current permissions for a Claude side question after leaving %s",
+    ([before, after, mode]) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            askSideQuestion: () => Effect.succeed({ response: "live", synthetic: false }),
+          });
+          const { threadId, providerThread, runtime } = harness;
+          const runtimePolicy = { ...CLAUDE_TEST_RUNTIME_POLICY, runtimeMode: before };
+          yield* runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId,
+              providerThread,
+              now: DateTime.makeUnsafe(0),
+              attemptId: RunAttemptId.make("side-permissions"),
+              text: "work",
+              attachments: [],
+              runtimePolicy,
+            }),
+          );
+          let current: typeof before | typeof after = before;
+          const side = yield* harness.adapter.openSideChat!({
+            threadId,
+            providerThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy,
+            current: Effect.sync(() => ({
+              providerThread,
+              runtimePolicy: { ...runtimePolicy, runtimeMode: current },
+              liveRuntime: runtime,
+            })),
+          });
+          const ask = () => side.ask({ prompt: "Which color?", onUpdate: () => Effect.void });
+          assert.equal(yield* ask(), "live");
+          current = after;
+          // The old main process may still be finishing a turn or waiting to detach.
+          assert.equal(yield* ask(), "answer");
+          assert.equal(harness.getOpenedOptions()?.permissionMode, mode);
+          assert.deepEqual(harness.permissionModeChanges, [], "leave the running process alone");
+          current = before;
+          assert.equal(yield* ask(), "live");
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  it.effect(
+    "asks the running process a side question after Claude entered plan mode by itself",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            freshQueueOnReopen: true,
+            askSideQuestion: () => Effect.succeed({ response: "live", synthetic: false }),
+          });
+          const { threadId, providerThread, runtime } = harness;
+          const runtimePolicy = {
+            ...CLAUDE_TEST_RUNTIME_POLICY,
+            runtimeMode: "full-access" as const,
+          };
+          yield* runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId,
+              providerThread,
+              now: DateTime.makeUnsafe(0),
+              attemptId: RunAttemptId.make("side-own-plan"),
+              text: "work",
+              attachments: [],
+              runtimePolicy,
+            }),
+          );
+          const side = yield* harness.adapter.openSideChat!({
+            threadId,
+            providerThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy,
+            // The chat's own mode never changes in this play.
+            current: Effect.succeed({ providerThread, runtimePolicy, liveRuntime: runtime }),
+          });
+          const ask = () => side.ask({ prompt: "Which color?", onUpdate: () => Effect.void });
+          const before = yield* ask();
+          // Claude entered plan mode on its own (EnterPlanMode), in the middle of its turn.
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "status",
+              status: null,
+              permissionMode: "plan",
+              uuid: "00000000-0000-4000-8000-000000000777",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          const after = yield* ask();
+          assert.deepEqual({ before, after }, { before: "live", after: "live" });
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   it.effect("shows a side question's retries in the side chat, never in the turn", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -4889,13 +5050,48 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const update = harness.events.findLast((event) => event.type === "provider_turn.updated");
         assert.equal(update?.type, "provider_turn.updated");
         const dropped = scenario === "exit" || scenario === "zero-turn error";
-        assert.equal(harness.runtime.canReuseLoadedThread?.(harness.providerThread), !dropped);
+        // After init the conversation goes on, once a look at its file shows that it was saved.
+        assert.equal(
+          harness.runtime.canReuseLoadedThread?.(harness.providerThread),
+          scenario === "resume",
+        );
         assert.equal(update?.providerTurn.promptDropped === true, dropped);
         yield* start(2, !dropped);
         assert.lengthOf(harness.processQueues, 2);
         const opened = harness.getOpenedOptions();
         assert.equal(opened?.resume, dropped ? undefined : WAKE_NATIVE_SESSION);
         assert.equal(opened?.sessionId, dropped ? WAKE_NATIVE_SESSION : undefined);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  it.effect.each([false, true])(
+    "rechecks a completed conversation when the idle process exits (resumed: %s)",
+    (nativeThreadHasTurns) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        const { runtime, providerThread } = harness;
+        yield* runtime.startTurn({
+          ...makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("before-idle-exit"),
+            text: "Continue",
+            attachments: [],
+          }),
+          nativeThreadHasTurns,
+        });
+        yield* harness.offerAndWait(wakeTurnInit);
+        yield* harness.offerAndWait(turnOneResult);
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        assert.isTrue(runtime.canReuseLoadedThread?.(providerThread));
+        yield* Queue.shutdown(harness.sdkMessages);
+        yield* TestClock.adjust("0 millis");
+        assert.isFalse(runtime.canReuseLoadedThread?.(providerThread));
       }).pipe(
         Effect.provide(
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
@@ -4958,6 +5154,150 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect.each([
+    { chat: "Claude deleted", hasTurns: true, limits: undefined, resumes: false, asked: true },
+    { chat: "kept in another folder", hasTurns: true, limits: true, resumes: true, asked: true },
+    { chat: "that never began", hasTurns: false, limits: undefined, resumes: true, asked: false },
+  ] as const)(
+    "asks Claude before any prompt about a chat whose file is not found ($chat)",
+    ({ hasTurns, limits, resumes, asked }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const configDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-deleted-chat-",
+        });
+        const harness = yield* makeWakeHarnessWithOptions({
+          environment: { CLAUDE_CONFIG_DIR: configDir },
+          contextLimits: Effect.succeed(
+            limits && {
+              maxTokens: 400_000,
+              compactsAutomatically: true,
+              autoCompactThreshold: 367_000,
+            },
+          ),
+        });
+        if (!resumes) yield* harness.offerAndWait(conversationMissing).pipe(Effect.forkScoped);
+        const resumed = yield* Effect.result(
+          harness.runtime.resumeThread({
+            providerThread: harness.providerThread,
+            threadId: harness.threadId,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+            hasTurns,
+          }),
+        );
+        assert.equal(resumed._tag, resumes ? "Success" : "Failure");
+        const options = harness.getOpenedOptions();
+        assert.equal(options?.resume, asked ? WAKE_NATIVE_SESSION : undefined);
+        // Nothing of the person's runs twice for the question.
+        if (asked) assert.deepInclude(options?.settings, { disableAllHooks: true });
+        assert.isUndefined(options?.mcpServers);
+        assert.lengthOf(harness.offeredMessages, 0);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  it.effect.each([
+    { saved: false, words: "before it saved the first message" },
+    { saved: true, words: "after it saved the first message" },
+  ])("asks for a fresh conversation only if Claude was killed $words", ({ saved }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const configDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-killed-chat-",
+      });
+      const projectDir = path.join(configDir, "projects", "-workspace");
+      yield* fileSystem.makeDirectory(projectDir, { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(projectDir, `${WAKE_NATIVE_SESSION}.jsonl`),
+        `{"type":"custom-title","customTitle":"Chat","sessionId":"${WAKE_NATIVE_SESSION}"}\n${
+          saved ? '{"type":"user","message":{"role":"user","content":"Continue"}}\n' : ""
+        }`,
+      );
+      const harness = yield* makeWakeHarnessWithOptions({
+        environment: { CLAUDE_CONFIG_DIR: configDir },
+      });
+      const { runtime, providerThread } = harness;
+      yield* runtime.startTurn({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("killed-first-turn"),
+          text: "Continue",
+          attachments: [],
+        }),
+        nativeThreadHasTurns: false,
+      });
+      yield* harness.offerAndWait(wakeTurnInit);
+      assert.isTrue(runtime.canReuseLoadedThread?.(providerThread));
+      yield* Queue.shutdown(harness.sdkMessages);
+      const terminal = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(terminal.status, "failed");
+
+      assert.isFalse(runtime.canReuseLoadedThread?.(providerThread));
+      const loaded = yield* Effect.result(runtime.resumeThread({ providerThread, hasTurns: true }));
+      assert.equal(loaded._tag, saved ? "Success" : "Failure");
+      if (saved) assert.isTrue(runtime.canReuseLoadedThread?.(providerThread));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect.each(["lost", "root", "summary", "fork", "another folder", "import"] as const)(
+    "recovers a chat rewritten after deletion only when its start is missing (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const configDir = yield* fs.makeTempDirectoryScoped();
+        const write = (project: string, entries: object[]) =>
+          Effect.gen(function* () {
+            const dir = path.join(configDir, "projects", project);
+            yield* fs.makeDirectory(dir, { recursive: true });
+            yield* fs.writeFileString(
+              path.join(dir, `${WAKE_NATIVE_SESSION}.jsonl`),
+              entries
+                .map((entry) => JSON.stringify({ sessionId: WAKE_NATIVE_SESSION, ...entry }))
+                .join("\n"),
+            );
+          });
+        const start = { type: "user", uuid: "first", parentUuid: null };
+        yield* write("-workspace", [
+          { type: "queue-operation", operation: "enqueue" },
+          ...(scenario === "root" ? [start] : []),
+          {
+            type: "user",
+            uuid: "second",
+            parentUuid: "first",
+            ...(scenario === "fork" ? { forkedFrom: { sessionId: "source" } } : {}),
+          },
+          { type: "assistant", uuid: "reply", parentUuid: "second" },
+          ...(scenario === "summary"
+            ? [{ type: "user", uuid: "summary", isCompactSummary: true, parentUuid: "reply" }]
+            : []),
+        ]);
+        if (scenario === "another folder") yield* write("moved", [start]);
+        const { runtime, providerThread } = yield* makeWakeHarnessWithOptions({
+          environment: { CLAUDE_CONFIG_DIR: configDir },
+        });
+        const loaded = yield* Effect.result(
+          runtime.resumeThread({ providerThread, hasTurns: scenario !== "import" }),
+        );
+        assert.equal(loaded._tag, scenario === "lost" ? "Failure" : "Success");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   // Checked with the real CLI: it writes the session file as it starts, then
   // answers "Session ID … is already in use" for the same id, and "No
   // conversation found" for a resume.
@@ -4965,7 +5305,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     "requests a fresh native conversation only for a Stop %s the first one began",
     (moment) =>
       Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
         const harness = yield* makeWakeHarnessWithOptions({
+          environment: { CLAUDE_CONFIG_DIR: yield* fileSystem.makeTempDirectoryScoped() },
           close: (queue) => Queue.shutdown(queue),
         });
         const { runtime, providerThread } = harness;
@@ -4991,7 +5333,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
         });
         assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "interrupted");
-        assert.equal(runtime.canReuseLoadedThread?.(providerThread), moment === "after");
+        const loaded = yield* Effect.result(runtime.resumeThread({ providerThread }));
+        assert.equal(loaded._tag, moment === "after" ? "Success" : "Failure");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
@@ -10196,6 +10539,208 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  it.effect(
+    "reads Claude's compaction point again when a turn opens, where Claude settles it",
+    () =>
+      Effect.gen(function* () {
+        // Claude 2.1.358 before its first prompt, then from that prompt on.
+        const answers = [
+          { maxTokens: 1_000_000, compactsAutomatically: true, autoCompactThreshold: 967_000 },
+          { maxTokens: 400_000, compactsAutomatically: true, autoCompactThreshold: 367_000 },
+        ];
+        const opened = yield* Deferred.make<void>();
+        const settled = yield* Deferred.make<void>();
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextLimits: Effect.suspend(() => {
+            const answer = answers.shift();
+            return Deferred.succeed(answers.length === 1 ? opened : settled, undefined).pipe(
+              Effect.as(answer),
+            );
+          }),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-settled-window"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        yield* Deferred.await(opened);
+        yield* Queue.offer(harness.sdkMessages, wakeTurnInit);
+        yield* Deferred.await(settled);
+        yield* Queue.offer(
+          harness.sdkMessages,
+          usageStreamFrame({
+            type: "message_start",
+            message: { id: "msg_settled", usage: { ...zeroUsage, input_tokens: 240_000 } },
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000697", result: "OK" }),
+        );
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        const readings = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.tokenUsage
+            ? [event.providerTurn.tokenUsage]
+            : [],
+        );
+        assert.ok(readings.length > 0);
+        for (const reading of readings) {
+          assert.equal(reading.maxTokens, 400_000);
+          assert.equal(reading.autoCompactThreshold, 367_000);
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["/autocompact 500000", "/compact"])(
+    "shows the new window after %s without waiting for another model response",
+    (command) =>
+      Effect.gen(function* () {
+        const compact = command === "/compact";
+        let maxTokens = 763_000;
+        const askedAtBoot = yield* Deferred.make<void>();
+        const replyAtBoot = yield* Deferred.make<void>();
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextLimits: Effect.gen(function* () {
+            const window = maxTokens;
+            if (yield* Deferred.succeed(askedAtBoot, undefined)) yield* Deferred.await(replyAtBoot);
+            yield* Effect.yieldNow;
+            return {
+              maxTokens: window,
+              compactsAutomatically: true,
+              autoCompactThreshold: window - 33_000,
+            };
+          }),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: {
+              ...harness.providerThread,
+              contextUsage: { usedTokens: 93_000, maxTokens },
+            },
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("change-window"),
+            text: command,
+            attachments: [],
+          }),
+        );
+        yield* Deferred.await(askedAtBoot);
+        if (!compact) maxTokens = 500_000;
+        yield* harness.offerAndWait(wakeTurnInit);
+        if (compact) {
+          maxTokens = 400_000;
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "compact_boundary",
+              compact_metadata: { trigger: "manual", pre_tokens: 93_000, post_tokens: 2_800 },
+              uuid: "00000000-0000-4000-8000-000000000613",
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+        }
+        yield* harness.offerAndWait(makeResultFrame({ uuid: "local-result", result: "Done." }));
+        yield* Queue.take(harness.terminalReceipts);
+        // A late reply from before the command must not move the next turn's threshold back.
+        yield* Deferred.succeed(replyAtBoot, undefined);
+        yield* TestClock.adjust("0 millis");
+        assert.equal(
+          yield* harness.runtime.compactionThreshold!(WAKE_NATIVE_SESSION),
+          maxTokens - 33_000,
+        );
+        const latest = harness.events
+          .flatMap((event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.tokenUsage
+              ? [event.providerTurn.tokenUsage]
+              : [],
+          )
+          .at(-1);
+        assert.equal(latest?.usedTokens, compact ? 2_800 : 93_000);
+        assert.equal(latest?.maxTokens, maxTokens);
+        assert.equal(latest?.autoCompactThreshold, maxTokens - 33_000);
+        assert.isUndefined(latest?.inputTokens);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  // Recorded from Claude Code 2.1.358, which lets some chats grow instead of compacting them, and
+  // takes that back when it does compact.
+  it.effect.each([
+    {
+      moment: "raises it for this chat",
+      frame: claudeSdkFrame({
+        type: "system",
+        subtype: "informational",
+        content: "Raised this conversation's auto-compact window from 400k to 763.4k tokens",
+        level: "notice",
+        tag: "auto_compact_window",
+        uuid: "00000000-0000-4000-8000-000000000698",
+        session_id: WAKE_NATIVE_SESSION,
+      }),
+    },
+    {
+      moment: "compacts by itself",
+      frame: claudeSdkFrame({
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: { trigger: "auto", pre_tokens: 760_005, post_tokens: 2_826 },
+        uuid: "00000000-0000-4000-8000-000000000699",
+        session_id: WAKE_NATIVE_SESSION,
+      }),
+    },
+  ])("follows Claude's compaction point within a turn when Claude $moment", ({ frame }) =>
+    Effect.gen(function* () {
+      let trigger = 367_000;
+      const harness = yield* makeWakeHarnessWithOptions({
+        contextLimits: Effect.sync(() => ({
+          maxTokens: 1_000_000,
+          compactsAutomatically: true,
+          autoCompactThreshold: trigger,
+        })),
+      });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-moved-window"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      const threshold = harness.runtime.compactionThreshold!(WAKE_NATIVE_SESSION);
+      yield* harness.offerAndWait(wakeTurnInit);
+      // The question is asked beside the messages.
+      yield* Effect.yieldNow;
+      assert.equal(yield* threshold, 367_000);
+      trigger = 730_426;
+      yield* harness.offerAndWait(frame);
+      yield* Effect.yieldNow;
+      assert.equal(yield* threshold, 730_426);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("merges cumulative stream usage into the message_start counts", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -12431,7 +12976,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       class: "provider_error",
       message: "Usage credits required",
     },
-  ])("tells a full chat from a used-up limit ($message)", (expected) =>
+    {
+      // Recorded from Claude Code 2.1.358 when the pictures of a chat added up to too much.
+      refusedWindow: false,
+      terminalReason: "image_error",
+      result:
+        "Request too large (max 32MB). Accumulated images and attachments in the conversation pushed the request over the limit. Remove older images or compact the conversation.",
+      class: "provider_error",
+      message: "Remove older images or compact the conversation.",
+    },
+  ] as const)("tells a full chat from a used-up limit ($message)", (expected) =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeWakeHarness;
@@ -12459,9 +13013,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           harness.sdkMessages,
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000207",
-            result: expected.result ?? "Prompt is too long",
+            result: ("result" in expected && expected.result) || "Prompt is too long",
             isError: true,
-            terminalReason: "blocking_limit",
+            terminalReason:
+              ("terminalReason" in expected && expected.terminalReason) || "blocking_limit",
           }),
         );
         const terminal = yield* Queue.take(harness.terminalReceipts);
@@ -13018,6 +13573,74 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect.each([
+    { error_code: "ENOSPC", lost: ["transcript"] },
+    { error_code: "EDQUOT", lost: ["global_config"] },
+    { error_code: "ENOSPC", lost: ["transcript", "global_config"] },
+    { error_code: "ENOSPC", lost: ["transcript"], previousOnly: true },
+  ])(
+    "shows what Claude could not save on exit after a successful turn ($lost, case $#)",
+    ({ error_code, lost, previousOnly }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-save-failed"),
+            text: "Check the build.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(harness.sdkMessages, wakeTaskStarted);
+        yield* Queue.offer(harness.sdkMessages, turnOneResult);
+        const ended = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(ended.status, "completed");
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "session_writes_lost",
+            uuid: "00000000-0000-4000-8000-000000000271",
+            session_id: WAKE_NATIVE_SESSION,
+            error_code,
+            lost,
+            ...(lost.includes("transcript")
+              ? { transcript_session_ids: [previousOnly ? "earlier-session" : WAKE_NATIVE_SESSION] }
+              : {}),
+          }),
+        );
+        yield* Queue.shutdown(harness.sdkMessages);
+        // The lost task reports after the CLI's last frame, once the run subscriber has left.
+        yield* Queue.take(harness.lostWork);
+        const notices = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.sessionScoped &&
+          event.turnItem.type === "system_notice"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.lengthOf(notices, 1);
+        const notice = notices[0]!;
+        assert.equal(notice.providerTurnId, ended.providerTurnId);
+        assert.include(notice.message, "disk space");
+        assert.equal(notice.message.includes("messages"), lost.includes("transcript"));
+        assert.equal(notice.message.includes("settings"), lost.includes("global_config"));
+        assert.equal(notice.message.includes("earlier session"), previousOnly === true);
+        assert.equal(
+          notice.message.includes("when you resume"),
+          lost.includes("transcript") && !previousOnly,
+        );
+        assert.lengthOf(harness.terminalEvents(), 1);
+        assert.isEmpty(harness.continuationRequests);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
   );
 
   // The CLI process exits on its own after the turn settled (idle, crash),
@@ -15422,6 +16045,85 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       );
     },
+  );
+
+  it.effect.each([
+    { outcome: "recovers", waitMinutes: 15 },
+    { outcome: "stops retrying", waitMinutes: 2 },
+    { outcome: "goes silent", waitMinutes: 2 },
+    { outcome: "sends an invalid reset", waitMinutes: 15 },
+  ])("honors Claude's announced usage wait when it $outcome", ({ outcome, waitMinutes }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: (messages) => Queue.shutdown(messages).pipe(Effect.asVoid),
+      });
+      const now = yield* DateTime.now;
+      const reset = DateTime.add(now, { minutes: 15 });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-usage-wait"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "api_retry",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: waitMinutes * 60_000,
+          error_status: 429,
+          error: "rate_limit",
+          usage_limit: {
+            rate_limit_type: outcome === "stops retrying" ? "seven_day_opus" : "five_hour",
+            resets_at:
+              outcome === "sends an invalid reset" ? 1e30 : DateTime.toEpochMillis(reset) / 1000,
+          },
+          uuid: "00000000-0000-4000-8000-000000000231",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      if (outcome === "recovers") {
+        yield* settleClock("15 minutes");
+        assert.isEmpty(harness.terminalEvents());
+        yield* Queue.offer(harness.sdkMessages, turnOneResult);
+        assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        return;
+      }
+      if (outcome === "stops retrying") {
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000232",
+            result: "Usage limit reached.",
+            isError: true,
+            apiErrorStatus: 429,
+          }),
+        );
+      } else {
+        yield* settleClock(outcome === "goes silent" ? "12 minutes" : "10 minutes");
+      }
+      const ended = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(ended.status, "failed");
+      assert.equal(ended.failure?.class, "usage_limit");
+      assert.equal(
+        ended.failure?.usageLimitScope,
+        outcome === "stops retrying" ? "model" : undefined,
+      );
+      assert.equal(
+        ended.failure?.resetAt,
+        outcome === "sends an invalid reset" ? undefined : DateTime.formatIso(reset),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
   );
 
   it.effect(

@@ -44,10 +44,12 @@ function sameListEntry(left: OrchestrationV2ThreadShell, right: OrchestrationV2T
  * Selects a chat's parent, forks and subagents, plus the chats in `alsoThreadIds`, and keeps the
  * same array while only their current step, words or read state change. A lead's working
  * subagents publish those several times a second, and its list can hold thousands of rows.
+ * When filtering by activity, also track the line the search actually reads.
  */
 export function createRelatedThreadShellsSelector(
   ref: ScopedThreadRef,
   alsoThreadIds: ReadonlySet<string>,
+  activity?: (thread: EnvironmentThreadShell) => string | null,
 ) {
   let previous: ReadonlyArray<EnvironmentThreadShell> = [];
   return (
@@ -67,7 +69,11 @@ export function createRelatedThreadShellsSelector(
         const before = previous[index]!;
         return (
           before.environmentId === thread.environmentId &&
-          sameListEntry(before.source, thread.source)
+          sameListEntry(before.source, thread.source) &&
+          (!activity ||
+            before === thread ||
+            !alsoThreadIds.has(thread.id) ||
+            activity(before) === activity(thread))
         );
       })
     ) {
@@ -81,11 +87,12 @@ export function createRelatedThreadShellsSelector(
 export function useRelatedThreadShells(
   ref: ScopedThreadRef,
   alsoThreadIds: ReadonlySet<string>,
+  activity?: (thread: EnvironmentThreadShell) => string | null,
 ): ReadonlyArray<EnvironmentThreadShell> {
   const { environmentId, threadId } = ref;
   const select = useMemo(
-    () => createRelatedThreadShellsSelector({ environmentId, threadId }, alsoThreadIds),
-    [alsoThreadIds, environmentId, threadId],
+    () => createRelatedThreadShellsSelector({ environmentId, threadId }, alsoThreadIds, activity),
+    [alsoThreadIds, environmentId, threadId, activity],
   );
   return useAtomValue(environmentThreadShells.threadShellsAtom, select);
 }

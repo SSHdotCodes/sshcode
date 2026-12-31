@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type {
   SubagentWorkflowGroup,
   RuntimeSubagent,
@@ -73,6 +74,7 @@ function WorkflowMemberRow({
   isThreadAvailable: (threadId: string) => boolean;
 }) {
   const threadId = member.childThreadId;
+  const title = usePrivacyLabel()("Chat", threadId ?? member.id, member.title);
   const canOpen = threadId !== null && isThreadAvailable(threadId);
   return (
     <li>
@@ -82,7 +84,7 @@ function WorkflowMemberRow({
           render={
             <ThreadDetailsControl
               part="row"
-              aria-label={`Open ${member.title} chat`}
+              aria-label={`Open ${title} chat`}
               disabled={!canOpen}
               onClick={() => canOpen && onOpen(threadId)}
             />
@@ -94,7 +96,7 @@ function WorkflowMemberRow({
             provider={provider}
             status={member.status}
           />
-          <span className="min-w-0 flex-1 truncate">{member.title}</span>
+          <span className="min-w-0 flex-1 truncate">{title}</span>
           <span className="sr-only">{member.status}</span>
           {member.startedAt ? (
             <span className="shrink-0 text-2xs font-normal tabular-nums text-muted-foreground">
@@ -104,7 +106,7 @@ function WorkflowMemberRow({
         </TooltipTrigger>
         <ThreadHoverCardPopup side="left">
           <SubagentTooltipContent
-            title={member.title}
+            title={title}
             model={member.model}
             providerInstanceId={providerInstanceId}
             origin="provider_native"
@@ -153,7 +155,12 @@ export function ThreadLineageWorkflowRow({
   const [expanded, setExpanded] = useState(false);
   // The running phase opens itself until the user picks a side for it.
   const [phaseOpen, setPhaseOpen] = useState<ReadonlyMap<number, boolean>>(() => new Map());
-  const label = group.workflow.workflowName ?? group.workflow.title;
+  const privateLabel = usePrivacyLabel();
+  const label = privateLabel(
+    "Chat",
+    group.workflow.childThreadId ?? group.workflow.id,
+    group.workflow.workflowName ?? group.workflow.title,
+  );
   const phases = group.phases.filter((phase) => phase.members.length > 0);
   return (
     // The flag lets the lineage list trade its compact height for the open tree.
@@ -210,13 +217,18 @@ export function ThreadLineageWorkflowRow({
           {phases.map((phase) => {
             const open = phaseOpen.get(phase.index) ?? phase.state === "running";
             const status = phaseStatusLabel(phase);
+            const phaseTitle = privateLabel(
+              "Task",
+              `${group.workflow.id}:${phase.index}`,
+              phase.title,
+            );
             return (
               <li key={phase.index}>
                 <CollapsibleSectionHeader
                   variant="panel"
                   tone={phase.state === "running" ? "emphasized" : "muted"}
                   expanded={open}
-                  aria-label={`${open ? "Collapse" : "Expand"} ${phase.title} phase, ${status}`}
+                  aria-label={`${open ? "Collapse" : "Expand"} ${phaseTitle} phase, ${status}`}
                   onClick={() => setPhaseOpen((phases) => new Map(phases).set(phase.index, !open))}
                   accessory={
                     <>
@@ -233,7 +245,7 @@ export function ThreadLineageWorkflowRow({
                     </>
                   }
                 >
-                  {phase.title}
+                  {phaseTitle}
                 </CollapsibleSectionHeader>
                 {open ? (
                   <ul className="m-0 list-none p-0 transition-[opacity,translate] duration-140 ease-drawer starting:opacity-0 starting:-translate-y-1 motion-reduce:transition-none motion-reduce:starting:opacity-100 motion-reduce:starting:translate-y-0">

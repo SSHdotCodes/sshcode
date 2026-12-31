@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   attachmentUploadBlockReason,
   formatAttachmentUploadProgress,
+  sentFilesProgress,
 } from "./attachmentUploadState";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -71,5 +72,24 @@ describe("formatAttachmentUploadProgress", () => {
     expect(formatAttachmentUploadProgress(0.429)).toBe("42%");
     expect(formatAttachmentUploadProgress(2)).toBe("100%");
     expect(formatAttachmentUploadProgress(Number.NaN)).toBe("0%");
+  });
+});
+
+describe("sentFilesProgress", () => {
+  const files = [
+    { id: "small", sizeBytes: 10 },
+    { id: "big", sizeBytes: 90 },
+  ];
+  const uploading = (progress: number) =>
+    ({ status: "uploading", environmentId, progress }) as const;
+  const ready = { status: "ready", environmentId, attachmentId: "pending-1" } as const;
+
+  it("counts bytes, not files, and is over once every file has arrived", () => {
+    expect(sentFilesProgress(files, { small: ready, big: uploading(0.5) })).toBe(0.55);
+    expect(sentFilesProgress(files, { small: uploading(0), big: uploading(0) })).toBe(0);
+    expect(sentFilesProgress(files, { small: ready, big: ready })).toBeNull();
+    // Uploads are forgotten once their message has gone out.
+    expect(sentFilesProgress(files, {})).toBeNull();
+    expect(sentFilesProgress([], { other: uploading(0.5) })).toBeNull();
   });
 });

@@ -5,6 +5,8 @@ const URL = /\bhttps?:\/\/\S+/g;
 
 /** A title as the user reads it: link text kept, link targets, markup and emoji dropped. */
 export function cleanSessionTitle(title: string): string {
+  // Plain titles need neither markup removal nor whitespace folding.
+  if (/^[a-zA-Z0-9 -]+$/.test(title) && !title.includes("  ")) return title.trim();
   return title
     .replace(MARKDOWN_LINK, (_, text: string) => text)
     .replace(URL, " ")

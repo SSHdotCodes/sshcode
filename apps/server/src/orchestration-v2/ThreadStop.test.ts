@@ -1283,6 +1283,48 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("Stop after Stop reply bars a late message even after the lead's turn ended", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:idle-after-stop-reply");
+    yield* createWatchingThread(threadId, 1);
+    yield* send(threadId, "active", "start_immediately");
+    const childThreadId = yield* delegate(threadId, "child");
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    yield* orchestrator.dispatch({
+      type: "run.interrupt",
+      commandId: CommandId.make("only-reply"),
+      threadId,
+      runId: runs[0]!.id,
+      keepHelpers: true,
+    });
+    assert.equal(
+      (yield* orchestrator.getThreadProjection(threadId)).runs[0]?.status,
+      "interrupted",
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("also-children"),
+      threadId,
+    });
+    const late = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("late-message"),
+        threadId: childThreadId,
+        senderThreadId: threadId,
+        messageId: MessageId.make("message:late"),
+        text: "Do more",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      }),
+    );
+    assert.isTrue(Exit.isFailure(late));
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a child completing after Stop reply still offers its parent a wake", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1345,7 +1387,9 @@ it.effect("resuming a subagent after the parent's Stop wakes the parent when it 
     assert.equal(interrupted.status, "interrupted");
     const originalTask = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
     assert.equal(originalTask.status, "interrupted");
-    assert.equal(originalTask.completionDelivery?.state, "disposed");
+    // No wake of its own: the parent's next turn reads that Stop ended it.
+    const toldNextTurn = { state: "pending", observedByRunId: null, withNextTurn: true } as const;
+    assert.deepEqual(originalTask.completionDelivery, toldNextTurn);
 
     const resumeMessageId = MessageId.make("message:stop-resume-child:resume");
     yield* orchestrator.dispatch({
@@ -1405,9 +1449,9 @@ it.effect("resuming a subagent after the parent's Stop wakes the parent when it 
       parent.runs.find((run) => run.id === parentRun.id)?.delegatedCompletion?.delivery?.taskIds,
       [followup!.id],
     );
-    assert.equal(
-      parent.subagents.find((task) => task.id === originalTask.id)?.completionDelivery?.state,
-      "disposed",
+    assert.deepEqual(
+      parent.subagents.find((task) => task.id === originalTask.id)?.completionDelivery,
+      toldNextTurn,
     );
   }).pipe(Effect.provide(layerTest)),
 );
@@ -2096,13 +2140,28 @@ it.effect("records an idle Stop without reordering the settled thread", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a run Stop reached cannot delegate or start a watch, even after it ends", () =>
+it.effect("a run Stop reached starts no work, new or in a subagent, even after it ends", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = ThreadId.make("thread:stop-barrier");
     yield* createWatchingThread(threadId, 4);
     yield* send(threadId, "work", "start_immediately");
+    const childThreadId = yield* delegate(threadId, "before Stop");
+    const followUp = (from: "lead" | "user", text: string) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`follow-up:${text}`),
+        threadId: childThreadId,
+        ...(from === "lead" ? { senderThreadId: threadId } : {}),
+        messageId: MessageId.make(`message:follow-up:${text}`),
+        text,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: from === "lead" ? "agent" : "user",
+        creationSource: from === "lead" ? "mcp" : "web",
+      });
+    yield* followUp("lead", "before Stop");
     const now = yield* DateTime.now;
     const run = { ...(yield* orchestrator.getThreadProjection(threadId)).runs[0]!, startedAt: now };
     yield* projections.apply({
@@ -2123,34 +2182,41 @@ it.effect("a run Stop reached cannot delegate or start a watch, even after it en
       runId: queued.id,
     });
     // Stop reached the run, but its provider has not stopped it yet.
-    yield* projections.apply({
-      id: EventId.make("event:stop-barrier:interrupt-request"),
-      type: "turn-item.updated",
-      threadId,
-      runId: run.id,
-      occurredAt: now,
-      payload: {
-        id: TurnItemId.make("turn-item:stop-barrier:interrupt-request"),
+    const stop = (only: { readonly keepHelpers?: true }) =>
+      projections.apply({
+        id: EventId.make(`event:stop-barrier:interrupt-request:${JSON.stringify(only)}`),
+        type: "turn-item.updated",
         threadId,
         runId: run.id,
-        nodeId: run.rootNodeId!,
-        providerThreadId: run.providerThreadId!,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1_000,
-        status: "completed",
-        title: "Interrupt requested",
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "run_interrupt_request",
-        message: "Stop",
-      },
-    });
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("turn-item:stop-barrier:interrupt-request"),
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          providerThreadId: run.providerThreadId!,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1_000,
+          status: "completed",
+          title: "Interrupt requested",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "run_interrupt_request",
+          ...only,
+          message: "Stop",
+        },
+      });
+    // Stop reply lets the subagents work on, so they still take messages.
+    yield* stop({ keepHelpers: true });
+    yield* followUp("lead", "after Stop reply");
+    yield* stop({});
 
     assert.isTrue(Exit.isFailure(yield* Effect.exit(delegate(threadId, "late task"))));
     assert.isTrue(Exit.isFailure(yield* Effect.exit(watch(threadId, 5))));
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(followUp("lead", "during Stop"))));
 
     // A slow watch_pull_request call can land after the stopped run ended.
     yield* projections.apply({
@@ -2162,6 +2228,12 @@ it.effect("a run Stop reached cannot delegate or start a watch, even after it en
       payload: { ...run, status: "interrupted", completedAt: now },
     });
     assert.isTrue(Exit.isFailure(yield* Effect.exit(watch(threadId, 5))));
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(followUp("lead", "after Stop"))));
+    const queue = ["queued", "queued"];
+    assert.deepEqual((yield* threadState(childThreadId)).runs, ["starting", ...queue]);
+    // The user can still give the subagent more work.
+    yield* followUp("user", "from the user");
+    assert.deepEqual((yield* threadState(childThreadId)).runs, ["starting", ...queue, "queued"]);
     assert.deepEqual(yield* threadState(threadId), {
       runs: ["interrupted", "cancelled"],
       watched: [4],
@@ -3297,7 +3369,31 @@ it.live.each(["thread.stop", "thread.archive", "thread.delete"] as const)(
         }
         assert.lengthOf(yield* ownership.query({ directory: home, pinsOnly: true }), 2);
         const commandId = CommandId.make(`owned:${type}`);
-        yield* orchestrator.dispatch({ type, commandId, threadId: parentThreadId });
+        const [job] = yield* monitors.list(parentThreadId);
+        if (type === "thread.archive") {
+          // An older app, and one whose menu was drawn before this job began.
+          for (const stopsMonitors of [undefined, ["monitor:earlier"]]) {
+            const refused = yield* orchestrator
+              .dispatch({
+                type,
+                commandId: CommandId.make(`owned:refused:${stopsMonitors?.length ?? 0}`),
+                threadId: parentThreadId,
+                ...(stopsMonitors === undefined ? {} : { stopsMonitors }),
+              })
+              .pipe(Effect.flip);
+            assert.equal(
+              refused.message,
+              "This chat still runs 1 background job. Stop it first, or archive from the desktop app.",
+            );
+          }
+          assert.lengthOf(yield* monitors.list(parentThreadId), 1);
+        }
+        yield* orchestrator.dispatch({
+          type,
+          commandId,
+          threadId: parentThreadId,
+          ...(type === "thread.archive" ? { stopsMonitors: [job!.monitorId] } : {}),
+        });
         // This fixture deliberately has no effect worker. Execute the durable
         // cascade's service method, just as delegated-tasks.stop does on replay.
         yield* threads.stopDelegatedTasks({ threadId: parentThreadId, commandId });

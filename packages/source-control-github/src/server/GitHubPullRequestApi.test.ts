@@ -4097,6 +4097,25 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  it.effect("names unreadable conversation activity without showing the API method", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output("{}")));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const error = yield* Effect.flip(
+        cli.getPullRequestActivity({
+          cwd: "/w",
+          repository: "acme/web",
+          host: "github.com",
+          number: 7,
+        }),
+      );
+      assert.strictEqual(error._tag, "GitHubPullRequestReadError");
+      if (error._tag !== "GitHubPullRequestReadError") return;
+      assert.strictEqual(error.operation, "getPullRequestActivity");
+      assert.strictEqual(error.message, "Could not read pull request activity from GitHub.");
+    }),
+  );
+
   it.effect("keeps the core detail read separate from conversation activity", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(

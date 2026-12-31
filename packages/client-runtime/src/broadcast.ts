@@ -51,6 +51,8 @@ export interface BroadcastRecipient {
   readonly state: "working" | "waiting" | "needs-you";
   readonly stateLabel: string;
   readonly delivery: BroadcastDelivery;
+  /** Neither works nor waits: listed only because the user selected it. */
+  readonly idle?: true;
   /** Someone else who sees this chat, or whose agent it talks with. */
   readonly sharedWith: string | null;
   readonly providerInstanceId: ProviderInstanceId;
@@ -78,21 +80,20 @@ type DriverOf = (
   instanceId: ProviderInstanceId,
 ) => ProviderDriverKind | undefined;
 
-/** What the chat is doing, or null when it is not one to send to: idle, finished, put away. */
-function activityOf(
-  thread: EnvironmentThreadShell,
-): Pick<BroadcastRecipient, "state" | "stateLabel"> | null {
+/** False for a chat that is put away or lives elsewhere now. */
+const takesMessages = (thread: EnvironmentThreadShell): boolean =>
+  thread.deletedAt === null &&
+  thread.archivedAt === null &&
+  thread.source.movedTo === undefined &&
+  !isHelperThreadId(thread.id) &&
+  // The provider owns these conversations: nobody can write in them.
+  !isProviderNativeSubagentThread(thread.source);
+
+type Activity = Pick<BroadcastRecipient, "state" | "stateLabel" | "idle">;
+
+/** What the chat is doing, or null while it neither works nor waits. */
+function activityOf(thread: EnvironmentThreadShell): Activity | null {
   const { source } = thread;
-  if (
-    thread.deletedAt !== null ||
-    thread.archivedAt !== null ||
-    thread.settledOverride === "settled" ||
-    source.movedTo !== undefined ||
-    isHelperThreadId(thread.id) ||
-    // The provider owns these conversations: nobody can write in them.
-    isProviderNativeSubagentThread(source)
-  )
-    return null;
   // A question can outlive a subagent's run, and one for its lead is not the user's to answer.
   const isSubagent = thread.lineage.relationshipToParent === "subagent";
   const waitsOn = isSubagent
@@ -156,33 +157,73 @@ function sharedWith(thread: EnvironmentThreadShell): string | null {
   return names.length === 1 ? names[0]! : `${names[0]!} and ${names.length - 1} more`;
 }
 
+const activityToTell = (thread: EnvironmentThreadShell): Activity | null =>
+  takesMessages(thread) && thread.settledOverride !== "settled" ? activityOf(thread) : null;
+
 /** Whether a chat is still working or waiting, so a message would not wake a finished one. */
 export function isBroadcastable(thread: EnvironmentThreadShell | null): boolean {
-  return thread !== null && activityOf(thread) !== null;
+  return thread !== null && activityToTell(thread) !== null;
 }
+
+/** A chat the user selected gets the message whatever it is doing, and wakes for it. */
+const IDLE: Activity = { state: "waiting", stateLabel: "Idle", idle: true };
 
 /**
  * Everyone a broadcast can reach, each lead right before its subagents, the chat the user wrote
- * in last first. With `lead`, only the subagents below that chat.
+ * in last first. With `lead`, only the subagents below that chat. With `chats`, exactly those, in
+ * their order and idle ones too.
  */
 export function broadcastRecipients(input: {
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly lead: ScopedThreadRef | null;
+  readonly chats?: ReadonlyArray<ScopedThreadRef> | undefined;
   /** False for a computer that is not connected or that this client may only watch. */
   readonly canSend: (environmentId: EnvironmentId) => boolean;
   readonly driverOf: DriverOf;
 }): ReadonlyArray<BroadcastRecipient> {
+  const byKey = () =>
+    new Map(
+      input.threads.map((thread) => [
+        threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+        thread,
+      ]),
+    );
+  const recipientOf = (
+    thread: EnvironmentThreadShell,
+    activity: Activity,
+    lead: { readonly key: string; readonly title: string | null },
+  ): BroadcastRecipient => ({
+    key: threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+    environmentId: thread.environmentId,
+    threadId: thread.id,
+    title: thread.title,
+    leadKey: lead.key,
+    leadTitle: lead.title,
+    ...activity,
+    delivery: deliveryOf(thread, activity.state, input.driverOf),
+    sharedWith: sharedWith(thread),
+    providerInstanceId: thread.runtime?.providerInstanceId ?? thread.providerInstanceId,
+    model: thread.modelSelection.model,
+  });
+  if (input.chats !== undefined) {
+    const threads = byKey();
+    const seen = new Set<string>();
+    return input.chats.flatMap((chat) => {
+      const key = threadKey(chat);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      const thread = threads.get(key);
+      return thread !== undefined && takesMessages(thread) && input.canSend(thread.environmentId)
+        ? [recipientOf(thread, activityOf(thread) ?? IDLE, { key, title: thread.title })]
+        : [];
+    });
+  }
   const active = input.threads.flatMap((thread) => {
-    const activity = activityOf(thread);
+    const activity = activityToTell(thread);
     return activity !== null && input.canSend(thread.environmentId) ? [{ thread, activity }] : [];
   });
   if (active.length === 0) return [];
-  const byKey = new Map(
-    input.threads.map((thread) => [
-      threadKey({ environmentId: thread.environmentId, threadId: thread.id }),
-      thread,
-    ]),
-  );
+  const threadByKey = byKey();
   /** The keys of the chats above one, nearest first. */
   const above = (thread: EnvironmentThreadShell): ReadonlyArray<string> => {
     const keys: string[] = [];
@@ -196,11 +237,11 @@ export function broadcastRecipients(input: {
       });
       if (keys.includes(parentKey)) break;
       keys.push(parentKey);
-      current = byKey.get(parentKey);
+      current = threadByKey.get(parentKey);
       // An idle subagent in between is left out of chat lists; the root is always there.
       if (current === undefined && lineage.parentEnvironmentId === undefined) {
         const rootKey = threadKey({ environmentId, threadId: lineage.rootThreadId });
-        if (rootKey !== parentKey && byKey.has(rootKey)) keys.push(rootKey);
+        if (rootKey !== parentKey && threadByKey.has(rootKey)) keys.push(rootKey);
       }
     }
     return keys;
@@ -215,22 +256,10 @@ export function broadcastRecipients(input: {
     const parents = above(thread);
     if (scope !== null && !parents.includes(scope)) continue;
     const leadKey = parents.at(-1) ?? key;
-    const lead = byKey.get(leadKey);
+    const lead = threadByKey.get(leadKey);
     const team = teams.get(leadKey) ?? { lead, members: [] };
     teams.set(leadKey, team);
-    const recipient: BroadcastRecipient = {
-      key,
-      environmentId: thread.environmentId,
-      threadId: thread.id,
-      title: thread.title,
-      leadKey,
-      leadTitle: lead?.title ?? null,
-      ...activity,
-      delivery: deliveryOf(thread, activity.state, input.driverOf),
-      sharedWith: sharedWith(thread),
-      providerInstanceId: thread.runtime?.providerInstanceId ?? thread.providerInstanceId,
-      model: thread.modelSelection.model,
-    };
+    const recipient = recipientOf(thread, activity, { key: leadKey, title: lead?.title ?? null });
     if (key === leadKey) team.members.unshift(recipient);
     else team.members.push(recipient);
   }
@@ -300,6 +329,8 @@ export interface BroadcastChoices {
   /** Subagents of a lead, by its key. */
   readonly teams: ReadonlyMap<string, boolean>;
   readonly recipients: ReadonlyMap<string, boolean>;
+  /** Selected chats start ticked even when waiting on you, while shared ones stay unticked. */
+  readonly selected?: true;
 }
 
 export const NO_BROADCAST_CHOICES: BroadcastChoices = {
@@ -319,9 +350,19 @@ export function isBroadcastTicked(row: BroadcastRow, choices: BroadcastChoices):
     choices.recipients.get(key) ??
     (key === leadKey ? undefined : choices.teams.get(leadKey)) ??
     choices.everyone ??
-    (state !== "needs-you" && sharedWith === null)
+    ((choices.selected === true || state !== "needs-you") && sharedWith === null)
   );
 }
+
+/**
+ * What a list of selected chats starts with. They were picked by hand, so one that needs the user
+ * is ticked too. Only one that someone else sees still waits for a tick — also when share info
+ * arrives after the dialog opens.
+ */
+export const tickSelected = (_rows?: ReadonlyArray<BroadcastRow>): BroadcastChoices => ({
+  ...NO_BROADCAST_CHOICES,
+  selected: true,
+});
 
 export const tickEveryone = (everyone: boolean): BroadcastChoices => ({
   ...NO_BROADCAST_CHOICES,
@@ -424,13 +465,28 @@ export function broadcastTeamWords(team: BroadcastTeam, choices: BroadcastChoice
   };
 }
 
-/** What a broadcast to everyone, or to one lead's subagents, is called. */
-export const broadcastWords = (oneTeam: boolean) => ({
-  title: oneTeam ? "Message all subagents" : "Broadcast a message",
+/** What a broadcast to everyone, to one lead's subagents or to selected chats is called. */
+export const broadcastWords = (oneTeam: boolean, chats?: ReadonlyArray<ScopedThreadRef>) => ({
+  title:
+    chats !== undefined
+      ? messageChatsLabel(chats.length)
+      : oneTeam
+        ? "Message all subagents"
+        : "Broadcast a message",
   placeholder: "Write once, send to all of them",
-  empty: oneTeam ? "No subagent is working" : "No agent is working or waiting",
-  finished: "Finished",
+  empty:
+    chats !== undefined
+      ? "None of these chats can take a message"
+      : oneTeam
+        ? "No subagent is working"
+        : "No agent is working or waiting",
+  /** A selected chat may be idle, so one that drops out was archived, deleted or moved. */
+  finished: chats === undefined ? "Finished" : "Gone",
 });
+
+/** The menu entry and title for selected chats: "Message 3 chats". */
+export const messageChatsLabel = (count: number) =>
+  `Message ${count} ${count === 1 ? "chat" : "chats"}`;
 
 const DELIVERY_WORDS: Record<BroadcastDelivery, readonly [one: string, many: string]> = {
   now: ["gets it now", "get it now"],
@@ -451,15 +507,17 @@ export function broadcastSummary(recipients: ReadonlyArray<BroadcastRecipient>):
   const deliveries = (Object.keys(DELIVERY_WORDS) as BroadcastDelivery[]).flatMap((delivery) => {
     const group = recipients.filter((recipient) => recipient.delivery === delivery);
     if (group.length === 0) return [];
-    const count = (state: BroadcastRecipient["state"], word: string) => {
-      const found = group.filter((recipient) => recipient.state === state).length;
+    const count = (word: string, matches: (recipient: BroadcastRecipient) => boolean) => {
+      const found = group.filter(matches).length;
       return found === 0 ? [] : [`${found} ${word}`];
     };
-    const who = [
-      ...count("working", "working"),
-      ...count("waiting", "waiting"),
-      ...count("needs-you", group.length === 1 ? "needs you" : "need you"),
-    ].join(" and ");
+    const kinds = [
+      ...count("working", ({ state }) => state === "working"),
+      ...count("waiting", ({ state, idle }) => state === "waiting" && !idle),
+      ...count("idle", ({ idle }) => idle === true),
+      ...count(group.length === 1 ? "needs you" : "need you", ({ state }) => state === "needs-you"),
+    ];
+    const who = [kinds.slice(0, -1).join(", "), ...kinds.slice(-1)].filter(Boolean).join(" and ");
     return [`${who}: ${DELIVERY_WORDS[delivery][group.length === 1 ? 0 : 1]}.`];
   });
   if (shared > 0) deliveries.push(`${shared} ${shared === 1 ? "is" : "are"} shared.`);
@@ -564,6 +622,8 @@ function failureReason(result: AtomCommandResult<unknown, unknown>): string {
 export function createBroadcast(input: {
   readonly text: string;
   readonly targets: ReadonlyArray<BroadcastTarget>;
+  /** Chats the user selected are written to even while they are idle. */
+  readonly wakesIdle?: boolean;
   readonly newId: () => string;
   /** The chat as it is now, null once it is gone. */
   readonly readThread: (ref: ScopedThreadRef) => EnvironmentThreadShell | null;
@@ -576,6 +636,7 @@ export function createBroadcast(input: {
   const text = input.text.trim();
   const active = (target: BroadcastTarget) => {
     const thread = input.readThread(target);
+    if (input.wakesIdle) return thread !== null && takesMessages(thread) ? thread : null;
     return isBroadcastable(thread) ? thread : null;
   };
   const targets = [...new Map(input.targets.map((target) => [target.key, target])).values()];
@@ -667,14 +728,23 @@ export function createBroadcast(input: {
 }
 
 /** `Skipped “Fix login”: it had finished.` for the toast, or null when nobody was. */
-export function broadcastSkippedLine(titles: ReadonlyArray<string>): string | null {
+export function broadcastSkippedLine(
+  titles: ReadonlyArray<string>,
+  /** Selected chats are only skipped once they are archived, deleted or moved. */
+  selected = false,
+): string | null {
   if (titles.length === 0) return null;
   const named = titles.slice(0, 3).map((title) => `“${title}”`);
   const more = titles.length - named.length;
   const parts = more > 0 ? [...named, `${more} more`] : named;
   const list =
     parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)!}`;
-  return `Skipped ${list}: ${titles.length === 1 ? "it" : "they"} had finished.`;
+  const why = selected
+    ? titles.length === 1
+      ? "it is gone"
+      : "they are gone"
+    : `${titles.length === 1 ? "it" : "they"} had finished`;
+  return `Skipped ${list}: ${why}.`;
 }
 
 /** Everything that can be ticked in an open list, and what the text around it says. */
@@ -682,6 +752,8 @@ export function broadcastStanding(input: {
   readonly rows: ReadonlyArray<BroadcastRow>;
   readonly choices: BroadcastChoices;
   readonly oneTeam: boolean;
+  /** The rows are the chats the user selected. */
+  readonly selected?: boolean;
   readonly text: string;
   readonly run: BroadcastRequest["run"];
 }) {
@@ -698,7 +770,7 @@ export function broadcastStanding(input: {
     sent,
     canSend:
       !sending && !sent && (result !== null || (input.text.trim() !== "" && ticked.length > 0)),
-    count: `${ticked.length} of ${active.length} ${input.oneTeam ? "subagents" : "chats and subagents"}`,
+    count: `${ticked.length} of ${active.length} ${input.selected ? "chats" : input.oneTeam ? "subagents" : "chats and subagents"}`,
     summary: sent
       ? ""
       : result !== null
@@ -707,7 +779,9 @@ export function broadcastStanding(input: {
           ? broadcastSummary(ticked.map((row) => row.recipient))
           : active.length > 0
             ? "Tick at least one."
-            : "They have all finished.",
+            : input.selected
+              ? "They are all gone."
+              : "They have all finished.",
     sendLabel: sent
       ? `Sent to ${result.sent}`
       : result !== null
@@ -723,6 +797,8 @@ export function broadcastStanding(input: {
 export interface BroadcastRequest {
   /** Null for everyone on every connected computer, otherwise only this chat's subagents. */
   readonly lead: ScopedThreadRef | null;
+  /** The chats the user selected: only those get it, idle or not. */
+  readonly chats?: ReadonlyArray<ScopedThreadRef>;
   /**
    * Set once sent. Without a result it is on its way. A result shown here has failures, or the
    * dialog says itself that it was sent.
@@ -759,18 +835,31 @@ export function createBroadcastDesk(input: {
   readonly drafts?: BroadcastDrafts;
 }) {
   const drafts: BroadcastDrafts = input.drafts ?? new Map<string, string>();
-  const draftKey = (lead: ScopedThreadRef | null) => (lead === null ? "" : threadKey(lead));
+  const draftKey = (lead: ScopedThreadRef | null, chats?: ReadonlyArray<ScopedThreadRef>) =>
+    chats !== undefined
+      ? `chats:${chats.map(threadKey).sort().join(" ")}`
+      : lead === null
+        ? ""
+        : threadKey(lead);
   /** The broadcast nobody was heard to get, while its words are back in the box unchanged. */
   const givenBack = new Map<string, Broadcast>();
-  const setDraft = (lead: ScopedThreadRef | null, text: string) => {
-    const key = draftKey(lead);
+  const setDraft = (
+    lead: ScopedThreadRef | null,
+    text: string,
+    chats?: ReadonlyArray<ScopedThreadRef>,
+  ) => {
+    const key = draftKey(lead, chats);
     if (givenBack.get(key)?.text !== text.trim()) givenBack.delete(key);
     if (text === "") drafts.delete(key);
     else drafts.set(key, text);
   };
-  const draft = (lead: ScopedThreadRef | null) => drafts.get(draftKey(lead)) ?? "";
+  const draft = (lead: ScopedThreadRef | null, chats?: ReadonlyArray<ScopedThreadRef>) =>
+    drafts.get(draftKey(lead, chats)) ?? "";
   return {
     open: (lead: ScopedThreadRef | null) => input.write({ lead, run: null }),
+    /** For the chats the user selected. */
+    openForChats: (chats: ReadonlyArray<ScopedThreadRef>) =>
+      input.write({ lead: null, chats, run: null }),
     close: () => input.write(null),
     /** What was typed and not sent. Closing the dialog does not lose it. */
     draft,
@@ -786,21 +875,22 @@ export function createBroadcastDesk(input: {
       const request = input.read();
       // A second click can land before the dialog has redrawn.
       if (request === null || (request.run !== null && request.run.result === null)) return;
-      const { lead } = request;
-      const sending: BroadcastRequest = { lead, run: { broadcast, result: null } };
-      const before = givenBack.get(draftKey(lead));
+      const { run: _run, ...scope } = request;
+      const { lead, chats } = scope;
+      const sending: BroadcastRequest = { ...scope, run: { broadcast, result: null } };
+      const before = givenBack.get(draftKey(lead, chats));
       if (before?.text === broadcast.text) keepUnansweredIds(broadcast, before);
       input.write(sending);
       // It can take minutes. A dialog opened again meanwhile must not offer the same words again.
-      if (draft(lead).trim() === broadcast.text.trim()) setDraft(lead, "");
+      if (draft(lead, chats).trim() === broadcast.text.trim()) setDraft(lead, "", chats);
       const result = await broadcast.run();
-      if (result.sent === 0 && draft(lead) === "") {
-        givenBack.set(draftKey(lead), broadcast);
-        setDraft(lead, broadcast.text);
+      if (result.sent === 0 && draft(lead, chats) === "") {
+        givenBack.set(draftKey(lead, chats), broadcast);
+        setDraft(lead, broadcast.text, chats);
       }
       const isOpen = input.read() === sending;
       if (result.failed.length > 0) {
-        const show = () => input.write({ lead, run: { broadcast, result } });
+        const show = () => input.write({ ...scope, run: { broadcast, result } });
         if (isOpen) return show();
         input.notify({
           tone: "failed",
@@ -811,12 +901,12 @@ export function createBroadcastDesk(input: {
         return;
       }
       if (isOpen && result.sent > 0 && input.dialogSaysSent)
-        return input.write({ lead, run: { broadcast, result } });
+        return input.write({ ...scope, run: { broadcast, result } });
       if (isOpen) input.write(null);
       input.notify({
         tone: result.sent > 0 ? "sent" : "nothing",
         title: result.sent > 0 ? `Sent to ${result.sent}` : "Nothing sent",
-        detail: broadcastSkippedLine(result.finished.map(titleOf)),
+        detail: broadcastSkippedLine(result.finished.map(titleOf), chats !== undefined),
         show: null,
       });
     },
@@ -837,6 +927,7 @@ export function createBroadcastAtoms(app: {
     get: ReadAtom,
     lead: ScopedThreadRef | null,
     computers: ReadonlySet<EnvironmentId>,
+    chats?: ReadonlyArray<ScopedThreadRef>,
   ) => {
     const configs = get(app.serverConfigsAtom);
     const allowed = new Set(
@@ -845,6 +936,7 @@ export function createBroadcastAtoms(app: {
     return broadcastRecipients({
       threads: get(app.threadShellsAtom),
       lead,
+      chats,
       canSend: (environmentId) => allowed.has(environmentId),
       driverOf: (environmentId, instanceId) =>
         configs.get(environmentId)?.providers.find((provider) => provider.instanceId === instanceId)
@@ -856,14 +948,17 @@ export function createBroadcastAtoms(app: {
      * The rows of one open dialog, kept up to date. Make one per dialog: it remembers who it
      * listed.
      */
-    createRowsAtom: (lead: ScopedThreadRef | null): Atom.Atom<ReadonlyArray<BroadcastRow>> => {
+    createRowsAtom: (
+      lead: ScopedThreadRef | null,
+      chats?: ReadonlyArray<ScopedThreadRef>,
+    ): Atom.Atom<ReadonlyArray<BroadcastRow>> => {
       let rows: ReadonlyArray<BroadcastRow> = [];
       // A computer that drops out meanwhile did not finish its chats. Sending says it is away.
       const computers = new Set<EnvironmentId>();
       return Atom.make((get) => {
         for (const environmentId of get(app.connectedEnvironmentIdsAtom))
           computers.add(environmentId);
-        rows = nextBroadcastRows(rows, recipients(get, lead, computers));
+        rows = nextBroadcastRows(rows, recipients(get, lead, computers, chats));
         return rows;
       }).pipe(Atom.withLabel("broadcast-rows"));
     },

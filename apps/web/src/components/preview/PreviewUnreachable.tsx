@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { PREVIEW_FORM_RELOAD_CODE } from "@t3tools/contracts";
 import { useState } from "react";
 
@@ -33,7 +34,8 @@ export function PreviewFileNotShown({
   downloadUrl: string | null;
   onOpen: () => void;
 }) {
-  const host = safeHost(url) ?? url;
+  const label = usePrivacyLabel();
+  const host = label("Site", url, safeHost(url) ?? url);
   return (
     <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-background">
       <div className="mx-auto flex w-full max-w-xl flex-1 flex-col px-8 py-12 sm:py-16">
@@ -42,8 +44,8 @@ export function PreviewFileNotShown({
           This file can&rsquo;t be shown here
         </h1>
         <p className="text-sm leading-relaxed text-muted-foreground">
-          <span className="font-semibold text-foreground">{fileName}</span> from {host} was
-          downloaded instead.
+          <span className="font-semibold text-foreground">{label("File", fileName, fileName)}</span>{" "}
+          from {host} was downloaded instead.
         </p>
         <div className="mt-auto flex items-center gap-2 pt-8">
           <div className="flex-1" />
@@ -71,10 +73,13 @@ export function PreviewUnreachable({
   move,
 }: Props) {
   const [showDetails, setShowDetails] = useState(false);
-  const host = safeHost(url) ?? url;
+  const label = usePrivacyLabel();
+  const host = label("Site", url, safeHost(url) ?? url);
   const manualReload = code === PREVIEW_FORM_RELOAD_CODE;
-  const friendly = describePreviewError(description);
-  const errorLabel = description.length > 0 ? description : `ERR_${Math.abs(code) || "FAILED"}`;
+  const hidden = usePrivacyMode();
+  const diagnostic = hidden && !/^ERR_[A-Z_]+$/.test(description) ? "" : description;
+  const friendly = describePreviewError(diagnostic);
+  const errorLabel = diagnostic.length > 0 ? diagnostic : `ERR_${Math.abs(code) || "FAILED"}`;
 
   return (
     <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-background">

@@ -1,4 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, create } from "react-test-renderer";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
@@ -81,3 +83,22 @@ it("offers no editor for a computer that none here can reach, and its own ones o
     input: { cwd: "/work/src/a.ts", editor: "vscode" },
   });
 });
+
+it.each([
+  ["File", "src/a.ts"],
+  ["Folder", "src"],
+] as const)(
+  "hides the absolute path in a %s open error while recording",
+  async (kind, filePath) => {
+    state.run.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("Editor unavailable"))),
+    );
+    const { activate } = await menu();
+    await activate("open", { ...file, filePath, isDirectory: kind === "Folder" });
+    const notice = state.toast.mock.lastCall![0];
+    expect(notice.description).toBe(`/work/${filePath}`);
+    expect({ ...notice, ...notice.data?.whenNamesHidden }.description).toBe(
+      privacyLabel(true, kind, filePath, ""),
+    );
+  },
+);

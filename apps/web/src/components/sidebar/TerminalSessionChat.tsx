@@ -72,9 +72,8 @@ export function TerminalSessionChat(props: {
   );
   const allowed = useAtomValue(claudeRcEnvironment.command.permissionAtom(props.environmentId));
   const run = useAtomCommand(claudeRcEnvironment.command, { reportFailure: false });
-  const [text, setText] = useKeptText(
-    `terminal-session:${props.environmentId}:${props.session.id}`,
-  );
+  const sessionKey = `terminal-session:${props.environmentId}:${props.session.id}`;
+  const [text, setText] = useKeptText(sessionKey);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
@@ -100,6 +99,7 @@ export function TerminalSessionChat(props: {
       setSendError("That message is too long.");
       return;
     }
+    const requestId = terminalReplyIds.forSend(sessionKey, draft, randomUUID);
     setSending(true);
     setSendError(null);
     const result = await run({
@@ -108,13 +108,13 @@ export function TerminalSessionChat(props: {
         action: "send",
         sessionId: props.session.id,
         text: draft,
-        requestId: terminalReplyIds.forSend(props.session.id, draft, randomUUID),
+        requestId,
       },
     });
     setSending(false);
     if (result._tag === "Success") {
-      terminalReplyIds.sent(props.session.id);
-      setText((current) => composerTextAfterSend(current, draft, true));
+      if (terminalReplyIds.sent(sessionKey, requestId))
+        setText((current) => composerTextAfterSend(current, draft, true));
       return;
     }
     if (!isAtomCommandInterrupted(result)) {
@@ -283,7 +283,7 @@ export function TerminalSessionChat(props: {
                   placeholder="Message the terminal session"
                   className="max-h-40 min-h-12 w-full resize-none bg-transparent px-1 py-1 text-sm text-foreground outline-none"
                   onChange={(event) => {
-                    terminalReplyIds.edited(props.session.id, event.target.value);
+                    terminalReplyIds.edited(sessionKey, event.target.value);
                     setText(event.target.value);
                   }}
                   onKeyDown={(event) => {

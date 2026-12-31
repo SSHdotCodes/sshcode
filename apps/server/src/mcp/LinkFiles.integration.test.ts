@@ -12,7 +12,6 @@ import {
   type LinkFileFrame,
   type LinkFrame,
   MessageId,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -33,6 +32,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import { DelegateTaskAnswer } from "./agentAnswers.ts";
 import * as ServerConfig from "../config.ts";
 import { LINK_FILE_DENIED_MESSAGE, makeLinkFileSeam } from "../link/LinkFiles.ts";
 import { layerFixed as layerRemoteLinksFixed } from "../link/RemoteLinksSwitch.ts";
@@ -82,7 +82,7 @@ const hostThreadId = ThreadId.make("thread:l7a-host");
 const peerThreadId = ThreadId.make("thread:l7a-peer");
 const scratchPeerThreadId = ThreadId.make("thread:l7a-scratch-peer");
 const unlinkedThreadId = ThreadId.make("thread:l7a-unlinked");
-const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 const timestamp = IsoDateTime.make("2026-11-29T00:00:00.000Z");
 const LINK_PENDING_APPROVAL_MESSAGE = "The other computer has not approved this link yet.";
 

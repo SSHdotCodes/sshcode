@@ -790,7 +790,8 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
       needsFileContents
       ? projectEnvironment.readFile({
           environmentId,
-          input: { cwd, relativePath },
+          // Must match the preload. Files are only read here, never saved.
+          input: { cwd, relativePath, anyEncoding: true },
         })
       : null,
   );

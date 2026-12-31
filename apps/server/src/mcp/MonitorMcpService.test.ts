@@ -151,6 +151,7 @@ const withToolkit = <A, E, R>(
                   Effect.as({
                     monitorId: "monitor:test",
                     ...(input.clientRequestId === "used" ? { ended: true } : {}),
+                    ...(input.clientRequestId === "reserved" ? { untracked: true } : {}),
                   }),
                 ),
               list: () => Ref.get(roster),
@@ -224,6 +225,15 @@ describe("monitor MCP tools", () => {
         });
         const fresh = yield* invoke("monitor_start", { ...base, clientRequestId: "new" });
         expect(fresh.structuredContent).not.toHaveProperty("warning");
+        const uncertain = yield* invoke("monitor_start", {
+          ...base,
+          durable: true,
+          clientRequestId: "reserved",
+        });
+        expect(uncertain.structuredContent).toMatchObject({
+          wakePolicy: "None",
+          warning: expect.stringContaining("Check the earlier result or logPath"),
+        });
       }),
     ),
   );

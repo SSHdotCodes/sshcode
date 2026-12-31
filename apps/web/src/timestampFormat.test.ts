@@ -266,3 +266,34 @@ describe("invalid timestamp inputs", () => {
     expect(formatExpiresInLabel("not-a-date")).toBe("");
   });
 });
+
+it("refreshes the time, date and reset label together when a window changes time zones", async () => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.stubGlobal("window", { desktopBridge: { getSystemLocale: () => "en-US" } });
+  vi.resetModules();
+  try {
+    const formats = await import("./timestampFormat");
+    const sent = "2027-03-01T05:30:00Z";
+    const now = Date.parse("2027-03-01T12:30:00Z");
+    const labels = () => [
+      formats.formatChatTimestampTooltip(sent, "24-hour"),
+      formats.formatDayAwareTimestamp(sent, "24-hour", now),
+      formats.formatUpcomingTimestamp(sent, "24-hour", now + 3 * 86_400_000),
+      formats.formatResetMoment(Date.parse(sent), "24-hour", Date.parse(sent) - 60_000),
+    ];
+    expect(labels()).toEqual(["00:30, 1st March 2027", "00:30", "3/1 00:30", "00:30"]);
+    vi.stubEnv("TZ", "America/Los_Angeles");
+    expect(labels()).toEqual([
+      "21:30, 28th February 2027",
+      "yesterday at 21:30",
+      "2/28 21:30",
+      "21:30",
+    ]);
+    vi.stubEnv("TZ", "Asia/Kathmandu");
+    expect(formats.formatClockTime(Date.parse(sent), "24-hour")).toBe("11:15");
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});

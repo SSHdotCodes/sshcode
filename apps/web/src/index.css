@@ -602,6 +602,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   }
 }
 
+:root[data-live-motion-paused]
+  :is(.live-status-mark, .live-activity-focus, .live-activity-focus-counter) {
+  animation-play-state: paused;
+}
+
 @keyframes live-status-turn {
   to {
     transform: rotate(360deg);
@@ -988,6 +993,23 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       anchor(--chat-details bottom) + 1rem,
       100dvh - var(--toast-frontmost-height) - var(--toast-inset)
     );
+  }
+}
+
+/* On a page notices stand at its bottom left: right of the sidebar, above the page's message box. */
+@supports (left: anchor(--page left, 0px)) {
+  [data-slot="sidebar-inset"] {
+    anchor-name: --page;
+  }
+
+  [data-page-message-box] {
+    anchor-name: --page-message-box;
+  }
+
+  [data-slot="toast-viewport"][data-position="bottom-left"] {
+    left: calc(anchor(--page left, 0px) + var(--toast-inset));
+    bottom: calc(anchor(--page-message-box top, 0px) + var(--toast-inset));
+    max-width: min(22.5rem, calc(anchor-size(--page width, 100vw) - var(--toast-inset) * 2));
   }
 }
 
@@ -2282,6 +2304,7 @@ code {
 }
 
 .chat-markdown a:not([data-markdown-file-link]) {
+  overflow-wrap: anywhere;
   color: var(--info-foreground);
 }
 
@@ -2346,6 +2369,7 @@ code {
 }
 
 .chat-markdown :not(pre) > code {
+  white-space-collapse: preserve;
   border: 1px solid transparent;
   border-radius: 0.25rem;
   box-decoration-break: clone;
@@ -2566,8 +2590,9 @@ code {
   }
 }
 
-[data-send-clearing="true"] .composer-tiptap p.is-editor-empty::before {
-  opacity: 0 !important;
+/* The hint waits until the words just sent have faded from the same place. */
+[data-send-clearing="true"] [data-composer-placeholder] {
+  opacity: 0;
 }
 
 /* Wide comparisons scroll rather than squeezing each column to a word. */
@@ -3090,8 +3115,19 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
     border-color: oklch(0.72 0.14 25);
   }
 
+  /* Paint the moving parts above the grid's text. Interleaving the two makes
+     Chromium split the still text into a layer per card. */
+  &:not(.session-box-shape) :is(.session-box-badge, .session-box-paintline, [data-harness-mascot]) {
+    z-index: 1;
+  }
+
+  &[data-box-offscreen] .session-box-paintline::before,
+  &[data-box-offscreen] .session-box-badge[data-working="true"] {
+    animation: none;
+  }
+
   @media (prefers-reduced-motion: no-preference) {
-    &[data-tone="asking"]::after {
+    &[data-tone="asking"]:not([data-box-offscreen])::after {
       content: "";
       position: absolute;
       inset: -1px;
@@ -3135,27 +3171,26 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
   }
 }
 
-/* The paint moves as a layer of its own under the still mask, so the compositor moves it. As a
-   moving background it was painted by the main thread in every frame, on the board's every
-   working card. */
+/* The 78 positions of the wet paint on stroke-2, still tinted by the chat. Mask the
+   moving layer itself: a mask above it costs a separate render pass per visible card
+   on every frame, even when only a mascot moves. */
 @utility session-box-paintline {
-  overflow: hidden;
-  /* The stroke fills the middle third of its square; scale that band to the line. */
-  mask: url("/session-boxes/stroke-2.webp") center / 123% 312% no-repeat;
+  overflow: clip;
 
   &::before {
     content: "";
     position: absolute;
-    inset: 0 auto 0 0;
-    width: 55%;
-    background-image: linear-gradient(90deg, transparent, var(--box-paint) 30% 70%, transparent);
-    /* The middle of the line. */
-    transform: translateX(40.909%);
+    inset: 0 0 auto;
+    height: 7800%;
+    background-color: var(--box-paint);
+    mask: url("/session-boxes/stroke-working.webp") 0 0 / 100% 100% no-repeat;
+    /* The middle picture when motion is reduced. */
+    transform: translateY(-50%);
   }
 
   @media (prefers-reduced-motion: no-preference) {
     &::before {
-      animation: session-box-wet-paint 2.6s ease-in-out infinite;
+      animation: session-box-wet-paint 2.6s steps(78) infinite;
       animation-play-state: var(--visible-animation-state, running);
     }
   }
@@ -3164,6 +3199,11 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
 @utility session-box-paint-in {
   @media (prefers-reduced-motion: no-preference) {
     animation: session-box-paint-in 520ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+
+    /* Release the picture's clip and filter layers. A badge still clips its shadow. */
+    &:not(.session-box-badge) {
+      animation-fill-mode: backwards;
+    }
   }
 }
 
@@ -3178,10 +3218,10 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
 
 @keyframes session-box-wet-paint {
   from {
-    transform: translateX(-49.091%);
+    transform: translateY(0);
   }
   to {
-    transform: translateX(130.909%);
+    transform: translateY(-100%);
   }
 }
 

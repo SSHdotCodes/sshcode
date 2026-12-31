@@ -132,6 +132,31 @@ const sprite = () => host.querySelector<HTMLSpanElement>("[data-harness-mascot-s
 const sheet = () => sprite().style.backgroundImage;
 const place = () => played.get(sprite())?.place() ?? sprite().style.transform;
 
+it("keeps working cards on the Board's 30 Hz steps without drifting over successive loops", async () => {
+  await act(async () =>
+    root.render(<HarnessMascot id="acp" state="working" size={17} workingCard />),
+  );
+  const { keyframes, timing } = played.get(sprite())!;
+  // An 820 ms loop takes 24.6 steps. Rounding the whole loop would lose time on every repeat.
+  const step = 1000 / 30;
+  const player = createHarnessMascotPlayer("acp", { random: () => 0 });
+  for (const key of keyframes) {
+    const ticks = (key.offset! * timing.duration) / step;
+    expect(ticks).toBeCloseTo(Math.round(ticks));
+  }
+  for (let ms = 0; ms < 10_000; ms += 10) {
+    const frame = player.frame("working", ms);
+    if (frame.nextMs > step / 2 && frame.durations[frame.index]! - frame.nextMs > step / 2) {
+      const [x, y] = place()
+        .match(/-?[\d.]+(?=px)/g)!
+        .map(Number);
+      expect(Math.abs(x!)).toBe(frame.column * 17);
+      expect(Math.abs(y!)).toBe(frame.row * 17);
+    }
+    act(() => vi.advanceTimersByTime(10));
+  }
+});
+
 it("releases the animated sheet when a chat leaves the window", async () => {
   await act(async () => root.render(<HarnessMascot driver="codex" state="working" />));
   const element = sprite();
@@ -158,6 +183,23 @@ it("uses only visible time for idle drift and stops scheduling offscreen", async
     document.dispatchEvent(new Event("visibilitychange"));
   });
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("holds a long idle pose without asking the compositor for frames between poses", async () => {
+  await act(async () => root.render(<HarnessMascot driver="codex" state="idle" />));
+  const first = place();
+  const { nextMs } = createHarnessMascotPlayer("codex").frame("idle", 0);
+  expect(PlayedSheet.running.size).toBe(0);
+  act(() => vi.advanceTimersByTime(nextMs - 1));
+  expect(place()).toBe(first);
+  act(() => intersect(false));
+  expect(vi.getTimerCount()).toBe(0);
+  act(() => vi.advanceTimersByTime(10_000));
+  act(() => intersect(true));
+  expect(place()).toBe(first);
+  act(() => vi.advanceTimersByTime(1));
+  expect(place()).not.toBe(first);
+  expect(PlayedSheet.running.size).toBe(0);
 });
 
 it("plays its frames without a render for each", async () => {

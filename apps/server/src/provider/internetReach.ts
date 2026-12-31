@@ -19,6 +19,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
+import { hasUplink } from "../net/networkPath.ts";
 import { createPinnedLookup } from "../net/publicAddresses.ts";
 
 const HOSTS: ReadonlyArray<string> = ["api.anthropic.com", "api.openai.com"];
@@ -30,6 +31,31 @@ type Lookup = (host: string) => Promise<ReadonlyArray<NodeDns.LookupAddress>>;
 
 const PROXY_VARIABLES = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
 const PROXY_PORTS: Record<string, number> = { "https:": 443, "http:": 80 };
+
+/** Match the same exceptions for a provider's normal address and a configured gateway. */
+export const bypassesProxy = (target: string, noProxy: string | undefined) => {
+  if (!noProxy) return false;
+  const url = URL.parse(target.includes("://") ? target : `https://${target}`);
+  if (!url) return false;
+  const port = url.port || String(PROXY_PORTS[url.protocol] ?? 1080);
+  return noProxy
+    .toLowerCase()
+    .split(/[,\s]+/u)
+    .some((entry) => {
+      if (entry === "*") return true;
+      // A port on an IPv6 literal must follow the closing bracket.
+      const bare = NodeNet.isIPv6(entry);
+      const match = bare ? undefined : /:(\d+)$/u.exec(entry);
+      if (match && match[1] !== port) return false;
+      const host = match ? entry.slice(0, match.index) : entry;
+      if (bare || host.startsWith("[")) {
+        const literal = bare ? `[${host}]` : host;
+        return URL.parse(`http://${literal}`)?.hostname === url.hostname;
+      }
+      const suffix = host.replace(/^\*?\./u, "");
+      return url.hostname === suffix || url.hostname.endsWith(`.${suffix}`);
+    });
+};
 
 /**
  * Behind a proxy a direct connection says nothing about the internet, so only the way to the
@@ -122,16 +148,47 @@ const parseProbeTarget = (target: string) => {
   };
 };
 
-/** A retry needs the actual provider to answer over TLS. Share blocked lookups across sweeps. */
+/** Agents losing their streams together share the handshake, never a stale result. */
 export const makeProviderProbe = (environment: NodeJS.ProcessEnv = {}) => {
   const lookup = makeSharedLookup();
   const proxy = viaProxy(environment, lookup);
-  return (target: string) => {
-    if (proxy !== undefined && !target.includes("://")) return proxy;
-    const parsed = parseProbeTarget(target);
-    if (parsed === undefined) return Effect.succeed(true);
-    return canConnect(parsed.host, parsed.port, lookup, parsed.secure);
-  };
+  const exceptions = environment.NO_PROXY ?? environment.no_proxy;
+  const checking = new Map<string, Effect.Effect<boolean>>();
+  // Even with no route, a gateway can be local. Ask once, then check only the
+  // interfaces until a link returns. Recheck missed names once a minute as a fallback.
+  const missed = new Set<string>();
+  let lastCheck = 0;
+  return (target: string) =>
+    Effect.suspend(() => {
+      const via =
+        !proxy || target.includes("://") || bypassesProxy(target, exceptions) ? undefined : proxy;
+      const key = via ? "" : target;
+      const pending = checking.get(key);
+      if (pending) return pending;
+      const check = Effect.gen(function* () {
+        const parsed = parseProbeTarget(target);
+        if (parsed === undefined) return true;
+        const connect = via ?? canConnect(parsed.host, parsed.port, lookup, parsed.secure);
+        if (yield* hasUplink) {
+          missed.clear();
+          return yield* connect;
+        }
+        const now = yield* Clock.currentTimeMillis;
+        if (now < lastCheck || now - lastCheck >= 60_000) {
+          missed.clear();
+          lastCheck = now;
+        }
+        if (missed.has(key)) return false;
+        const up = yield* connect;
+        if (!up) missed.add(key);
+        return up;
+      });
+      const shared = shareAnswer(
+        check.pipe(Effect.ensuring(Effect.sync(() => checking.delete(key)))),
+      );
+      checking.set(key, shared);
+      return shared;
+    });
 };
 
 /** One answer shared by everyone asking at about the same time. */
@@ -141,7 +198,12 @@ export const shareAnswer = (probe: Effect.Effect<boolean>): Effect.Effect<boolea
     const answer = yield* Effect.uninterruptible(
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        if (latest && now < latest.until) return latest.answer;
+        if (
+          latest &&
+          (latest.until === Number.POSITIVE_INFINITY ||
+            (now < latest.until && latest.until - now <= SHARED_FOR_MS))
+        )
+          return latest.answer;
         const next = { answer: Deferred.makeUnsafe<boolean>(), until: Number.POSITIVE_INFINITY };
         latest = next;
         // Its own fiber: whoever asked first may be stopped while others still wait.
@@ -167,12 +229,11 @@ export const shareAnswer = (probe: Effect.Effect<boolean>): Effect.Effect<boolea
 };
 
 export const makeInternetReachable = (environment: NodeJS.ProcessEnv): Effect.Effect<boolean> => {
-  const lookup = makeSharedLookup();
+  const probe = makeProviderProbe(environment);
   return shareAnswer(
-    viaProxy(environment, lookup) ??
-      Effect.forEach(HOSTS, (host) => canConnect(host, 443, lookup, true), {
-        concurrency: "unbounded",
-      }).pipe(Effect.map((answers) => answers.includes(true))),
+    Effect.forEach(HOSTS, probe, { concurrency: "unbounded" }).pipe(
+      Effect.map((answers) => answers.includes(true)),
+    ),
   );
 };
 

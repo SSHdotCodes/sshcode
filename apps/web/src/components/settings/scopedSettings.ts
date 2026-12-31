@@ -25,7 +25,8 @@ import {
 } from "@t3tools/shared/backgroundActivitySettings";
 import { applyBackgroundActivityPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
-import * as Cause from "effect/Cause";
+import type * as Cause from "effect/Cause";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 import * as Struct from "effect/Struct";
 
 import {
@@ -591,7 +592,10 @@ export async function persistScopedSettingsPatch(
   );
   // Different checkout edits can require separate requests to the same computer.
   const saved = new Map<EnvironmentId, ScopedServerWrite>();
-  const failed = new Map<EnvironmentId, ScopedServerWrite & { message: string }>();
+  // One of them can be refused while the other got no answer: both are said.
+  const failed = new Map<string, ScopedServerWrite & { message: string | null }>();
+  const fail = (write: ScopedServerWrite, message: string | null) =>
+    failed.set(`${write.environmentId} ${message === null}`, { ...write, message });
   for (const [index, environment] of plan.serverWrites.entries()) {
     const result = results[index]!;
     const { environmentId, patch } = environment;
@@ -599,31 +603,21 @@ export async function persistScopedSettingsPatch(
       if (droppedSettingKeys(environment, result.value.value).length === 0) {
         saved.set(environmentId, environment);
       } else {
-        failed.set(environmentId, {
-          ...environment,
-          message:
-            patch.projectWorktreeRuleKeys || patch.projectWorktreeRuleKeysByProject
-              ? "Worktree cleanup changed. Check this project's rules and try again."
-              : "Update SSHCode on this computer to use this setting.",
-        });
+        fail(
+          environment,
+          patch.projectWorktreeRuleKeys || patch.projectWorktreeRuleKeysByProject
+            ? "Worktree cleanup changed. Check this project's rules and try again."
+            : "Update SSHCode on this computer to use this setting.",
+        );
       }
       continue;
     }
-    const error: unknown =
-      result.status === "rejected"
-        ? result.reason
-        : result.value.cause
-          ? Cause.squash(result.value.cause)
-          : undefined;
-    failed.set(environmentId, {
-      ...environment,
-      message:
-        error instanceof Error
-          ? error.message
-          : "The save failed. Try reconnecting and saving again.",
-    });
+    fail(
+      environment,
+      settingSaveFailure(result.status === "rejected" ? result.reason : result.value.cause),
+    );
   }
-  for (const id of failed.keys()) saved.delete(id);
+  for (const { environmentId } of failed.values()) saved.delete(environmentId);
   const failedEnvironments = [...failed.values()];
   const savedEnvironments = [...saved.values()];
   return {

@@ -1,3 +1,5 @@
+import type { FileDiffContentsLoader } from "@pierre/diffs";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 /* oxlint-disable eslint/no-restricted-imports -- This is the single styled adapter around Pierre's raw viewer. */
 import {
   CodeView,
@@ -11,7 +13,11 @@ import { useCallback, type Ref } from "react";
 
 import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
 import { DiffWorkerPoolProvider } from "../DiffWorkerPoolProvider";
+import { useNotebookDiffs } from "./NotebookDiff";
 import { keepDiffSelection } from "./diffTextSelection";
+
+export const HIDE_DIFF_NAMES_CSS =
+  "\n[data-diffs-header] :is([data-title], [data-prev-name], [data-rename-icon]) {display:none!important}";
 
 /** The app's diff stylesheet, shared by single-file renderers so their separators match. */
 export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
@@ -175,6 +181,11 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   font-variant-numeric: tabular-nums;
 }
 
+/* Pierre puts deletions first; everywhere else in the app additions lead. */
+[data-diffs-header] [data-additions-count] {
+  order: -1;
+}
+
 [data-diffs-header] [data-additions-count],
 [data-diffs-header] [data-deletions-count] {
   font-family: var(--font-mono) !important;
@@ -225,7 +236,7 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
 export type StyledDiffCodeViewOptions<LAnnotation> = Omit<
   NonNullable<CodeViewProps<LAnnotation, undefined>["options"]>,
   "unsafeCSS" | "itemMetrics" | "layout"
->;
+> & { loadNotebook?: FileDiffContentsLoader };
 
 type StyledDiffCodeViewProps<LAnnotation> = (
   | Omit<ControlledCodeViewProps<LAnnotation, undefined>, "options">
@@ -264,6 +275,14 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
   unsafeCSSExtra,
   ...props
 }: StyledDiffCodeViewProps<LAnnotation>) {
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const { loadNotebook, ...viewerOptions } = options ?? {};
+  const notebooks = useNotebookDiffs(
+    props.items,
+    loadNotebook ?? options?.loadDiffFiles,
+    props.onSelectedLinesChange,
+  );
   const ref = useCallback(
     (handle: CodeViewHandle<LAnnotation, undefined>) => attachViewer(handle, viewerRef),
     [viewerRef],
@@ -271,7 +290,21 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
   return (
     <DiffWorkerPoolProvider>
       <CodeView<LAnnotation>
-        {...props}
+        {...(props.items && notebooks.shown ? { ...props, items: notebooks.shown } : props)}
+        renderHeaderFilenameSuffix={(item) => {
+          const path = item.type === "diff" ? item.fileDiff.name : item.file.name;
+          return (
+            <>
+              {hidden ? (
+                <span data-title="" data-file-path={path} className="cursor-pointer">
+                  {label("File", path, path)}
+                </span>
+              ) : null}
+              {props.renderHeaderFilenameSuffix?.(item)}
+              {notebooks.header(item)}
+            </>
+          );
+        }}
         ref={ref}
         // The custom element itself is focusable for keyboard scrolling. Its native outline sits
         // outside the panel clipping boundary; actual controls inside retain their own indicators.
@@ -281,10 +314,27 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
             : "diff-render-surface [--code-background:var(--background)] outline-none"
         }
         options={{
-          ...options,
-          unsafeCSS: unsafeCSSExtra
-            ? `${DIFF_VIEW_UNSAFE_CSS}\n${unsafeCSSExtra}`
-            : DIFF_VIEW_UNSAFE_CSS,
+          ...viewerOptions,
+          ...(notebooks.active &&
+            options?.onGutterUtilityClick && {
+              onGutterUtilityClick: (range, context) => {
+                if (context.type === "file") return options.onGutterUtilityClick?.(range, context);
+                if (notebooks.showingCells(context.item)) notebooks.toggle(context.item.id);
+                else options.onGutterUtilityClick?.(range, context);
+              },
+            }),
+          ...(notebooks.active &&
+            options?.onLineSelectionEnd && {
+              onLineSelectionEnd: (range, context) => {
+                if (context.type === "file") return options.onLineSelectionEnd?.(range, context);
+                if (!notebooks.showingCells(context.item))
+                  options.onLineSelectionEnd?.(range, context);
+              },
+            }),
+          // Keep the real patch and language for highlighting, comments and opening files.
+          // The suffix is slotted light DOM, outside this shadow stylesheet.
+          unsafeCSS:
+            DIFF_VIEW_UNSAFE_CSS + (unsafeCSSExtra ?? "") + (hidden ? HIDE_DIFF_NAMES_CSS : ""),
           itemMetrics: {
             diffHeaderHeight: 32,
             hunkSeparatorHeight: 24,

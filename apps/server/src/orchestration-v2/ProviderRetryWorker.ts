@@ -7,13 +7,15 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Semaphore from "effect/Semaphore";
 import * as Option from "effect/Option";
 import { InternetReach, makeProviderProbe, ProviderReach } from "../provider/internetReach.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { isCompactionCommand, isSignOutCommand } from "./CommandPolicy.ts";
-import { makeProviderReachTarget } from "./ProviderRetry.ts";
+import { makeProviderReachTarget, reachesProviderTarget } from "./ProviderRetry.ts";
 import { neverReachedProvider } from "./RestartBackgroundNote.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -160,18 +162,12 @@ const sweepWith = Effect.fn("ProviderRetryWorker.sweep")(function* (
     serverSettings === undefined
       ? undefined
       : yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-  let internetUp: boolean | undefined;
-  const checkInternet = Effect.fnUntraced(function* () {
-    if (internetReachable === undefined) return undefined;
-    internetUp ??= yield* internetReachable;
-    return internetUp;
-  });
-  const checks = new Map<string, boolean>();
-  const reaches = Effect.fnUntraced(function* (host: string) {
-    const online = checks.get(host) ?? (yield* probe(host));
-    checks.set(host, online);
-    return online;
-  });
+  const checkInternet = yield* Effect.cached(internetReachable ?? Effect.undefined);
+  // Start independent host checks together so a slow network costs one timeout
+  // for several providers. Only probes share permits. Dispatch stays in order.
+  const probes = yield* Semaphore.make(3);
+  const checks = new Map<string, Fiber.Fiber<boolean>>();
+  const waiting = new Map<OrchestrationV2Run, Fiber.Fiber<boolean>>();
   const targets = new Map<string, string | null>();
   for (const run of candidates) {
     // Even a scheduled capacity retry can come due just as the internet goes out.
@@ -181,7 +177,7 @@ const sweepWith = Effect.fn("ProviderRetryWorker.sweep")(function* (
     // window. A scheduled retry can wait for its host across sleep and restarts.
     if (
       run.automaticProviderRetry?.networkDeadline !== undefined ||
-      (yield* checkInternet()) === false
+      (yield* checkInternet) === false
     ) {
       const id = run.modelSelection.instanceId;
       let target = targets.get(id);
@@ -189,8 +185,21 @@ const sweepWith = Effect.fn("ProviderRetryWorker.sweep")(function* (
         target = yield* resolveProviderReachTarget(id, settings);
         targets.set(id, target);
       }
-      if (target !== null && !(yield* reaches(target))) continue;
+      if (target === null) continue;
+      let check = checks.get(target);
+      if (check === undefined) {
+        check = yield* reachesProviderTarget(target, checkInternet, probe).pipe(
+          probes.withPermit,
+          Effect.forkChild,
+        );
+        checks.set(target, check);
+      }
+      waiting.set(run, check);
     }
+  }
+  for (const run of candidates) {
+    const check = waiting.get(run);
+    if (check && !(yield* Fiber.join(check))) continue;
     const cancel = threads.dispatch({
       type: "provider-retry.cancel",
       commandId: CommandId.make(`provider-retry-cancel:${run.id}`),

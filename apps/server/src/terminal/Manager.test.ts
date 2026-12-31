@@ -16,6 +16,8 @@ import {
   type TerminalMetadataStreamEvent,
   type TerminalOpenInput,
   type TerminalRestartInput,
+  TerminalWriteInput,
+  TerminalCloseInput,
   ProviderDriverKind,
   ProviderInstanceId,
   retainedTerminalHistory,
@@ -74,6 +76,8 @@ declare const WebAssembly: {
   ): Promise<{ instance: { exports: Record<string, unknown> } }>;
 };
 
+const decodeTerminalClose = Schema.decodeUnknownSync(TerminalCloseInput);
+const decodeTerminalWrite = Schema.decodeUnknownSync(TerminalWriteInput);
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 class WaitForConditionError extends Data.TaggedError("WaitForConditionError")<{
@@ -150,11 +154,12 @@ class FakePtyAdapter {
   readonly processes: FakePtyProcess[] = [];
   readonly spawnFailures: Error[] = [];
   private readonly mode: "sync" | "async";
-  private nextPid = 9000;
+  private nextPid: number;
   exitOnSubscribe: PtyAdapter.PtyExitEvent | undefined;
 
-  constructor(mode: "sync" | "async" = "sync") {
+  constructor(mode: "sync" | "async" = "sync", firstPid = 9000) {
     this.mode = mode;
+    this.nextPid = firstPid;
   }
 
   spawn(
@@ -1411,6 +1416,46 @@ it.layer(
       yield* manager.write({ ...target, data, replyToShellId: current.shellId });
       expect(ptyAdapter.processes[1]!.writes).toEqual(["x", data]);
     }),
+  );
+
+  it.effect("the rest of a paste cannot land in another shell under the same terminal number", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const target = openInput();
+      const first = yield* manager.open(target);
+      const write = (expectedShellId: string | undefined, data: string) =>
+        manager.write(decodeTerminalWrite({ ...target, expectedShellId, data }));
+      yield* write(first.shellId, "first part");
+      const next = yield* manager.restart(restartInput());
+      const late = yield* Effect.exit(write(first.shellId, "last part\r"));
+      yield* write(next.shellId, "new input");
+      expect(ptyAdapter.processes[0]!.writes).toEqual(["first part"]);
+      expect(ptyAdapter.processes[1]!.writes).toEqual(["new input"]);
+      expect(Exit.isFailure(late)).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "late exit cleanup cannot kill the next shell or erase history kept at settlement",
+    () =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const target = openInput();
+        const first = yield* manager.open(target);
+        const cleanup = (expectedShellId: string | undefined) =>
+          manager.close(decodeTerminalClose({ ...target, expectedShellId, deleteHistory: true }));
+        const next = yield* manager.restart(restartInput());
+        yield* cleanup(first.shellId);
+        expect(ptyAdapter.processes[1]!.killed).toBe(false);
+        ptyAdapter.processes[1]!.emitData("kept output");
+        yield* manager.close(target);
+        yield* cleanup(next.shellId);
+        const restored = yield* manager.open(target);
+        expect(restored.history).toContain("kept output");
+        yield* cleanup(restored.shellId);
+        expect(ptyAdapter.processes[2]!.killed).toBe(true);
+        expect((yield* manager.open(target)).history).not.toContain("kept output");
+      }),
   );
 
   it.effect("keeps the shell id through reattachment and replaces it on restart", () =>
@@ -3817,6 +3862,33 @@ it.layer(
     }).pipe(Effect.provide(layerWithHostPlatform("darwin"))),
   );
 
+  it.effect.each([
+    { installed: true, lang: undefined, expected: "C.UTF-8" },
+    { installed: false, lang: undefined, expected: undefined },
+    { installed: true, lang: "C", expected: undefined },
+  ])(
+    "Linux terminal locale with C.UTF-8 installed $installed and LANG $lang",
+    ({ installed, lang, expected }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          env: { PATH: "/usr/bin:/bin", LANG: lang },
+          ptyAdapter: new FakePtyAdapter("sync", 4194300),
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: (file) =>
+              file === "/usr/lib/locale/C.utf8/LC_CTYPE"
+                ? Effect.succeed(installed)
+                : fs.exists(file),
+          }),
+          Effect.provide(layerWithHostPlatform("linux")),
+        );
+        yield* manager.open(openInput());
+        expect(ptyAdapter.spawnInputs[0]?.env.LC_CTYPE).toBe(expected);
+      }),
+  );
+
   it.effect("keeps the service launcher's own setting out of terminals", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {
@@ -4454,7 +4526,7 @@ it.layer(
   it.effect("subscribes terminal metadata with an initial snapshot and live deltas", () =>
     Effect.gen(function* () {
       const { manager } = yield* createManager();
-      yield* manager.open(openInput({ threadId: "existing-thread" }));
+      const existing = yield* manager.open(openInput({ threadId: "existing-thread" }));
 
       const metadataEvents = yield* Ref.make<ReadonlyArray<TerminalMetadataStreamEvent>>([]);
       const unsubscribe = yield* manager.subscribeMetadata((event) =>
@@ -4469,6 +4541,7 @@ it.layer(
           {
             threadId: "existing-thread",
             terminalId: DEFAULT_TERMINAL_ID,
+            shellId: existing.shellId,
           },
         ],
         serverStart: expect.any(String),

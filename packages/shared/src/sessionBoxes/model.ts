@@ -51,22 +51,19 @@ export function hashedLinearScores(
   return scores;
 }
 
-export function softmax(scores: ReadonlyArray<number>): number[] {
-  const max = Math.max(...scores);
-  const exps = scores.map((score) => Math.exp(score - max));
-  const total = exps.reduce((sum, value) => sum + value, 0);
-  return exps.map((value) => value / total);
-}
-
 /** The most likely class and its probability. */
 export function hashedLinearPredict<C extends string>(
   model: HashedLinearModel,
   features: ReadonlyArray<string>,
 ): { readonly label: C; readonly probability: number } {
-  const probabilities = softmax(hashedLinearScores(model, features));
+  const scores = hashedLinearScores(model, features);
   let best = 0;
-  for (let index = 1; index < probabilities.length; index++) {
-    if (probabilities[index]! > probabilities[best]!) best = index;
+  for (let index = 1; index < scores.length; index++) {
+    if (scores[index]! > scores[best]!) best = index;
   }
-  return { label: model.classes[best] as C, probability: probabilities[best]! };
+  // Only the winner's probability is used. Its numerator in softmax is exp(max - max).
+  const max = scores[best]!;
+  let total = 0;
+  for (const score of scores) total += Math.exp(score - max);
+  return { label: model.classes[best] as C, probability: 1 / total };
 }

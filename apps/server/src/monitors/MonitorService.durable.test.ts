@@ -8,6 +8,7 @@ import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it as one } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { processEnds } from "@t3tools/shared/testing/processEnds";
 import * as Clock from "effect/Clock";
@@ -21,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import { linuxGroupStartTime } from "../process/processGroup.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 import * as MonitorService from "./MonitorService.ts";
 import { sideBySide } from "../testUtils/sideBySide.ts";
@@ -211,6 +213,268 @@ describe("durable monitors", () => {
       }),
     ),
   );
+
+  // Only Linux names a process group it did not start itself.
+  const onLinux = HostProcess.Platform.defaultValue() === "linux";
+  describe.runIf(onLinux)("a command its agent started, taken on before a planned restart", () => {
+    /** Claude Code's way: its own group, output and errors in one file. */
+    const agentCommand = (base: string, command: string) =>
+      Effect.acquireRelease(
+        Effect.promise(async () => {
+          await NodeFSP.mkdir(`${base}/agent`, { recursive: true });
+          const output = `${base}/agent/task.output`;
+          await NodeFSP.writeFile(output, "seen before\n");
+          const file = await NodeFSP.open(output, "a");
+          const child = NodeChildProcess.spawn("sh", ["-c", command], {
+            cwd: base,
+            detached: true,
+            stdio: ["ignore", file.fd, file.fd],
+          });
+          await file.close();
+          const group = NodeFS.existsSync("/proc/self/stat")
+            ? await linuxGroupStartTime(child.pid!)
+            : undefined;
+          return { child, pid: child.pid!, output, startTime: Number(group?.split(":")[1] ?? 0) };
+        }),
+        ({ child }) =>
+          Effect.promise(async () => {
+            if (child.exitCode !== null || child.signalCode !== null) return;
+            const ended = new Promise((resolve) => child.once("exit", resolve));
+            child.kill("SIGKILL");
+            await ended;
+          }),
+      );
+    const adoptedBy = (
+      base: string,
+      { pid, output, startTime }: { pid: number; output: string; startTime: number },
+    ) =>
+      serverRun(base, (service) =>
+        service.adopt!({
+          threadId,
+          command: "sh train.sh",
+          description: "Train",
+          cwd: base,
+          startedAt: 1_000,
+          pid,
+          startTime,
+          output,
+          adoptedFrom: ["item"],
+        }),
+      );
+
+    it.live(
+      "is followed by the next server, even without the agent's file, and wakes at its end",
+      () =>
+        provide(
+          Effect.gen(function* () {
+            const { base, fs } = yield* fixture;
+            const command = yield* agentCommand(
+              base,
+              "while [ ! -e go ]; do sleep 0.05; done; echo epoch 2; exit 3",
+            );
+            const monitorId = yield* adoptedBy(base, command);
+            yield* fs.remove(`${base}/agent`, { recursive: true });
+            yield* serverRun(base, (service) =>
+              Effect.gen(function* () {
+                yield* service.recover(() => Effect.succeed("ok"));
+                expect(yield* service.list(threadId)).toMatchObject([
+                  {
+                    monitorId,
+                    description: "Train",
+                    startedAt: 1_000,
+                    durable: true,
+                    adoptedFrom: ["item"],
+                  },
+                ]);
+                yield* fs.writeFileString(`${base}/go`, "");
+                const event = yield* nextEvent(service);
+                expect(event.notification).toMatchObject({
+                  summary: "Train: ended (exit code unknown)",
+                  outcome: "completed",
+                });
+                expect(event.notification.detail).toContain("epoch 2");
+                yield* service.acknowledge(event);
+                expect(yield* service.list(threadId)).toEqual([]);
+              }),
+            );
+          }),
+        ),
+    );
+
+    it.live.each(["stop", "stopThread", "denied"] as const)("ends with its chat (%s)", (how) =>
+      provide(
+        Effect.gen(function* () {
+          const { base } = yield* fixture;
+          const command = yield* agentCommand(base, "sleep 600 & wait");
+          const ended = processEnds(command.pid);
+          const monitorId = yield* adoptedBy(base, command);
+          expect(command.child.exitCode).toBeNull();
+          yield* serverRun(base, (service) =>
+            Effect.gen(function* () {
+              yield* service.recover(() => Effect.succeed(how === "denied" ? "denied" : "ok"));
+              if (how === "stop") expect(yield* service.stop(threadId, monitorId)).toBe(true);
+              if (how === "stopThread") yield* service.stopThread(threadId);
+              yield* Effect.promise(() => ended);
+            }),
+          );
+        }),
+      ),
+    );
+
+    it.live.each([false, true])(
+      "finishes a crash during adoption once, before the agent resumes (log removed: %s)",
+      (removed) =>
+        provide(
+          Effect.gen(function* () {
+            if ((yield* HostProcess.Platform) !== "linux") return;
+            const { base, fs } = yield* fixture;
+            const { pid, startTime, output } = yield* agentCommand(base, "exec sleep 600");
+            if (removed) yield* fs.remove(output);
+            const adoption = {
+              pid,
+              startTime,
+              output,
+              cwd: base,
+              startedAt: 1_000,
+              description: "Train",
+              adoptedFrom: ["item"],
+            };
+            const open = serverRun(base, (service) => service.list(threadId)).pipe(
+              Effect.provideService(AgentScope, {
+                ...AgentScope.defaultValue(),
+                left: Effect.succeed([{ threadId, adopting: [adoption] }]),
+              }),
+            );
+            // The scope is durable already. A failed monitor journal write must not
+            // tell the agent that nothing is running.
+            const blocked = `${base}/userdata/monitors.json.partial`;
+            yield* fs.makeDirectory(blocked, { recursive: true });
+            expect(yield* open).toHaveLength(1);
+            yield* fs.remove(blocked, { recursive: true });
+            const recovered = yield* open;
+            expect(recovered).toMatchObject([
+              { description: "Train", adoptedFrom: ["item"], durable: true },
+            ]);
+            expect(yield* open).toEqual(recovered);
+          }),
+        ),
+    );
+
+    it.live(
+      "keeps a recorded shell when the monitor journal cannot be written during shutdown",
+      () =>
+        provide(
+          Effect.gen(function* () {
+            if ((yield* HostProcess.Platform) !== "linux") return;
+            const { base, fs } = yield* fixture;
+            const { pid, startTime, output } = yield* agentCommand(base, "exec sleep 600");
+            const adoption = {
+              pid,
+              startTime,
+              output,
+              cwd: base,
+              startedAt: 1_000,
+              description: "Train",
+              adoptedFrom: ["item"],
+            };
+            let leaving = false;
+            const scope = {
+              ...AgentScope.defaultValue(),
+              left: Effect.sync(() => (leaving ? [{ threadId, adopting: [adoption] }] : [])),
+            };
+            const blocked = `${base}/userdata/monitors.json.partial`;
+            yield* fs.makeDirectory(blocked, { recursive: true });
+            yield* serverRun(base, (service) =>
+              Effect.gen(function* () {
+                // The scope was saved after server startup, just before adoption.
+                leaving = true;
+                const id = yield* service.adopt!({ ...adoption, threadId, command: "sleep 600" });
+                expect(yield* service.list(threadId)).toMatchObject([{ monitorId: id }]);
+              }),
+            ).pipe(Effect.provideService(AgentScope, scope));
+            yield* fs.remove(blocked, { recursive: true });
+            const reopened = yield* serverRun(base, (service) => service.list(threadId)).pipe(
+              Effect.provideService(AgentScope, scope),
+            );
+            expect(reopened).toMatchObject([{ description: "Train", adoptedFrom: ["item"] }]);
+          }),
+        ),
+    );
+
+    it.live("can follow an agent's group without writing a supervisor gate", () =>
+      provide(
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) !== "linux") return;
+          const { base, fs, saved } = yield* fixture;
+          const command = yield* agentCommand(base, "exec sleep 600");
+          yield* adoptedBy(base, command);
+          // Losing the job directory must not strand a command in recovery.
+          yield* fs.remove(NodePath.dirname((yield* saved).logPath), { recursive: true });
+          yield* serverRun(base, (service) =>
+            Effect.gen(function* () {
+              yield* service.recover(() => Effect.succeed("ok"));
+              const active = yield* service.list(threadId);
+              expect(active).toHaveLength(1);
+              expect(active[0]?.state).not.toBe("recovering");
+            }),
+          );
+        }),
+      ),
+    );
+
+    it.live("never takes on a different group that reused the pid during shutdown", () =>
+      provide(
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) !== "linux") return;
+          const { base, fs } = yield* fixture;
+          const command = yield* agentCommand(base, "exec sleep 600");
+          const earlier = { ...command, startTime: command.startTime - 1 };
+          expect((yield* Effect.flip(adoptedBy(base, earlier))).reason).toBe("adopt");
+          expect(yield* fs.exists(`${base}/userdata/jobs`)).toBe(false);
+          expect(command.child.exitCode).toBeNull();
+        }),
+      ),
+    );
+
+    it.live("Stop reaches a worker that ignores TERM after the adopted shell exits", () =>
+      provide(
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) !== "linux") return;
+          const { base, fs } = yield* fixture;
+          const command = yield* agentCommand(
+            base,
+            `(trap '' TERM; touch ready; exec sleep 120) & echo "$!" > child; wait`,
+          );
+          yield* waitFile(`${base}/ready`);
+          const child = Number(yield* fs.readFileString(`${base}/child`));
+          expect(child).toBeGreaterThan(1);
+          const started = yield* Effect.promise(() => linuxGroupStartTime(child, command.pid));
+          expect(started).toBeDefined();
+          yield* Effect.addFinalizer(() =>
+            Effect.promise(async () => {
+              if (started && (await linuxGroupStartTime(child, command.pid)) === started)
+                process.kill(child, "SIGKILL");
+            }),
+          );
+          const id = yield* adoptedBy(base, command);
+          yield* serverRun(base, (service) => service.stop(threadId, id));
+          expect(yield* Effect.promise(() => processEnds(child))).toBe(true);
+        }),
+      ),
+    );
+
+    it.live("is refused once it has ended", () =>
+      provide(
+        Effect.gen(function* () {
+          const { base, fs } = yield* fixture;
+          const command = yield* agentCommand(base, "true");
+          yield* Effect.promise(() => processEnds(command.pid));
+          expect((yield* Effect.flip(adoptedBy(base, command))).reason).toBe("adopt");
+          expect(yield* fs.exists(`${base}/userdata/jobs`)).toBe(false);
+        }),
+      ),
+    );
+  });
 
   it.live("keeps a finished job's full log after delivering its bounded result", () =>
     provide(

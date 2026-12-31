@@ -96,6 +96,31 @@ export function unregisterThreadLinkAndLineageCheck(check: ThreadLinkAndLineageC
   }
 }
 
+/**
+ * The chats a subagent works for on this computer, nearest first. A fork is its own chat, and a
+ * lead on the other computer is not here. Empty until the index is ready.
+ */
+export function localLeads(threadId: string): string[] {
+  const leads: string[] = [];
+  let current = threadId;
+  while (leads.length < 63) {
+    const lineage = threadLinkCheck?.lineageOf(current);
+    const parent = lineage?.parentThreadId;
+    if (
+      !parent ||
+      lineage?.relationshipToParent !== "subagent" ||
+      lineage.parentEnvironmentId !== undefined ||
+      parent === threadId ||
+      leads.includes(parent) ||
+      !threadLinkCheck?.isLive(parent)
+    )
+      break;
+    leads.push(parent);
+    current = parent;
+  }
+  return leads;
+}
+
 /** Hides message_bot for linked chats and their local subagents during tool discovery. */
 export function isChatLinkedForBot(threadId: string): boolean {
   if (threadLinkCheck === null) return false;
@@ -117,8 +142,10 @@ export function isChatLinkedForBot(threadId: string): boolean {
   return true;
 }
 
-/** Credentials stay out of a guest or linked session, including its
- * descendants. Before both indexes are ready the host has no proof. */
+/** During startup and shutdown the link index cannot confirm a revocation. */
+export const chatPrivacyKnown = () => threadLinkCheck !== null;
+
+/** Keep credentials out of linked sessions and their descendants. */
 export function privateToolChat(threadId: string | null) {
   return privateCommandChat(threadId);
 }
@@ -175,7 +202,7 @@ export function botAllowsSubagents(threadId: string): boolean {
   return threads.get(threadId)?.permissions.startSubagents ?? true;
 }
 
-type RoutineGate = (threadId: string, prompt: string) => Effect.Effect<boolean>;
+type RoutineGate = (threadId: string, prompt: string) => Effect.Effect<boolean, BotsError>;
 let routineGate: RoutineGate | null = null;
 
 export function registerBotRoutineGate(gate: RoutineGate | null) {

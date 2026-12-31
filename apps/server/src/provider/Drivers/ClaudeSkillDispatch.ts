@@ -77,11 +77,24 @@ export function planClaudeSkillDispatch(
     )
     .trimEnd();
 
+  // Claude only attaches @files from the last block. Keep the original prose in place
+  // and repeat just the missing references after the skill's own arguments.
+  const files = new Set<string>();
+  const filePattern = /(?<!\S)@(?:"[^"\r\n]+"|[^\s"]+)/gu;
+  for (const match of leading.slice(request.start).matchAll(filePattern)) {
+    const start = request.start + match.index;
+    if (!attached.some((range) => start >= range.start && start < range.end)) files.add(match[0]);
+  }
+  if (files.size > 0) {
+    for (const match of trailing.matchAll(filePattern)) files.delete(match[0]);
+  }
+  const fileLine = files.size > 0 ? `\n${[...files].join(" ")}` : "";
+
   // Claude Code takes everything up to the first space for the name, a comma too.
   const separator = trailing.length > 0 && !/^\s/.test(trailing) ? " " : "";
   return {
     leadingText: leadingWithInlineSlashes.length > 0 ? leadingWithInlineSlashes : undefined,
-    commandText: `/${last.name}${separator}${trailing}`.trimEnd(),
+    commandText: `/${last.name}${separator}${trailing}`.trimEnd() + fileLine,
     skillName: last.name,
   };
 }

@@ -1,3 +1,5 @@
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
   ArrowLeft,
@@ -100,7 +102,12 @@ export function PreviewChromeRow({
   leadingActions,
 }: Props) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ value: string; privateEntry: boolean } | null>(null);
+  const hidden = usePrivacyMode();
+  const address = draft?.value ?? url;
+  const label = usePrivacyLabel()("Site", address, address);
+  // A fresh address can replace a concealed URL. Never seed the editor with its alias.
+  const concealed = !!address && hidden && !draft?.privateEntry && label !== address;
   const [inputFocused, setInputFocused] = useState(false);
   if (inputDisabled && draft !== null) setDraft(null);
 
@@ -132,7 +139,7 @@ export function PreviewChromeRow({
   const submit = (event?: FormEvent | KeyboardEvent) => {
     event?.preventDefault();
     if (inputDisabled) return;
-    const next = (draft ?? url).trim();
+    const next = address.trim();
     if (next.length === 0) return;
     if (onSubmit(next)) inputRef.current?.blur();
   };
@@ -206,10 +213,13 @@ export function PreviewChromeRow({
               render={
                 <InputGroupInput
                   ref={inputRef}
-                  value={draft ?? url}
-                  onChange={(event) => setDraft(event.target.value)}
+                  value={concealed ? (inputDisabled ? label : "") : address}
+                  onCopy={copyHiddenField(concealed, address)}
+                  onChange={(event) =>
+                    setDraft({ value: event.target.value, privateEntry: hidden })
+                  }
                   onFocus={() => {
-                    if (!inputDisabled) setDraft(url);
+                    if (!inputDisabled && !hidden) setDraft({ value: url, privateEntry: false });
                     setInputFocused(true);
                     queueMicrotask(() => inputRef.current?.select());
                   }}
@@ -227,7 +237,7 @@ export function PreviewChromeRow({
                     }
                   }}
                   aria-label="Address"
-                  placeholder="Search or enter URL"
+                  placeholder={concealed ? label : "Search or enter URL"}
                   spellCheck={false}
                   readOnly={inputDisabled}
                   data-preview-url-input

@@ -32,12 +32,19 @@ export interface AutocorrectLoaderDeps {
    * again and waits for its answer, about a second. Left out, the model stays loaded.
    */
   readonly restAfterMs?: number;
+  /** Load the model with the first letter somebody types instead of with the dictionary. */
+  readonly startWithTyping?: boolean;
 }
 
 export interface WebAutocorrectEngine extends AutocorrectEngine {
   readonly getStatus: () => AutocorrectBackendStatus;
   readonly subscribeStatus: (listener: (status: AutocorrectBackendStatus) => void) => () => void;
+  /** Somebody types: a model that is not loaded starts loading, ahead of the word to check. */
+  readonly typing: () => void;
 }
+
+/** How long the first words wait for the model. It may have to be downloaded first. */
+const FIRST_MODEL_WAIT_MS = 5_000;
 
 /** How long a model that failed is left alone, before the next word tries it again. */
 const RETRY_FAILED_AFTER_MS = 5 * 60_000;
@@ -57,11 +64,11 @@ class LiveUpgradingAutocorrectEngine implements WebAutocorrectEngine {
   private status: AutocorrectBackendStatus = { backend: "dictionary-only" };
   private readonly statusListeners = new Set<(status: AutocorrectBackendStatus) => void>();
 
-  private readonly onWord: () => void;
+  readonly typing: () => void;
 
-  /** `onWord` is called for every word, also those the dictionary answers alone. */
-  constructor(dictionary: ReadonlyMap<string, number>, onWord: () => void) {
-    this.onWord = onWord;
+  /** `typing` is also called for every word, also those the dictionary answers alone. */
+  constructor(dictionary: ReadonlyMap<string, number>, typing: () => void) {
+    this.typing = typing;
     this.dictionary = dictionary;
     this.dictOnlyEngine = createAutocorrectEngine({ dictionary, scorer: null });
     this.activeEngine = this.dictOnlyEngine;
@@ -101,7 +108,7 @@ class LiveUpgradingAutocorrectEngine implements WebAutocorrectEngine {
   }
 
   correct(request: AutocorrectRequest, signal?: AbortSignal): Promise<AutocorrectFix | null> {
-    this.onWord();
+    this.typing();
     return this.activeEngine.correct(request, signal);
   }
 
@@ -320,6 +327,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
   let stopModel = (): void => {};
   let failedAt: number | null = null;
   let restartedAt = -Infinity;
+  let firstStartedAt = 0;
   let checking = 0;
   let restTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -363,7 +371,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
       checking += 1;
       const asked = (model ??= startModel());
       try {
-        const loaded = await asked;
+        const loaded = await (readyScorer ? asked : Promise.race([asked, firstWaitOver()]));
         return await loaded.logProbs(texts, signal).catch((error: unknown) => {
           if (!signal?.aborted && model === asked) modelBroke(error);
           throw error;
@@ -406,8 +414,28 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
     model.catch(() => {});
   };
 
+  const typing = (): void => {
+    if (failedAt !== null) return retryFailedModel();
+    if (deps.startWithTyping !== true || model) return;
+    startModelAhead();
+    if (readyScorer) return;
+    // As after a rest, the words from here on wait for it: the dictionary alone fixes few.
+    const engine = liveEngine;
+    engine?.upgrade(scorer, engine.getStatus());
+    firstStartedAt = Date.now();
+    setTimeout(() => {
+      if (!readyScorer) engine?.downgradeToDictionaryOnly(engine.getStatus());
+    }, FIRST_MODEL_WAIT_MS);
+  };
+
+  const firstWaitOver = () =>
+    new Promise<never>((_, reject) => {
+      const left = firstStartedAt + FIRST_MODEL_WAIT_MS - Date.now();
+      setTimeout(() => reject(new Error("The autocorrect model is still loading")), left);
+    });
+
   const ensureWorkerStarted = (): void => {
-    if (workerStarted) return;
+    if (deps.startWithTyping === true || workerStarted) return;
     workerStarted = true;
     startModelAhead();
   };
@@ -425,7 +453,7 @@ export function createAutocorrectLoader(deps: AutocorrectLoaderDeps = {}) {
       enginePromise = fetchDictionary()
         .then((text) => runWhileIdle(prepareAutocorrectDictionary(text)))
         .then((dictionary) => {
-          const engine = new LiveUpgradingAutocorrectEngine(dictionary, retryFailedModel);
+          const engine = new LiveUpgradingAutocorrectEngine(dictionary, typing);
           liveEngine = engine;
           if (readyScorer && readyStatus) {
             engine.upgrade(readyScorer, readyStatus);

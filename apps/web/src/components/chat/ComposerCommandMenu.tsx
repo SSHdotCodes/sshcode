@@ -98,9 +98,34 @@ export type ComposerCommandItem =
       id: string;
       type: "workflow";
       workflowId: WorkflowId;
+      updatedAt: string;
       label: string;
       description: string;
     };
+
+function suggestionText(item: ComposerCommandItem, label: ReturnType<typeof usePrivacyLabel>) {
+  switch (item.type) {
+    case "thread":
+      return {
+        label: label("Chat", item.thread.threadId, item.label),
+        description: item.description,
+      };
+    case "workflow":
+      return { label: label("Task", item.label, item.label), description: item.description };
+    case "path":
+      return {
+        label: label(item.pathKind === "directory" ? "Folder" : "File", item.path, item.label),
+        description: item.description && label("Folder", item.description, item.description),
+      };
+    case "pull-request":
+      return {
+        label: item.label,
+        description: label("PR", item.pullRequest.url, item.description),
+      };
+    default:
+      return { label: item.label, description: item.description };
+  }
+}
 
 export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   listId: string;
@@ -171,11 +196,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
                       key={item.id}
                       optionId={composerSuggestionOptionId(props.listId, item.id)}
                       item={item}
-                      label={
-                        item.type === "thread"
-                          ? privateLabel("Chat", item.thread.threadId, item.label)
-                          : item.label
-                      }
+                      {...suggestionText(item, privateLabel)}
                       triggerKind={props.triggerKind}
                       resolvedTheme={props.resolvedTheme}
                       isActive={props.activeItemId === item.id}
@@ -215,6 +236,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
   optionId: string;
   item: ComposerCommandItem;
   label: string;
+  description: string;
   triggerKind: ComposerTriggerKind | null;
   resolvedTheme: "light" | "dark";
   isActive: boolean;
@@ -279,7 +301,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           {props.label}
         </span>
         <span className="min-w-0 flex-1 truncate text-left text-secondary-label text-xs">
-          {props.item.description}
+          {props.description}
         </span>
         {skillSourceKind ? (
           <SkillSourceBadge

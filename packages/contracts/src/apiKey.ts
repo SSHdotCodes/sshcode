@@ -34,6 +34,7 @@ export const KeyRepo = Schema.Struct({
 export type KeyRepo = typeof KeyRepo.Type;
 export const KeyChat = Schema.Struct({ device: ApiKeyDevice, id: ThreadId, title: approvalText });
 export type KeyChat = typeof KeyChat.Type;
+const toolName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_][A-Za-z0-9_:@.-]{0,127}$/));
 export const ProjectPermission = Schema.Struct({
   id: Schema.String.check(Schema.isPattern(/^[0-9a-f-]{36}$/)),
   chat: KeyChat,
@@ -45,6 +46,10 @@ export const ProjectPermission = Schema.Struct({
   provider: ApiKeyName,
   endpoint: Schema.NullOr(TrimmedNonEmptyString.check(Schema.isMaxLength(1024))),
   partnerId: Schema.optional(approvalText),
+  // The owner was told that commands get the key itself too, not only the address. It counts for
+  // this chat and its subagents on the chat's computer, never for the other chats of a repo.
+  // Builds from before read the approval without it: the address, as they always did.
+  itself: Schema.optional(Schema.Literal(true)),
 });
 export type ProjectPermission = typeof ProjectPermission.Type;
 export const ProjectKeyAccess = Schema.Struct({
@@ -65,18 +70,6 @@ export const ProjectKeyAccess = Schema.Struct({
   ).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
 });
 export type ProjectKeyAccess = typeof ProjectKeyAccess.Type;
-export const ApiKeyRequest = Schema.Struct({
-  name: ApiKeyName,
-  // The standard variable of the provider shown on the card, e.g. OPENROUTER_API_KEY.
-  provider: Schema.optional(ApiKeyName),
-  syncSupported: Schema.optional(Schema.Literal(true)),
-  suggestedScope: Schema.optional(ApiKeyScope),
-  suggestedExpiresAt: Schema.optional(ApiKeyExpiry),
-  access: Schema.optional(ProjectKeyAccess),
-  // The key already saved under this name that only lacks `provider`: the card asks the owner
-  // to confirm the provider. Older apps ignore it and show the paste box.
-  savedId: Schema.optional(approvalText),
-});
 /** Only non-secret MCP options specified when proposing a connection. Only their digest
  * is stored. They have to match the transport settings at launch. */
 export const ApiKeyPublicOptions = Schema.Array(
@@ -89,10 +82,12 @@ export type ApiKeyPublicOptions = typeof ApiKeyPublicOptions.Type;
 export const ApiKeyConnection = Schema.Struct({
   device: ApiKeyDevice,
   kind: Schema.Literals(["harness", "mcp", "command", "service", "job", "api"]),
-  tool: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_][A-Za-z0-9_:@.-]{0,127}$/)),
+  tool: toolName,
   variable: ApiKeyName,
   /** Absolute executable path or fixed HTTPS endpoint. No URL credentials, fragments or query. */
   target: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
+  /** Where `target` led when it was proposed, if it is a link. It runs only while it leads there. */
+  resolved: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))),
   argsDigest: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
   optionsDigest: Schema.optional(Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/))),
   baseVariable: Schema.optional(ApiKeyName),
@@ -103,6 +98,43 @@ export const ApiKeyConnection = Schema.Struct({
   delivery: Schema.Literals(["env", "stdin", "helper", "file"]),
 });
 export type ApiKeyConnection = typeof ApiKeyConnection.Type;
+/** What an agent asks the owner to give a key to. Only the digests are kept once it is allowed. */
+export const ApiKeyProposal = Schema.Struct({
+  connection: ApiKeyConnection,
+  args: Schema.Array(Schema.String),
+  publicOptions: Schema.optional(ApiKeyPublicOptions),
+  /** Allowing it also lets the commands of the chat that asks get the key itself. */
+  forChat: Schema.optional(Schema.Literal(true)),
+});
+export type ApiKeyProposal = typeof ApiKeyProposal.Type;
+export const ApiKeyRequest = Schema.Struct({
+  name: ApiKeyName,
+  // The standard variable of the provider shown on the card, e.g. OPENROUTER_API_KEY.
+  provider: Schema.optional(ApiKeyName),
+  syncSupported: Schema.optional(Schema.Literal(true)),
+  // The chat's computer has no second one, so the card names no computer.
+  alone: Schema.optional(Schema.Literal(true)),
+  suggestedScope: Schema.optional(ApiKeyScope),
+  suggestedExpiresAt: Schema.optional(ApiKeyExpiry),
+  access: Schema.optional(ProjectKeyAccess),
+  // A yes on this card lets commands of this chat get the key itself too, and the card says so.
+  // A card from before lacks it and promises the provider's address only.
+  itself: Schema.optional(Schema.Literal(true)),
+  // The key already saved under this name that only lacks `provider`: the card asks the owner
+  // to confirm the provider. Older apps ignore it and show the paste box.
+  savedId: Schema.optional(approvalText),
+  // A saved key an agent wants for a program or address: the card asks the owner to allow
+  // exactly this. Older apps ignore it and show the paste box, which the server refuses.
+  connect: Schema.optional(
+    Schema.Struct({
+      keyId: approvalText,
+      ...ApiKeyProposal.fields,
+      /** When the request ends by itself. */
+      until: Schema.Number,
+    }),
+  ),
+});
+export type ApiKeyRequest = typeof ApiKeyRequest.Type;
 export const ApiKeyConnections = Schema.Array(ApiKeyConnection).check(Schema.isMaxLength(256));
 export const ApiKeyMetadata = Schema.Struct({
   id: Schema.String,
@@ -115,13 +147,16 @@ export const ApiKeyMetadata = Schema.Struct({
   /** Confirmed on this revision. Web clients never see sync packets or values. */
   devices: Schema.optional(Schema.Array(ApiKeyDevice)),
   storedOn: Schema.optional(ApiKeyDevice),
+  // Owner-only readback, never stored: the key's computer has no second one, so no line about
+  // the key names a computer.
+  alone: Schema.optional(Schema.Literal(true)),
   macManaged: Schema.optional(Schema.Literal(true)),
   proposals: Schema.optional(
     Schema.Array(
       Schema.Struct({
-        connection: ApiKeyConnection,
-        args: Schema.Array(Schema.String),
-        publicOptions: Schema.optional(ApiKeyPublicOptions),
+        ...ApiKeyProposal.fields,
+        /** The chat whose card asks for it. */
+        threadId: Schema.optional(ThreadId),
       }),
     ),
   ),
@@ -200,6 +235,8 @@ export const ApiKeyManageInput = Schema.Union([
     action: Schema.Literals(["connect", "disconnect", "dismiss"]),
     id: Schema.String,
     connection: ApiKeyConnection,
+    /** Sent with "connect" by Settings that showed what `forChat` on the request means. */
+    forChat: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({ action: Schema.Literal("update"), ...ApiKeyUpdateInput.fields }),
   Schema.Struct({ action: Schema.Literal("delete"), ...ApiKeyDeleteInput.fields }),
@@ -219,20 +256,32 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
   ]),
   /** An `invalid_ticket` that was redeemed before: each ticket works once. */
   used: Schema.optional(Schema.Boolean),
+  /** What is wrong with this very `invalid_connection`, and what to pass instead. */
+  detail: Schema.optional(Schema.String),
+  /** An `unavailable` key saved or asked for under a name programs read as a setting. */
+  setting: Schema.optional(Schema.String),
 }) {
   override get message(): string {
     switch (this.reason) {
       case "invalid_project":
-        return "Check the provider, key and current default. Change Mac-managed keys on the Mac.";
+        return "Check the provider, key and current default.";
       case "no_provider":
-        return "This key has no provider. Call request_api_key with its name and provider, e.g. OPENROUTER_API_KEY; the user only confirms it, nothing is pasted again.";
+        return "Call request_api_key with the key's name to confirm its provider.";
       case "invalid_connection":
-        return "Propose the exact HTTPS base or executable and public arguments with prepare_api_key, then ask the owner to review it in Settings › API keys. Claude and Codex keep their plan sign-ins.";
+        return (
+          this.detail ??
+          "Pass connect with the absolute path of the program and its public args, or an HTTPS address. The owner is asked on a card. Claude and Codex keep their plan sign-ins."
+        );
       case "owner_required":
         return "Manage API keys in SSHCode on the computer itself, or on a phone you added.";
       case "storage":
-        return "SSHCode could not open the saved API keys on this computer. Unlock its keychain, or save the key again in Settings › API keys.";
+        return (
+          this.detail ??
+          "SSHCode could not open the saved API keys on this computer. Unlock its keychain, or save the key again in Settings › Providers."
+        );
       case "unavailable":
+        if (this.setting !== undefined)
+          return `Programs read ${this.setting} as a setting, so no command gets a key under that name. Call request_api_key with {"name":"MY_${this.setting}"}.`;
         return "This API key is missing, expired, or unavailable to this chat. Use request_api_key.";
       case "invalid_expiry":
         return "Choose an expiry in the future, or Never.";
@@ -291,6 +340,46 @@ export function suggestedKeyProvider(name: string) {
       (name === p.provider || name.endsWith("_" + p.provider)) &&
       !!requestedKeyProvider(name, p.provider),
   )?.provider;
+}
+
+/** A key's name as people say it: PARALLEL_API_KEY is "Parallel". */
+export function spokenKeyName(name: string) {
+  const words = name
+    .replace(/_(?:API_)?(?:KEY|TOKEN|SECRET)$/, "")
+    .split("_")
+    .filter(Boolean);
+  return words.length === 0 || /^(?:API|AUTH|KEY|MY|SECRET|TOKEN)$/.test(words.join("_"))
+    ? name
+    : words.map((word) => word[0] + word.slice(1).toLowerCase()).join(" ");
+}
+
+const INTERPRETER =
+  /^(?:python|pypy|node|bun|ruby|perl|php|lua|Rscript|bash|dash|zsh|fish|sh)[\d.]*$/;
+const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+/**
+ * What a proposal gives the key to, as the owner knows it: a script, a program, an MCP server or
+ * an address. An interpreter counts as its script only when that comes first, because options
+ * before it can run something else, and a link only when it leads to an interpreter too.
+ */
+export function proposalSubject({
+  connection,
+  args,
+}: {
+  readonly connection: Pick<ApiKeyConnection, "kind" | "target" | "tool"> &
+    Partial<Pick<ApiKeyConnection, "resolved">>;
+  readonly args: readonly string[];
+}) {
+  const { kind, target, tool, resolved = target } = connection;
+  if (kind === "mcp" || kind === "harness") return tool;
+  if (kind === "api") return /^https:\/\/([^/]+)/i.exec(target)?.[1] ?? target;
+  const program = fileName(target);
+  const script = args[0];
+  return script !== undefined &&
+    INTERPRETER.test(program) &&
+    INTERPRETER.test(fileName(resolved)) &&
+    /^[^-].*(?:\/[^/]+|\.(?:[cm]?[jt]s|py|rb|pl|php|lua|r|sh))$/i.test(script)
+    ? fileName(script)
+    : program;
 }
 
 /** Where a key may be sent by default: its exact standard name, or the provider recorded

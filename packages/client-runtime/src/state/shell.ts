@@ -26,7 +26,11 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
+import {
+  connectionProjectionPhase,
+  isSameLiveSession,
+  type PreparedConnection,
+} from "../connection/model.ts";
 import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
@@ -76,6 +80,8 @@ export interface EnvironmentShellState {
   readonly generation: number;
   /** Sequences of the thread removals applied since the latest authoritative snapshot. */
   readonly removedAt: ReadonlyMap<ThreadId, number>;
+  /** Only explicit deletions. Archiving a thread also takes it out of the active list. */
+  readonly deletedIds?: ReadonlySet<ThreadId> | undefined;
 }
 
 const EMPTY_REMOVALS: ReadonlyMap<ThreadId, number> = new Map();
@@ -362,7 +368,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                 );
               }
               next = {
-                ...next,
+                removedAt: next.removedAt,
+                deletedIds: next.deletedIds,
                 snapshot: synchronizedNextSnapshot,
                 status: "live",
                 error: Option.none(),
@@ -442,6 +449,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             error: Option.none(),
             generation: authoritative ? ++lastShellGeneration : next.generation,
             removedAt: authoritative ? EMPTY_REMOVALS : removedAt,
+            deletedIds: authoritative ? undefined : next.deletedIds,
           };
         }
         yield* Ref.set(awaitingCompletion, waiting);
@@ -457,7 +465,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         // Saved with the snapshot, never before it: a start from an older copy that claims
         // these identities would not be sent them again.
         knownProjectIdentities = updatedIdentities ?? knownProjectIdentities;
-        yield* SubscriptionRef.set(state, next);
+        // A reconnect may replay deletions immediately before its new snapshot.
+        const deletedIds = deletedThreadIds.length ? new Set(next.deletedIds) : undefined;
+        for (const id of deletedThreadIds) deletedIds?.add(id);
+        yield* SubscriptionRef.set(state, deletedIds ? { ...next, deletedIds } : next);
         if (receivedSnapshot) {
           const session = yield* Ref.get(activeSubscriptionSession);
           if (session !== null) {
@@ -1176,6 +1187,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     Effect.forkScoped({ startImmediately: true }),
   );
   yield* SubscriptionRef.changes(supervisor.state).pipe(
+    Stream.changesWith(isSameLiveSession),
     Stream.runForEach((connectionState) => {
       switch (connectionProjectionPhase(connectionState)) {
         case "synchronizing":

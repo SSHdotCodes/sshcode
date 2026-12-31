@@ -18,10 +18,9 @@
  *   allocated over that account's priced work in the evidence window. Cost is for
  *   the same work: a model that spends more tokens on the same public tasks
  *   costs that much more, whatever its price per token.
- * - Speed: the model that finishes the same work soonest, among models at
- *   least half as good as the best: the tokens it spends on a fixed public
- *   task set divided by its output tokens per second, measured in the user's
- *   own responses when there are enough.
+ * - Speed: at least 80% of the top quality score, the user's own measurements
+ *   ahead of public rates. Within each group compare how soon the same work
+ *   finishes: benchmark tokens per task divided by output tokens per second.
  * - Low cost: the best model among those close to free: the user's own GPU
  *   and anything whose real cost per million output tokens is a few cents,
  *   including input and cache costs. Better quality
@@ -41,7 +40,7 @@ export const MODEL_PICK_KINDS = ["quality", "value", "speed", "frugal"] as const
 export const PICK_QUALITY_FLOOR: Readonly<Record<ModelPickKind, number>> = {
   quality: 0,
   value: 0.85,
-  speed: 0.5,
+  speed: 0.8,
   // Low cost has no floor: close to free competes on quality instead.
   frugal: 0,
 };
@@ -62,8 +61,8 @@ const UNMEASURED_QUALITY = 90;
 const GRADE_PRIOR_RUNS = 5;
 // Quality points one grade point is worth when too few models have both.
 const DEFAULT_POINTS_PER_GRADE = 8;
-const MIN_TIMED_RESPONSES = 30;
-const MIN_TIMED_OUTPUT_TOKENS = 20_000;
+export const MIN_TIMED_RESPONSES = 30;
+export const MIN_TIMED_OUTPUT_TOKENS = 20_000;
 const MIN_COSTED_OUTPUT_TOKENS = 100_000;
 // A limit this close to empty is no place to send work.
 const MIN_REMAINING_PERCENT = 10;
@@ -342,6 +341,12 @@ export interface ModelPick {
 }
 
 export interface ModelPicks {
+  /** Original choices for this release, grouped across computers, most frequent first. */
+  readonly byWork?: ReadonlyArray<{
+    readonly model: string;
+    readonly work: string;
+    readonly count: number;
+  }>;
   readonly picks: Readonly<Record<ModelPickKind, ModelPick>>;
   readonly candidates: ReadonlyArray<PickCandidate>;
   /** Plans and limited instances, the most used first. */
@@ -750,12 +755,13 @@ function speedOf(
 }
 
 /**
- * Soonest to finish the same work first. A model nobody published token use for
- * cannot be placed on that scale, so it follows those that can, by raw speed.
+ * Rank measured answers and public estimates separately. Within each group,
+ * compare time for the same work, then models without a task size by raw speed.
  */
 function speedOrder(a: PickCandidate, b: PickCandidate): number {
   const left = a.speed!;
   const right = b.speed!;
+  if (left.basis !== right.basis) return left.basis === "yours" ? -1 : 1;
   if (left.secondsPerTask !== undefined && right.secondsPerTask !== undefined) {
     return left.secondsPerTask - right.secondsPerTask;
   }
@@ -1300,7 +1306,7 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       ),
     ) ?? UNMEASURED_QUALITY;
 
-  const candidates: PickCandidate[] = drafts.map((draft) => {
+  const onRoute = (draft: Draft): PickCandidate => {
     const { group, route, record } = draft;
     const accountPlan = route.local ? undefined : plans.get(accountOf(route) ?? "");
     const paidFor =
@@ -1402,7 +1408,8 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       ...(limit ? { limit } : {}),
       billing: route.local ? "local" : subscription ? "subscription" : "metered",
     };
-  });
+  };
+  const candidates = drafts.map(onRoute);
 
   // Grades alone cannot say a model is among the best: where public benchmarks exist, only
   // measured models compete for Quality and Value.
@@ -1419,7 +1426,7 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       candidate.tokensPerTask === undefined ? [] : [candidate.tokensPerTask],
     ),
   );
-  const scaled: PickCandidate[] = candidates.map((candidate) => ({
+  const scale = (candidate: PickCandidate): PickCandidate => ({
     ...candidate,
     ...(top > 0 && candidate.quality !== undefined
       ? { quality: Math.min(100, (candidate.quality / top) * 100) }
@@ -1427,7 +1434,8 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
     ...(typicalTokens !== undefined && typicalTokens > 0 && candidate.tokensPerTask !== undefined
       ? { tokensForSameWork: candidate.tokensPerTask / typicalTokens }
       : {}),
-  }));
+  });
+  const scaled = candidates.map(scale);
 
   const clears = (kind: ModelPickKind) => (candidate: PickCandidate) =>
     candidate.quality !== undefined && candidate.quality >= PICK_QUALITY_FLOOR[kind] * 100;
@@ -1443,7 +1451,29 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       (a, b) =>
         valueScore(b) - valueScore(a) || b.quality! - a.quality! || a.key.localeCompare(b.key),
     );
+  // The usual account may have no timings, or all its usage may be on
+  // an older release. Show the measured route only if a chat can start there.
   const speed = scaled
+    .map((candidate, index) => {
+      const draft = drafts[index]!;
+      if (candidate.speed?.basis === "yours" || draft.group.routes.length < 2) return candidate;
+      const measured = draft.group.routes.filter((route) => {
+        if (
+          measuredSpeed(route.timing) === undefined &&
+          measuredSpeed(route.fastTiming) === undefined
+        )
+          return false;
+        if (input.canStart && !input.canStart(route)) return false;
+        const start = route.local ? undefined : input.startsOn?.(route);
+        return (
+          !start ||
+          (start.instanceId === route.instanceId && start.environmentId === route.environmentId)
+        );
+      });
+      return measured.length === 0
+        ? candidate
+        : scale(onRoute({ ...draft, route: primaryRoute(measured) }));
+    })
     .filter(clears("speed"))
     .filter((c) => c.speed !== undefined)
     .sort((a, b) => speedOrder(a, b) || a.key.localeCompare(b.key));

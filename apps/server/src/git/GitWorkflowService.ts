@@ -72,6 +72,7 @@ export class GitWorkflowService extends Context.Service<
     readonly pullCurrentBranch: (
       cwd: string,
       expectedBranch?: string,
+      options?: { readonly joinDiverged?: boolean | undefined },
     ) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly runStackedAction: (
       input: GitRunStackedActionInput,
@@ -140,6 +141,7 @@ export class GitWorkflowService extends Context.Service<
     readonly switchRef: (
       input: VcsSwitchRefInput,
     ) => Effect.Effect<VcsSwitchRefResult, GitCommandError>;
+    readonly undoCommit: GitVcsDriver.GitVcsDriver["Service"]["undoCommit"];
     readonly renameBranch: (input: {
       readonly exactName?: boolean;
       readonly cwd: string;
@@ -413,9 +415,9 @@ export const make = Effect.gen(function* () {
     invalidateLocalStatus: gitManager.invalidateLocalStatus,
     invalidateRemoteStatus: gitManager.invalidateRemoteStatus,
     invalidateStatus: gitManager.invalidateStatus,
-    pullCurrentBranch: (cwd, expectedBranch) =>
+    pullCurrentBranch: (cwd, expectedBranch, options) =>
       ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
-        Effect.andThen(git.pullCurrentBranch(cwd, expectedBranch)),
+        Effect.andThen(git.pullCurrentBranch(cwd, expectedBranch, options)),
       ),
     runStackedAction: (input, options) =>
       ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
@@ -575,6 +577,12 @@ export const make = Effect.gen(function* () {
       ensureGitCommand("GitWorkflowService.switchRef", input.cwd).pipe(
         Effect.flatMap((handle) =>
           withCheckoutLease(handle.repository.rootPath, Effect.scoped(git.switchRef(input))),
+        ),
+      ),
+    undoCommit: (input) =>
+      ensureGitCommand("GitWorkflowService.undoCommit", input.cwd).pipe(
+        Effect.flatMap((handle) =>
+          withCheckoutLease(handle.repository.rootPath, git.undoCommit(input)),
         ),
       ),
     renameBranch: (input) =>

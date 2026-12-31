@@ -11,7 +11,7 @@ export function documentFrameProps(
   if (kind === "html-render" || kind === "mcp-app") {
     return { src, sandbox: "allow-scripts allow-forms" };
   }
-  const scripts = options.scriptsAllowed === false ? "" : "allow-scripts ";
+  const scripts = options.scriptsAllowed === true ? "allow-scripts " : "";
   const popups = options.encrypted ? "" : "allow-popups ";
   return { src, sandbox: `${scripts}allow-forms ${popups}allow-downloads` };
 }

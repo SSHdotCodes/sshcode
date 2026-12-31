@@ -5,6 +5,8 @@ import type { TimelineEntry } from "../../session-logic";
 import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 import type { MessagesTimelineHistoryControls } from "./MessagesTimeline";
 import type { AssistantCitationRequest, AssistantCitationTarget } from "./AssistantCitationSource";
+import { historyGaps } from "./timelineHistoryGaps";
+import { isLongTimelineJump } from "./timelineScrollTarget";
 import { toastManager } from "../ui/toast";
 
 /** Fetch, unfold, and mount the source before its measured quote owns scrolling. */
@@ -126,7 +128,15 @@ export function useAssistantCitationTarget({
       if (source.message.runId) onExpandTurn(source.message.runId);
       return;
     }
-    if (listLoaded && listRef.current) setReady(navigation.target);
+    if (listLoaded && listRef.current) {
+      if (history?.windows) {
+        // A prepend can still be changing the visible index when the quote mounts.
+        navigation.target.activationRef.current.acrossGap ||=
+          navigation.requestedPages.size > 0 ||
+          isLongTimelineJump(listRef.current.getState(), index, historyGaps(rows, history.windows));
+      }
+      setReady(navigation.target);
+    }
   }, [
     entries,
     historyLoading,

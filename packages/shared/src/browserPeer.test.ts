@@ -475,6 +475,26 @@ describe("SSHCode browser profile pairing", () => {
     }
     expect(read.mock.calls.length).toBeLessThanOrEqual(3);
   }, 40_000);
+  it("ignores duplicate file watch reports when the incoming packet stamp did not change", async () => {
+    const m = await machine("Mac"),
+      v = await machine("Remote");
+    m.set(sample("incoming"));
+    await m.merge();
+    await v.get(await m.box());
+    const read = vi.fn(v.port.read);
+    const session = v.peer.attach("default", { ...v.port, read });
+    try {
+      await session.ready;
+      expect(v.jar.get("auth")?.value).toBe("incoming");
+      expect(read).toHaveBeenCalledTimes(1);
+      // A metadata/duplicate watcher event (like a late macOS FSEvent) leaves mtimeNs+ino unchanged.
+      await NodeFSP.chmod(NodePath.join(v.state, "secrets", "preview-in.bin"), 0o600);
+      await NodeTimersPromises.setTimeout(500);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      session.close();
+    }
+  });
 });
 
 describe("Mac agent browser imports", () => {

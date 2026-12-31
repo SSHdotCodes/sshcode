@@ -114,6 +114,11 @@ export type VcsStatusSubscriptionInput = typeof VcsStatusSubscriptionInput.Type;
 
 export const VcsPullInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  /**
+   * Merge where both sides have new commits, if Git can without a conflict. An older server does
+   * not know this and refuses, as every server does without it.
+   */
+  joinDiverged: Schema.optionalKey(Schema.Boolean),
 });
 export type VcsPullInput = typeof VcsPullInput.Type;
 
@@ -128,6 +133,8 @@ export const GitRunStackedActionInput = Schema.Struct({
   ),
   featureBranch: Schema.optional(Schema.Boolean),
   filePaths: Schema.optional(Schema.Array(GitFilePath).check(Schema.isMinLength(1))),
+  /** Paths shown when committing everything. A later arrival outside them stops the commit. */
+  reviewedPaths: Schema.optional(Schema.Array(GitFilePath)),
   /** The thread the action runs beside; a pull request it creates is linked to it. */
   threadId: Schema.optional(ThreadId),
   projectId: Schema.optional(ProjectId),
@@ -203,6 +210,13 @@ export const VcsSwitchRefInput = Schema.Struct({
 });
 export type VcsSwitchRefInput = typeof VcsSwitchRefInput.Type;
 
+export const VcsUndoCommitInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  expectedBranch: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  expectedCommit: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+});
+export type VcsUndoCommitInput = typeof VcsUndoCommitInput.Type;
+
 export const VcsInitInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   kind: Schema.optional(VcsDriverKind),
@@ -235,16 +249,33 @@ const VcsStatusLocalShape = {
   hasPrimaryRemote: Schema.Boolean,
   isDefaultRef: Schema.Boolean,
   refName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  /** The commit that Undo would take back. Null before the first commit, absent on older servers. */
+  headCommit: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   hasWorkingTreeChanges: Schema.Boolean,
+  /**
+   * What was begun in this checkout and Git still waits to finish. A plain word such as "merge" or
+   * "rebase", so that an older client can still read one it does not know. Absent when nothing is.
+   */
+  unfinishedWork: Schema.optionalKey(
+    Schema.Struct({
+      kind: TrimmedNonEmptyStringSchema,
+      /** The branch a rebase works on: Git has none checked out until it is done. */
+      branch: Schema.optionalKey(TrimmedNonEmptyStringSchema),
+    }),
+  ),
   workingTree: Schema.Struct({
     // Absolute worktree root on the environment that every files[].path is
     // relative to. Absent when the server could not resolve it.
     rootPath: Schema.optional(GitFilePath),
+    /** Renames with both paths listed so a commit can select either side. */
+    renames: Schema.optionalKey(NonNegativeInt),
     files: Schema.Array(
       Schema.Struct({
         path: GitFilePath,
         insertions: NonNegativeInt,
         deletions: NonNegativeInt,
+        /** Both sides changed it and nobody has settled it yet. */
+        conflicted: Schema.optionalKey(Schema.Boolean),
       }),
     ),
     insertions: NonNegativeInt,
@@ -337,6 +368,12 @@ export const VcsSwitchRefResult = Schema.Struct({
   refName: Schema.NullOr(TrimmedNonEmptyStringSchema),
 });
 export type VcsSwitchRefResult = typeof VcsSwitchRefResult.Type;
+
+export const VcsUndoCommitResult = Schema.Struct({
+  /** The whole message of the commit, for the one that takes its place. */
+  message: Schema.String,
+});
+export type VcsUndoCommitResult = typeof VcsUndoCommitResult.Type;
 
 export const GitRunStackedActionResult = Schema.Struct({
   action: GitStackedAction,

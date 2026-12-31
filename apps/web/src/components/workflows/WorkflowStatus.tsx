@@ -5,6 +5,7 @@ import type {
   WorkflowMarkColor,
   WorkflowNode,
   WorkflowRun,
+  WorkflowRunAgent,
   WorkflowRunStatus,
 } from "@t3tools/contracts";
 import { memo } from "react";
@@ -41,13 +42,30 @@ const RUN_BADGE: Record<WorkflowRunStatus, "info" | "warning" | "success" | "err
   {
     starting: "info",
     running: "info",
-    waiting: "warning",
+    waiting: "secondary",
     completed: "success",
     failed: "error",
     cancelled: "secondary",
   };
 
-export function RunStatusBadge({ run }: { readonly run: WorkflowRun }) {
+export function agentNeedsYou(agent: WorkflowRunAgent) {
+  return agent.needs !== undefined && (agent.status === "running" || agent.status === "waiting");
+}
+
+export function RunStatusBadge({
+  run,
+  needsYou = false,
+}: {
+  readonly run: WorkflowRun;
+  readonly needsYou?: boolean;
+}) {
+  if (needsYou) {
+    return (
+      <Badge variant="warning" size="sm">
+        Needs you
+      </Badge>
+    );
+  }
   const incomplete = isWorkflowIncomplete(run);
   return (
     <Badge variant={incomplete ? "warning" : RUN_BADGE[run.status]} size="sm">
@@ -56,22 +74,26 @@ export function RunStatusBadge({ run }: { readonly run: WorkflowRun }) {
   );
 }
 
-export const STATUS_DOT: Record<WorkflowAgentStatus, string> = {
+export type WorkflowBoxStatus = WorkflowAgentStatus | "needs";
+
+export const STATUS_DOT: Record<WorkflowBoxStatus, string> = {
   planned: "bg-muted-foreground/40",
   pending: "bg-info/60",
   running: "bg-info",
-  waiting: "bg-warning",
+  waiting: "bg-info/45",
+  needs: "bg-warning",
   completed: "bg-success",
   failed: "bg-destructive",
   cancelled: "bg-muted-foreground",
   interrupted: "bg-muted-foreground",
 };
 
-const STATUS_FILL: Record<WorkflowAgentStatus, string> = {
+const STATUS_FILL: Record<WorkflowBoxStatus, string> = {
   planned: "var(--contrast-muted-foreground)",
   pending: "var(--info)",
   running: "var(--info)",
-  waiting: "var(--warning)",
+  waiting: "var(--contrast-muted-foreground)",
+  needs: "var(--warning)",
   completed: "var(--success)",
   failed: "var(--destructive)",
   cancelled: "var(--contrast-muted-foreground)",
@@ -121,7 +143,7 @@ export const WorkflowMiniPreview = memo(function WorkflowMiniPreview({
   className,
 }: {
   readonly workflow: WorkflowDefinition;
-  readonly statuses?: ReadonlyMap<string, WorkflowAgentStatus> | undefined;
+  readonly statuses?: ReadonlyMap<string, WorkflowBoxStatus> | undefined;
   readonly describe?: ((selection: ModelSelection | null) => ModelDescription | null) | undefined;
   readonly showNotes?: boolean;
   /** The pixel area a card gives the drawing: small fits get a compact, crisp thumbnail. */

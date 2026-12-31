@@ -2,6 +2,7 @@ import {
   EventId,
   MessageId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -60,6 +61,69 @@ describe("thread text appends", () => {
           yield* restoreThreadTextAppends(Stream.succeed(event("fresh"))).pipe(Stream.runCollect),
         ).toEqual([event("fresh")]);
       }),
+  );
+  it.effect("rejects a reply suffix after a missing, unrelated or omitted turn item", () =>
+    Effect.gen(function* () {
+      const reply = (
+        id: string,
+        text: string,
+        from?: number,
+        omitted = false,
+      ): OrchestrationV2ThreadStreamItem => ({
+        kind: "event",
+        sequence: 1,
+        ...(from === undefined ? {} : { textAppendFrom: from }),
+        event: {
+          type: "turn-item.updated",
+          id: EventId.make("reply"),
+          threadId: v2ThreadId,
+          occurredAt: v2Now,
+          payload: {
+            id: TurnItemId.make(id),
+            type: "assistant_message",
+            messageId: MessageId.make("message"),
+            threadId: v2ThreadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "running",
+            title: null,
+            startedAt: v2Now,
+            completedAt: null,
+            updatedAt: v2Now,
+            text,
+            streaming: true,
+            ...(omitted ? { textOmitted: true as const } : {}),
+          },
+        },
+      });
+      const suffix = reply("a", "!", 3);
+      for (const values of [
+        [suffix],
+        [event("old"), suffix],
+        [reply("b", "old"), suffix],
+        [reply("a", "old"), reply("a", "", undefined, true), suffix],
+        [reply("a", "edit"), suffix],
+      ]) {
+        const result = yield* restoreThreadTextAppends(Stream.fromIterable(values)).pipe(
+          Stream.runCollect,
+          Effect.result,
+        );
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "OrchestrationV2GetThreadProjectionError" },
+        });
+      }
+      expect(
+        yield* restoreThreadTextAppends(Stream.make(reply("a", "old"), event("new"), suffix)).pipe(
+          Stream.runCollect,
+        ),
+      ).toEqual([reply("a", "old"), event("new"), reply("a", "old!")]);
+    }),
   );
   it.effect("fails before emitting text with a missing, stale or other-thread base", () =>
     Effect.gen(function* () {

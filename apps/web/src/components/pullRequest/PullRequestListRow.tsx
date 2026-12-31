@@ -1,3 +1,5 @@
+import { usePullRequestPerson } from "./pullRequestNames";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type {
   PullRequestActor,
   PullRequestMergeability,
@@ -138,7 +140,7 @@ export function PullRequestRowAuthor({
   className?: string;
   labelClassName?: string;
 }) {
-  const login = actor?.login ?? "ghost";
+  const { login, tooltip } = usePullRequestPerson(actor);
   return (
     <Tooltip>
       <TooltipTrigger
@@ -147,9 +149,7 @@ export function PullRequestRowAuthor({
         <PullRequestActorAvatar actor={actor} className="size-3.5" />
         <span className={cn("truncate", labelClassName)}>{login}</span>
       </TooltipTrigger>
-      <TooltipPopup side="top">
-        {actor?.name && actor.name !== login ? `${actor.name} (@${login})` : login}
-      </TooltipPopup>
+      <TooltipPopup side="top">{tooltip}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -160,11 +160,12 @@ export function PullRequestRowAuthor({
  * squeeze a short `main` out; the arrow stays readable so the two are not read as one name.
  */
 export function PullRequestRowBranches({ head, base }: { head: string; base: string }) {
+  const label = usePrivacyLabel();
   return (
     <span className="flex min-w-0 items-center gap-1 font-mono">
-      <MiddleTruncate value={head} />
+      <MiddleTruncate value={label("Branch", head, head)} />
       <span className="shrink-0">→</span>
-      <MiddleTruncate value={base} className="max-w-[45%] shrink-0" />
+      <MiddleTruncate value={label("Branch", base, base)} className="max-w-[45%] shrink-0" />
     </span>
   );
 }

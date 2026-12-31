@@ -156,7 +156,7 @@ describe("searchSettings", () => {
   it.each([
     ["MCP servers", "mcp-servers"],
     ["Add server", "mcp-servers"],
-    ["Skill defaults", "skill-defaults"],
+    ["Skill defaults", "skills"],
   ])("jumps to %s instead of scrolling past it to tool groups", (query, id) => {
     const [item] = searchSettings(query);
     expect(item?.targetId ?? item?.id).toBe(id);
@@ -738,6 +738,9 @@ it.each([
   ["training", "providers"],
   ["text size", "interface-font"],
   ["enter to send", "send-shortcut"],
+  ["composer slash menu", "skills-in-slash-menu"],
+  ["composer spelling", "composer-autocorrect"],
+  ["composer panel width", "shared-panel-width"],
   ["spellcheck", "composer-autocorrect"],
   ["thinking", "default-harness"],
   ["yolo", "default-permissions"],
@@ -784,6 +787,31 @@ describe("page results", () => {
       results.some((result) => result.kind === "setting" && result.item.title === "Keybindings"),
     ).toBe(false);
     expect(results.filter((result) => result.kind === "setting").length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["branch name", "Worktree branch naming"],
+    ["password", "API keys"],
+    ["rename project", "Project overview"],
+    ["every morning", "Scheduled tasks"],
+    ["ping me when done", "Chat notifications"],
+    ["mute", "Chat notifications"],
+    ["kill", "Diagnostics"],
+  ])("answers %s, asked the way people say it, with %s", (query, title) => {
+    expect(searchSettings(query)[0]?.title).toBe(title);
+  });
+
+  it.each([
+    ["second computer", "/settings/connections"],
+    ["reset settings", "/settings/general"],
+    ["plugins", "/settings/tools"],
+  ] as const)("answers %s with the page %s", (query, path) => {
+    expect(
+      searchSettingsSections(
+        query,
+        SETTINGS_NAV_GROUPS.flatMap((group) => group.paths),
+      ),
+    ).toEqual([path]);
   });
 
   it("leads common setup searches to the page and the row that does it", () => {

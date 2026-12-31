@@ -126,6 +126,8 @@ export function OverviewComposer(props: {
     }
     const text = editorRef.current?.readSnapshot().value ?? draft.text;
     if (props.busy || text.trim().length === 0 || text.length > 4_000) return;
+    // The editor can still show the previous question until React redraws after Send.
+    if (!saved || useComposerDraftStore.getState().getComposerDraft(target) !== saved) return;
     props.onSend(text, overviewMessageContext(text, threads));
     useComposerDraftStore.getState().clearComposerContent(target);
     setCursor(0);

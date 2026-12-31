@@ -1,9 +1,10 @@
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
-import { ChevronDownIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, LoaderCircleIcon, XIcon } from "lucide-react";
 import type { ComponentProps } from "react";
 
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 
@@ -232,6 +233,15 @@ function Icon({ className, ...props }: ComponentProps<"span">) {
   );
 }
 
+/** A reconnect can last hours. Spin the HTML box so Chromium can leave the SVG alone. */
+function Spinner() {
+  return (
+    <span ref={observeVisibleAnimation} className="inline-flex motion-safe:visible-animate-spin">
+      <LoaderCircleIcon aria-hidden className="size-3" />
+    </span>
+  );
+}
+
 function Content({ className, ...props }: ComponentProps<"span">) {
   return (
     <span
@@ -361,6 +371,7 @@ export const ComposerBanner = {
   Root,
   Row,
   Icon,
+  Spinner,
   Content,
   Separator,
   Actions,

@@ -48,6 +48,8 @@ export function SubagentTeamRow(props: {
   const { line, threadId } = props;
   const [open, setOpen] = useSubagentInlineOpen(props.inline);
   const opensInPlace = threadId === null && hasSubagentInlineDetails(props.inline);
+  const errorInPanel =
+    opensInPlace && open && line.tone === "failed" && line.detail === props.inline?.output;
   const content = (
     <>
       {/* As wide as the team mark above, so the logos and names line up with it. */}
@@ -84,10 +86,12 @@ export function SubagentTeamRow(props: {
                 )}
               >
                 {line.lead}
-                {line.detail === null ? null : " · "}
+                {errorInPanel || line.detail === null ? null : " · "}
               </span>
             )}
-            <span {...threadFindEntryProps(props.detailEntryId)}>{line.detail}</span>
+            {errorInPanel ? null : (
+              <span {...threadFindEntryProps(props.detailEntryId)}>{line.detail}</span>
+            )}
           </span>
           <span className="max-w-3/10 shrink-0 truncate @max-2xs/team:hidden">{props.facts}</span>
         </span>
@@ -142,7 +146,11 @@ export function SubagentTeamRow(props: {
       {row}
       {open ? (
         <div className="px-3 pb-2.5">
-          <SubagentInlinePanel details={props.inline!} status={props.status} />
+          <SubagentInlinePanel
+            details={props.inline!}
+            status={props.status}
+            detailEntryId={errorInPanel ? props.detailEntryId : undefined}
+          />
         </div>
       ) : null}
     </div>

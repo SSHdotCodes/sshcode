@@ -30,6 +30,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import type { MuseSettings } from "../settings.ts";
+import { museToolOutput } from "./toolImages.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   thinkingLevelCandidates,
@@ -84,6 +85,7 @@ import {
   museApprovalChoices,
   museApprovalDecision,
   museApprovalOptions,
+  museIncompleteReply,
   type MuseItem,
 } from "./protocol.ts";
 import {
@@ -358,6 +360,9 @@ const nativeRef = (nativeId: string) => ({
   strength: "strong" as const,
 });
 const recordSchema = Schema.Record(Schema.String, Schema.Unknown);
+const isMuseQuota = Schema.is(
+  Schema.Struct({ limitKind: Schema.String, resetsAtMs: Schema.Finite }),
+);
 /**
  * Muse starts a goal's next round, or a turn for words it had not read, within milliseconds.
  * A round that comes later, as the model asked for a break, gets a run of its own.
@@ -415,6 +420,14 @@ const TOOLS_WITH_NATIVE_ROWS = new Set([
 ]);
 /** Items that repeat what the row of the subagent or command they belong to says. */
 const REPEATED_ITEMS = new Set(["subagentResult", "backgroundTerminalCompletion"]);
+/** Muse excludes both subagents and workflow children from the main turn's totals. */
+function hasSubagents(turn: ActiveTurn) {
+  for (const item of turn.items.values()) {
+    if (item.kind === "subagent" || (item.kind === "workflow" && item.children?.length))
+      return true;
+  }
+  return false;
+}
 /** Tool calls that go on after their turn: a command that takes longer, and a watch. */
 const LASTING_TOOLS = new Set(["bash", "monitor"]);
 const decodeLastingArgs = Schema.decodeUnknownOption(
@@ -704,16 +717,31 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           updatedAt: time,
         };
       };
+      const emitNotice = (turn: ActiveTurn, id: string, message: string, time: DateTime.Utc) =>
+        emit({
+          type: "turn_item.updated",
+          driver: MUSE_PROVIDER,
+          turnItem: {
+            ...baseItem(turn, id, time),
+            type: "system_notice",
+            title: null,
+            status: "completed",
+            completedAt: time,
+            message,
+          },
+        });
       const childItemIdentity = (context: ChildContext, nativeId: string) =>
         `${options.instanceId}:child:${context.childSessionId}:${nativeId}`;
       /** A subagent with a ready result has finished its work even while Muse keeps it open. */
       const itemStatus = (item: MuseItem): OrchestrationV2TurnItemStatus => {
         const status = museItemStatus(item);
-        return status === "running" &&
-          item.kind === "subagent" &&
-          item.controlStatus === "resultReady"
-          ? "completed"
-          : status;
+        if (item.kind !== "subagent") return status;
+        if (
+          status === "completed" ||
+          (status === "running" && item.controlStatus === "resultReady")
+        )
+          return !item.result?.superseded && item.result?.errorKind ? "failed" : "completed";
+        return status;
       };
       const publishChildRoot = Effect.fnUntraced(function* (
         context: ChildContext,
@@ -867,11 +895,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           status,
           time,
         );
-        const resultText =
-          item.result?.text ??
-          item.result?.summary ??
-          (status === "failed" ? item.failureReason : undefined);
-        const result = resultText ?? null;
+        // Muse keeps the previous result on the item while a newer attempt runs.
+        const current = item.result?.superseded ? undefined : item.result;
+        const result =
+          current?.text ||
+          current?.summary ||
+          (status === "failed" ? item.failureReason || current?.errorKind : undefined) ||
+          null;
         const nativeTaskRef = item.childSessionId
           ? nativeRef(item.childSessionId)
           : nativeRef(item.subagentId ?? item.itemId);
@@ -1090,6 +1120,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               (yield* mcpSessions.takeToolResult(base.threadId, call.tool, call.input));
             if (output !== undefined) turn.dispatchedOutputs.set(item.itemId, output);
             turnItem = { ...base, ...presentation, output: output ?? presentation.output };
+          } else if (
+            presentation.type === "dynamic_tool" &&
+            status === "completed" &&
+            nativeSessionId &&
+            item.modelVisibleContent?.length &&
+            typeof presentation.output === "string"
+          ) {
+            const output = yield* museToolOutput(
+              host.connection,
+              nativeSessionId,
+              item,
+              presentation.output,
+            );
+            turnItem = { ...base, ...presentation, output };
           } else {
             turnItem = { ...base, ...presentation };
           }
@@ -1125,7 +1169,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       });
       /**
        * Shows each workflow child as a native subagent under the workflow row. Muse
-       * reports only their status, label and outcome, not their conversations, so
+       * reports their attempts without their conversations, so
        * they get no child thread.
        */
       const publishWorkflowAgents = Effect.fnUntraced(function* (
@@ -1134,7 +1178,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         workflow: { readonly id: OrchestrationV2TurnItem["id"]; readonly nodeId: NodeId },
         workflowStatus: OrchestrationV2TurnItemStatus,
       ) {
-        const latest = new Map((item.children ?? []).map((child) => [child.childId, child]));
+        const children = item.children ?? [];
+        const latest = new Map<string, (typeof children)[number]>();
+        for (const child of children) {
+          const previous = latest.get(child.childId);
+          if (!previous || child.attempt > previous.attempt) latest.set(child.childId, child);
+        }
         for (const [index, child] of [...latest.values()].entries()) {
           const time = yield* DateTime.now;
           const base = baseItem(turn, `${item.itemId}:agent:${child.childId}`, time);
@@ -1173,7 +1222,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             nativeTaskRef: nativeRef(child.childId),
             prompt: title,
             title,
-            model: null,
+            model: child.modelId?.trim() || null,
             status,
             result,
             startedAt: base.startedAt,
@@ -1354,7 +1403,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         status: "completed" | "cancelled" | "interrupted" | "failed",
         detail?: string,
         disposition: "reusable" | "broken" = "reusable",
-        signInNeeded = false,
+        error?: typeof MuseTurnCompleted.Type.error,
       ) {
         if (active !== turn || seenTerminals.has(turn.nativeId)) return;
         seenTerminals.add(turn.nativeId);
@@ -1414,12 +1463,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* updateSession(disposition === "broken" ? "error" : "ready", detail ?? null);
         active = undefined;
         if (status === "failed") {
+          // Muse puts the refusal and reset on error.quota even when the words only say to retry.
+          const quota = isMuseQuota(error?.quota) ? error.quota : undefined;
+          const reset =
+            quota && quota.resetsAtMs > 0 ? DateTime.make(quota.resetsAtMs) : Option.none();
           const failure = makeProviderFailure({
-            class: signInNeeded
-              ? "authentication_error"
-              : disposition === "broken"
-                ? "transport_error"
-                : "provider_error",
+            class:
+              error?.kind === "authRequired"
+                ? "authentication_error"
+                : disposition === "broken"
+                  ? "transport_error"
+                  : quota
+                    ? "usage_limit"
+                    : "provider_error",
+            ...(Option.isSome(reset) ? { resetAt: DateTime.formatIso(reset.value) } : {}),
             message: detail ?? "Muse turn failed.",
           });
           yield* emit({
@@ -1985,7 +2042,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 turnTokenUsage: {
                   usageScope: "main_agent",
                   usageStatus: "complete",
-                  hasSubagents: [...turn.items.values()].some((item) => item.kind === "subagent"),
+                  hasSubagents: hasSubagents(turn),
                   inputTokens: turn.providerTurn.turnTokenUsage?.inputTokens ?? usage.inputTokens,
                   outputTokens: (earlier?.outputTokens ?? 0) + usage.outputTokens,
                   cachedInputTokens:
@@ -2010,6 +2067,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     ? "interrupted"
                     : "cancelled"
                   : "failed";
+            const notice = museIncompleteReply(result.finishReason);
+            if (status === "completed" && notice)
+              yield* emitNotice(turn, `finish:${result.turnId}`, notice, yield* DateTime.now);
             if (
               status === "completed" &&
               !turn.interruptRequested &&
@@ -2021,7 +2081,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               status,
               result.error?.message ?? result.reason,
               "reusable",
-              result.error?.kind === "authRequired",
+              result.error,
             );
             break;
           }
@@ -2054,7 +2114,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               turnTokenUsage: {
                 usageScope: "main_agent",
                 usageStatus: "partial",
-                hasSubagents: [...turn.items.values()].some((item) => item.kind === "subagent"),
+                hasSubagents: hasSubagents(turn),
                 inputTokens: (previous?.inputTokens ?? 0) + usage.promptTokens,
                 outputTokens: (previous?.outputTokens ?? 0) + usage.usage.outputTokens,
                 cachedInputTokens:
@@ -2959,18 +3019,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
           yield* updateSession("running");
           if (notice && !reportedEfforts.has(notice)) {
-            yield* emit({
-              type: "turn_item.updated",
-              driver: MUSE_PROVIDER,
-              turnItem: {
-                ...baseItem(turn, "thinking-fallback", startedAt),
-                type: "system_notice",
-                title: null,
-                status: "completed",
-                completedAt: startedAt,
-                message: notice,
-              },
-            });
+            yield* emitNotice(turn, "thinking-fallback", notice, startedAt);
             reportedEfforts.add(notice);
           }
           if (answer !== undefined) {

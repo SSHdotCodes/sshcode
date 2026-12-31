@@ -69,6 +69,31 @@ describe("mobile worktree setup handoff", () => {
     },
   );
 
+  it("keeps a setup command that waits for the person in sight during the first turn", () => {
+    const stage = {
+      id: "setup-script" as const,
+      startedAt: null,
+      endedAt: null,
+      percent: null,
+      detail: null,
+      tail: [],
+    };
+    const settled = (status: "warning" | "done") => ({
+      ...running,
+      phase: "done" as const,
+      stages: [{ ...stage, status }],
+    });
+    const visible = (status: "warning" | "done") =>
+      resolveVisibleWorktreeSetup({
+        live: settled(status),
+        recorded: null,
+        turnStarted: true,
+        followUpSent: false,
+      });
+    expect(visible("warning")?.stages[0]?.status).toBe("warning");
+    expect(visible("done")).toBeNull();
+  });
+
   it("does not carry a previous thread's progress across navigation", () => {
     const otherId = ThreadId.make("other-thread");
     expect(resolveWorktreeSetupSnapshot(otherId, running, running)).toBeNull();

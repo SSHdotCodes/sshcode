@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Node opendir supports bounded entry iteration; Effect readDirectory materializes the entire directory.
 // @effect-diagnostics globalDate:off -- Expiration and page CPU budgets use wall time inside the native async iterator, independent of Effect TestClock.
 import * as NodeCrypto from "node:crypto";
+import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
@@ -11,7 +12,7 @@ import type {
   ProviderInstanceId,
 } from "@t3tools/contracts";
 import { NativeSessionError } from "@t3tools/contracts";
-import { isCompressedTranscript } from "../usage/usageTranscriptReader.ts";
+import { isCompressedTranscript, openRegularFileReadOnly } from "../usage/usageTranscriptReader.ts";
 
 export interface NativeSessionRoot {
   readonly directory: string;
@@ -132,7 +133,7 @@ export class NativeSessionIndex {
   private readonly snapshots = new Map<string, Snapshot>();
   private readonly cursors = new Map<
     string,
-    { readonly snapshotId: string; page?: IndexedSessionPage }
+    { readonly snapshotId: string; page?: Promise<IndexedSessionPage> }
   >();
   private readonly selections = new Map<
     string,
@@ -194,6 +195,24 @@ export class NativeSessionIndex {
       throw new NativeSessionError({ reason: "expired" });
     snapshot.expiresAt = now + 300_000;
     if (cursor?.page) return cursor.page;
+    // Reading advances the snapshot. A retry while the disk is still answering
+    // must share that read just like a retry after the page arrives.
+    const page = this.readPage(snapshotId, snapshot, input, now);
+    if (cursor) cursor.page = page;
+    try {
+      return await page;
+    } catch (error) {
+      if (cursor) delete cursor.page;
+      throw error;
+    }
+  }
+
+  private async readPage(
+    snapshotId: string,
+    snapshot: Snapshot,
+    input: NativeSessionDiscoverInput,
+    now: number,
+  ): Promise<IndexedSessionPage> {
     const sessions: Array<{
       sessionKey: string;
       file: NativeSessionFile;
@@ -245,7 +264,6 @@ export class NativeSessionIndex {
       nextCursor,
       scanning: !snapshot.inventoryDone || (more && sessions.length === 0),
     };
-    if (cursor) cursor.page = page;
     if (nextCursor) this.cursors.set(nextCursor, { snapshotId });
     while (this.cursors.size > 32) this.cursors.delete(this.cursors.keys().next().value!);
     return page;
@@ -294,10 +312,22 @@ export async function* nativeSessionChunks(
 
 const TAIL_BYTES = 512 * 1024;
 
+/** The terminal may still append to the listed file, or replace it with another session. */
+export function isListedSessionFile(file: NativeSessionFile, opened: NodeFS.Stats) {
+  return (
+    opened.size >= file.size &&
+    (file.device === undefined || opened.dev === file.device) &&
+    (file.inode === undefined || opened.ino === file.inode)
+  );
+}
+
 /** Read only complete tail records. The head supplies identity even when the tail starts mid-turn. */
 export async function readNativeSessionTail(file: NativeSessionFile) {
-  const handle = await NodeFSP.open(file.filePath, "r");
+  const handle = await openRegularFileReadOnly(file.filePath);
+  if (!handle) throw new NativeSessionError({ reason: "unreadable" });
   try {
+    const info = await handle.stat();
+    if (!isListedSessionFile(file, info)) throw new NativeSessionError({ reason: "changed" });
     if (isCompressedTranscript(file.filePath)) {
       let tail = Buffer.alloc(0);
       let chunks: Buffer[] = [];
@@ -315,7 +345,6 @@ export async function readNativeSessionTail(file: NativeSessionFile) {
       join();
       return completeRecords(tail, length > TAIL_BYTES);
     }
-    const info = await handle.stat();
     const start = Math.max(0, info.size - TAIL_BYTES);
     const buffer = Buffer.alloc(Math.min(info.size, TAIL_BYTES));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);

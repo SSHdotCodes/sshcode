@@ -16,7 +16,6 @@ import {
   isActiveSubagentStatus,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import { subagentBackgroundWaitLabel } from "@t3tools/shared/chatControls";
 import type { ReactNode } from "react";
 import {
   useChildThreadInputs,
@@ -25,6 +24,8 @@ import {
   useThreadShell,
 } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { useNowMinuteValue } from "../../hooks/useNowMinute";
+import { useClockTimeFormatter } from "../../hooks/useClockTimeFormatter";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
@@ -50,6 +51,7 @@ import {
   subagentSeenLine,
   subagentStatusLabel,
   subagentActivityLine,
+  subagentAwayLabel,
   subagentChatsNeedingYou,
   subagentLine,
   subagentOutcome,
@@ -61,9 +63,11 @@ import {
   researchReport,
   researchReportPreview,
   researchSources,
-  SUBAGENT_WAITS_ON_LEAD,
+  subagentSilence,
+  subagentWaitLine,
   subagentNeedsYou,
 } from "@t3tools/client-runtime/state/subagent-display";
+import { resultRefsAt } from "@t3tools/client-runtime/state/subagent-results";
 import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import { useOpenLink } from "../../browser/useOpenLink";
 import {
@@ -337,7 +341,7 @@ export function SubagentReports(props: {
   readonly parentRef: ScopedThreadRef;
   readonly taskIds: ReadonlyArray<NodeId>;
   readonly providerStatuses: ReadonlyArray<ServerProvider>;
-  readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenThread: (threadId: ThreadId, results?: ReadonlyArray<ScopedThreadRef>) => void;
   readonly fallback: ReactNode;
   readonly entryId: string;
   /** The chat's opened rows, so the full list is still there after scrolling away and back. */
@@ -360,6 +364,9 @@ export function SubagentReports(props: {
       (left, right) => Number(right.status === "failed") - Number(left.status === "failed"),
     );
   if (agents.length === 0) return props.fallback;
+  const openReport = (threadId: ThreadId) => {
+    props.onOpenThread(threadId, resultRefsAt(props.parentRef.environmentId, threadId, agents));
+  };
   // One over the limit is quicker to show than to hide.
   const limit =
     showAll || agents.length <= SUBAGENT_REPORTS_SHOWN + 1 ? agents.length : SUBAGENT_REPORTS_SHOWN;
@@ -385,7 +392,7 @@ export function SubagentReports(props: {
           startedAt={agent.startedAt}
           completedAt={agent.completedAt}
           threadId={agent.childThreadId}
-          onOpenThread={props.onOpenThread}
+          onOpenThread={openReport}
         />
       ))}
       {limit < agents.length ? (
@@ -482,6 +489,10 @@ function SubagentTimelineLink(props: {
       ? agent.remote.environmentId
       : null;
   const otherComputer = useEnvironment(awayOn);
+  const away =
+    props.event === undefined && pause === undefined && needsYou === null
+      ? subagentAwayLabel(liveStatus, otherComputer?.connection.phase)
+      : null;
   const computer =
     otherComputer && privateLabel("Computer", otherComputer.environmentId, otherComputer.label);
   // The accounts and models of the computer it runs on: ids repeat from one computer to the next.
@@ -492,28 +503,30 @@ function SubagentTimelineLink(props: {
     props.provider;
   const liveProgress = childShell?.source.liveProgress;
   const waitingLabel =
-    waitsOn === "lead"
-      ? SUBAGENT_WAITS_ON_LEAD
-      : childShell === null || liveStatus !== "running"
-        ? null
-        : subagentBackgroundWaitLabel({
-            runtimeStatus: childShell.runtime?.status ?? null,
-            longRunningWork: childShell.longRunningWork,
-          });
+    childShell !== null && (waitsOn === "lead" || liveStatus === "running")
+      ? subagentWaitLine(childShell)
+      : null;
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
+  const working = isActiveSubagentStatus(liveStatus);
+  const formatClockTime = useClockTimeFormatter();
+  const silence = useNowMinuteValue((now) =>
+    working ? (subagentSilence(childShell?.source, now, formatClockTime) ?? "") : "",
+  );
   const line = subagentLine({
     status: status ?? liveStatus,
     needsYou,
     usageLimitPause: pause,
+    away,
     waitLabel: waitingLabel,
-    activity: isActiveSubagentStatus(liveStatus) ? subagentActivityLine(childShell?.source) : null,
+    activity: working ? silence || subagentActivityLine(childShell?.source) : null,
     progress,
     result,
   });
   const statusLabel =
     props.event?.label ??
     (needsYou === null ? null : line.lead) ??
+    away ??
     waitingLabel ??
     subagentStatusLabel(liveStatus);
   // A running subagent leading its own subagents says so; otherwise they show only in its chat.
@@ -529,7 +542,7 @@ function SubagentTimelineLink(props: {
   const detail =
     props.event !== undefined || pause !== undefined
       ? subagentCardDetail(rawDetail)
-      : waitingLabel !== null || needsYou !== null
+      : waitingLabel !== null || needsYou !== null || away !== null
         ? (subagentActivityLine(childShell?.source) ?? subagentCardDetail(rawDetail))
         : line.detail;
   const outcome = subagentOutcome({ status: liveStatus, progress, result });
@@ -605,7 +618,9 @@ function SubagentTimelineLink(props: {
       providers={providers}
       childEnvironmentId={agent?.remote?.environmentId ?? props.parentRef.environmentId}
       elapsed={
-        agent && !pause ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
+        agent && !pause && away === null ? (
+          <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} />
+        ) : null
       }
       model={agent?.model ?? null}
       modelSelection={agent?.modelSelection}
@@ -627,7 +642,7 @@ function SubagentTimelineLink(props: {
         line={line}
         titleEntryId={props.findEntryId}
         detailEntryId={detailEntryId}
-        status={pause ? null : (status ?? liveStatus)}
+        status={pause || away !== null ? null : (status ?? liveStatus)}
         statusLabel={statusLabel}
         model={model}
         driver={props.driver}
@@ -637,7 +652,7 @@ function SubagentTimelineLink(props: {
           // It may work again by now, and that clock is not the report's.
           props.event && isActiveSubagentStatus(liveStatus) ? (
             props.event.timestamp
-          ) : pause ? null : (
+          ) : pause || away !== null ? null : (
             <SubagentElapsed agent={timing} />
           )
         }
@@ -670,7 +685,7 @@ function SubagentTimelineLink(props: {
               title={title}
               titleEntryId={props.findEntryId}
               status={liveStatus}
-              statusLabel={waitingLabel ?? subagentStatusLabel(liveStatus, true)}
+              statusLabel={away ?? waitingLabel ?? subagentStatusLabel(liveStatus, true)}
               modelLabel={[
                 agent.model?.trim() ? modelLabel : null,
                 speed ? SUBAGENT_SPEED_LABELS[speed] : null,
@@ -679,7 +694,7 @@ function SubagentTimelineLink(props: {
                 .filter(Boolean)
                 .join(" · ")}
               autoPicked={autoModel !== undefined}
-              elapsed={<SubagentElapsed agent={timing} />}
+              elapsed={away === null ? <SubagentElapsed agent={timing} /> : null}
               threadId={threadId}
               onOpenThread={props.onOpenThread}
               progress={done ? null : subagentCardDetail(progress)}
@@ -705,7 +720,7 @@ function SubagentTimelineLink(props: {
             model={model}
             title={title}
             titleEntryId={props.findEntryId}
-            status={status}
+            status={away === null ? status : null}
             statusLabel={statusLabel}
             usageLimitPause={pause}
             needsYou={needsYou !== null}
@@ -728,7 +743,7 @@ function SubagentTimelineLink(props: {
             elapsed={
               props.event ? (
                 props.event.timestamp
-              ) : pause ? null : (
+              ) : pause || away !== null ? null : (
                 <SubagentElapsed agent={timing} />
               )
             }

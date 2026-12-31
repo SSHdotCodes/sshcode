@@ -11,6 +11,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { threadWithoutOwnState } from "@t3tools/provider-core/server/subagentProjection";
+import { forkTitle } from "@t3tools/shared/String";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -100,7 +101,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           createdBy: input.createdBy,
           creationSource: input.creationSource,
           id: input.targetThreadId,
-          title: input.title ?? `${input.sourceProjection.thread.title} fork`,
+          title: input.title ?? forkTitle(input.sourceProjection.thread.title),
           activeProviderThreadId: null,
           historyOrigin: undefined,
           movedFrom: undefined,

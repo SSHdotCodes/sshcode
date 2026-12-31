@@ -147,7 +147,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   device_screenshot: "Capture device image",
   list_api_keys: "Project keys",
   list_scheduled_tasks: "List project schedules",
-  merge_task: "Check subagent merge; get apply command.",
+  merge_task: "Merge subagent work",
   message_bot: "Tell the user's bot",
   model_preferences: "Read user model rankings",
   monitor_list: "List monitors and logs",
@@ -161,7 +161,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   preview_evaluate: "Run JS in preview tab",
   preview_navigate: "Go to a URL or local port",
   preview_open: "Open browser preview",
-  preview_recording_start: "Start recording a tab",
+  preview_recording_start: "Record a tab",
   preview_recording_stop: "Save tab recording",
   preview_resize: "Set browser viewport",
   preview_set_appearance: "Set light or dark mode",
@@ -182,7 +182,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   t3_mcp_servers_read: "List MCP servers",
   t3_pending_request_list: "List unanswered cards",
   t3_pending_request_read: "Read a question's options",
-  t3_pending_request_respond: "Answer a question card",
+  t3_pending_request_respond: "Answer a card",
   t3_project_list: "List registered projects",
   t3_thread_interrupt: "Interrupt a running turn",
   t3_thread_list: "List chats and task IDs",
@@ -199,7 +199,7 @@ export const toolPurposes: Readonly<Record<string, string>> = {
   usage_limits: "Quotas, pace and resets",
   watch_chats: "Wake on chat events",
   webhook_preview: "Test a webhook template",
-  workflow: "Run multi-phase workflow",
+  workflow: "Run a team workflow",
   ...(ModelRoutingHook.extensionMcpTools === null
     ? {}
     : {

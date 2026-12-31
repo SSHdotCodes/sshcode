@@ -36,6 +36,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ClaudeAdapterV2 from "./Adapters/ClaudeAdapterV2.ts";
+import { asksForConversation, conversationIsThere } from "./Adapters/ClaudeAdapterV2.testkit.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { THREAD_SEND_COMPLETION_MESSAGE_ID_PREFIX } from "./NotificationMailbox.ts";
@@ -467,6 +468,8 @@ it.effect.each([
   "a new send beats the run-end listener",
   "Claude cancels it twice",
   "the Claude process exits",
+  "the turn ends well before the worker offers it",
+  "Claude exits before the worker offers a second steer",
   "a restart continuation carries it",
   "Claude confirms the original while restart dispatch is pending",
   "a restart continuation declines to run",
@@ -620,10 +623,37 @@ it.effect.each([
       const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
       const alone = outcome === "only the steer was pending at restart";
       if (!alone) yield* send("before", { type: "queue_after_active" });
+      if (outcome === "the turn ends well before the worker offers it") {
+        // An earlier Stop holds the queue. Scheduled work and agents start turns beside it.
+        const held = (yield* queued)[0]!;
+        const now = yield* DateTime.now;
+        yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+          id: EventId.make("held-by-an-earlier-stop"),
+          type: "run.updated",
+          threadId,
+          runId: held.id,
+          occurredAt: now,
+          payload: { ...held, queueHeld: true, queueHoldReason: { kind: "manual" } },
+        });
+        yield* send("steer", { type: "steer_active", targetRunId: parent.id });
+        const ended = yield* settled(parent.id, "waiting");
+        yield* answer(offers[0]!);
+        yield* Fiber.join(ended);
+        yield* worker.drain();
+        // The person wrote after the Stop, so they are back and nothing stays held.
+        assert.deepEqual(yield* queuedOrder, [
+          [MessageId.make("before"), false],
+          [steerId, false],
+        ]);
+        return;
+      }
       const unread = yield* pending();
       yield* send("steer", { type: "steer_active", targetRunId: parent.id });
       yield* worker.drain();
       yield* Fiber.join(unread);
+      const lateOffer = outcome === "Claude exits before the worker offers a second steer";
+      // Commit the message, but leave its delivery in the outbox until after the failure.
+      if (lateOffer) yield* send("second", { type: "steer_active", targetRunId: parent.id });
       if (!alone) yield* send("after", { type: "queue_after_active" }, "claude-opus-4-1");
       assert.deepEqual(
         offers.map((offer) => offer.priority),
@@ -721,7 +751,7 @@ it.effect.each([
         return;
       }
 
-      if (outcome === "the Claude process exits") {
+      if (outcome === "the Claude process exits" || lateOffer) {
         const requeued = yield* watch(
           (event) =>
             event.type === "run.updated" &&
@@ -731,16 +761,20 @@ it.effect.each([
         yield* Queue.shutdown(sdkMessages);
         yield* Fiber.join(requeued);
         yield* worker.drain();
-        assert.deepEqual(
-          (yield* queued).map((run) => run.queueHoldReason),
-          Array.from({ length: 3 }, () => ({ kind: "failure" as const, sourceRunId: parent.id })),
-        );
         // The provider failure holds the queue, the follow-up included, until someone resumes it.
         assert.deepEqual(yield* queuedOrder, [
           [MessageId.make("before"), true],
           [steerId, true],
+          ...(lateOffer ? [[MessageId.make("second"), true]] : []),
           [MessageId.make("after"), true],
         ]);
+        assert.deepEqual(
+          (yield* queued).map((run) => run.queueHoldReason),
+          Array.from({ length: lateOffer ? 4 : 3 }, () => ({
+            kind: "failure" as const,
+            sourceRunId: parent.id,
+          })),
+        );
         assert.equal(offers.length, 2);
         return;
       }
@@ -1335,8 +1369,9 @@ it.effect.each(["abrupt", "stopped first", "empty first", "empty only", "subagen
               },
               queryRunner: {
                 allocateSessionId: Effect.succeed(sessionId),
-                open: () =>
+                open: ({ options }) =>
                   Effect.gen(function* () {
+                    if (asksForConversation(options)) return conversationIsThere;
                     const sdkMessages = yield* Queue.unbounded<SDKMessage, Cause.Done>();
                     processes.push(sdkMessages);
                     return {
@@ -1579,8 +1614,9 @@ it.effect.each(["answering", "starting"] as const)(
             continuationRequests: yield* ProviderContinuationRequests.ProviderContinuationRequests,
             queryRunner: {
               allocateSessionId: Effect.succeed(sessionId),
-              open: () =>
+              open: ({ options }) =>
                 Effect.gen(function* () {
+                  if (asksForConversation(options)) return conversationIsThere;
                   const sdkMessages = yield* Queue.unbounded<SDKMessage, Cause.Done>();
                   processes.push(sdkMessages);
                   return {

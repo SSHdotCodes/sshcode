@@ -195,7 +195,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
  * such as "pair phone" or "dark mode" also offers the page that holds it.
  */
 const SETTINGS_SECTION_SEARCH_TERMS: Partial<Record<SettingsPath, ReadonlyArray<string>>> = {
-  "/settings/general": ["restore device defaults", "updates", "about", "version"],
+  "/settings/general": ["restore device defaults", "reset settings", "updates", "about", "version"],
   "/settings/appearance": ["theme", "dark mode", "light mode", "colors", "fonts"],
   "/settings/fun": ["pets", "mascots", "extras", "play"],
   "/settings/keybindings": ["shortcuts", "hotkeys"],
@@ -210,11 +210,14 @@ const SETTINGS_SECTION_SEARCH_TERMS: Partial<Record<SettingsPath, ReadonlyArray<
     "antigravity",
     "google gemini",
   ],
-  "/settings/tools": ["mcp"],
+  "/settings/tools": ["mcp", "plugins"],
   "/settings/connections": [
     "pair",
     "add computer",
     "add machine",
+    "second computer",
+    "another computer",
+    "new computer",
     "phone",
     "remote access",
     "tailscale",
@@ -364,7 +367,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "scheduled-tasks",
     title: SETTINGS_SECTION_LABELS["/settings/scheduled-tasks"],
     to: "/settings/scheduled-tasks",
-    searchTerms: ["automations", "recurring", "schedule", "webhooks", "cron timer routine"],
+    searchTerms: [
+      "automations",
+      "recurring",
+      "schedule",
+      "webhooks",
+      "cron timer routine",
+      "every morning day night week hour daily weekly",
+    ],
   },
   {
     id: "api-keys",
@@ -372,7 +382,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     targetId: "api-keys",
     scope: "environment",
-    searchTerms: ["secret", "token", "expiry", "expiration", "credential", "keychain"],
+    searchTerms: ["secret", "token", "expiry", "expiration", "credential", "keychain", "password"],
   },
   {
     id: "storage-kept-files",
@@ -428,6 +438,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/storage",
     scope: "environment-defaults",
     searchTerms: [
+      "disk space used free full how much storage",
       "data folder location path stored saved chats settings projects files backup back up uninstall remove delete app finder",
     ],
   },
@@ -459,7 +470,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "project-overview",
     title: "Project overview",
     to: "/settings/projects",
-    searchTerms: ["Checkouts", "name icon emoji image checkout remove delete"],
+    searchTerms: ["Checkouts", "name rename icon emoji image checkout remove delete"],
   },
   {
     id: "default-harness",
@@ -723,6 +734,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Shared panel width",
     to: "/settings/chats",
     searchTerms: [
+      "Composer",
       "Share right panel width across all chats",
       "browser diff files resize same width",
     ],
@@ -833,7 +845,7 @@ export const SETTINGS_SEARCH_ITEMS = [
       "Notifications only",
       "Sound only",
       "Notifications with sound",
-      "alert completion input approval desktop",
+      "alert completion input approval desktop ping me when done mute silent beep",
     ],
   },
   {
@@ -921,13 +933,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "skills-in-slash-menu",
     title: "Show skills in slash menu",
     to: "/settings/chats",
-    searchTerms: ["command menu dollar $ slash /"],
+    searchTerms: ["Composer", "command menu dollar $ slash /"],
   },
   {
     id: "composer-autocorrect",
     title: "Fix typos as you type",
     to: "/settings/chats",
     searchTerms: [
+      "Composer",
       "autocorrect auto correct spelling spell check typo mistakes keyboard",
       "spellcheck",
     ],
@@ -1126,6 +1139,7 @@ export const SETTINGS_SEARCH_ITEMS = [
       "Instrumented application I/O",
       "Resource timeline",
       "logs traces processes resource history failures spans cpu memory",
+      "kill stop a stuck process task manager",
       "debug slow",
     ],
   },
@@ -1296,11 +1310,12 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "skill-defaults",
-    title: "Skill defaults",
+    targetId: "skills",
+    title: "Skills agents start with",
     to: "/settings/tools",
     scope: "environment",
     mcpServerSettingsOnly: true,
-    searchTerms: ["Start agents with skills", "Agents that use these"],
+    searchTerms: ["Skill defaults", "turn a skill on or off", "Start agents with skills"],
   },
   {
     id: "mcp-servers",
@@ -1313,6 +1328,7 @@ export const SETTINGS_SEARCH_ITEMS = [
       "Add for this project",
       "Agents that load them",
       "import OAuth stdio HTTP command URL",
+      "Check servers which tool is broken or not working",
     ],
   },
   {
@@ -1556,7 +1572,9 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "worktree-branch-naming",
     title: "Worktree branch naming",
     to: "/settings/source-control",
-    searchTerms: ["static semantic prefix custom prompt instructions feat fix refactor chore"],
+    searchTerms: [
+      "branch name static semantic prefix custom prompt instructions feat fix refactor chore",
+    ],
     environmentOnly: true,
     scope: "project-defaults",
   },
@@ -2033,17 +2051,18 @@ export function searchSettings(
         return [];
       }
 
-      const exactPhraseField = fields.findIndex((field) => field.includes(normalizedQuery));
+      // "kill" inside "Skills" is a weaker match than a word that starts with it.
+      const has = (field: string, words: string) => ` ${field}`.includes(` ${words}`);
       const rank =
         title === normalizedQuery
           ? 5
           : title.startsWith(normalizedQuery)
             ? 4
-            : title.includes(normalizedQuery)
+            : has(title, normalizedQuery)
               ? 3
-              : queryTokens.every((token) => title.includes(token))
+              : queryTokens.every((token) => has(title, token))
                 ? 2
-                : exactPhraseField >= 0
+                : fields.some((field) => has(field, normalizedQuery))
                   ? 1
                   : // Of shortcuts, the one with the fewest other keys comes first (no shortcut: 0).
                     1 / Math.min(...keyCounts);

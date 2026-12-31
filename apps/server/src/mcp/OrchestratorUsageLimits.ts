@@ -9,7 +9,11 @@ import {
   UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { recentUsageRunOut } from "@t3tools/shared/usageLimitForecast";
-import { currentResetCredits, formatCompactUsageBalance } from "@t3tools/shared/usageLimits";
+import {
+  currentResetCredits,
+  formatCompactUsageBalance,
+  untilAnnouncedReset,
+} from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
@@ -62,24 +66,23 @@ const UsageLimitPace = Schema.Struct({
   unusedExpiresAt: Schema.optional(IsoDateTime),
 });
 
+const Window = Schema.Struct({
+  ...agentWindowFields,
+  runOutInMinutes: Schema.optional(Schema.Number),
+  /** `pace` below for this window alone, in the words a chat's agent reads. */
+  recentPace: Schema.optional(Schema.String),
+});
+const ResetCredits = Schema.Struct({
+  availableCount: Schema.Number,
+  nextExpiresAt: Schema.optional(IsoDateTime),
+});
 // Optional below: a chat's agent gets these only with includeDetails, or when they say something.
 const Reading = Schema.Struct({
   checkedAt: Schema.optionalKey(IsoDateTime),
   stale: Schema.optionalKey(Schema.Boolean),
   unavailable: ServerProviderUsageLimits.fields.unavailable,
-  windows: Schema.Array(
-    Schema.Struct({
-      ...agentWindowFields,
-      kind: Schema.optionalKey(agentWindowFields.kind),
-      runOutInMinutes: Schema.optional(Schema.Number),
-    }),
-  ),
-  resetCredits: Schema.optional(
-    Schema.Struct({
-      availableCount: Schema.Number,
-      nextExpiresAt: Schema.optional(IsoDateTime),
-    }),
-  ),
+  windows: Schema.Array(Window),
+  resetCredits: Schema.optional(ResetCredits),
   externalUsage: ServerProviderUsageLimits.fields.externalUsage,
   balance: Schema.optional(Schema.String),
   pace: Schema.optional(UsageLimitPace).annotate({
@@ -88,46 +91,68 @@ const Reading = Schema.Struct({
   }),
 });
 
+const ProviderReading = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  driver: Schema.optionalKey(ProviderDriverKind),
+  displayName: Schema.String,
+  ...Reading.fields,
+  accountUnavailable: Schema.optional(
+    Schema.Struct({ reason: Schema.String, recheckAt: Schema.optional(IsoDateTime) }),
+  ),
+  recentLimit: Schema.optional(
+    Schema.Struct({ occurredAt: IsoDateTime, resetAt: Schema.optional(IsoDateTime) }),
+  ),
+  incident: Schema.optional(Schema.String),
+});
+const PooledAccount = Schema.Struct({
+  accountId: Schema.String,
+  driver: ProviderDriverKind,
+  displayName: Schema.optionalKey(Schema.String),
+  ...Reading.fields,
+});
+const Source = Schema.Struct({
+  sourceId: Schema.String,
+  kind: UsageLimitSourceSnapshot.fields.kind,
+  credits: UsageLimitSourceSnapshot.fields.credits,
+  displayName: Schema.String,
+  checkedAt: Schema.optionalKey(IsoDateTime),
+  stale: Schema.optionalKey(Schema.Boolean),
+  unavailable: Schema.optional(Schema.String),
+  accounts: Schema.Array(PooledAccount),
+});
+
 export const UsageLimitsResult = Schema.Struct({
   createdAt: IsoDateTime,
-  providers: Schema.Array(
-    Schema.Struct({
-      providerInstanceId: ProviderInstanceId,
-      driver: Schema.optionalKey(ProviderDriverKind),
-      displayName: Schema.String,
-      ...Reading.fields,
-      accountUnavailable: Schema.optional(
-        Schema.Struct({ reason: Schema.String, recheckAt: Schema.optional(IsoDateTime) }),
-      ),
-      recentLimit: Schema.optional(
-        Schema.Struct({ occurredAt: IsoDateTime, resetAt: Schema.optional(IsoDateTime) }),
-      ),
-      incident: Schema.optional(Schema.String),
-    }),
-  ),
+  providers: Schema.Array(ProviderReading),
   /** Instances that report no limits and have nothing else to say. */
   withoutLimits: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
+  sources: Schema.Array(Source),
+});
+export type UsageLimitsResult = typeof UsageLimitsResult.Type;
+
+/** A chat's agent reads each limit as one line: `Weekly 63.4% used, +1.2/h, resets 03-06 22:10Z`. */
+const inLines = {
+  windows: Schema.Array(Schema.Union([Schema.String, Window])),
+  resetCredits: Schema.optional(Schema.Union([Schema.String, ResetCredits])),
+};
+/** `usage_limits` as a tool answers it: whole, or in the short form above. */
+export const UsageLimitsAnswer = Schema.Struct({
+  ...UsageLimitsResult.fields,
+  providers: Schema.Array(
+    Schema.Struct({
+      ...ProviderReading.fields,
+      ...inLines,
+      displayName: Schema.optionalKey(Schema.String),
+    }),
+  ),
   sources: Schema.Array(
     Schema.Struct({
-      sourceId: Schema.String,
-      kind: UsageLimitSourceSnapshot.fields.kind,
-      credits: UsageLimitSourceSnapshot.fields.credits,
-      displayName: Schema.String,
-      checkedAt: Schema.optionalKey(IsoDateTime),
-      stale: Schema.optionalKey(Schema.Boolean),
-      unavailable: Schema.optional(Schema.String),
-      accounts: Schema.Array(
-        Schema.Struct({
-          accountId: Schema.String,
-          driver: ProviderDriverKind,
-          displayName: Schema.optionalKey(Schema.String),
-          ...Reading.fields,
-        }),
-      ),
+      ...Source.fields,
+      accounts: Schema.Array(Schema.Struct({ ...PooledAccount.fields, ...inLines })),
     }),
   ),
 });
-export type UsageLimitsResult = typeof UsageLimitsResult.Type;
+export type UsageLimitsAnswer = typeof UsageLimitsAnswer.Type;
 
 function isStale(checkedAt: string, now: number): boolean {
   return now - Date.parse(checkedAt) > USAGE_LIMIT_STALE_AFTER_MS;
@@ -155,6 +180,13 @@ function paceTrend(comparison: { readonly previous: number; readonly latest: num
   return `${trend}, ${formatPoints(previous)} → ${formatPoints(latest)} percentage points/h`;
 }
 
+/** `03-06 22:10Z`. The answer's `createdAt` says which year. */
+export const shortTime = (at: string): string =>
+  at.replace(/^\d{4}-(\d\d-\d\d)T(\d\d:\d\d)(?::[\d.]+)?Z$/u, "$1 $2Z");
+
+/** Percentage points an hour, to two digits. */
+export const shortRate = (perHour: number): string => `+${Number(perHour.toPrecision(2))}/h`;
+
 function resetMillis(resetsAt: string | undefined): number | null {
   if (resetsAt === undefined) return null;
   const at = Date.parse(resetsAt);
@@ -167,10 +199,13 @@ interface MeasuredPace {
   readonly runsOutAt?: number;
   readonly unusedExpiresAt?: number;
   readonly sentence: string;
+  /** The same figures for a line that already names the window, its use and its reset. */
+  readonly short: string;
 }
 
 /** Pace for one window, from the rates already stored on it. */
-function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredPace | undefined {
+function measuredPace(reported: ServerProviderUsageWindow, now: number): MeasuredPace | undefined {
+  const window = untilAnnouncedReset(reported, now);
   if (window.informational || window.limited || window.usedPercent >= 100) return undefined;
   const reset = resetMillis(window.resetsAt);
   if (reset !== null && reset <= now) return undefined;
@@ -183,13 +218,21 @@ function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredP
   if (rate === undefined && !flat && !comparable && runOutAt === null) return undefined;
 
   const parts: string[] = [];
-  if (rate !== undefined) parts.push(`${formatPoints(rate)} percentage points/h`);
+  const short: string[] = [];
+  if (rate !== undefined) {
+    parts.push(`${formatPoints(rate)} percentage points/h`);
+    short.push(shortRate(rate));
+  }
   if (comparable && comparison) {
     const { previous, latest } = comparison;
     const changed = Math.abs(latest - previous) >= Math.max(4, Math.max(previous, latest) * 0.25);
-    if (changed || rate === undefined) parts.push(paceTrend(comparison));
+    if (changed || rate === undefined) {
+      parts.push(paceTrend(comparison));
+      short.push(`last hour ${shortRate(previous)} then ${shortRate(latest)}`);
+    }
   } else if (rate === undefined && flat) {
     parts.push("no rise in at least 30 min");
+    short.push("no rise in 30 min");
   }
   let unusedExpiresAt: number | undefined;
   if (runOutAt !== null) {
@@ -199,6 +242,7 @@ function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredP
         ? "runs out before its reset"
         : `runs out in ${minutes} min, before its reset`,
     );
+    short.push(`runs out ${shortTime(iso(runOutAt))}`);
   } else if (
     reset !== null &&
     reset - now <= UNUSED_EXPIRES_WITHIN_MS &&
@@ -217,6 +261,7 @@ function measuredPace(window: ServerProviderUsageWindow, now: number): MeasuredP
     ...(runOutAt === null ? {} : { runsOutAt: runOutAt }),
     ...(unusedExpiresAt === undefined ? {} : { unusedExpiresAt }),
     sentence: `${window.label}: ${parts.join(", ")}.`,
+    short: short.join(", "),
   };
 }
 
@@ -307,6 +352,7 @@ function reading(
   now: number,
 ): typeof Reading.Type {
   const stale = isUsageLimitReadingStale(driver, limits, now);
+  const current = !stale && limits.refreshing !== true && limits.unavailable === undefined;
   const windows = limits.windows.map((window) => {
     const {
       dailyRise: _rise,
@@ -321,9 +367,11 @@ function reading(
     } = window;
     const runOutAt = stale ? null : recentUsageRunOut(window, now);
     const runOutInMinutes = runOutAt === null ? undefined : runOutMinutes(runOutAt, now);
+    const recentPace = current ? measuredPace(window, now)?.short : undefined;
     return {
       ...fields,
       ...(runOutInMinutes === undefined ? {} : { runOutInMinutes }),
+      ...(recentPace === undefined ? {} : { recentPace }),
     };
   });
   const credits = currentResetCredits(limits.resetCredits, now);

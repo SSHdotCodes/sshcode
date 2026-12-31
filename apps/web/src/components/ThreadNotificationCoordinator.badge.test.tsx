@@ -273,6 +273,127 @@ it("alerts once when a run observed on the other computer finishes during reconn
   expect(TestNotification.sent).toHaveLength(1);
 });
 
+it("after eight hours away alerts for a recent result and open requests, not a night of finishes", async () => {
+  const chats = Array.from({ length: 60 }, (_, i) => ({ ...thread, id: `chat-${i}` }));
+  state.shells.set("one", {
+    status: "live",
+    snapshot: Option.some({ threads: chats.map(toV2ThreadShell) }),
+  });
+  await render();
+  state.shells.set("one", { status: "connecting", snapshot: Option.none() });
+  await render();
+  const early = new Date(Date.now() + 60_000).toISOString();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8 * 60 * 60_000);
+  });
+  const threads = chats.map((chat, i) =>
+    toV2ThreadShell({
+      ...chat,
+      ...(i < 58
+        ? {
+            latestTurn: {
+              turnId: "turn",
+              state: "completed",
+              completedAt: i === 57 ? new Date().toISOString() : early,
+            },
+          }
+        : { hasPendingUserInput: i === 58, hasPendingApprovals: i === 59 }),
+    }),
+  );
+  state.shells.set("one", { status: "live", snapshot: Option.some({ threads }) });
+  await render();
+  await render();
+  expect(TestNotification.sent.map((n) => n.tag).sort()).toEqual([
+    "one:chat-57",
+    "one:chat-58",
+    "one:chat-59",
+  ]);
+  expect(state.badge).toHaveBeenLastCalledWith(3);
+});
+
+it.each([
+  { what: "a ten minute cut", quietMs: 0, awayMs: 10 * 60_000, clockMs: 0 },
+  {
+    what: "a blip with that computer's clock behind",
+    quietMs: 10 * 60_000,
+    awayMs: 1_000,
+    clockMs: -3 * 60_000,
+  },
+])("still tells what finished and failed during $what", async ({ quietMs, awayMs, clockMs }) => {
+  const chats = ["done", "broken"].map((id) => ({ ...thread, id }));
+  const publish = (rows: typeof chats) =>
+    state.shells.set("two", {
+      status: "live",
+      snapshot: Option.some({ threads: rows.map(toV2ThreadShell) }),
+    });
+  publish(chats);
+  await render();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(quietMs);
+  });
+  state.shells.set("two", { status: "connecting", snapshot: Option.none() });
+  await act(async () => renderer!.update(<ThreadNotificationCoordinator />));
+  const completedAt = new Date(Date.now() + clockMs).toISOString();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(awayMs);
+  });
+  publish(
+    chats.map((chat, i) => ({
+      ...chat,
+      latestTurn: { turnId: "turn", state: i === 0 ? "completed" : "error", completedAt },
+    })),
+  );
+  await render();
+  await render();
+  expect(TestNotification.sent.map((n) => `${n.tag} ${n.title}`).sort()).toEqual([
+    "two:broken Failed",
+    "two:done Finished",
+  ]);
+});
+
+it("alerts when a new chat already asks on its first update after an empty list", async () => {
+  const empty = { status: "live", snapshot: Option.some({ threads: [] }) };
+  state.shells.set("one", empty);
+  await render();
+  state.shells.set("one", shell({ hasPendingApprovals: true }));
+  await render();
+  await render();
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Approval needed"]);
+});
+
+it.each(["failed", "plan"] as const)(
+  "reading a %s alert elsewhere clears it and marking unread does not replay it",
+  async (kind) => {
+    enableNative();
+    await render();
+    const result = {
+      ...toV2ThreadShell({
+        ...thread,
+        latestTurn: {
+          turnId: "turn",
+          state: kind === "failed" ? "error" : "completed",
+          completedAt: "2026-09-13T08:00:00Z",
+        },
+      }),
+      interactionMode: "plan",
+      hasActionableProposedPlan: kind === "plan",
+    };
+    const show = async (lastVisitedAt: DateTime.Utc | null) => {
+      state.shells.set("one", {
+        status: "live",
+        snapshot: Option.some({ threads: [{ ...result, lastVisitedAt }] }),
+      });
+      await render();
+    };
+    await show(null);
+    expect(state.badge).toHaveBeenLastCalledWith(1);
+    await show(DateTime.makeUnsafe("2026-09-13T08:01:00Z"));
+    expect(state.badge).toHaveBeenLastCalledWith(0);
+    await show(SHELL_NOW);
+    expect(state.showNative).toHaveBeenCalledOnce();
+  },
+);
+
 it("keeps an unknown run silent when the other computer reconnects", async () => {
   await render();
   state.shells.set("two", { status: "connecting", snapshot: Option.none() });

@@ -116,6 +116,24 @@ describe("planClaudeSkillDispatch", () => {
     });
   });
 
+  it("puts files before a skill in Claude's last block without attaching history or quoted data", () => {
+    const history = "Earlier: @old.ts\n\n";
+    const request =
+      'Check @src/a.ts @"two words.md" @src/a.ts [Chat: @other.ts; ref=ctx_chat] $review @b.ts';
+    const result = planClaudeSkillDispatch(history + request, SKILLS, {
+      start: history.length,
+      end: history.length + request.length,
+    });
+    expect(result?.leadingText).toBe(history + request.split(" $review")[0]);
+    expect(result?.commandText).toBe('/review @b.ts\n@src/a.ts @"two words.md"');
+  });
+
+  it("does not repeat a skill argument or turn an email into a file", () => {
+    expect(planClaudeSkillDispatch("me@example.com @a.ts $review @a.ts", SKILLS)?.commandText).toBe(
+      "/review @a.ts",
+    );
+  });
+
   it("keeps a skill in a terminal transcript inside its attachment across closing tags", () => {
     const prompt = projectComposerContextForProvider({
       text: "$review this [log](t3-context://v1/terminal/ctx_log)",

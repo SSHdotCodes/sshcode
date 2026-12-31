@@ -24,6 +24,7 @@ export const PendingSendSchema = Schema.Union([
     kind: Schema.Literal("user-input"),
     requestId: RuntimeRequestId,
     answers: ProviderUserInputAnswers,
+    requireUnarchived: Schema.optionalKey(Schema.Literal(true)),
     attachmentsByQuestionId: Schema.optional(UserInputAttachments),
   }),
 ]);

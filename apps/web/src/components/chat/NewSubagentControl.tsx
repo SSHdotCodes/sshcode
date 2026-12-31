@@ -16,7 +16,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { PlusIcon } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { useKeptText } from "../../hooks/useKeptText";
+import { useKeptMessage } from "../../hooks/useKeptMessage";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -56,7 +56,11 @@ export function NewSubagentControl(props: NewSubagentProps) {
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const [open, setOpen] = useState(false);
   // What was typed outlives the popover: closing it by a stray click loses nothing.
-  const [draft, setDraft] = useKeptText(`new-subagent:${props.environmentId}:${props.threadId}`);
+  const {
+    text: draft,
+    setText: setDraft,
+    clearSent,
+  } = useKeptMessage(`new-subagent:${props.environmentId}:${props.threadId}`);
   const [picked, setPicked] = useState<PickedModel | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,8 +85,7 @@ export function NewSubagentControl(props: NewSubagentProps) {
           picked={picked}
           onPick={setPicked}
           onStarted={() => {
-            setDraft("");
-            setOpen(false);
+            if (clearSent()) setOpen(false);
           }}
         />
       </PopoverPopup>
@@ -220,6 +223,7 @@ function NewSubagentForm(
         }}
         onKeyDown={(event) => {
           // Return adds a line, as in any task description; ⌘Return starts it.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void start();

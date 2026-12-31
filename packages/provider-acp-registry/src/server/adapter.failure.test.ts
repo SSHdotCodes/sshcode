@@ -231,6 +231,32 @@ describe("ACP account failures", () => {
   });
 });
 
+it("does not replace a specific Vibe 3051 refusal with image-count advice", () => {
+  const failure = acpRegistryPromptFailure(
+    "mistral-vibe",
+    new AcpErrors.AcpRequestError({
+      code: 3051,
+      errorMessage: "Image input is not enabled for this model.",
+    }),
+  );
+  expect(failure.message).toContain("Image input is not enabled");
+  expect(failure.summary ?? "").not.toContain("image limit");
+});
+
+it("reports the current image cap after the fresh Vibe session hits it too", () => {
+  const failure = acpRegistryPromptFailure(
+    "mistral-vibe",
+    new AcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage: "Internal error",
+      data: { details: "Total number of images exceeds the maximum allowed of 4." },
+    }),
+    true,
+  );
+  expect(failure.summary).toContain("4-image limit");
+  expect(failure.retryable).toBe(false);
+});
+
 it("matches the Vibe image cap by its provider code alone", () => {
   const failure = acpRegistryPromptFailure(
     "mistral-vibe",

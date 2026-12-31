@@ -803,6 +803,64 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     }),
   );
 
+  it.effect("a linked pull request beats a longer number and a newer mention in every search", () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const project = ProjectId.make("sample");
+      yield* createProject(project);
+      const linked = ThreadId.make("linked");
+      const mention = ThreadId.make("mention");
+      const url = "https://code.example/garden/canvas/pull/83";
+      for (const [id, number] of [
+        [linked, 83],
+        [mention, 830],
+      ] as const) {
+        const created = thread(id, project, id === linked ? { archivedAt: at(10) } : {});
+        const event = {
+          ...created,
+          payload: {
+            ...created.payload,
+            pullRequests: [
+              {
+                repository: "garden/canvas",
+                host: "code.example",
+                number,
+                url: url.replace("83", String(number)),
+                source: "manual",
+                linkedAt: DateTime.formatIso(at(1)),
+                snapshot: null,
+                stack: null,
+              },
+            ],
+          },
+        } satisfies OrchestrationV2DomainEvent;
+        yield* projections.apply(event);
+        yield* search.handle(event);
+      }
+      const reference = message(mention, "reference", "user", "See PR #83", { minute: 30 });
+      yield* projections.apply(reference);
+      yield* search.handle(reference);
+      for (const query of ["#83", "PR #83", "PR 83", "pull request 83", "Garden/Canvas#83", url]) {
+        const frames = yield* search
+          .searchStream({ query, limit: 1, mode: "keyword" })
+          .pipe(Stream.runCollect);
+        assert.lengthOf(frames, 2, query);
+        for (const page of [...frames, yield* search.said({ query, limit: 1 })]) {
+          assert.deepInclude(
+            page.matches[0],
+            { threadId: linked, matchedPullRequest: "#83", archived: true },
+            query,
+          );
+        }
+      }
+      const another = yield* search.search({ query: "other/canvas#83", mode: "keyword" });
+      assert.isFalse(another.matches.some((match) => match.matchedPullRequest));
+      const restricted = yield* search.said({ query: "#83", limit: 1, threadIds: [mention] });
+      assert.equal(restricted.matches[0]?.messageId, "reference");
+    }),
+  );
+
   it.effect("refreshes named search results on model and provider changes", () =>
     Effect.gen(function* () {
       const search = yield* ThreadSearch.ThreadSearch;
@@ -1124,6 +1182,79 @@ const found = (search: ThreadSearch.ThreadSearch["Service"], query: string) =>
     .search({ query, mode: "keyword" })
     .pipe(Effect.map(({ matches }) => matches.map(({ messageId }) => messageId)));
 
+const readRestartPage = (search: ThreadSearch.ThreadSearch["Service"]) =>
+  Effect.gen(function* () {
+    const spans: Tracer.NativeSpan[] = [];
+    const more = yield* search.backfillBatch.pipe(
+      Effect.withTracer(
+        Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            spans.push(span);
+            return span;
+          },
+        }),
+      ),
+    );
+    const reads = spans.flatMap((span) => {
+      const text = span.attributes.get("db.query.text");
+      return typeof text === "string" &&
+        text.includes("FROM orchestration_v2_projection_messages m")
+        ? [text]
+        : [];
+    });
+    return { more, reads };
+  });
+
+it.effect(
+  "checks title-only chats together on restart and restores messages across a page boundary",
+  () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("search-restart");
+      yield* createProject(project);
+      const restored = [
+        ThreadId.make("a-restore"),
+        ThreadId.make("b-restore"),
+        ...Array.from({ length: 16 }, (_, n) => ThreadId.make(`short-${n}`)),
+      ];
+      for (const id of restored) {
+        yield* commitSearchEvent(thread(id, project));
+        for (let i = 0; i < (id === restored[0] ? 105 : 5); i++) {
+          yield* commitSearchEvent(message(id, `${id}-${i}`, "user", `draft word${i}`));
+        }
+      }
+      for (let i = 0; i < 110; i++) {
+        yield* commitSearchEvent(thread(ThreadId.make(`empty-${i}`), project));
+      }
+      assert.isTrue(yield* search.backfillBatch);
+      assert.isFalse(yield* search.backfillBatch);
+      for (const id of restored) {
+        yield* commitSearchEvent({
+          ...thread(id, project),
+          id: EventId.make(`removed-${id}`),
+          type: "thread.deleted",
+          payload: { ...thread(id, project).payload, deletedAt: at(2) },
+        });
+      }
+      yield* search.repair;
+      assert.isEmpty(yield* found(search, "word54"));
+      for (const id of restored)
+        yield* commitSearchEvent({ ...thread(id, project), id: EventId.make(`back-${id}`) });
+
+      const restarted = yield* ThreadSearch.make;
+      const { reads } = yield* readRestartPage(restarted);
+      for (const n of [1, 4]) {
+        assert.sameMembers(
+          [...(yield* found(restarted, `word${n}`))],
+          restored.map((id) => MessageId.make(`${id}-${n}`)),
+        );
+      }
+      assert.deepEqual(yield* found(restarted, "word104"), [MessageId.make("a-restore-104")]);
+      assert.isBelow(reads.length, 10);
+    }).pipe(Effect.provide(repairLayer)),
+);
+
 it.effect("goes on where it stopped after a restart, also in the middle of filling", () =>
   Effect.gen(function* () {
     const search = yield* ThreadSearch.ThreadSearch;
@@ -1143,11 +1274,22 @@ it.effect("goes on where it stopped after a restart, also in the middle of filli
       yield* commitSearchEvent(
         message(id, `resume-${i}`, "user", `resumeword${String(i).padStart(3, "0")}`),
       );
+    const later = ThreadId.make("later");
+    yield* commitSearchEvent(thread(later, project));
+    yield* commitSearchEvent(message(later, "later-1", "user", "stillpending"));
     assert.isTrue(yield* search.backfillBatch);
     yield* breakBody("resume-3");
 
     const middle = yield* ThreadSearch.make;
-    assert.isFalse(yield* middle.backfillBatch);
+    // A title whose first message is ahead of the cursor belongs to the next page.
+    // Don't read and index it once for repair and again for the normal page.
+    const { more, reads } = yield* readRestartPage(middle);
+    assert.isFalse(more);
+    assert.deepEqual(yield* found(middle, "stillpending"), [MessageId.make("later-1")]);
+    assert.lengthOf(
+      reads.filter((text) => text.includes('m.rowid AS "rowId"')),
+      1,
+    );
     assert.deepEqual(yield* found(middle, "resumeword003"), [MessageId.make("resume-3")]);
     assert.deepEqual(yield* found(middle, "resumeword117"), [MessageId.make("resume-117")]);
     yield* breakBody("resume-110");

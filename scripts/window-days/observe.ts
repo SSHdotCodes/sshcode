@@ -3,7 +3,6 @@
 // @effect-diagnostics nodeBuiltinImport:off preferSchemaOverJson:off - Test probes, including code evaluated in Chromium.
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeTimersPromises from "node:timers/promises";
 import type { Page } from "playwright-core";
 
 // Every word the player enters has its own number. No clocks, ordinals or ids in the oracle
@@ -12,10 +11,12 @@ export function words(text: string) {
   return text.match(/wd\d+x/g) ?? [];
 }
 
+const currentAction = new WeakMap<Page, () => string | undefined>();
 /** T3 Connect's sign-in script comes from another address, and the sandbox blocks all of those. */
 const signInBlocked = (text: string) => text.includes("Failed to load Clerk JS");
 
 export function watch(page: Page, errors: string[], action: () => string | undefined) {
+  currentAction.set(page, action);
   page.on("pageerror", (error) => {
     if (!signInBlocked(error.message)) errors.push(error.message);
   });
@@ -36,8 +37,14 @@ export function watch(page: Page, errors: string[], action: () => string | undef
       /^\[(composer-draft|storage)\] could not save .*QuotaExceededError: Storage full/.test(text)
     )
       return;
+    // The terminal relay deliberately closes the old socket to subscribe
+    // on a fresh connection. A failed connection still counts as an error.
+    if (action() === "sshcode open" && text === "WebSocket is already in CLOSING or CLOSED state.")
+      return;
     if (
-      ["offline", "restart", "lost", "schedule"].includes(action() ?? "") &&
+      ["offline", "restart", "lost", "schedule", "interrupted send", "other computer"].includes(
+        action() ?? "",
+      ) &&
       /^(WebSocket (?:connection to .* failed|is already in CLOSING or CLOSED state)|Failed to load resource: net::ERR_(?:EMPTY_RESPONSE|INTERNET_DISCONNECTED|CONNECTION_(?:CLOSED|RESET|REFUSED)))/.test(
         text,
       )
@@ -58,27 +65,52 @@ export const onMac = (page: Page) => page.evaluate(() => navigator.platform.star
 export const textEnd = async (page: Page) =>
   (await onMac(page)) ? "Meta+ArrowDown" : "Control+End";
 
+export function logWait(label: string, start: number, step?: unknown) {
+  const elapsed = performance.now() - start;
+  if (elapsed > 300) {
+    const ms = Math.round(elapsed);
+    // @effect-diagnostics-next-line globalConsole:off - Keep the slow action with its replay.
+    console.log("wait " + JSON.stringify({ ms, label, step }));
+  }
+}
+
+// A timeout is a watchdog, never evidence of success. Require the predicate
+// across two paints with an idle turn between them, even under CPU throttling.
 export async function settled<T>(
+  page: Page,
   label: string,
   read: () => Promise<T>,
   matches: (value: T) => boolean,
   expected: unknown,
-  timeout = 5500,
 ) {
-  const end = performance.now() + timeout;
-  let goodSince = 0;
+  const start = performance.now();
+  let previous = false;
   let value: T;
-  do {
-    value = await read();
-    if (matches(value)) {
-      if (!goodSince) goodSince = performance.now();
-      if (performance.now() - goodSince >= 150) return value;
-    } else goodSince = 0;
-    await NodeTimersPromises.setTimeout(80);
-  } while (performance.now() < end);
-  throw new Error(
-    label + "\nexpected " + JSON.stringify(expected) + "\nobserved " + JSON.stringify(value),
-  );
+  try {
+    do {
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestIdleCallback(() => resolve(), { timeout: 500 })),
+          ),
+      );
+      value = await read();
+      const good = matches(value);
+      if (good && previous) return value;
+      previous = good;
+    } while (performance.now() - start < 30000);
+    const pending = await page.evaluate(() => window.day?.pending());
+    throw new Error(
+      label +
+        (pending ? " (requests still in flight)" : " (condition never settled)") +
+        "\nexpected " +
+        JSON.stringify(expected) +
+        "\nobserved " +
+        JSON.stringify(value),
+    );
+  } finally {
+    logWait(label, start, { action: currentAction.get(page)?.() });
+  }
 }
 
 // Runs inside each renderer. Kept chats are still in the DOM. A collapsed queue, in
@@ -112,6 +144,7 @@ export function screen() {
     draft: !!el.querySelector('[aria-label="Unsent draft"]'),
   }));
   const box = visible(".composer-tiptap")[0];
+  const bodyText = document.body.innerText;
   return {
     chat: decodeURIComponent(location.pathname.split("/").at(-1) ?? ""),
     messages,
@@ -132,14 +165,21 @@ export function screen() {
         node.innerText.includes("Working"),
       ),
     busy:
+      !!window.day?.pending() ||
       visible(
         '[aria-label="Submitting message"],[aria-label="Saving queued message"],[data-sidebar-pending=true],[aria-label="Connecting"]',
       ).length > 0,
     draft: box?.innerText.trim() ?? null,
     body: document.activeElement === document.body,
-    error: document.body.innerText.match(
-      /Something went wrong|Application error|Reload (?:the )?(?:app|page) to try again/i,
-    )?.[0],
+    error: !bodyText.trim()
+      ? "empty page"
+      : document.activeElement &&
+          document.activeElement !== document.body &&
+          !document.activeElement.checkVisibility()
+        ? "focus in hidden control"
+        : bodyText.match(
+            /Something went wrong|Application error|Reload (?:the )?(?:app|page) to try again/i,
+          )?.[0],
   };
 }
 
@@ -170,6 +210,7 @@ export async function compare(
 ) {
   const expected = { chat, ...want, draft: want.draft.join(""), working };
   await settled(
+    page,
     "window disagrees with the day or a fresh window",
     async () => {
       const [seen, other] = await Promise.all([page.evaluate(screen), fresh.evaluate(screen)]);
@@ -224,6 +265,22 @@ export function readSidebar(home: string) {
   }
 }
 
+/** Older answers can scroll out of the virtual list while a new one arrives. */
+export function answerCount(home: string, threadId: string) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "base/userdata/statev2.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const result = db
+      .prepare(`SELECT count(*) AS total FROM orchestration_v2_projection_turn_items
+      WHERE thread_id=? AND type='user_message' AND json_extract(payload_json,'$.messageId') LIKE 'async-answer:%'`)
+      .get(threadId);
+    return Number(result?.total);
+  } finally {
+    db.close();
+  }
+}
+
 export function savedSchedules(home: string, threadId: string) {
   const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "base/userdata/statev2.sqlite"), {
     readOnly: true,
@@ -234,6 +291,22 @@ export function savedSchedules(home: string, threadId: string) {
         "SELECT task_id, prompt, next_run_at FROM scheduled_tasks WHERE thread_id = ? AND enabled = 1",
       )
       .all(threadId);
+  } finally {
+    db.close();
+  }
+}
+
+export function latestReplyVisit(home: string, threadId: string) {
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "base/userdata/statev2.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    return db
+      .prepare(`SELECT run.completed_at, json_extract(chat.payload_json,'$.lastVisitedAt') AS visited_at
+        FROM orchestration_v2_projection_threads chat
+        JOIN orchestration_v2_projection_runs run ON run.thread_id=chat.thread_id
+        WHERE chat.thread_id=? ORDER BY run.ordinal DESC LIMIT 1`)
+      .get(threadId);
   } finally {
     db.close();
   }
@@ -265,6 +338,33 @@ export function readDelivered(home: string) {
   } finally {
     db.close();
   }
+}
+
+export function checkDeliveries(home: string, expected: Map<string, Chat>) {
+  const sent = Object.fromEntries(
+    [...expected]
+      .filter(([, chat]) => chat.sent.length)
+      .map(([id, chat]) => [
+        id,
+        chat.sent.map((text) =>
+          // The chat shows a compact card. The agent gets the question and both answers.
+          text.startsWith("Changed answer\n")
+            ? "I changed my answer.\n\nWhich fixture answer should the QA agent take?\nNew answer: " +
+              text.split("\n")[1] +
+              "\nBefore: Second"
+            : text,
+        ),
+      ])
+      .sort(),
+  );
+  const actual = readDelivered(home);
+  if (!same(sent, actual.delivered) || actual.busy.length)
+    throw new Error(
+      "server deliveries and unfinished runs\nexpected " +
+        JSON.stringify({ delivered: sent, busy: [] }) +
+        "\nobserved " +
+        JSON.stringify(actual),
+    );
 }
 
 /** Compare the same UI with the same chunks and recent chats already warm. Collect garbage

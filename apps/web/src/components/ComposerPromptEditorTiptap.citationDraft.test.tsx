@@ -6,7 +6,7 @@ import {
   withAssistantCitationComment,
 } from "@t3tools/shared/assistantCitations";
 import type { Editor } from "@tiptap/core";
-import { act, createRef, useState, type ReactNode } from "react";
+import { act, createRef, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -25,7 +25,23 @@ vi.mock("./ui/popover", () => ({
   PopoverTrigger: ({ "aria-label": label }: { "aria-label": string }) => (
     <button aria-label={label} />
   ),
-  PopoverPopup: ({ children }: { children: ReactNode }) => <>{children}</>,
+  PopoverPopup: function Popup({
+    children,
+    finalFocus,
+  }: {
+    children: ReactNode;
+    finalFocus?: boolean | (() => void);
+  }) {
+    // The floating layer restores focus while unmounting, before the editor applies its new value.
+    const restore = useRef(typeof finalFocus === "function" ? finalFocus : undefined);
+    useLayoutEffect(
+      () => () => {
+        restore.current?.();
+      },
+      [],
+    );
+    return <>{children}</>;
+  },
   PopoverClose: ({ children }: { children: ReactNode }) => <>{children}</>,
 }));
 
@@ -82,6 +98,7 @@ function Composer({
         disabled={false}
         placeholder=""
         onChange={(next) => (question ? setAnswer(next) : setPrompt(next))}
+        onCitationSubmitAndSend={() => setPrompt("")}
         onCitationDraftSave={(replacedValue, savedValue) => {
           if (replacedValue === prompt) setPrompt(savedValue);
         }}
@@ -90,6 +107,34 @@ function Composer({
     </>
   );
 }
+
+async function openComment() {
+  const editorRef = createRef<ComposerPromptEditorHandle>();
+  await act(async () => root.render(<Composer question={false} editorRef={editorRef} />));
+  await act(async () =>
+    editorRef.current?.requestCitationComment({
+      previousValue: "See ",
+      value: promptBefore,
+      citationStart: "See ".length,
+      sourceAnchor: {} as AssistantCitationSourceAnchor,
+      insertedSpaces: { before: false, after: true },
+    }),
+  );
+  const textarea = container.querySelector("textarea");
+  if (!textarea) throw new Error("Comment editor did not open");
+  return { editorRef, textarea };
+}
+
+it("does not put a quote back in the composer after sending it without a comment", async () => {
+  const { editorRef, textarea } = await openComment();
+  await act(async () => {
+    textarea.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }),
+    );
+  });
+  expect(container.querySelector("output")?.dataset.prompt).toBe("");
+  expect(editorRef.current?.readSnapshot().value).toBe("");
+});
 
 it.each([
   [
@@ -105,21 +150,8 @@ it.each([
     "Add comment to citation",
   ],
 ])("%s when a question takes the composer", async (_name, comment, promptAfter, action) => {
-  const editorRef = createRef<ComposerPromptEditorHandle>();
+  const { editorRef, textarea } = await openComment();
   const drafts = () => container.querySelector("output")?.dataset;
-
-  await act(async () => root.render(<Composer question={false} editorRef={editorRef} />));
-  await act(async () =>
-    editorRef.current?.requestCitationComment({
-      previousValue: "See ",
-      value: promptBefore,
-      citationStart: "See ".length,
-      sourceAnchor: {} as AssistantCitationSourceAnchor,
-      insertedSpaces: { before: false, after: true },
-    }),
-  );
-  const textarea = container.querySelector("textarea");
-  if (!textarea) throw new Error("Comment editor did not open");
   await act(async () => {
     const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
     setValue?.call(textarea, comment);

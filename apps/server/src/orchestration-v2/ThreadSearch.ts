@@ -171,7 +171,7 @@ export class ThreadSearch extends Context.Service<
       allowedThreadIds?: ReadonlySet<ThreadId>,
     ) => Effect.Effect<OrchestrationSearchThreadsResult, ThreadSearchError>;
     /**
-     * The newest message with these words in each chat, and who wrote it: `source`, or what wrote
+     * The newest message with the phrase or words in each chat, and who wrote it: `source`, or what wrote
      * in a user's role. Never asks the meaning index, and answers with what it has
      * (`complete: false`) after half a second.
      */
@@ -240,6 +240,20 @@ const joinSearchActivityRun = (sql: SqlClient.SqlClient) => sql`
       AND NOT (candidate.status = 'queued' AND json_extract(candidate.payload_json, '$.queueHeld') IS 1)
     ORDER BY candidate.ordinal DESC, candidate.run_id DESC LIMIT 1
   )`;
+
+/** Probe only the thread index here. Paging through the matches applies the visibility filters. */
+export const readThreadsWithMessages = (
+  sql: SqlClient.SqlClient,
+  ids: ReadonlyArray<string>,
+  throughRowId?: number,
+) =>
+  sql<{ readonly thread_id: string }>`
+    SELECT t.thread_id FROM orchestration_v2_projection_threads t
+    WHERE t.thread_id IN ${sql.in(ids)}
+      AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+        WHERE m.thread_id = t.thread_id
+          ${throughRowId === undefined ? sql`` : sql`AND m.rowid <= ${throughRowId}`})
+  `;
 
 /** One rowid window of searchable messages, before embedding or index writes. */
 export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number) => sql<{
@@ -430,8 +444,8 @@ export const make = Effect.gen(function* () {
             ? threadSearchFolderName(path.basename(t.context.worktreePath))
             : null,
           t.context.branch,
-          ...threadPullRequestSearchTerms(t.context),
         ].filter((term): term is string => !!term),
+        pullRequestTerms: threadPullRequestSearchTerms(t.context).filter(Boolean),
         model: t.model,
         harness: t.providerInstanceId
           ? (defaultHarnessLabels.get(t.providerInstanceId) ??
@@ -698,26 +712,45 @@ export const make = Effect.gen(function* () {
       if (changedThreadIds.size > 0) yield* refreshThreadIds([...changedThreadIds]);
     }
     const restored = [...restoredThreads];
-    for (const threadId of restored) {
-      if (!knownThreads.has(threadId)) continue;
-      let createdAt = "",
-        messageId = "";
+    // On a restart halfway through indexing, thousands of short chats can have
+    // titles but no indexed messages. Read them in pages together. Finish the last
+    // chat on a full page separately so even a very long chat keeps its index seek.
+    type Position = {
+      readonly threadId: string;
+      readonly createdAt: string;
+      readonly messageId: string;
+    };
+    for (const ids of Arr.chunksOf(
+      restored.filter((id) => knownThreads.has(id)),
+      256,
+    )) {
+      let throughThread = "";
+      let tail: Position | undefined;
       while (true) {
-        const rows = yield* read(sql<{ readonly createdAt: string; readonly messageId: string }>`
+        const rows: ReadonlyArray<Position> = yield* read(sql<Position>`
           SELECT m.rowid AS "rowId", m.message_id AS "messageId", m.thread_id AS "threadId",
             m.role AS source, ${messageText(sql)} AS text,
             m.created_at AS "createdAt", m.updated_at AS "updatedAt"
           FROM orchestration_v2_projection_messages m
-          WHERE m.thread_id = ${threadId} AND (m.created_at, m.message_id) > (${createdAt}, ${messageId})
+          WHERE ${
+            tail === undefined
+              ? sql`m.thread_id IN ${sql.in(ids)} AND m.thread_id > ${throughThread}`
+              : sql`m.thread_id = ${tail.threadId}`
+          }
+            AND (m.created_at, m.message_id) > (${tail?.createdAt ?? ""}, ${tail?.messageId ?? ""})
             AND m.streaming = 0 AND m.role IN ('user','assistant') AND NOT ${hiddenMessage}
             AND m.message_id NOT GLOB ${boardNotePattern}
-          ORDER BY m.created_at, m.message_id LIMIT 100
+          ORDER BY m.thread_id, m.created_at, m.message_id LIMIT ${BACKFILL_ROWS}
         `);
         const { messages } = decodeMessages(rows);
-        if (knownThreads.has(threadId)) yield* index.upsert(messages);
-        if (rows.length < 100) break;
-        createdAt = rows.at(-1)!.createdAt;
-        messageId = rows.at(-1)!.messageId;
+        if (messages.length > 0)
+          yield* index.upsert(messages.filter((message) => knownThreads.has(message.threadId)));
+        if (rows.length === BACKFILL_ROWS) {
+          tail = rows.at(-1)!;
+          throughThread = tail.threadId;
+        } else if (tail !== undefined) {
+          tail = undefined;
+        } else break;
       }
     }
     const changes = [...new Set([...changedMessageIds, ...unreadMessages.keys()])];
@@ -793,11 +826,17 @@ export const make = Effect.gen(function* () {
       stored.sequence + 1 >= (yield* retainedFrom) &&
       stored.cursor <= (last[0]?.rowId ?? 0)
     ) {
+      // A chat restored while the server was off can have messages older than the cursor.
+      // During an unfinished scan a title alone can also mean we haven't reached
+      // its first message yet. Let the normal scan handle those chats once.
+      const through = stored.complete ? undefined : stored.cursor;
+      for (const ids of Arr.chunksOf(yield* index.emptyThreads, 256)) {
+        const rows = yield* read(readThreadsWithMessages(sql, ids, through));
+        for (const row of rows) restoredThreads.add(row.thread_id);
+      }
       cursor = stored.cursor;
       backfillComplete = stored.complete;
       repairSequence = stored.sequence;
-      // A chat that came back while no server ran was added above without its messages.
-      for (const id of yield* index.emptyThreads) restoredThreads.add(id);
       yield* repairNow.pipe(Effect.ignore);
       return;
     }

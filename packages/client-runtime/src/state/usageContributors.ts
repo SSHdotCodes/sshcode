@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   type EnvironmentId,
   type ServerConfig,
@@ -13,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { formatPercent, formatTokens } from "@t3tools/shared/usageFormat";
 import {
+  announcedResetWhen,
   bankedResetTip,
   headlineWindows,
   limitPeriodKey,
@@ -21,6 +23,7 @@ import {
 import { chatAccountTipState, runningChatAccountTip } from "../planTip.ts";
 import { namedReset } from "../providerHealth.ts";
 import {
+  announcedResetMillis,
   currentAccountWeek,
   formatReadTime,
   isUsageWindowAlmostOut,
@@ -28,6 +31,7 @@ import {
   remainingPercent,
   remainingPercentLabel,
   type LimitAccount,
+  untilAnnouncedReset,
   weeklyWindowStart,
 } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
@@ -232,13 +236,19 @@ export interface PlanVerdict {
 }
 
 const HOUR = 60 * MINUTE;
-const resetClock = new Intl.DateTimeFormat("en-US", {
+const resetClock = localDateTimeFormatter("en-US", {
   weekday: "short",
   hour: "numeric",
   minute: "2-digit",
   hour12: true,
 });
-const resetDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const resetHour = (at: number) => hourClock.format(at).replace(/\s+/g, " ").replace(":00 ", " ");
+const hourClock = localDateTimeFormatter("en-US", {
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+const resetDate = localDateTimeFormatter("en-US", { month: "short", day: "numeric" });
 
 function resetMoment(at: number, now: number) {
   // From six days on, a weekday could be today's.
@@ -283,9 +293,17 @@ export function planVerdict(
       return neutral("Last known limits. Refresh for a forecast.");
     return neutral("No current limits from this provider.");
   }
-  const windows = headlineWindows(account.driver, account.limits.windows).filter(
-    (w) => !w.informational && Number.isFinite(w.usedPercent) && w.usedPercent >= 0,
-  );
+  const windows = headlineWindows(account.driver, account.limits.windows)
+    .filter((w) => !w.informational && Number.isFinite(w.usedPercent) && w.usedPercent >= 0)
+    .map((w) => untilAnnouncedReset(w, now));
+  const announced = account.limits.windows.find((w) => announcedResetMillis(w, now) !== null);
+  // Only the announcement can say when: its time is a day more often than an hour.
+  const earlyReset = (end: number) =>
+    announced?.announcedResetAt !== undefined && end === announcedResetMillis(announced, now)
+      ? `early reset due ${announcedResetWhen(announced.announcedResetAt, now, resetHour)}`
+      : null;
+  const untilReset = (end: number) =>
+    earlyReset(end) === null ? resetMoment(end, now) : `the ${earlyReset(end)}`;
   const entries = windows.flatMap((window) => {
     const end = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
     if (Number.isFinite(end) && end <= now) return [];
@@ -299,14 +317,14 @@ export function planVerdict(
     const subject = scoped ? label : entries.length > 1 ? window.label + " allowance" : "This plan";
     const allModels = scoped ? 0 : 100;
     if (isUsageWindowLimited(window)) {
-      const until = Number.isFinite(end) ? ` until ${resetMoment(end, now)}` : "";
+      const until = Number.isFinite(end) ? ` until ${untilReset(end)}` : "";
       risks.push({
         text: scoped ? `${label} is out${until}.` : `${window.label} limit reached${until}.`,
         priority: 500 + allModels,
         attention: true,
       });
     } else if (isUsageWindowAlmostOut(window)) {
-      const until = Number.isFinite(end) ? ` until ${resetMoment(end, now)}` : "";
+      const until = Number.isFinite(end) ? ` until ${untilReset(end)}` : "";
       risks.push({
         text: `${subject} has under 1% left${until}.`,
         priority: 450 + allModels,
@@ -331,7 +349,7 @@ export function planVerdict(
   );
   if (expiring)
     return neutral(
-      `${remainingPercentLabel(expiring.window)} unused · resets ${resetMoment(expiring.end, now)}.`,
+      `${remainingPercentLabel(expiring.window)} unused · ${earlyReset(expiring.end) ?? `resets ${resetMoment(expiring.end, now)}`}.`,
       200 - (expiring.end - now) / HOUR,
     );
   const first = common[0];
@@ -340,10 +358,13 @@ export function planVerdict(
     common.every(({ forecast }) => forecast?.kind === "lasts" || forecast?.kind === "steady") &&
     entries.length === windows.length
   )
-    return neutral(`On pace to last until the reset (${resetMoment(first.end, now)}).`, 10);
+    return neutral(
+      `On pace to last until the ${earlyReset(first.end) ?? `reset (${resetMoment(first.end, now)})`}.`,
+      10,
+    );
   if (first && Number.isFinite(first.end))
     return neutral(
-      `${first.window.label} resets ${resetMoment(first.end, now)}. Still measuring pace.`,
+      `${first.window.label} ${earlyReset(first.end) ?? `resets ${resetMoment(first.end, now)}`}. Still measuring pace.`,
     );
   if (windows.length > 0 && !entries.length)
     return neutral("Waiting for the next reading after reset.");

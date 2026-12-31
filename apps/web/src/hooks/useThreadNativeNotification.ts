@@ -62,7 +62,11 @@ export function notificationRequest(
   const input = pending.userInputs.find((request) => request.requestId === requestId);
   const question = input?.questions[0];
   if (!input || input.responseCapability === "not_resumable" || !question) return null;
-  const canAnswer = input.questions.length === 1 && !question.multiSelect;
+  // If a choice would need redaction, leave the decision to the full card in the chat.
+  const canAnswer =
+    input.questions.length === 1 &&
+    !question.multiSelect &&
+    question.options.every(({ label }) => sanitizeDiagnosticText(label) === label);
   return {
     type: "question" as const,
     body: sanitizeDiagnosticText(input.questions.map(({ question }) => question).join("\n\n")),
@@ -98,6 +102,7 @@ export function useThreadNativeNotification() {
       requestId,
       title,
       body,
+      preview,
       onNotification,
       playSound,
       openChat,
@@ -108,8 +113,9 @@ export function useThreadNativeNotification() {
       requestId: RuntimeRequestId | undefined;
       title: string;
       body: string;
+      preview: string;
       onNotification: RegisterThreadNotification;
-      playSound: () => void;
+      playSound: (stillOpen: () => boolean) => void;
       openChat: () => void;
     }) => {
       const bridge = window.desktopBridge;
@@ -252,17 +258,17 @@ export function useThreadNativeNotification() {
         if (requestId) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            const details = await Promise.race([
-              fetchRequest(),
+            request = await Promise.race([
+              // A late snapshot can still withdraw the plain alert that won the race.
+              fetchRequest().then((details) => {
+                if (details !== "resolved") return details;
+                close();
+                return null;
+              }),
               new Promise<null>((resolve) => {
                 timer = setTimeout(() => resolve(null), REQUEST_DETAILS_WAIT_MS);
               }),
             ]);
-            if (details === "resolved") {
-              close();
-              return;
-            }
-            request = details;
           } catch {
             // A plain alert can still open the chat when its details cannot be loaded.
           } finally {
@@ -271,7 +277,7 @@ export function useThreadNativeNotification() {
         }
         if (closed) return;
         registration.show();
-        playSound();
+        playSound(() => !closed);
         unsubscribe = bridge.onNotificationResponse!((response) => {
           if (response.id !== id || closed) return;
           close();
@@ -284,8 +290,8 @@ export function useThreadNativeNotification() {
             // Electron checks this chat's own window before raising the main one.
             tag: targetTag,
             title,
-            ...(request === null ? {} : { subtitle: body }),
-            body: request?.body ?? body,
+            ...(request === null && !preview ? {} : { subtitle: body }),
+            body: request?.body ?? (preview || body),
             actions: request?.actions.map((action) => action.label) ?? [],
             hasReply: request?.hasReply ?? false,
           });
@@ -305,7 +311,11 @@ export function useThreadNativeNotification() {
           return;
         }
         try {
-          fallback = new Notification(title, { body, tag, silent: true });
+          fallback = new Notification(title, {
+            body: preview ? `${body} · ${preview}` : body,
+            tag,
+            silent: true,
+          });
           fallback.addEventListener("click", () => {
             close();
             openChat();

@@ -213,9 +213,17 @@ export const planCommand = (command: readonly string[]) =>
 
 // A one-time key keeps its owner-assigned name. Persistent connections
 // accept only credential variable names, never arbitrary startup options.
+// Names a shell, a loader or a common tool reads by itself: it runs, loads or prints the value,
+// or sends traffic by it. The launcher clears the proxy and Modal settings before a command.
+const READ_AS_SETTING =
+  /^(?:PS[0-4]|EDITOR|VISUAL|PAGER|MANPAGER|LESSOPEN|LESSCLOSE|GLIBC_TUNABLES|OPENSSL_(?:CONF|MODULES|ENGINES)|CLASSPATH|FPATH|INPUTRC|HOSTALIASES|USER|LOGNAME|HOSTNAME|TZ|TZDIR|DISPLAY|OLDPWD|_|TMP|TEMP|TEMPDIR|LC_(?:ALL|COLLATE|CTYPE|MESSAGES|MONETARY|NUMERIC|TIME)|(?:NO|FTP|SOCKS)_PROXY|MODAL_(?:SERVER_URL|CONFIG_PATH|ACCESS_TOKEN|OIDC_.+|OAUTH_.+))$/;
+
 export function safeForOneUse(name: string) {
-  return !/^(?:(?:T3CODE|SSHCODE|ELECTRON|LD|DYLD|NODE|NPM_CONFIG|SSL_CERT|GIT|SSH|BASH|ZSH|HTTP|HTTPS|ALL|CURL|XDG)_|(?:PYTHON|RUBY|PERL)|(?:PATH|CDPATH|ENV|PWD|IFS|HOME|SHELL|ZDOTDIR|PROMPT_COMMAND|TMPDIR|SHELLOPTS|BASHOPTS|LANG|LOCPATH|GCONV_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JAVA_HOME|REQUESTS_CA_BUNDLE|SSLKEYLOGFILE|RUSTC_WRAPPER|BUN_OPTIONS|DOTNET_STARTUP_HOOKS|TERM)$)/i.test(
-    name,
+  return (
+    !READ_AS_SETTING.test(name) &&
+    !/^(?:(?:T3CODE|SSHCODE|ELECTRON|LD|DYLD|NODE|NPM_CONFIG|SSL_CERT|GIT|SSH|BASH|ZSH|HTTP|HTTPS|ALL|CURL|XDG)_|(?:PYTHON|RUBY|PERL)|(?:PATH|CDPATH|ENV|PWD|IFS|HOME|SHELL|ZDOTDIR|PROMPT_COMMAND|TMPDIR|SHELLOPTS|BASHOPTS|LANG|LOCPATH|GCONV_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JAVA_HOME|REQUESTS_CA_BUNDLE|SSLKEYLOGFILE|RUSTC_WRAPPER|BUN_OPTIONS|DOTNET_STARTUP_HOOKS|TERM)$)/i.test(
+      name,
+    )
   );
 }
 
@@ -263,7 +271,7 @@ export function validateConnection(
   key: string | Pick<ApiKeyMetadata, "name" | "provider">,
 ) {
   const name = typeof key === "string" ? key : key.name;
-  const { tool, kind, variable, target, delivery, argsDigest, baseVariable } = binding;
+  const { tool, kind, variable, target, resolved, delivery, argsDigest, baseVariable } = binding;
   if (
     (!credentialVariable(variable) &&
       !(delivery === "file" && publicConfigVariable.test(variable))) ||
@@ -285,6 +293,7 @@ export function validateConnection(
       delivery === "env" &&
       !baseVariable &&
       !argsDigest &&
+      !resolved &&
       validEndpoint(target) &&
       tool === "api" &&
       variable === "API_KEY"
@@ -296,6 +305,7 @@ export function validateConnection(
       delivery === "env" &&
       validEndpoint(target) &&
       argsDigest === undefined &&
+      resolved === undefined &&
       !!baseVariable &&
       /^(?:[A-Z][A-Z0-9]*_)*(?:BASE_URL|API_BASE|API_URL|ENDPOINT)$/.test(baseVariable) &&
       !/^(?:T3CODE|SSHCODE|ELECTRON|LD|DYLD|NODE|BASH|ZSH|PYTHON|PERL|RUBY|NPM_CONFIG|SSL_CERT|GIT|SSH)_/.test(
@@ -305,13 +315,29 @@ export function validateConnection(
   }
   if (baseVariable || (planTool.test(tool) && kind !== "mcp")) return false;
   if (kind === "mcp") {
-    if (validEndpoint(target)) return argsDigest === undefined && delivery === "env";
+    if (validEndpoint(target))
+      return argsDigest === undefined && resolved === undefined && delivery === "env";
     if (delivery !== "env" && delivery !== "file") return false;
   }
   return (
-    target.startsWith("/") &&
-    !/(?:\/\.{1,2}(?:\/|$)|\/\/|\/$)/.test(target) &&
-    !planTool.test(target.slice(target.lastIndexOf("/") + 1)) &&
-    !!argsDigest
+    isProgramPath(target) && (resolved === undefined || isProgramPath(resolved)) && !!argsDigest
   );
 }
+
+/** An absolute path without a detour, to anything but a program with its own plan sign-in. */
+const isProgramPath = (path: string) =>
+  path.startsWith("/") &&
+  !path.includes("\0") &&
+  !/(?:\/\.{1,2}(?:\/|$)|\/\/|\/$)/.test(path) &&
+  !planTool.test(path.slice(path.lastIndexOf("/") + 1));
+
+/**
+ * Whether a typed program is the approved one. `real` is where the typed path leads. An approved
+ * link runs under its own name, as a virtual environment's python must, and only while it leads
+ * where it did when the owner saw it.
+ */
+export const isApprovedProgram = (
+  { target, resolved }: Pick<ApiKeyConnection, "target" | "resolved">,
+  typed: string,
+  real: string,
+) => (resolved === undefined ? target === real : target === typed && resolved === real);

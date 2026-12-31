@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 
@@ -30,9 +31,10 @@ export function WorkspaceEntryTooltip(props: {
   cwd?: string | undefined;
 }) {
   const metadata = useFileMetadata(props.environmentId, props.path, props.cwd);
+  const label = usePrivacyLabel();
   return (
     <>
-      {props.label ?? props.path}
+      {label("File", props.path, props.label ?? props.path)}
       {metadata?.byteLength === undefined
         ? null
         : ` · ${formatAttachmentSize(metadata.byteLength)}`}

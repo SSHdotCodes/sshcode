@@ -419,6 +419,8 @@ export const ThreadUsageInput = Schema.Struct({
    * scan data. Clients send it as the follow-up to a `refreshing` response.
    */
   awaitRefresh: Schema.optional(Schema.Boolean),
+  /** Also answer `perSubagent`, which a long chat has a thousand rows of. */
+  perSubagent: Schema.optional(Schema.Boolean),
 });
 export type ThreadUsageInput = typeof ThreadUsageInput.Type;
 
@@ -442,6 +444,21 @@ export const ThreadUsage = Schema.Struct({
   subagentRuns: NonNegativeInt,
   subagents: Schema.Array(
     Schema.Struct({ model: Schema.String, runs: NonNegativeInt, tokens: NonNegativeInt }),
+  ),
+  /** Subagents that ran on another computer, whose use is in none of these numbers. */
+  subagentsElsewhere: Schema.optionalKey(NonNegativeInt),
+  /**
+   * What each subagent of this chat used, with everything it started itself, by the subagent's
+   * chat. One on another computer is missing: its transcripts are there.
+   */
+  perSubagent: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        threadId: ThreadId,
+        costUsd: Schema.Number,
+        unpricedTokens: NonNegativeInt,
+      }),
+    ),
   ),
   weeklyShare: Schema.NullOr(
     Schema.Struct({

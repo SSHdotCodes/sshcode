@@ -893,6 +893,7 @@ describe("v2 thread shell lists", () => {
     const asking = registry.get(inputs);
     expect(asking.map((thread) => thread.id)).toEqual([grandchild.id]);
     expect(childThreadInputsTitle(asking)).toBe("Subagent needs approval");
+    expect(childThreadInputsTitle([...asking, ...asking])).toBe("2 subagents need you");
 
     registry.set(snapshotAtom(environmentId), {
       ...v2ShellSnapshot,

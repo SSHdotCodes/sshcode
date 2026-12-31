@@ -934,6 +934,22 @@ const newContext = (): CommandContext => ({
   mapsPorts: false,
 });
 
+/** Keep ambiguous option values out of the subcommand slot. A switch like
+ * `cargo -v` or a flag with its value attached leaves the next word free. */
+function mayTakeOptionValue(program: string, word: string | undefined): boolean {
+  if (!word?.startsWith("-") || word.includes("=") || word === "--") return false;
+  switch (program) {
+    case "cargo":
+      return !/^(?:-v+|-q|--verbose|--quiet|--offline|--locked|--frozen)$/.test(word);
+    case "bw":
+      return !/^(?:--raw|--quiet|--nointeraction|--pretty)$/.test(word);
+    case "rabbitmqctl":
+      return !/^(?:-q|--quiet|-s|--silent|--longnames)$/.test(word);
+    default:
+      return true;
+  }
+}
+
 /** Hides a word, or with `value` only the part of it that is its second group. */
 function redactWord(part: CommandPart, value?: RegExp): boolean {
   // The end of a command written as `code` in a message stays, or the text after it reads as code.
@@ -1051,12 +1067,18 @@ function redactProgramArgument(
   ) {
     Object.assign(context, newContext());
   } else if (!inner.startsWith("-") && !context.subcommand) {
-    if (!context.words.at(-1)?.startsWith("-")) context.subcommand = inner;
+    if (
+      !mayTakeOptionValue(context.program, context.words.at(-1)) &&
+      !(context.program === "cargo" && inner.startsWith("+"))
+    ) {
+      context.subcommand = inner;
+    }
   }
 
   for (const rule of SECRET_ARGUMENTS.get(context.program) ?? []) {
     const match = rule.word.exec(inner);
     if (!match) continue;
+    if (rule.subcommand && context.subcommand !== "" && context.subcommand !== inner) continue;
     if (rule.after && !context.words.some((word) => rule.after!.test(word))) continue;
     if (rule.with) {
       let hasWith = withCache?.get(rule.with);
@@ -1071,19 +1093,38 @@ function redactProgramArgument(
       if (redactWord(parts[tokenIndices[t]!]!, rule.word)) last = Math.max(last, t);
       continue;
     }
+    const positional = rule.positional === true || (rule.skip ?? 0) > 0;
     let target = t + 1;
+    let afterEndOfOptions = false;
     for (let left = rule.skip ?? 0; ; target += 1) {
       const word = wordAt(target);
       if (!isValue(word)) break;
-      if (word.value.startsWith("-") && rule.skip) continue;
+      const { inner: wordInner } = stripOuterQuotes(word.value);
+      if (positional && !afterEndOfOptions) {
+        if (wordInner === "--") {
+          afterEndOfOptions = true;
+          continue;
+        }
+        if (wordInner.startsWith("-")) {
+          if (
+            rule.valueOptions !== undefined &&
+            !wordInner.includes("=") &&
+            rule.valueOptions.test(wordInner)
+          ) {
+            if (!isValue(wordAt(target + 1))) break;
+            target += 1;
+          }
+          continue;
+        }
+      }
       if (left > 0) {
         left -= 1;
         continue;
       }
       // A missing value: `mongosh -p --host db` asks for the password.
-      if (word.value.startsWith("-") && context.program !== "sshpass") break;
-      if (context.mapsPorts && isPortMapping(word.value)) break;
-      if (redactWord(word, rule.value)) last = Math.max(last, rule.skip ? t : target);
+      if (!afterEndOfOptions && wordInner.startsWith("-") && context.program !== "sshpass") break;
+      if (context.mapsPorts && isPortMapping(wordInner)) break;
+      if (redactWord(word, rule.value)) last = Math.max(last, positional ? t : target);
       break;
     }
   }

@@ -371,7 +371,12 @@ function makeReplayClient(controller: OpenCodeReplayController): OpencodeClient 
     event: {
       subscribe: async (_input?: unknown, options?: { readonly signal?: AbortSignal }) => {
         await controller.expectOutbound({ type: "event.subscribe" });
-        return { stream: controller.events(options?.signal) };
+        // The 1.x recordings start after the event stream's greeting.
+        async function* stream() {
+          yield { type: "server.connected", properties: {} };
+          yield* controller.events(options?.signal);
+        }
+        return { stream: stream() };
       },
     },
     session: {

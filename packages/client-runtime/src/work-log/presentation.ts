@@ -301,12 +301,25 @@ export function runningToolStatusLabel(label: string): string {
   return `${label.replace(/(?:…|\.{3})$/u, "")}…`;
 }
 
+/** Search labels are written for a finished step. While the search runs, "Searched x…" is wrong. */
+function searchingToolLabel(label: string, status: WorkLogToolLifecycleStatus): string {
+  return status === "inProgress" ? label.replace(/^Searched (?=\S)/u, "Searching ") : label;
+}
+
 /** Wording shared by the live work group and the separate status row. */
 export function liveToolActivityLabel(
   entry: WorkLogPresentationEntry,
   presentTense: boolean,
 ): string | null {
   const status = liveActivityToolStatus(entry.toolLifecycleStatus, presentTense);
+  // The lifecycle groups commands awaiting approval and commands already running.
+  if (
+    status === "inProgress" &&
+    entry.structuredPayload?.type === "command_execution" &&
+    entry.structuredPayload.status === "pending"
+  ) {
+    return `Waiting to run ${commandProgramName(entry.structuredPayload.input) ?? "command"}`;
+  }
   const presentation = resolveWorkEntryToolPresentation({ ...entry, toolLifecycleStatus: status });
   if (presentation) return presentation.displayName;
   const command = entry.command?.trim();
@@ -334,7 +347,10 @@ export function liveToolActivityLabel(
     case "web_search":
       return item.patterns?.join(", ") || item.title?.trim() || "Web search";
     case "file_search":
-      return item.title?.trim() || formatSearchToolLabel(item) || "File search";
+      return searchingToolLabel(
+        item.title?.trim() || formatSearchToolLabel(item) || "File search",
+        status,
+      );
     case "file_change":
       return item.fileName;
     case "dynamic_tool": {
@@ -348,7 +364,7 @@ export function liveToolActivityLabel(
           ? formatSearchToolLabel(data)
           : undefined) ??
         (item.title?.trim() || item.toolName || "Tool call");
-      return title.charAt(0).toUpperCase() + title.slice(1);
+      return searchingToolLabel(title.charAt(0).toUpperCase() + title.slice(1), status);
     }
     default:
       return null;

@@ -39,6 +39,7 @@ export interface SearchThread {
   readonly archived: boolean;
   readonly activityAt?: string;
   readonly context?: ReadonlyArray<string>;
+  readonly pullRequestTerms?: ReadonlyArray<string>;
   readonly firstUserMessageId?: string | null;
   readonly model?: string | null;
   readonly harness?: string | null;
@@ -57,6 +58,7 @@ const fs = require('node:fs');
 let db = null;
 let generation = 0;
 let lastKeywordPage;
+let pendingNames;
 // The meaning of every piece, one signed byte per number and side by side: a million pieces of
 // 512 numbers take half a gigabyte this way, against four as float arrays in maps.
 const blockSlots = 16384;
@@ -114,6 +116,7 @@ function counted(threadId, change) {
   else messageCounts.set(threadId, {count: change, exact: true});
 }
 function close() {
+  pendingNames = undefined;
   lastKeywordPage = undefined;
   try { db?.close(); } catch {}
   db = null;
@@ -286,6 +289,8 @@ function nameMatch(query, terms, title, metadata) {
   const modelTerms = unmatched.filter(term => !hasTerm(harnessWords, term));
   if (modelTerms.every(term => hasTerm(modelWords, term))) {
     return {
+      // A version number alone is a weak clue: "invoice 5" may refer to the fifth invoice.
+      namedModel: unmatched.some(term => /\p{L}/u.test(term)),
       ...(modelTerms.length ? { matchedModel: metadata.model } : {}),
       ...(harnessTerms.length ? { matchedHarness: metadata.harness } : {}),
     };
@@ -305,10 +310,20 @@ function compareCandidates(a, b) {
     b.updatedAt.localeCompare(a.updatedAt) ||
     a.threadId.localeCompare(b.threadId);
 }
+// A full reference names the linked chat. Do not turn a bare number into a PR search
+// or treat a link to #830 as the link to #83.
+function pullRequestReference(phrase) {
+  const number = /^(?:(?:pr|pull request)\s*#?|#)([1-9]\d*)$/.exec(phrase);
+  if (number) return {key: '#' + number[1], label: '#' + number[1]};
+  const qualified = /(?:#|\/pull\/)([1-9]\d*)\/?$/.exec(phrase);
+  return qualified && {key: phrase.replace(/\/$/, ''), label: '#' + qualified[1]};
+}
 function namedCandidates(query, cancel, titleStrengths) {
+  if (workerData.notifyNameScan) parentPort.postMessage({ event: 'name-scan' });
   const phrase = fold(query).trim().replace(/\s+/g, ' ');
   const terms = [...new Set(tokens(phrase))].slice(0, 20);
   const matchesContext = makeThreadSearchContextMatcher(query);
+  const pr = pullRequestReference(phrase);
   // Questions use the same telling words for titles as for messages.
   const topic = /^(?:what|which|where|when|who|how|why)\s/.test(phrase)
     ? makeThreadSearchContextMatcher(neededWords(phrase.replace(/\?$/, '').split(' ')).join(' '))
@@ -323,24 +338,29 @@ function namedCandidates(query, cancel, titleStrengths) {
     const metadata = threadMetadata.get(thread.threadId);
     const name = nameMatch(phrase, terms, thread.title, metadata);
     const titleAbout = matchesContext(thread.title) || topic?.(thread.title) === true;
-    const about = titleAbout || metadata?.context?.some(matchesContext) === true;
-    const strength = titleStrength(thread.title) + Number(name?.wholeTitle === true);
+    const linked = pr && metadata?.pullRequestTerms?.some(term => fold(term) === pr.key);
+    const strength = linked ? terms.length + 2 : titleStrength(thread.title) + Number(name?.wholeTitle === true);
+    const modelTitle = strength > 0 && name?.namedModel === true;
+    const literal = titleAbout || !!linked || modelTitle;
+    const about = literal || metadata?.context?.some(matchesContext) === true ||
+      metadata?.pullRequestTerms?.some(matchesContext) === true;
     // Partial title matches can rank a message hit but cannot qualify a chat.
     if (strength > 0) titleStrengths?.set(thread.threadId, strength);
     const nameHit = name !== null;
     if (!nameHit && !about) continue;
-    if (about && !titleAbout) viaContext.push(thread.threadId);
+    if (about && !literal) viaContext.push(thread.threadId);
     const {matchedModel, matchedHarness, titleCorrection} = name ?? {};
     candidates.set(thread.threadId, {
       threadId: thread.threadId,
       updatedAt: metadata?.activityAt ?? '',
       score: Number(about),
       matchStrength: 1 + strength,
-      literal: titleAbout,
+      literal,
       name: {
         ...thread, archived: !!thread.archived, source: 'user',
         snippet: thread.title.slice(0, 240), messageId: null, messageCreatedAt: null,
-        literal: titleAbout,
+        literal: titleAbout || modelTitle,
+        ...(linked ? {matchedPullRequest: pr.label} : {}),
         ...(matchedModel ? { matchedModel } : {}),
         ...(matchedHarness ? { matchedHarness } : {}),
         ...(titleCorrection ? { titleCorrection } : {}),
@@ -395,11 +415,19 @@ function markMessageHit(row, candidates, priority, titleStrengths) {
   }
 }
 function appendMessageHits(table, expression, candidates, priority, titleStrengths, cancel) {
+  // Once a chat is in the top tier and has an excerpt, a lower-priority spelling
+  // can change neither. Keep scoring every hit within the winning spelling.
+  const settled = [];
+  for (const candidate of candidates.values()) {
+    if (candidate.score && candidate.hit) settled.push(candidate.threadId);
+  }
+  const exclude = settled.length ? ' AND d.threadId NOT IN (SELECT value FROM json_each(?))' : '';
   // Scan FTS postings before applying the chat limit. A chat can have recent
   // activity even if its only matching message is old or was indexed early.
   const rows = db.prepare('SELECT d.threadId, d.messageId, d.rowid, bm25(' + table + ') AS rank FROM ' + table +
-    ' JOIN documents d ON d.rowid = ' + table + '.rowid WHERE ' + table + ' MATCH ? AND d.createdAt IS NOT NULL');
-  for (const row of rows.iterate(expression)) {
+    ' JOIN documents d ON d.rowid = ' + table + '.rowid WHERE ' + table + ' MATCH ? AND d.createdAt IS NOT NULL' + exclude);
+  const hits = settled.length ? rows.iterate(expression, JSON.stringify(settled)) : rows.iterate(expression);
+  for (const row of hits) {
     if (cancel && Atomics.load(cancel, 0)) return;
     markMessageHit(row, candidates, priority, titleStrengths);
   }
@@ -418,8 +446,12 @@ function appendDistributedMessageHits(words, candidates, titleStrengths, cancel)
     const next = new Map();
     for (const row of chatsWithWord(word)) {
       if (cancel && Atomics.load(cancel, 0)) return;
-      if (!matching) next.set(row.threadId, row.rowid);
-      else if (matching.has(row.threadId)) next.set(row.threadId, matching.get(row.threadId) || row.rowid);
+      if (!matching) {
+        // A direct hit already owns the excerpt. Stop if no other chat needs the next word.
+        if (!candidates.get(row.threadId)?.literal) next.set(row.threadId, row.rowid);
+      } else if (matching.has(row.threadId)) {
+        next.set(row.threadId, matching.get(row.threadId) || row.rowid);
+      }
     }
     if (!next.size) return;
     matching = next;
@@ -427,20 +459,33 @@ function appendDistributedMessageHits(words, candidates, titleStrengths, cancel)
   const document = db.prepare('SELECT messageId FROM documents WHERE rowid=?');
   for (const [threadId, rowid] of matching ?? []) {
     // Without a message, every word is in the title, which is a match of its own.
-    if (!rowid || candidates.get(threadId)?.literal) continue;
+    if (!rowid) continue;
     markMessageHit({threadId, rowid, ...document.get(rowid), rank: 0}, candidates, 3, titleStrengths);
   }
 }
 function resultPage(candidates, query, limit, cursor, messageFirst, day) {
-  // The next page ranks the same candidates again, so a day raises copies of them.
-  const ranked = day
-    ? [...candidates.values()].map(candidate =>
-        candidate.matchStrength && candidate.updatedAt >= day.start && candidate.updatedAt < day.end
-          ? {...candidate, matchStrength: candidate.matchStrength + 1}
-          : candidate)
-    : [...candidates.values()];
+  // A full word in the title ties an opening prompt and beats a title fragment.
+  // Apply bonuses to copies: the next page ranks the same candidates again.
+  const word = /^[\p{L}\p{N}]+$/u.test(query) ? fold(query) : null;
+  function rank(candidate) {
+    if (!candidate.matchStrength) return candidate;
+    const whole = word && candidate.score && (!candidate.name?.literal ||
+      tokens(fold(candidate.name.title)).includes(candidate.corrected?.text ?? word));
+    const dated = day && candidate.updatedAt >= day.start && candidate.updatedAt < day.end;
+    const bonus = (whole ? 1 : 0) + (dated ? 1 : 0);
+    return bonus ? {...candidate, matchStrength: candidate.matchStrength + bonus} : candidate;
+  }
+  const ranked = day || word ? Array.from(candidates.values(), rank) : [...candidates.values()];
+  // Older clients send no strength. Recover the same rank that chose the page boundary.
+  const previous = cursor && candidates.get(cursor.threadId);
+  const after = cursor && {
+    ...cursor,
+    literal: cursor.literal ?? previous?.literal ?? false,
+    matchStrength: cursor.matchStrength ?? (previous ? rank(previous).matchStrength : 1),
+    closeness: cursor.closeness ?? previous?.closeness,
+  };
   const ordered = ranked
-    .filter(candidate => !cursor || compareCandidates(candidate, cursor) > 0)
+    .filter(candidate => !after || compareCandidates(candidate, after) > 0)
     .sort(compareCandidates);
   const document = db.prepare('SELECT d.messageId, d.text, d.source, d.createdAt, t.title, t.projectId, t.archived' +
     ' FROM documents d JOIN threads t ON t.threadId=d.threadId WHERE d.rowid=?');
@@ -458,7 +503,8 @@ function resultPage(candidates, query, limit, cursor, messageFirst, day) {
     if (!row) return [];
     return [{
       ...order, threadId, projectId: row.projectId, title: row.title, archived: !!row.archived,
-      source: row.source, snippet: snippet(row.text, corrected?.text ?? query), messageId: row.messageId,
+      ...(hit.model ? {matchedModel: hit.model} : {}),
+      source: row.source, snippet: snippet(row.text, hit.topic ?? corrected?.text ?? query), messageId: row.messageId,
       messageCreatedAt: row.createdAt,
     }];
   });
@@ -501,23 +547,81 @@ function openingPage(query, candidates, titleStrengths, limit, cancel) {
   for (const row of matches) markMessageHit(row, candidates, 1, titleStrengths);
   return true;
 }
-function findByWords(query, cancel, firstPage) {
-  if (workerData.notifyScan) parentPort.postMessage({ event: 'keyword-scan' });
+function messageTerms(query) {
+  const typed = query.trim().split(/\s+/);
+  const parts = neededWords([...new Set(typed)].slice(0, 20));
+  const words = parts.filter(part => /[\p{L}\p{N}]/u.test(part));
+  const canMatchFragments = parts.every(part => [...part].length >= 3);
+  // The word tokenizer reads "axis.ts" as "axis ts". Prefer excerpts with the actual
+  // punctuation, keeping the other spelling as a fallback.
+  const punctuated = canMatchFragments && parts.some(part => /[._/:#-]/.test(part));
+  // Short runs of keywords can be prefixes in any order. A longer stretch of text
+  // in the same order is a better clue than the keywords left after dropping filler.
+  const phrase = !punctuated && typed.length >= 4;
+  return {parts, words, canMatchFragments, punctuated, phrase};
+}
+function preferLiteral(candidate, {punctuated, phrase, words}) {
+  if (punctuated && !candidate.fragmentHits && !candidate.name?.literal && !candidate.name?.matchedPullRequest) candidate.literal = false;
+  if (phrase && candidate.hit?.priority === 0) candidate.matchStrength += words.length;
+}
+// A model can supply part of a query whose other words occur only in a message.
+// Check the distinct model names once, then read the postings for each remaining topic.
+// A number alone (e.g. 5) is not enough to identify a model.
+function appendModelHits(words, candidates, cancel, wanted, end = Infinity) {
+  if (words.length < 2) return true;
+  const selections = new Set();
+  for (const [id, {model}] of threadMetadata) {
+    if (model && (!wanted || wanted.has(id))) selections.add(model);
+  }
+  const topics = new Map();
+  for (const model of selections) {
+    const name = ' ' + tokens(fold(model)).join(' ') + ' ';
+    const topic = words.filter(word =>
+      !/\p{L}/u.test(word) || !name.includes(' ' + tokens(fold(word)).join(' ') + ' '));
+    if (topic.length === words.length || !topic.length) continue;
+    const key = topic.join(' ');
+    if (!topics.has(key)) topics.set(key, new Set());
+    topics.get(key).add(model);
+  }
+  if (!topics.size) return true;
+  const rows = db.prepare('SELECT d.threadId, d.rowid FROM words JOIN documents d ON d.rowid=words.rowid' +
+    ' WHERE words MATCH ? AND d.createdAt IS NOT NULL AND d.messageId NOT GLOB ? ORDER BY words.rowid DESC');
+  for (const [topic, models] of topics) {
+    const expression = topic.split(' ').map(part => quote(part) + '*').join(' AND ');
+    for (const {threadId, rowid} of rows.iterate('text : (' + expression + ')', boardNotePrefix + '*')) {
+      if ((cancel && Atomics.load(cancel, 0)) || (end !== Infinity && performance.now() > end)) return false;
+      if (candidates.has(threadId) || (wanted && !wanted.has(threadId))) continue;
+      const metadata = threadMetadata.get(threadId);
+      if (!models.has(metadata?.model)) continue;
+      candidates.set(threadId, {
+        threadId, updatedAt: metadata.activityAt ?? '', score: 0, matchStrength: 1,
+        literal: true, hit: {rowid, model: metadata.model, topic},
+      });
+    }
+  }
+  return true;
+}
+function findByWords(query, cancel, firstPage, names) {
+  const candidates = scanByWords(query, cancel, firstPage, names);
+  if (workerData.notifyScan) {
+    let hits = 0;
+    for (const candidate of candidates.values()) hits += (candidate.wordHits ?? 0) + (candidate.fragmentHits ?? 0);
+    parentPort.postMessage({ event: 'keyword-scan', hits });
+  }
+  return candidates;
+}
+function scanByWords(query, cancel, firstPage, names) {
   const cancelled = () => cancel && Atomics.load(cancel, 0);
-  const titleStrengths = new Map();
-  const candidates = namedCandidates(query, cancel, titleStrengths);
+  const titleStrengths = names?.titleStrengths ?? new Map();
+  const candidates = names?.candidates ?? namedCandidates(query, cancel, titleStrengths);
   if (cancelled()) return candidates;
   if (openingPage(query, candidates, titleStrengths, firstPage, cancel)) {
     // Enough for this page, and never the whole ranking a later page continues.
     candidates.firstPageOnly = true;
     return candidates;
   }
-  const parts = neededWords([...new Set(query.trim().split(/\s+/))].slice(0, 20));
-  const words = parts.filter(part => /[\p{L}\p{N}]/u.test(part));
-  const canMatchFragments = parts.every(part => [...part].length >= 3);
-  // The word tokenizer reads "axis.ts" as "axis ts". Prefer excerpts with the actual
-  // punctuation, keeping the other spelling as a fallback.
-  const punctuated = canMatchFragments && parts.some(part => /[._/:#-]/.test(part));
+  const terms = messageTerms(query);
+  const {parts, words, canMatchFragments, punctuated} = terms;
   const fragments = () => appendMessageHits(
     'fragments', 'text : (' + parts.map(quote).join(' AND ') + ')', candidates, 2, titleStrengths, cancel,
   );
@@ -542,7 +646,7 @@ function findByWords(query, cancel, firstPage) {
   // Among chats not about the words themselves, together in one message is worth more than spread
   // over a small chat, and that more than a passing mention in a large one.
   for (const candidate of candidates.values()) {
-    if (punctuated && !candidate.fragmentHits && !candidate.name?.literal) candidate.literal = false;
+    preferLiteral(candidate, terms);
     if (!candidate.hit || candidate.score > 0) continue;
     const hits = Math.max(candidate.wordHits ?? 0, candidate.fragmentHits ?? 0);
     if (!isPassing(candidate.threadId, hits)) candidate.matchStrength += (hits > 0 ? 2 : 1) * words.length;
@@ -553,6 +657,7 @@ function findByWords(query, cancel, firstPage) {
       candidate.closeness = 0;
     }
   }
+  appendModelHits(words, candidates, cancel);
   return candidates;
 }
 // Chats that have most of the words, for a search no chat has all words of.
@@ -669,7 +774,12 @@ function keyword({query, limit, cursor, projectId, allowedThreadIds, day}, cance
   const reuse = unrestricted && cursor?.names && lastKeywordPage?.query === query &&
     lastKeywordPage.version === version;
   const firstPage = unrestricted && !cursor ? limit : undefined;
-  const candidates = reuse ? lastKeywordPage.candidates : findByWords(query, cancel, firstPage);
+  // A stream asks for names, then messages. The message scan mutates its candidates,
+  // so hand over the title scan only once, and only for the same unrestricted search.
+  const names = firstPage && pendingNames?.query === query && pendingNames.version === version
+    ? pendingNames : undefined;
+  pendingNames = undefined;
+  const candidates = reuse ? lastKeywordPage.candidates : findByWords(query, cancel, firstPage, names);
   keepScope(candidates, projectId, allowedSet);
   if (!reuse && !cancelled() && ![...candidates.values()].some(({literal}) => literal)) {
     const fixed = corrected(query, cancel, projectId, allowedSet);
@@ -687,22 +797,15 @@ function keyword({query, limit, cursor, projectId, allowedThreadIds, day}, cance
     keepScope(candidates, projectId, allowedSet);
   }
   if (cancelled()) return {matches: []};
-  const position = cursor?.names;
-  const pageAfter = position && {
-    ...position,
-    literal: position.literal ?? candidates.get(position.threadId)?.literal ?? false,
-    matchStrength: position.matchStrength ?? candidates.get(position.threadId)?.matchStrength ?? 1,
-    closeness: position.closeness ?? candidates.get(position.threadId)?.closeness,
-  };
-  const page = resultPage(candidates, query, limit, pageAfter, false, day);
+  const page = resultPage(candidates, query, limit, cursor?.names, false, day);
   if (unrestricted)
     lastKeywordPage = page.nextCursor && !candidates.firstPageOnly ? {query, version, candidates} : undefined;
   return page;
 }
-// What was said, for an agent: each chat's newest message with all the words, out of the chats it
+// What was said, for an agent: each chat's newest message with the phrase or words, in chats it
 // may read. Ranking every message with a word found nearly everywhere takes seconds, so this goes
 // from the newest message back and says so (complete: false) when its time is up.
-function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
+function said({query, limit, projectId, threadIds, budgetMs, day}, cancel) {
   const end = performance.now() + budgetMs;
   const batch = 256;
   const allowed = threadIds && new Set(threadIds);
@@ -751,9 +854,13 @@ function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
   };
   const mark = priority => row => markMessageHit({...row, rank: 0}, candidates, priority, titleStrengths);
   const lacking = () => complete && [...candidates.values()].filter(({hit}) => hit).length < limit;
-  const parts = [...new Set(query.trim().split(/\s+/))].slice(0, 20);
-  const words = neededWords(parts.filter(part => /[\p{L}\p{N}]/u.test(part))).map(part => quote(part) + '*');
-  if (words.length) newestFirst('words', words.join(' AND '), asked, end, mark(1));
+  const terms = messageTerms(query);
+  const {parts, canMatchFragments, punctuated, phrase} = terms;
+  const words = terms.words.map(part => quote(part) + '*');
+  const fragments = () => newestFirst('fragments', parts.map(quote).join(' AND '), asked, end, mark(2));
+  if (punctuated) fragments();
+  if (phrase && words.length) newestFirst('words', quote(query.trim()), asked, end, mark(0));
+  if (complete && words.length) newestFirst('words', words.join(' AND '), asked, end, mark(1));
   // Only when the chats with all the words in one message are few: the words spread over a chat,
   // then parts of words.
   if (lacking() && words.length > 1) {
@@ -774,9 +881,10 @@ function said({query, limit, projectId, threadIds, budgetMs}, cancel) {
     }
     for (const row of matching.values()) if (!candidates.get(row.threadId)?.hit) mark(3)(row);
   }
-  if (lacking() && parts.every(part => [...part].length >= 3))
-    newestFirst('fragments', parts.map(quote).join(' AND '), asked, end, mark(2));
-  return {...resultPage(candidates, query, limit, undefined, true), ...(complete ? {} : {complete})};
+  if (lacking() && canMatchFragments && !punctuated) fragments();
+  for (const candidate of candidates.values()) preferLiteral(candidate, terms);
+  if (lacking()) complete = appendModelHits(terms.words, candidates, cancel, wanted, end);
+  return {...resultPage(candidates, query, limit, undefined, true, day), ...(complete ? {} : {complete})};
 }
 async function semantic({vector, limit, projectId, allowedThreadIds}, cancel) {
   const allowedSet = allowedThreadIds === undefined ? null : new Set(allowedThreadIds);
@@ -862,6 +970,7 @@ function upsertThread(t) {
   threadMetadata.set(t.threadId, {
     activityAt: t.activityAt,
     context: t.context?.slice(0, 24).map(term => term.slice(0, 200)),
+    pullRequestTerms: t.pullRequestTerms?.slice(0, 24).map(term => term.slice(0, 200)),
     firstUserMessageId: t.firstUserMessageId,
     model: t.model?.slice(0, 128),
     harness: t.harness?.slice(0, 128),
@@ -880,8 +989,10 @@ function run(op, input, cancel) {
   // An unlinked cache is reopened on the next operation; deleting it is always safe.
   if (workerData.filename !== ':memory:' && !fs.existsSync(workerData.filename)) close();
   if (db === null) open();
-  if (['threads','patchThreads','activity','documents','removeMessages','rebuild'].includes(op))
+  if (['threads','patchThreads','activity','documents','removeMessages','rebuild'].includes(op)) {
+    pendingNames = undefined;
     lastKeywordPage = undefined;
+  }
   switch(op) {
     case 'generation': return generation;
     case 'configure': return transaction(() => {
@@ -960,8 +1071,11 @@ function run(op, input, cancel) {
       return {totalChunks: total, embeddedChunks: total - unread};
     }
     case 'names': {
-      const candidates = namedCandidates(input.query, cancel);
+      const version = db.prepare('PRAGMA data_version').get().data_version;
+      const titleStrengths = new Map();
+      const candidates = namedCandidates(input.query, cancel, titleStrengths);
       if (cancel && Atomics.load(cancel, 0)) return {matches: []};
+      pendingNames = {query: input.query, version, titleStrengths, candidates};
       const names = [...candidates.values()].filter(candidate => !candidate.name.titleCorrection);
       return {matches: resultPage(names, input.query, input.limit, undefined, false, input.day).matches};
     }
@@ -1006,7 +1120,8 @@ export interface SaidSearch {
 export interface OpenSearchIndexOptions {
   readonly vectorIdleTtlMs?: number;
   readonly onVectorsReleased?: () => void;
-  readonly onKeywordScan?: () => void;
+  readonly onNameScan?: () => void;
+  readonly onKeywordScan?: (hits: number) => void;
 }
 
 const months = [
@@ -1023,6 +1138,45 @@ const months = [
   "november",
   "december",
 ];
+
+// Require a separate topic so a pasted dated filename still searches for the entire name.
+const calendarDay = String.raw`\d{4}-\d{2}-\d{2}|[a-z]{3,9}\s+\d{1,2}(?:,?\s+\d{4})?`;
+const dayFirst = new RegExp(String.raw`^(${calendarDay})(?:\s+(.+))?$`, "i");
+const dayLast = new RegExp(
+  String.raw`^(.+?)\s+(?:on|from)\s+(${calendarDay}|today|yesterday)$`,
+  "i",
+);
+
+function datedTopic(query: string) {
+  const weekFirst =
+    /^(?:(?:the\s+)?(?:one|chat|thread|conversation)\s+(?:from\s+)?)?last\s+week\s+(?:(?:about|on)\s+)?(.+)$/i.exec(
+      query,
+    );
+  const weekTopic = weekFirst?.[1] ?? /^(.+?)\s+(?:from\s+)?last\s+week$/i.exec(query)?.[1];
+  if (weekTopic) return { day: "last week", topic: weekTopic };
+  const leading =
+    /^(?:the\s+)?(?:one|chat|thread|conversation)\s+(?:from\s+)?(\S+(?:\s+\d{1,2}(?:,?\s+\d{4})?)?)\s+(?:about|on)\s+(.+)$/i.exec(
+      query,
+    ) ?? dayFirst.exec(query);
+  if (leading?.[2]) return { day: leading[1]!, topic: leading[2] };
+  const trailing = dayLast.exec(query);
+  return trailing && { day: trailing[2]!, topic: trailing[1]! };
+}
+
+const isFound = Schema.is(
+  Schema.Struct({
+    matches: Schema.Array(Schema.Struct({ literal: Schema.optionalKey(Schema.Boolean) })),
+    nextCursor: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  }),
+);
+
+/** "shuttle yesterday". Both words are common in chats too, so those that say them come first. */
+function looselyDatedTopic(query: string) {
+  const first = /^(today|yesterday)\s+(.+)$/i.exec(query);
+  if (first) return { day: first[1]!, topic: first[2]! };
+  const last = /^(.+?)\s+(today|yesterday)$/i.exec(query);
+  return last && { day: last[2]!, topic: last[1]! };
+}
 
 /** Without a year, look back up to a year on the computer doing the search. */
 function rememberedDay(text: string, today: DateTime.Zoned) {
@@ -1059,6 +1213,7 @@ export const openSearchIndex = Effect.fnUntraced(function* (
               ? { vectorIdleTtlMs: options.vectorIdleTtlMs }
               : {}),
             notifyRelease: options?.onVectorsReleased !== undefined,
+            notifyNameScan: options?.onNameScan !== undefined,
             notifyScan: options?.onKeywordScan !== undefined,
           },
         }),
@@ -1084,6 +1239,7 @@ export const openSearchIndex = Effect.fnUntraced(function* (
     (reply: {
       readonly id?: number;
       readonly event?: string;
+      readonly hits?: number;
       readonly value?: unknown;
       readonly error?: unknown;
     }) => {
@@ -1091,8 +1247,12 @@ export const openSearchIndex = Effect.fnUntraced(function* (
         options?.onVectorsReleased?.();
         return;
       }
+      if (reply.event === "name-scan") {
+        options?.onNameScan?.();
+        return;
+      }
       if (reply.event === "keyword-scan") {
-        options?.onKeywordScan?.();
+        options?.onKeywordScan?.(reply.hits ?? 0);
         return;
       }
       if (reply.id === undefined) return;
@@ -1125,26 +1285,56 @@ export const openSearchIndex = Effect.fnUntraced(function* (
         pending.delete(id);
       });
     });
-  // A remembered day breaks ties without hiding older chats or interpreting “yesterday”
-  // in a literal search for a file or an error.
-  const search = <T extends { readonly query: string }>(op: "names" | "keyword", input: T) => {
-    const match =
-      /^(?:the\s+)?(?:one|chat|thread|conversation)\s+(?:from\s+)?(\S+(?:\s+\d{1,2}(?:,?\s+\d{4})?)?)\s+(?:about|on)\s+(.+)$/i.exec(
-        input.query,
-      );
-    if (!match) return request(op, input);
-    return Effect.flatMap(DateTime.now, (now) => {
-      const today = DateTime.startOf(DateTime.setZone(now, DateTime.zoneMakeLocal()), "day");
-      const start = rememberedDay(match[1]!.toLowerCase(), today);
-      if (!start) return request(op, input);
-      return request(op, {
-        ...input,
-        query: match[2]!,
-        day: {
-          start: DateTime.formatIso(start),
-          end: DateTime.formatIso(DateTime.startOf(DateTime.add(start, { days: 1 }), "day")),
-        },
+  // A remembered day breaks ties without hiding older chats.
+  const search = <
+    T extends {
+      readonly query: string;
+      readonly cursor?: OrchestrationSearchThreadsInput["cursor"];
+    },
+  >(
+    op: "names" | "keyword" | "said",
+    input: T,
+  ) => {
+    const dated = (match: { readonly day: string; readonly topic: string }) =>
+      Effect.flatMap(DateTime.now, (now) => {
+        const today = DateTime.startOf(DateTime.setZone(now, DateTime.zoneMakeLocal()), "day");
+        const week = match.day === "last week";
+        const start = week
+          ? DateTime.subtract(DateTime.startOf(today, "week", { weekStartsOn: 1 }), { days: 7 })
+          : rememberedDay(match.day.toLowerCase(), today);
+        if (!start) return request(op, input);
+        return request(op, {
+          ...input,
+          query: match.topic,
+          day: {
+            start: DateTime.formatIso(start),
+            end: DateTime.formatIso(
+              DateTime.startOf(DateTime.add(start, { days: week ? 7 : 1 }), "day"),
+            ),
+          },
+        });
       });
+    const match = datedTopic(input.query);
+    if (match) return dated(match);
+    const loose = looselyDatedTopic(input.query);
+    if (!loose) return request(op, input);
+    // Every page reads the words the way the first one did.
+    const remember = (dated: boolean) => (found: unknown) =>
+      isFound(found) && found.nextCursor
+        ? { ...found, nextCursor: { ...found.nextCursor, dated } }
+        : found;
+    const byDay = Effect.map(dated(loose), remember(true));
+    if (input.cursor?.dated) return byDay;
+    const literal = Effect.map(request(op, input), remember(false));
+    if (input.cursor?.dated === false) return literal;
+    return Effect.flatMap(literal, (found) => {
+      if (!isFound(found)) return Effect.succeed(found);
+      // Chats with only some of the words are no sign that the day was meant as a word.
+      const said = input.cursor
+        ? found.matches.length > 0
+        : found.matches.some((match) => match.literal);
+      if (said) return Effect.succeed(found);
+      return Effect.map(byDay, (day) => (isFound(day) && day.matches.length === 0 ? found : day));
     });
   };
   return {
@@ -1215,7 +1405,7 @@ export const openSearchIndex = Effect.fnUntraced(function* (
         Effect.mapError((cause) => new SearchIndexError({ cause })),
       ),
     said: (input: SaidSearch & { readonly budgetMs: number }) =>
-      request("said", input).pipe(
+      search("said", input).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(OrchestrationSearchThreadsResult)),
         Effect.mapError((cause) => new SearchIndexError({ cause })),
       ),

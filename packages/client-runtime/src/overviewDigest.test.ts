@@ -197,6 +197,114 @@ describe("overviewDigest", () => {
     expect(digest.finished.map(({ shell }) => shell.id)).toEqual(["preview", "lead"]);
   });
 
+  it("times a lead by its longest running subagent, through the turns their reports start", () => {
+    const leadId = ThreadId.make("lead");
+    const child = (id: string, minutes: number, parentThreadId = leadId) =>
+      chat(id, {
+        status: "running",
+        activeRunId: runId,
+        activityRunStartedAt: ago(minutes),
+        lineage: { rootThreadId: leadId, parentThreadId, relationshipToParent: "subagent" },
+      });
+    const team = [child("new", 2), child("long", 40), child("nested", 50, ThreadId.make("new"))];
+    const time = (fields: Partial<OrchestrationV2ThreadShell>, shells = team) => {
+      const { working } = overviewDigest([chat("lead", fields), ...shells], since, now);
+      return working.map(({ at }) => (now - at) / 60_000);
+    };
+    const waiting = {
+      status: "completed",
+      latestUserAuthoredMessageAt: ago(45),
+      latestRunStartedAt: ago(1),
+      latestRunCompletedAt: ago(0),
+    } as const;
+    expect(time(waiting)).toEqual([50]);
+    const reading = {
+      ...waiting,
+      status: "running",
+      activeRunId: runId,
+      latestUserAuthoredMessageAt: ago(55),
+      latestRunCompletedAt: null,
+    } as const;
+    expect(time(reading)).toEqual([50]);
+    // Something more was asked meanwhile. The row keeps its clock, and so its place, through that
+    // turn and every later one a report starts.
+    const asked = { latestUserAuthoredMessageAt: ago(1) };
+    expect(time({ ...reading, ...asked })).toEqual([50]);
+    expect(time({ ...waiting, ...asked })).toEqual([50]);
+    // Subagents on another computer are only in the lead's own list.
+    const remote = (minutes: number) =>
+      ({
+        taskId: `far-${minutes}`,
+        kind: "subagent",
+        startedAt: DateTime.formatIso(ago(minutes)),
+      }) as const;
+    expect(time({ ...waiting, pendingBackgroundTasks: [remote(3), remote(30)] }, [])).toEqual([30]);
+    // Work that names no start is timed from the end of the lead's turn, as before.
+    const watch = { taskId: "watch", kind: "monitor" } as const;
+    expect(time({ ...waiting, pendingBackgroundTasks: [watch] }, [])).toEqual([0]);
+  });
+
+  it("keeps a lead whose subagents a limit paused in progress until they are done", () => {
+    const usageLimitPause = { resetAt: DateTime.formatIso(ago(-90)), planName: "Codex" };
+    const lead = chat("lead", {
+      status: "completed",
+      latestRunCompletedAt: ago(4),
+      longRunningWork: { monitorCount: 0, backgroundTaskCount: 0, runningSubagentCount: 0 },
+      pendingBackgroundTasks: [
+        { taskId: "a", kind: "subagent", childThreadId: ThreadId.make("child"), usageLimitPause },
+      ],
+    });
+    // Its own turn ended at the limit, which is not a result the lead overlooked.
+    const child = chat("child", {
+      status: "failed",
+      lastErrorClass: "usage_limit",
+      latestRunCompletedAt: ago(20),
+      lineage: { parentThreadId: lead.id, rootThreadId: lead.id, relationshipToParent: "subagent" },
+    });
+    // The lead can also wait for it inside its turn.
+    const usageLimit = { resetAt: usageLimitPause.resetAt, autoResume: true };
+    const blocked = chat("lead", {
+      status: "running",
+      activeRunId: runId,
+      activityRunStatus: "running",
+      latestRunStartedAt: ago(25),
+      blockedOnThreadWait: true,
+      overviewWaitTargets: [{ reference: "child" }],
+    });
+    const pausedChild = {
+      ...child,
+      limitRecovery: { ...usageLimit, runId: child.latestRunId!, delegated: usageLimitPause },
+    };
+    for (const shells of [[lead], [lead, child], [blocked, pausedChild]]) {
+      const { working, finished, stuck } = overviewDigest(shells, since, now);
+      expect(stuck).toEqual([]);
+      expect(finished).toEqual([]);
+      expect(working.map(({ shell }) => shell.id)).toEqual(["lead"]);
+    }
+    const settled = { ...lead, settledOverride: "settled" as const, settledAt: ago(1) };
+    expect(overviewDigest([settled], since, now).working).toEqual([]);
+  });
+
+  it("does not call a chat stuck for the time its computer was away", () => {
+    const [here, away] = [EnvironmentId.make("here"), EnvironmentId.make("away")];
+    const running = { status: "running", activeRunId: runId, latestRunStartedAt: ago(90) } as const;
+    const shells = [
+      { environmentId: away, source: chat("cut off", { ...running, updatedAt: ago(40) }) },
+      { environmentId: away, source: chat("was quiet", { ...running, updatedAt: ago(75) }) },
+      { environmentId: here, source: chat("silent", { ...running, updatedAt: ago(35) }) },
+    ];
+    const stuck = (connected?: ReadonlyArray<EnvironmentId>) =>
+      overviewDigestByEnvironment(shells, [], since, now, connected).stuck.map(
+        ({ shell, detail }) => `${shell.id}: ${detail}`,
+      );
+    expect(stuck([here])).toEqual([
+      "silent: No new output for 35 min",
+      "was quiet: No new output for 35 min",
+    ]);
+    expect(stuck([here, away])).toHaveLength(3);
+    expect(stuck()).toHaveLength(3);
+  });
+
   it("flags a wait only once every named child is finished for two minutes", () => {
     const childId = ThreadId.make("child");
     const lead = chat("lead", {
@@ -390,6 +498,46 @@ describe("overviewDigest", () => {
     );
     expect(digest.stuck).toEqual([]);
     expect(digest.working.map((row) => row.shell.title)).toEqual(["tries again"]);
+  });
+
+  it("does not count a finished chat that only watches its pull request as working", () => {
+    const digest = overviewDigest(
+      [
+        chat("pr-only", {
+          status: "completed",
+          latestRunCompletedAt: ago(5),
+          pendingBackgroundTasks: [
+            {
+              taskId: "pull-request-watch:github.com/acme/app#7",
+              description: "Watching pull request #7",
+              kind: "monitor",
+            },
+          ],
+        }),
+      ],
+      since,
+      now,
+    );
+    expect(digest.working).toEqual([]);
+    expect(digest.finished.map((row) => row.shell.title)).toEqual(["pr-only"]);
+  });
+
+  it("discounts watched pull requests from the monitor count but keeps other monitors", () => {
+    const watched = (monitorCount: number) =>
+      chat("watched", {
+        status: "completed",
+        latestRunCompletedAt: ago(5),
+        pendingBackgroundTasks: [7, 8].map((number) => ({
+          taskId: `pull-request-watch:github.com/acme/app#${number}`,
+          kind: "monitor" as const,
+        })),
+        longRunningWork: { monitorCount, backgroundTaskCount: 0, runningSubagentCount: 0 },
+      });
+    const digest = overviewDigest([watched(2)], since, now);
+    expect(digest.finished.map((row) => row.shell.title)).toEqual(["watched"]);
+    expect(digest.working).toEqual([]);
+
+    expect(overviewDigest([watched(3)], since, now).working).toHaveLength(1);
   });
 
   it("caps the summary at twenty single-line items with short details", () => {

@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import type { DeviceServiceState, EnvironmentId } from "@t3tools/contracts";
 import { useState } from "react";
 import { Button } from "~/components/ui/button";
@@ -12,6 +13,8 @@ export function DeviceHostUpdates({
   state: DeviceServiceState;
   environmentId: EnvironmentId;
 }) {
+  const label = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const retry = useAtomCommand(deviceEnvironment.list);
   const [pending, setPending] = useState<string | null>(null);
   if (state.hostStatus === "disabled") return null;
@@ -28,9 +31,9 @@ export function DeviceHostUpdates({
             className="flex items-start gap-3 rounded-md border border-border/60 px-3 py-2 text-xs"
           >
             <div className="min-w-0 flex-1">
-              <p className="font-medium">{host.label}</p>
+              <p className="font-medium">{label("Computer", host.id, host.label)}</p>
               <p className="whitespace-pre-wrap break-words text-muted-foreground">
-                {status.detail ??
+                {(hidden ? null : status.detail) ??
                   (failed
                     ? "Device support could not start."
                     : status.status === "installing"

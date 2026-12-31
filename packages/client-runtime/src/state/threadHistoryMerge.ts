@@ -8,8 +8,22 @@ import {
   isOrchestrationV2TurnItemVisible,
 } from "@t3tools/shared/orchestrationV2Timeline";
 
+type Jump = NonNullable<OrchestrationV2ThreadHistoryPage["jump"]>;
+type ItemKey = Pick<Jump["anchor"], "id" | "ordinal" | "threadId"> & { readonly type?: string };
+type ForkOrder = NonNullable<Jump["forkOrder"]>;
+
+/** One contiguous stretch [first, next). Only the live tail has no upper bound. */
+export type ThreadHistoryWindow = {
+  readonly forkOrder?: ForkOrder;
+  readonly first: ItemKey;
+  readonly next: ItemKey | null;
+  readonly cursor: string | null;
+};
+
 export type ThreadHistoryMeta = {
+  /** While there are gaps, historyCursor continues the live tail for sequential readers. */
   readonly historyCursor: string | null;
+  readonly windows?: readonly ThreadHistoryWindow[];
   readonly hasMoreHistory: boolean;
   readonly loading: boolean;
   readonly error: string | null;
@@ -17,6 +31,8 @@ export type ThreadHistoryMeta = {
   readonly unavailableEntryId?: string;
   /** True after at least one older page was merged; skip monolithic cache growth. */
   readonly expanded: boolean;
+  /** Which rows to save after older pages have been added for reading. */
+  readonly cacheWindow?: ThreadCacheWindow;
   /**
    * Max local turn ordinal known for partial progressive windows. Null when
    * unknown (legacy cache) or when history meta is cleared for a full snapshot.
@@ -59,10 +75,71 @@ function projectedItemKey(row: OrchestrationV2ProjectedTurnItem): string {
   return `${row.sourceThreadId}:${row.sourceItemId}`;
 }
 
+// Match the server's (ordinal, turn_item_id) index, including UTF-8 order
+// for imported items with the same ordinal.
+export function compareHistoryItems(left: ItemKey, right: ItemKey, forkOrder?: ForkOrder): number {
+  // Ordinals restart in each fork. A synthetic marker belongs to the child
+  // (item.threadId), even though its cursor names the parent.
+  if (forkOrder && left.threadId && right.threadId) {
+    if (left.threadId !== right.threadId)
+      return forkOrder.indexOf(left.threadId) - forkOrder.indexOf(right.threadId);
+    if ((left.type === "fork") !== (right.type === "fork")) return left.type === "fork" ? -1 : 1;
+  }
+  if (left.ordinal !== right.ordinal) return left.ordinal - right.ordinal;
+  if (left.id === right.id) return 0;
+  let index = 0;
+  for (const character of left.id) {
+    const difference = character.codePointAt(0)! - (right.id.codePointAt(index) ?? -1);
+    if (difference) return difference;
+    index += character.length;
+  }
+  return -1;
+}
+
 function renumberVisible(
   rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
 ): OrchestrationV2ProjectedTurnItem[] {
   return rows.map((row, position) => (row.position === position ? row : { ...row, position }));
+}
+
+/** Paging adds turn items, inherited rows and checkpoints. Keep only their original
+ * keys for the offline copy, along with the cursor for fetching the rest again. */
+export function threadCacheWindow(
+  projection: OrchestrationV2ThreadProjection,
+  historyCursor: string | null,
+) {
+  return {
+    historyCursor,
+    items: new Set(projection.turnItems.map((item) => item.id)),
+    inherited: new Set(
+      projection.visibleTurnItems
+        .filter((row) => row.sourceThreadId !== projection.thread.id)
+        .map(projectedItemKey),
+    ),
+    checkpoints: new Set(projection.checkpoints.map((checkpoint) => checkpoint.id)),
+  };
+}
+
+type ThreadCacheWindow = ReturnType<typeof threadCacheWindow>;
+
+export function projectionForCache(
+  projection: OrchestrationV2ThreadProjection,
+  window: ThreadCacheWindow,
+): OrchestrationV2ThreadProjection {
+  return {
+    ...projection,
+    turnItems: projection.turnItems.filter((item) => window.items.has(item.id)),
+    visibleTurnItems: renumberVisible(
+      projection.visibleTurnItems.filter((row) =>
+        row.sourceThreadId === projection.thread.id
+          ? window.items.has(row.sourceItemId)
+          : window.inherited.has(projectedItemKey(row)),
+      ),
+    ),
+    checkpoints: projection.checkpoints.filter((checkpoint) =>
+      window.checkpoints.has(checkpoint.id),
+    ),
+  };
 }
 
 // A page is a contiguous history range, so current rows before its first
@@ -116,6 +193,7 @@ export function mergeOlderHistoryIntoProjection(
   projection: OrchestrationV2ThreadProjection,
   olderItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
   olderCheckpoints: OrchestrationV2ThreadProjection["checkpoints"] = [],
+  gaps?: Pick<ThreadHistoryWindow, "forkOrder">,
 ): OrchestrationV2ThreadProjection {
   if (olderItems.length === 0) {
     return projection;
@@ -195,11 +273,15 @@ export function mergeOlderHistoryIntoProjection(
     (current[0]?.item.ordinal ?? Infinity) < page.at(-1)!.item.ordinal &&
     current.every(isLocal) &&
     page.every(isLocal);
-  const visible = overlaps
-    ? interleavePage(current, page, pageKeys)
-    : crosses
-      ? [...page, ...current].sort((left, right) => left.item.ordinal - right.item.ordinal)
-      : [...page, ...current];
+  const visible = gaps
+    ? [...current.filter((row) => !pageKeys.has(projectedItemKey(row))), ...page].sort(
+        (left, right) => compareHistoryItems(left.item, right.item, gaps.forkOrder),
+      )
+    : overlaps
+      ? interleavePage(current, page, pageKeys)
+      : crosses
+        ? [...page, ...current].sort((left, right) => left.item.ordinal - right.item.ordinal)
+        : [...page, ...current];
   if (
     visible.length === projection.visibleTurnItems.length &&
     visible.every((row, index) => row === projection.visibleTurnItems[index])
@@ -286,16 +368,88 @@ export function prependDisjointHistoryPages(
   };
 }
 
+type PageMeta = Pick<
+  OrchestrationV2ThreadHistoryPage,
+  "nextCursor" | "hasMoreHistory" | "jump" | "pageStart"
+> & { readonly items?: OrchestrationV2ThreadHistoryPage["items"] };
+
+function historyKey(row: OrchestrationV2ProjectedTurnItem, forkOrder?: ForkOrder): ItemKey {
+  return {
+    id: row.sourceItemId,
+    ordinal: row.item.ordinal,
+    ...(forkOrder && { threadId: row.item.threadId, type: row.item.type }),
+  };
+}
+
+/** Insert a jump, or extend a window backwards. Overlap closes a gap, but
+ * neither an interrupt dependency nor a conversation preview can close one. */
+function extendHistoryWindows(
+  current: ThreadHistoryMeta,
+  page: PageMeta,
+  cursor: string | null,
+): readonly ThreadHistoryWindow[] | undefined {
+  if (!current.windows && !page.jump) return undefined;
+  const firstRow = page.pageStart
+    ? page.items?.find((row) => row.sourceItemId === page.pageStart)
+    : page.items?.[0];
+  const forkOrder = current.windows?.[0]?.forkOrder ?? page.jump?.forkOrder;
+  const order = forkOrder ? { forkOrder } : {};
+  const windows: ThreadHistoryWindow[] = current.windows
+    ? [...current.windows]
+    : [{ ...order, first: page.jump!.anchor, cursor, next: null }];
+  if (!firstRow) {
+    // The last earlier row may have disappeared while we were scrolling.
+    const index = windows.findIndex((window) => window.cursor === cursor);
+    if (index < 0 || page.jump) return current.windows;
+    windows[index] = { ...windows[index]!, cursor: page.nextCursor };
+    return page.hasMoreHistory ? windows : windows.slice(index);
+  }
+  const first = historyKey(firstRow, forkOrder);
+  let updated: ThreadHistoryWindow;
+  if (page.jump) {
+    updated = { ...order, first, cursor: page.nextCursor, next: page.jump.next };
+    windows.push(updated);
+  } else {
+    const index = windows.findIndex((window) => window.cursor === cursor);
+    if (index < 0) return current.windows;
+    updated = { ...windows[index]!, first, cursor: page.nextCursor };
+    windows[index] = updated;
+  }
+  windows.sort((a, b) => compareHistoryItems(a.first, b.first, forkOrder));
+  const merged: ThreadHistoryWindow[] = [];
+  for (const window of windows) {
+    const last = merged.at(-1);
+    if (!last || (last.next && compareHistoryItems(last.next, window.first, forkOrder) < 0)) {
+      merged.push(window);
+      continue;
+    }
+    const next =
+      last.next && (!window.next || compareHistoryItems(last.next, window.next, forkOrder) < 0)
+        ? window.next
+        : last.next;
+    const nextCursor =
+      compareHistoryItems(last.first, window.first, forkOrder) === 0 &&
+      (window.cursor === null || window === updated)
+        ? window.cursor
+        : last.cursor;
+    if (next !== last.next || nextCursor !== last.cursor) {
+      merged[merged.length - 1] = { ...last, next, cursor: nextCursor };
+    }
+  }
+  return merged;
+}
+
 export function applyHistoryPageMeta(
   current: ThreadHistoryMeta,
-  page: {
-    readonly nextCursor: string | null;
-    readonly hasMoreHistory: boolean;
-  },
+  page: PageMeta,
+  cursor = current.historyCursor,
 ): ThreadHistoryMeta {
+  const windows = extendHistoryWindows(current, page, cursor);
+  const tail = windows?.at(-1);
   return {
-    historyCursor: page.nextCursor,
-    hasMoreHistory: page.hasMoreHistory,
+    historyCursor: tail ? tail.cursor : page.nextCursor,
+    hasMoreHistory: tail ? tail.cursor !== null : page.hasMoreHistory,
+    ...(windows && windows.length > 1 && { windows }),
     loading: false,
     error: null,
     expanded: true,
@@ -354,13 +508,38 @@ export function keepOlderHistory(
   const olderCheckpointIds = new Set(
     older.flatMap(({ item }) => (item.type === "checkpoint" ? [item.checkpointId] : [])),
   );
+  let history: ThreadHistoryMeta = { ...previous.history, error: null, latestLocalTurnOrdinal };
+  if (previous.history.windows) {
+    // Reconcile windows against the fresh snapshot's start: any gap it spans is now closed.
+    const forkOrder = previous.history.windows[0]?.forkOrder;
+    const firstKey = historyKey(first, forkOrder);
+    const keptWindows: ThreadHistoryWindow[] = [];
+    for (const window of previous.history.windows) {
+      if (window.next && compareHistoryItems(window.next, firstKey, forkOrder) < 0) {
+        keptWindows.push(window);
+      } else if (compareHistoryItems(window.first, firstKey, forkOrder) <= 0) {
+        keptWindows.push({ ...window, next: null });
+        break;
+      }
+    }
+    const tail = keptWindows.at(-1);
+    if (!tail || tail.next !== null) return null;
+    const { windows: _previousWindows, ...baseHistory } = history;
+    history = {
+      ...baseHistory,
+      historyCursor: tail.cursor,
+      hasMoreHistory: tail.cursor !== null,
+      ...(keptWindows.length > 1 ? { windows: keptWindows } : {}),
+    };
+  }
   return {
     projection: mergeOlderHistoryIntoProjection(
       snapshot,
       older,
       previous.projection.checkpoints.filter(({ id }) => olderCheckpointIds.has(id)),
+      previous.history.windows?.[0],
     ),
-    history: { ...previous.history, error: null, latestLocalTurnOrdinal },
+    history,
   };
 }
 

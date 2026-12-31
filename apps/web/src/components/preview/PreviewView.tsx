@@ -10,6 +10,7 @@ import {
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_BROWSER_PROFILE_ID,
+  isBuiltInBrowserProfileId,
   type EnvironmentId,
   FILL_PREVIEW_VIEWPORT,
   type PreviewAnnotationPayload,
@@ -190,7 +191,8 @@ export function PreviewView({
     : null;
   const open = useAtomCommand(previewEnvironment.open);
   const closePreview = useAtomCommand(previewEnvironment.close, "preview close");
-  const environmentLabel = usePrivacyLabel()(
+  const privateLabel = usePrivacyLabel();
+  const environmentLabel = privateLabel(
     "Computer",
     threadRef.environmentId,
     useEnvironment(threadRef.environmentId)?.label ?? "the computer",
@@ -264,7 +266,11 @@ export function PreviewView({
   // Passing the snapshot's raw `undefined` through would reach the IPC layer
   // as "every profile".
   const activeProfileId = snapshot?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
-  const activeProfileName = previewProfileName(browserDefaults.profiles, activeProfileId);
+  const name = previewProfileName(browserDefaults.profiles, activeProfileId);
+  const activeProfileName =
+    isBuiltInBrowserProfileId(activeProfileId) || name === "Removed profile"
+      ? name
+      : privateLabel("Account", activeProfileId, name);
   const panelRect = useBrowserSurfaceStore((state) =>
     runtimeTabId ? (state.byTabId[runtimeTabId]?.rect ?? null) : null,
   );
@@ -319,6 +325,7 @@ export function PreviewView({
         toastManager.add({
           type: "error",
           title: "Could not open address",
+          data: { whenNamesHidden: { description: "Could not open this site." } },
           description: error instanceof Error ? error.message : undefined,
         });
         return false;

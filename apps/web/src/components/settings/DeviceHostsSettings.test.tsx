@@ -1,4 +1,7 @@
 // @vitest-environment jsdom
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { receiveWindowMessage } from "~/chatWindow/windowMessages";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -52,6 +55,7 @@ const computer = (id: string, label: string, deviceHosts = [mini]) => ({
 
 let root: Root;
 beforeEach(async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Element.prototype.getAnimations = () => [];
   h.computers = [computer("mac", "MacBook"), computer("tower", "Tower")];
@@ -63,6 +67,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await act(async () => root.unmount());
   document.body.replaceChildren();
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.unstubAllGlobals();
 });
 
@@ -110,4 +115,45 @@ it("says why a computer kept its device host", async () => {
   expect(h.toast.mock.lastCall?.[0].description).toBe(
     "Tower: Multiple hosts match this SSH destination. Select the computer to edit its hosts.\nPi: Disk full",
   );
+});
+
+it("hides a device host across an open editor and a removal question but sends the actual host", async () => {
+  const host = {
+    id: "qa",
+    label: "Zuqdevice",
+    target: "zuqdev@zuqhost",
+    identityFile: "/home/zuq/key",
+  };
+  h.computers = [computer("one", "Zuqcomputer", [host])];
+  await show();
+  const choose = async (action: string) => {
+    await act(async () => document.querySelector<HTMLElement>('[aria-label$=" options"]')!.click());
+    await act(async () =>
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+        .find((item) => item.textContent === action)!
+        .click(),
+    );
+  };
+  await choose("Edit");
+  const values = () => [...document.querySelectorAll("input")].map((input) => input.value);
+  expect(values()).toEqual(expect.arrayContaining([host.label, host.target, host.identityFile]));
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(document.body.textContent).not.toMatch(/zuq/i);
+  expect(values().join(" ")).not.toMatch(/zuq/i);
+  expect(document.querySelector<HTMLInputElement>("input")!.readOnly).toBe(true);
+  await act(async () =>
+    [...document.querySelectorAll("button")]
+      .find((b) => b.textContent?.includes("Save host"))!
+      .click(),
+  );
+  expect(h.update.mock.lastCall?.[0].input.patch.deviceHosts).toEqual([host]);
+  h.confirm.mockResolvedValueOnce(true);
+  await choose("Remove");
+  expect(h.confirm.mock.lastCall?.[0]).not.toMatch(/zuq/i);
+  expect(h.update.mock.lastCall?.[0].input.patch).toMatchObject({
+    expectedDeviceHosts: [host],
+    deviceHosts: [],
+  });
 });

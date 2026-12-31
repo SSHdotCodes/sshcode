@@ -94,6 +94,14 @@ it.live("records each new chat opening with the list's state, never its titles",
         visit("asked", "2026-10-28T12:00:30.000Z"),
         visit("finished", "2026-10-28T12:02:00.000Z"),
         visit("child", "2026-10-28T12:03:00.000Z"),
+        // Marking a chat unread and going back to it is a new choice even within a minute.
+        {
+          type: "thread.marked-unread",
+          threadId: ThreadId.make("child"),
+          occurredAt: at("2026-10-28T12:03:05.000Z"),
+          payload: { lastVisitedAt: at("2026-10-28T11:59:59.999Z") },
+        } as OrchestrationV2DomainEvent,
+        visit("child", "2026-10-28T12:03:10.000Z"),
       ]).pipe(
         // Pulled only after the last visit is written.
         Stream.concat(
@@ -120,7 +128,7 @@ it.live("records each new chat opening with the list's state, never its titles",
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-    expect(lines.map((line) => line.threadId)).toEqual(["asked", "finished", "child"]);
+    expect(lines.map((line) => line.threadId)).toEqual(["asked", "finished", "child", "child"]);
     expect(lines[0]).toMatchObject({
       version: 1,
       at: "2026-10-28T12:00:00.000Z",
@@ -142,6 +150,7 @@ it.live("records each new chat opening with the list's state, never its titles",
       previousVisitAt: "2026-10-28T11:30:00.000Z",
       inList: false,
     });
+    expect(lines[3].previousVisitAt).toBe("2026-10-28T11:59:59.999Z");
     expect(text).not.toContain("private title");
   }).pipe(Effect.provide(NodeServices.layer)),
 );

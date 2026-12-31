@@ -1,9 +1,10 @@
 import type { FileTree as FileTreeModel, GitStatusEntry } from "@pierre/trees";
-import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
+import { FileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { XIcon } from "lucide-react";
 import { Check, ChevronsDownUp, ChevronsUpDown, Copy } from "lucide";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { useFileTreeModel } from "~/hooks/useFileTreeModel";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useResolvedTheme } from "~/hooks/useTheme";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -163,7 +164,7 @@ export function DiffFileTree({
       )
       .map(({ path }) => path);
   }, [entries, query]);
-  const { model } = useFileTree({
+  const model = useFileTreeModel({
     density: "compact",
     flattenEmptyDirectories: true,
     initialExpansion: "open",
@@ -202,6 +203,7 @@ export function DiffFileTree({
         description: error.message,
       }),
   });
+  const copyPaths = (values: readonly string[]) => copyToClipboard(values.join("\n"), undefined);
 
   useLayoutEffect(() => {
     ordering.update(positions);
@@ -385,20 +387,14 @@ export function DiffFileTree({
           </MenuTrigger>
           <MenuPopup align="end">
             {query ? (
-              <MenuItem
-                disabled={noMatches}
-                onClick={() => copyToClipboard(matchingPaths.join("\n"), undefined)}
-              >
+              <MenuItem disabled={noMatches} onClick={() => copyPaths(matchingPaths)}>
                 Copy matching paths ({matchingPaths.length})
               </MenuItem>
             ) : null}
-            <MenuItem onClick={() => copyToClipboard(paths.join("\n"), undefined)}>
+            <MenuItem onClick={() => copyPaths(paths)}>
               Copy {footer ? "listed" : "all"} paths ({paths.length})
             </MenuItem>
-            <MenuItem
-              disabled={!selectedPaths.length}
-              onClick={() => copyToClipboard(selectedPaths.join("\n"), undefined)}
-            >
+            <MenuItem disabled={!selectedPaths.length} onClick={() => copyPaths(selectedPaths)}>
               Copy selected paths ({selectedPaths.length})
             </MenuItem>
           </MenuPopup>
@@ -467,7 +463,7 @@ export function DiffFileTree({
           if (!selected.length) return;
           event.preventDefault();
           event.stopPropagation();
-          copyToClipboard(selected.join("\n"), undefined);
+          copyPaths(selected);
         }}
         onClickCapture={(event) => {
           if (

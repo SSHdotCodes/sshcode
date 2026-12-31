@@ -14,6 +14,7 @@ import { FetchHttpClient } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
+import { layerXSearchHost } from "../../../xPost/XSearch.testkit.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as ProviderInstanceRegistry from "../../../provider/ProviderInstanceRegistry.ts";
@@ -100,6 +101,7 @@ it.effect("reads without a thread or approval, returning text first and opt-in M
     }).pipe(
       Effect.provide(
         McpHttpServer.layerXPostToolkit.pipe(
+          Layer.provide(layerXSearchHost),
           Layer.provideMerge(McpServer.McpServer.layer),
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(noSavedKey),
@@ -140,6 +142,7 @@ it.effect("read-only history calls use Grok without a paid request even with a s
     }).pipe(
       Effect.provide(
         McpHttpServer.layerXPostToolkit.pipe(
+          Layer.provide(layerXSearchHost),
           Layer.provideMerge(McpServer.McpServer.layer),
           Layer.provide(ServerSettings.layerTest()),
           Layer.provide(
@@ -171,66 +174,35 @@ it.effect("read-only history calls use Grok without a paid request even with a s
 );
 
 // Grok 2.0.5 completed the MCP invocation with a billing problem inside the result.
-const creditProblem = encodeJson({
-  status: 402,
-  title: "Payment Required",
-  detail: "credits depleted",
-});
 it.live.each([
-  {
-    name: "connector billing result",
-    tool: "X__search_posts_all",
-    output: creditProblem,
-    isError: true,
-  },
-  {
-    name: "wrapped connector billing result",
-    tool: "X__search_posts_all",
-    output: encodeJson({ isError: true, content: [{ type: "text", text: creditProblem }] }),
-    isError: true,
-  },
-  {
-    name: "billing error from another tool",
-    tool: "other__search_posts_all",
-    output: creditProblem,
-    isError: false,
-  },
-  {
-    name: "post discussing exhausted credits",
-    tool: "X__search_posts_all",
-    output: encodeJson({ data: [{ text: creditProblem }] }),
-    isError: false,
-  },
-  {
-    name: "empty response with a formatted no-match answer and a paid key",
-    tool: "X__search_posts_all",
-    output: encodeJson({ data: [] }),
-    answer: "**NO_MATCHES**",
-    isError: false,
-  },
-])("search_x reports the $name through MCP", ({ tool, output, isError, answer }) =>
+  { name: "failure of Grok's own search", status: "failed", answer: "SEARCH_FAILED" },
+  // The search ran, but none of its words link a post.
+  { name: "formatted no-match answer", status: "completed", answer: "**NO_MATCHES**" },
+])("search_x reports the $name through MCP", ({ status, answer }) =>
   Effect.gen(function* () {
+    const isError = status === "failed";
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped();
-    const call = {
-      toolCallId: "post-search",
-      title: "MCP:search_posts_all",
-      _meta: { "x.ai/tool": { name: "use_tool" } },
-      rawInput: { variant: "MCPTool", tool_name: tool },
-    };
     const frames = [
-      { sessionUpdate: "tool_call", ...call },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "search",
+        title: "x_search",
+        rawInput: {},
+        _meta: { "x.ai/tool": { name: "x_search" } },
+      },
       {
         sessionUpdate: "tool_call_update",
-        toolCallId: call.toolCallId,
-        status: "completed",
-        rawOutput: { type: "MCP", output: { OkayOutput: output } },
+        toolCallId: "search",
+        status,
+        ...(isError
+          ? {}
+          : {
+              rawOutput: { type: "WebSearch", content: "Nothing on https://x.com/xai about it." },
+            }),
       },
-      {
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: answer ?? "NO_MATCHES" },
-      },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } },
     ];
     const binaryPath = writeFakeCli({
       directory,
@@ -280,6 +252,7 @@ it.live.each([
     ).pipe(
       Effect.provide(
         McpHttpServer.layerXPostToolkit.pipe(
+          Layer.provide(layerXSearchHost),
           Layer.provideMerge(McpServer.McpServer.layer),
           Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({ shared })),
           Layer.provide(registry),
@@ -297,7 +270,7 @@ it.live.each([
       type: "text",
       text: expect.stringContaining(
         isError
-          ? "First account: X search credits are used up on Grok's side (HTTP 402)."
+          ? "First account: Grok's X search does not work right now."
           : "No matching posts on X.",
       ),
     });

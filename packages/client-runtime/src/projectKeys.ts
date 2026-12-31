@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   assignedProjectKey,
   conflictsWithProjectProvider,
@@ -88,13 +89,13 @@ export interface ProjectKeyRowView {
   readonly incomplete?: boolean | undefined;
 }
 export const addProvider: ProjectProvider = { title: "", provider: "", origin: "" };
-const expires = new Intl.DateTimeFormat(undefined, {
+const expires = localDateTimeFormatter(undefined, {
   month: "short",
   day: "numeric",
   hour: "numeric",
   minute: "2-digit",
 });
-const expiresWithYear = new Intl.DateTimeFormat(undefined, {
+const expiresWithYear = localDateTimeFormatter(undefined, {
   month: "short",
   day: "numeric",
   year: "numeric",

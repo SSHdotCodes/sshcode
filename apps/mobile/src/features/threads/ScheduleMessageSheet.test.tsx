@@ -75,3 +75,34 @@ it("keeps Cancel in the header and lets the user expand and collapse a long prom
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps the hour ahead when 1:30 AM happens twice", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubEnv("TZ", "America/New_York");
+  vi.useFakeTimers({ now: Date.parse("2027-11-07T05:30:20Z"), toFake: ["Date"] });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const schedule = vi.fn(async (_runAt: string) => {});
+  try {
+    await act(async () =>
+      root.render(
+        <ScheduleMessageSheet
+          prompt="Check the result"
+          disabledReason={null}
+          onClose={vi.fn()}
+          onSchedule={schedule}
+        />,
+      ),
+    );
+    const send = [...host.querySelectorAll("button")].find(
+      (button) => button.textContent === "Schedule message",
+    )!;
+    await act(async () => send.click());
+    expect(schedule.mock.lastCall?.[0]).toBe("2027-11-07T06:30:00.000Z");
+  } finally {
+    act(() => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});

@@ -1,3 +1,4 @@
+import { privateNameNow } from "~/hooks/usePrivacyMode";
 import { useNavigate } from "@tanstack/react-router";
 import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -73,7 +74,11 @@ function GuideRunWatcher({ runKey, watch }: { runKey: string; watch: GuideRunWat
     if (looking && store.shownKey === runKey) return;
 
     const title = failure === null ? "Review guide ready" : "Review guide failed";
-    const body = watch.title ?? `${watch.reference.repository} #${watch.reference.number}`;
+    const body = privateNameNow(
+      "PR",
+      runKey,
+      watch.title ?? `${watch.reference.repository} #${watch.reference.number}`,
+    );
     const open = () => {
       useGuideRunStore.getState().requestOpen(runKey);
       void navigate({

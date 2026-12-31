@@ -43,7 +43,10 @@ const DEFER_SNAPSHOT_CHARS = 128 * 1024;
 // megabytes, and zlib shares its four threads with files and name lookups.
 const compressing = Semaphore.makeUnsafe(2);
 
-const deflated = (json: RpcSerialization.RpcSerialization["Service"], chunked = false) =>
+const deflated = (
+  json: RpcSerialization.RpcSerialization["Service"],
+  { chunked = false, socketDeflate = false }: { chunked?: boolean; socketDeflate?: boolean } = {},
+) =>
   RpcSerialization.RpcSerialization.of({
     ...json,
     makeUnsafe: () => {
@@ -60,9 +63,12 @@ const deflated = (json: RpcSerialization.RpcSerialization["Service"], chunked = 
             isLargeSnapshotChunk(response)
           )
             return encoded;
-          return typeof encoded === "string" && encoded.length >= MIN_COMPRESSED_MESSAGE_LENGTH
-            ? NodeZlib.deflateRawSync(encoded)
-            : encoded;
+          if (typeof encoded !== "string" || encoded.length < MIN_COMPRESSED_MESSAGE_LENGTH)
+            return encoded;
+          // The socket can reuse the previous update's text. Pre-compressing each one
+          // separately loses that window. Larger messages still need iOS progress frames.
+          if (socketDeflate && Buffer.byteLength(encoded) <= WS_MESSAGE_CHUNK_BYTES) return encoded;
+          return NodeZlib.deflateRawSync(encoded);
         },
       };
     },
@@ -71,7 +77,8 @@ const deflated = (json: RpcSerialization.RpcSerialization["Service"], chunked = 
 export const deflatedJson = deflated(RpcSerialization.json);
 export const deflatedSharedUpdatesJson = deflated(sharedUpdatesJson);
 
-const chunkedUpdatesJson = deflated(sharedUpdatesJson, true);
+const chunkedUpdatesJson = deflated(sharedUpdatesJson, { chunked: true });
+const socketUpdatesJson = deflated(sharedUpdatesJson, { chunked: true, socketDeflate: true });
 const asksForDeflate = (url: URL) =>
   url.searchParams.get(WS_MESSAGE_COMPRESSION_QUERY_PARAM) === WS_MESSAGE_COMPRESSION_DEFLATE_RAW;
 
@@ -88,17 +95,23 @@ export function rpcSerializationLayerFor(url: URL): Layer.Layer<RpcSerialization
 
 /**
  * The same for the owner's own clients, who share the text of live updates. Not for a socket that
- * looks into messages before they leave, as the one for guests does: it needs the values.
+ * needs to inspect individual messages before they leave.
  */
 export function ownerRpcSerializationLayerFor(
   url: URL,
+  extensions?: string,
 ): Layer.Layer<RpcSerialization.RpcSerialization> {
-  return asksForDeflate(url)
-    ? Layer.succeed(
-        RpcSerialization.RpcSerialization,
-        asksForChunks(url) ? chunkedUpdatesJson : deflatedSharedUpdatesJson,
-      )
-    : layerSharedUpdatesJson;
+  if (!asksForDeflate(url)) return layerSharedUpdatesJson;
+  if (!asksForChunks(url))
+    return Layer.succeed(RpcSerialization.RpcSerialization, deflatedSharedUpdatesJson);
+  // The main WebSocket server enables permessage-deflate for clients that offer it.
+  const deflates = extensions
+    ?.split(",")
+    .some((offer) => offer.split(";", 1)[0]?.trim() === "permessage-deflate");
+  return Layer.succeed(
+    RpcSerialization.RpcSerialization,
+    deflates ? socketUpdatesJson : chunkedUpdatesJson,
+  );
 }
 
 /** Independent messages expose progress to iOS, which hides WebSocket fragments until FIN. */

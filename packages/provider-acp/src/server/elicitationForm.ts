@@ -214,6 +214,19 @@ function describedByInput(question: string, options: Option[], input: unknown): 
   );
 }
 
+/** Kimi joins the question strings with newlines. Use the original split if a
+ * question itself spans lines. When ambiguous, keep the whole message together. */
+function numberedQuestions(message: string, count: number, input: unknown) {
+  const lines = message.split("\n");
+  if (lines.length === count) return lines;
+  const asked = unknownRecord(input)?.questions;
+  if (Array.isArray(asked) && asked.length === count) {
+    const original = asked.map((entry) => text(unknownRecord(entry)?.question));
+    if (original.join("\n") === message) return original;
+  }
+  return undefined;
+}
+
 // Decline unaskable forms; validate types and selection counts, leaving other constraints to the agent.
 export function parseElicitationForm(
   requestedSchema: unknown,
@@ -222,6 +235,7 @@ export function parseElicitationForm(
     readonly useFieldTitleAsQuestion?: boolean;
     /** The title is the question itself and the description only adds to it (MiniMax Code). */
     readonly fieldTitleIsQuestion?: boolean;
+    readonly questionsInMessage?: boolean;
     readonly allowOther?: boolean;
     /** The input of the tool call that asks. */
     readonly toolInput?: unknown;
@@ -261,22 +275,32 @@ export function parseElicitationForm(
     }
   }
   const folded = new Set(companions.values());
+  const numbered =
+    options?.questionsInMessage &&
+    parsedFields.every((_, index) => {
+      const key = `q${index}`;
+      const kind = fields.get(key)?.kind;
+      return required.has(key) && (kind === "choice" || kind === "multiChoice");
+    });
+  const prompts = numbered ? numberedQuestions(message, fields.size, options.toolInput) : undefined;
   const questions: OrchestrationV2UserInputQuestion[] = [];
   for (const { id, property, options: questionOptions } of parsedFields) {
     if (folded.has(id)) continue;
     const kind = fields.get(id)?.kind;
     const title = text(property.title);
     const description = text(property.description);
+    const prompt = numbered ? (text(prompts?.[Number(id.slice(1))]) ?? message) : undefined;
     const titleAsQuestion =
       title !== undefined &&
       (options?.fieldTitleIsQuestion ||
         (options?.useFieldTitleAsQuestion && description === undefined));
-    const question = titleAsQuestion
-      ? [title, description].filter(Boolean).join("\n")
+    const body = prompt ?? (titleAsQuestion ? title : undefined);
+    const question = body
+      ? [body, description === body ? undefined : description].filter(Boolean).join("\n")
       : (description ?? message);
     questions.push({
       id,
-      header: (titleAsQuestion ? undefined : title) ?? `Question ${questions.length + 1}`,
+      header: (title === body ? undefined : title) ?? `Question ${questions.length + 1}`,
       ...(takeOptionLines(question, questionOptions) ?? {
         question,
         options: describedByInput(question, questionOptions, options?.toolInput),

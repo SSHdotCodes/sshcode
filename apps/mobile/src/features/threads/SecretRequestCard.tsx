@@ -2,7 +2,8 @@ import { ApiKeyExpiryPicker } from "./ApiKeyExpiryPicker";
 import { useAtomValue } from "@effect/atom-react";
 import type { ApiKeyScope } from "@t3tools/contracts";
 import {
-  apiKeyProviderLabel,
+  apiKeySentTo,
+  KEY_CHAT_ONLY_NOTE,
   savedKeyAction,
   savedKeyOffers,
   secretRequestApproval,
@@ -283,16 +284,14 @@ function PendingSecretRequestForm(props: {
     );
   }
 
-  const provider = item.apiKey && apiKeyProviderLabel(item.apiKey);
+  const sentTo = item.apiKey && apiKeySentTo(item.apiKey);
   const heading = (
     <View className="gap-1">
       <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
       {item.apiKey ? (
         <Text className="font-mono text-xs text-foreground-muted">{item.apiKey.name}</Text>
       ) : null}
-      {provider ? (
-        <Text className="font-sans text-xs text-foreground-muted">Sent only to {provider}</Text>
-      ) : null}
+      {sentTo ? <Text className="font-sans text-xs text-foreground-muted">{sentTo}</Text> : null}
       {item.reason.trim() ? (
         <Text className="font-sans text-sm leading-5 text-foreground-muted">{item.reason}</Text>
       ) : null}
@@ -386,6 +385,9 @@ function PendingSecretRequestForm(props: {
               </Pressable>
             ))}
           </View>
+          {scope === "chat" ? (
+            <Text className="font-sans text-xs text-foreground-muted">{KEY_CHAT_ONLY_NOTE}</Text>
+          ) : null}
           <ApiKeyExpiryPicker
             value={expiresAt}
             onChange={setExpiresAt}

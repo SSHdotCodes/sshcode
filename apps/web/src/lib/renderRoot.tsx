@@ -4,6 +4,7 @@ import ReactDOM from "react-dom/client";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { isElectron } from "../env";
 import { chunkLoadState, clearChunkReloadGuard, handleChunkLoadErrors } from "./chunkReloadGuard";
+import { installUnheardAnimationLoops } from "./unheardAnimationLoops";
 
 type ManagedAuthShell = ComponentType<{
   readonly publishableKey: string;
@@ -23,6 +24,7 @@ export async function renderRoot(app: ReactNode, ready: Promise<unknown>): Promi
   // A failed split-chunk fetch usually means the hashed assets went stale under
   // a deploy; one guarded reload picks up the fresh index.html.
   handleChunkLoadErrors();
+  installUnheardAnimationLoops();
   const publishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
   // Managed auth is cloud-only, and the Electron Clerk provider bundles the full
   // clerk-js runtime. Loading only the selected runtime as a split chunk keeps

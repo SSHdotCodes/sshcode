@@ -62,7 +62,7 @@ const makeStubInstance = (
       continuationKey: `${instanceId}:test`,
     },
     displayName: undefined,
-    enabled: true,
+    enabled: snapshot.enabled,
     snapshot: { getSnapshot: Effect.succeed(snapshot) } as unknown as ProviderInstance["snapshot"],
     orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
     textGeneration,
@@ -274,6 +274,42 @@ describe("TextGeneration.make", () => {
 
       expect(result.branch).toBe("claude-branch");
       expect(models).toEqual(["claudeAgent/claude-haiku-5-5"]);
+    }),
+  );
+
+  it.effect("does not launch a disabled writer when the only ready agent can only chat", () =>
+    Effect.gen(function* () {
+      const modelSelection = DEFAULT_SERVER_SETTINGS.textGenerationModelSelection;
+      const id = modelSelection.instanceId;
+      const chatId = ProviderInstanceId.make("chat");
+      const writer = makeStubInstance(
+        id,
+        makeStubTextGeneration({}),
+        readySnapshot(id, { enabled: false, installed: false, status: "disabled" }),
+      );
+      const chat = makeStubInstance(
+        chatId,
+        makeStubTextGeneration({}),
+        readySnapshot(chatId, { supportsTextGeneration: false }),
+      );
+      const generation = yield* TextGeneration.make.pipe(
+        Effect.provideService(
+          ProviderInstanceRegistry.ProviderInstanceRegistry,
+          makeStubRegistry([writer, chat]),
+        ),
+        Effect.provide(Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({})),
+      );
+      const error = yield* generation
+        .generateCommitMessage({
+          cwd: process.cwd(),
+          branch: "main",
+          stagedSummary: "M README.md",
+          stagedPatch: "diff --git a/README.md b/README.md",
+          modelSelection,
+        })
+        .pipe(Effect.flip);
+      expect(error.operation).toBe("generateCommitMessage");
+      expect(error.detail).toContain("Settings › Providers");
     }),
   );
 

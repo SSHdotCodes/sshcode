@@ -112,6 +112,8 @@ export interface ChatMessage {
   readonly questionAnswer?:
     | import("@t3tools/contracts").UserInputAttachmentAnswerPayload
     | undefined;
+  /** The answer replaces one sent earlier. */
+  readonly answerChanged?: true;
 }
 
 export interface ProposedPlan {

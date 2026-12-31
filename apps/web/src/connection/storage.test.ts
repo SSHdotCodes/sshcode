@@ -1,6 +1,8 @@
 import {
+  BearerConnectionProfile,
   ConnectionTransientError,
   PrimaryConnectionTarget,
+  ProfileStore,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
@@ -10,6 +12,7 @@ import {
   StoredOrchestrationShellSnapshot,
 } from "@t3tools/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -86,24 +89,33 @@ describe("thread cache draft protection", () => {
 });
 
 describe("ConnectionStorage.makeCatalogStore", () => {
-  it.effect("quarantines malformed catalogs and starts from an empty document", () =>
-    Effect.gen(function* () {
-      const writes: string[] = [];
-      const quarantined: string[] = [];
-      const store = yield* ConnectionStorage.makeCatalogStore({
-        read: Effect.succeed("{not-json"),
-        write: (raw) =>
-          Effect.sync(() => {
-            writes.push(raw);
-          }),
-        quarantine: (raw) => Effect.sync(() => quarantined.push(raw)),
-      });
+  it.effect.each(["{not-json", "", "   "])(
+    "leaves a malformed catalog %j untouched on read and quarantines it before a real save",
+    (damaged) =>
+      Effect.gen(function* () {
+        const writes: string[] = [];
+        const quarantined: string[] = [];
+        const notices: string[] = [];
+        const store = yield* ConnectionStorage.makeCatalogStore({
+          read: Effect.succeed(damaged),
+          write: (raw, expected, keepOriginal) =>
+            Effect.sync(() => {
+              if (keepOriginal && expected != null) quarantined.push(expected);
+              writes.push(raw);
+            }),
+          onUnreadable: (notice) => notices.push(notice),
+        });
 
-      expect(yield* store.read).toEqual(emptyCatalog);
-      expect(quarantined).toEqual(["{not-json"]);
-      expect(writes).toHaveLength(1);
-      expect(decodeCatalog(writes[0]!)).toEqual(emptyCatalog);
-    }),
+        expect(yield* store.read).toEqual(emptyCatalog);
+        expect(quarantined).toEqual([]);
+        expect(writes).toEqual([]);
+        expect(notices).toHaveLength(1);
+
+        yield* store.update((document) => document);
+        expect(quarantined).toEqual([damaged]);
+        expect(writes).toHaveLength(1);
+        expect(decodeCatalog(writes[0]!)).toEqual(emptyCatalog);
+      }),
   );
 
   const savedComputer = (name: string) => ({
@@ -143,6 +155,33 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(catalog.disabledEnvironmentIds).toEqual(["mac"]);
       // No copy of the saved list could be kept, so only a real change replaces it.
       expect(writes).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps a copy when an older tab saves over fields from a newer version", () =>
+    Effect.gen(function* () {
+      const raw = JSON.stringify({
+        ...emptyCatalog,
+        targets: [savedComputer("desk")],
+        groups: [["desk"]],
+      });
+      const copies: string[] = [];
+      let saved = raw;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => saved),
+        write: (next, expected, keepOriginal) =>
+          Effect.sync(() => {
+            if (keepOriginal && expected != null) copies.push(expected);
+            saved = next;
+          }),
+      });
+      expect((yield* store.read).targets).toHaveLength(1);
+      expect(copies).toEqual([]);
+      yield* store.update((doc) =>
+        setConnectionEnabledInCatalog(doc, EnvironmentId.make("desk"), false),
+      );
+      expect(copies).toEqual([raw]);
+      expect(decodeCatalog(saved).disabledEnvironmentIds).toEqual(["desk"]);
     }),
   );
 
@@ -203,6 +242,48 @@ describe("ConnectionStorage.makeCatalogStore", () => {
         targets: [{ environmentId: "tower" }],
         disabledEnvironmentIds: ["mac"],
       });
+    }),
+  );
+
+  it.effect("a late route update cannot restore a computer another window removed", () =>
+    Effect.gen(function* () {
+      const id = EnvironmentId.make("desk");
+      let saved = JSON.stringify({
+        ...emptyCatalog,
+        targets: [savedComputer("desk"), savedComputer("studio")],
+      });
+      vi.stubGlobal("window", {
+        desktopBridge: {
+          getConnectionCatalog: async () => saved,
+          setConnectionCatalog: async (next: string) => {
+            saved = next;
+            return true;
+          },
+        },
+      });
+      yield* Effect.gen(function* () {
+        const targets = yield* Persistence.ConnectionTargetStore;
+        const registrations = yield* Persistence.ConnectionRegistrationStore;
+        const profiles = yield* ProfileStore.ConnectionProfileStore;
+        const desk = (yield* targets.list).find((target) => target.environmentId === id)!;
+        if (desk._tag !== "BearerConnectionTarget") throw new Error("Expected saved route");
+        // Its last server config arrives before this window hears of the removal.
+        saved = JSON.stringify({ ...emptyCatalog, targets: [savedComputer("studio")] });
+        const removed = saved;
+        const learned = new BearerConnectionProfile({
+          environmentId: id,
+          connectionId: "learned",
+          label: "Desk",
+          httpBaseUrl: "https://desk.example.test",
+          wsBaseUrl: "wss://desk.example.test",
+          learned: true,
+        });
+        const profile = yield* Effect.exit(profiles.put(learned));
+        const routes = yield* Effect.exit(registrations.setRoutes(id, [desk]));
+        expect(saved).toBe(removed);
+        expect(profile._tag).toBe("Failure");
+        expect(routes._tag).toBe("Failure");
+      }).pipe(Effect.provide(ConnectionStorage.layer));
     }),
   );
 
@@ -309,6 +390,80 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       expect(yield* Effect.flip(store.read)).toBe(failure);
     }),
   );
+
+  it.effect(
+    "leaves a damaged catalog untouched on read without quarantine backend, reports one plain sentence, and quarantines before overwriting on update",
+    () =>
+      Effect.gen(function* () {
+        let stored = "{not-json";
+        const writes: string[] = [];
+        const notices: string[] = [];
+        const noQuarantineStore = yield* ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => stored),
+          write: (raw) =>
+            Effect.sync(() => {
+              writes.push(raw);
+              stored = raw;
+            }),
+          onUnreadable: (notice) => notices.push(notice),
+        });
+
+        expect(yield* noQuarantineStore.read).toEqual(emptyCatalog);
+        expect(writes).toEqual([]);
+        expect(stored).toBe("{not-json");
+        expect(notices).toHaveLength(1);
+        expect(notices[0]).toMatch(/^[^.]+\.$/);
+
+        // With quarantine backend (IndexedDB): read still leaves it untouched, and update refuses to overwrite if quarantine fails.
+        let idbStored = JSON.stringify({
+          ...emptyCatalog,
+          targets: [savedComputer("mac"), { _tag: "BearerConnectionTarget" }],
+        });
+        const idbWrites: string[] = [];
+        const idbQuarantined: string[] = [];
+        let failQuarantine = true;
+        const idbStore = yield* ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => idbStored),
+          write: (raw, expected, keepOriginal) =>
+            keepOriginal && failQuarantine
+              ? Effect.fail(
+                  new ConnectionTransientError({
+                    reason: "remote-unavailable",
+                    detail: "quota exceeded",
+                  }),
+                )
+              : Effect.sync(() => {
+                  if (keepOriginal && expected != null) idbQuarantined.push(expected);
+                  idbWrites.push(raw);
+                  idbStored = raw;
+                }),
+          onUnreadable: (notice) => notices.push(notice),
+        });
+
+        expect((yield* idbStore.read).targets).toHaveLength(1);
+        expect(notices).toHaveLength(1);
+        expect(idbWrites).toEqual([]);
+        expect(idbQuarantined).toEqual([]);
+
+        const failedUpdate = yield* Effect.exit(
+          idbStore.update((catalog) => ({
+            ...catalog,
+            disabledEnvironmentIds: [EnvironmentId.make("fresh")],
+          })),
+        );
+        expect(failedUpdate._tag).toBe("Failure");
+        expect(idbWrites).toEqual([]);
+
+        failQuarantine = false;
+        yield* idbStore.update((catalog) => ({
+          ...catalog,
+          disabledEnvironmentIds: [EnvironmentId.make("fresh")],
+        }));
+        expect(idbQuarantined).toHaveLength(1);
+        expect(idbWrites).toHaveLength(1);
+        expect(decodeCatalog(idbWrites[0]!).targets).toHaveLength(1);
+      }),
+  );
 });
 
 const fixedHandle = (database: IDBDatabase) => ({
@@ -396,6 +551,60 @@ describe("thread cache IndexedDB accounting", () => {
 });
 
 describe("ConnectionStorage.makeCatalogBackend", () => {
+  it.effect("does not fill remaining storage with backup copies when the replacement fails", () =>
+    Effect.gen(function* () {
+      vi.stubGlobal("window", {});
+      const damaged = "{partial";
+      let rows = new Map([["document", damaged]]);
+      let full = true;
+      const database = {
+        transaction: () => {
+          const staged = new Map(rows);
+          let replacing = false;
+          const put = (value: string, key: string) => {
+            if (key === "document") replacing = true;
+            staged.set(key, value);
+          };
+          const tx = Object.assign(new EventTarget(), {
+            error: null as DOMException | null,
+            objectStore: () => ({
+              get: (key: string) => {
+                const request = Object.assign(new EventTarget(), { result: staged.get(key) });
+                queueMicrotask(() => request.dispatchEvent(new Event("success")));
+                return request;
+              },
+              add: put,
+              put,
+            }),
+          });
+          queueMicrotask(() =>
+            queueMicrotask(() => {
+              if (replacing && full) {
+                tx.error = new DOMException("Quota exceeded", "QuotaExceededError");
+                tx.dispatchEvent(new Event("abort"));
+              } else {
+                rows = staged;
+                tx.dispatchEvent(new Event("complete"));
+              }
+            }),
+          );
+          return tx;
+        },
+      } as unknown as IDBDatabase;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        ...ConnectionStorage.makeCatalogBackend(fixedHandle(database)),
+        onUnreadable: () => {},
+      });
+      const save = store.update((doc) => doc);
+      expect((yield* Effect.flip(save)).message).toContain("QuotaExceededError");
+      expect([...rows]).toEqual([["document", damaged]]);
+      full = false;
+      yield* save;
+      expect(decodeCatalog(rows.get("document")!)).toEqual(emptyCatalog);
+      expect([...rows.values()].filter((value) => value === damaged)).toEqual([damaged]);
+    }),
+  );
+
   it.effect("reports a closed IndexedDB connection as a typed read and write failure", () =>
     Effect.gen(function* () {
       vi.stubGlobal("window", {});
@@ -1063,6 +1272,18 @@ describe("cached thread previews", () => {
         { item: { type: "dynamic_tool" } },
       ]),
     ).toEqual({ role: "user", text: "latest" });
+    expect(
+      ConnectionStorage.lastMessagePreviewFromItems([
+        { item: { type: "assistant_message", text: "earlier" } },
+        {
+          item: {
+            type: "user_message",
+            text: ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+            attachments: [{ type: "image" }, { type: "image" }],
+          },
+        },
+      ]),
+    ).toEqual({ role: "user", text: "2 attachments" });
     expect(ConnectionStorage.lastMessagePreviewFromItems(undefined)).toBeNull();
   });
 

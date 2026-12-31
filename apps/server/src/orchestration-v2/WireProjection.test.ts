@@ -773,6 +773,64 @@ describe("live body deduper", () => {
       }),
   );
 
+  it.effect("appends a streaming reply before its conversation message exists", () =>
+    Effect.gen(function* () {
+      const opening = "a".repeat(1024);
+      const edited = "b".repeat(1024);
+      const source = [
+        reply(1, opening),
+        reply(2, opening + "🦊"),
+        reply(3, edited),
+        reply(4, edited + " done"),
+        message(5, edited + " done"),
+        reply(6, edited + " done"),
+        reply(7, edited + " done!"),
+      ];
+      const legacy = source.map(makeLiveBodyDeduper({ textAppends: true }));
+      const compact = source.map(makeLiveBodyDeduper({ turnItemTextAppends: true }));
+      expect(legacy[1]).toEqual(source[1]);
+      expect(compact[1]).toMatchObject({
+        textAppendFrom: opening.length,
+        event: { payload: { text: "🦊" } },
+      });
+      expect(compact[2]).toEqual(source[2]);
+      expect(compact[3]).toMatchObject({
+        textAppendFrom: edited.length,
+        event: { payload: { text: " done" } },
+      });
+      expect(compact[5]).toMatchObject({ event: { payload: { text: "", textOmitted: true } } });
+      expect(compact[6]).toEqual(source[6]);
+      const codec = Schema.toCodecJson(OrchestrationV2RpcSchemas.subscribeThread.output);
+      const roundTrip = (item: OrchestrationV2ThreadStreamItem) =>
+        Schema.decodeSync(codec)(JSON.parse(JSON.stringify(Schema.encodeSync(codec)(item))));
+      expect(
+        yield* restoreThreadTextAppends(Stream.fromIterable(compact.map(roundTrip))).pipe(
+          Stream.runCollect,
+        ),
+      ).toEqual(legacy.map(roundTrip));
+    }),
+  );
+
+  it("shares encoded suffixes only between readers with matching text", () => {
+    const a = "a".repeat(1024);
+    const b = "b".repeat(1024);
+    const update = reply(4, a + " next");
+    const connect = () => makeLiveBodyDeduper({ turnItemTextAppends: true });
+    const first = connect();
+    const second = connect();
+    const edited = connect();
+    first(reply(1, a));
+    second(reply(2, a));
+    edited(reply(3, b));
+    const suffix = first(update);
+    expect(suffix).toMatchObject({ textAppendFrom: a.length });
+    expect(second(update)).toBe(suffix);
+    expect(edited(update)).toBe(update);
+    expect(connect()(update)).toBe(update);
+    first({ kind: "snapshot", snapshotSequence: 5, projection: v2Projection });
+    expect(first(reply(6, a + " next!"))).not.toHaveProperty("textAppendFrom");
+  });
+
   it("blanks a reply that repeats the message delivered before it, after coalescing", () => {
     const delivered = coalesceLiveToolUpdatedEvents([
       message(1, "a"),

@@ -1,3 +1,5 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import "@xyflow/react/dist/base.css";
 
 import {
@@ -104,6 +106,7 @@ import {
 import { WorkflowInspector } from "./WorkflowInspector";
 import { WorkflowStartDialog } from "./WorkflowStartDialog";
 import { useWorkflowCommands, useWorkflowsState } from "./useWorkflows";
+import { unsavedDrawings, WorkflowDrawing } from "./workflowProposals";
 import {
   agentTitle,
   diffWorkflows,
@@ -199,12 +202,6 @@ const MARK_COLOR_LABELS: Readonly<Record<MarkStyle["color"], string>> = {
   orange: "Orange",
 };
 
-/** Now, but always later than `stamps`: this device's clock may be behind the one that made them. */
-function stampAfter(...stamps: ReadonlyArray<string | undefined>): string {
-  const latest = Math.max(...stamps.map((stamp) => Date.parse(stamp ?? "") || 0));
-  return new Date(Math.max(Date.now(), latest + 1)).toISOString();
-}
-
 const DRAFT_ISSUE = (issue: WorkflowIssue) => !START_ONLY_ISSUES.has(issue.message);
 
 /** A shortcut label for this platform: ⌘Z on a Mac, Ctrl+Z elsewhere. */
@@ -252,28 +249,6 @@ function applied(proposal: Proposal, doc: WorkflowDefinition): WorkflowDefinitio
   );
 }
 
-/**
- * Drawings that could not be saved when their page was left, by computer and workflow. The next
- * visit goes on with them. Exported for tests.
- */
-export const unsavedDrawings = new Map<
-  string,
-  {
-    readonly doc: WorkflowDefinition;
-    readonly saved: WorkflowDefinition;
-    readonly ownSavedAt: string;
-    readonly failedSave: { updatedAt: string; doc: WorkflowDefinition } | null;
-  }
->();
-
-// Edits left on another page still live only in this window. Electron waits for a
-// flush instead: cancelling beforeunload there would silently block closing.
-if (typeof window !== "undefined" && window.desktopBridge === undefined) {
-  window.addEventListener?.("beforeunload", (event) => {
-    if (unsavedDrawings.size > 0) event.preventDefault();
-  });
-}
-
 export function WorkflowEditorPage({
   environmentId,
   workflowId,
@@ -284,7 +259,7 @@ export function WorkflowEditorPage({
   const view = useWorkflowsState(environmentId);
   const remote = view.state.workflows.find((workflow) => workflow.id === workflowId) ?? null;
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div data-workflow-editor="" className="flex h-full min-h-0 flex-col">
       {remote ? (
         <ReactFlowProvider>
           <WorkflowEditor
@@ -349,27 +324,19 @@ function WorkflowEditor({
   const commands = useWorkflowCommands(environmentId);
   const catalog = useWorkflowModelCatalog(environmentId);
   const unsavedKey = `${environmentId}:${remote.id}`;
-  const [left] = useState(() => unsavedDrawings.get(unsavedKey));
-  /** What this visit went on with or kept itself. */
-  const kept = useRef(left);
-  const [doc, setDocState] = useState(left?.doc ?? remote);
-  // Edits read and write the latest doc synchronously; every setDocState goes through it.
-  const docRef = useRef(doc);
-  const history = useRef<{ past: WorkflowDefinition[]; future: WorkflowDefinition[] }>({
-    past: [],
-    future: [],
-  });
-  const [historyDepth, setHistoryDepth] = useState({ past: 0, future: 0 });
+  const [drawing] = useState(
+    () =>
+      unsavedDrawings.get(unsavedKey) ??
+      new WorkflowDrawing(unsavedKey, remote, commands.mutate, (description) =>
+        toastManager.add({ type: "error", title: "Workflow not saved", description }),
+      ),
+  );
+  const [{ doc, saveState, conflict, historyDepth }, updateView] = useState(() => drawing.view());
+  const { undo, redo, resolveConflict } = drawing;
+  const connected = useConnectedEnvironmentIds().includes(environmentId);
+  const displayedName = usePrivacyLabel()("Task", doc.name, doc.name);
   /** What the last arrow-key move left, so presses in a row are one undo step. */
   const nudged = useRef<WorkflowDefinition | null>(null);
-  const syncHistory = useCallback(
-    () =>
-      setHistoryDepth({
-        past: history.current.past.length,
-        future: history.current.future.length,
-      }),
-    [],
-  );
   const [tool, setTool] = useState<Tool>("select");
   // Lock keeps a placing tool active after each use (Excalidraw's Q).
   const [locked, setLocked] = useState(false);
@@ -395,17 +362,6 @@ function WorkflowEditor({
     null,
   );
   const [startOpen, setStartOpen] = useState(false);
-  const [saveState, setSaveState] = useState<"saved" | "saving" | "error">("saved");
-  // A newer copy from another device that arrived while this one had unsaved edits.
-  const [conflict, setConflict] = useState<WorkflowDefinition | null>(null);
-  const conflictRef = useRef<WorkflowDefinition | null>(null);
-  // The stamp of this editor's own last save, so its echo isn't taken for another device.
-  const ownSavedAt = useRef(left?.ownSavedAt ?? remote.updatedAt);
-  // The last save that got no answer: the server may still have taken it.
-  const failedSave = useRef(left?.failedSave ?? null);
-  const connected = useConnectedEnvironmentIds().includes(environmentId);
-  const savingRef = useRef<Promise<boolean> | null>(null);
-  const savedRef = useRef(left?.saved ?? remote);
   const canvasRef = useRef<HTMLDivElement>(null);
   // A text mark being typed for the first time, and the doc before it, so
   // placing and typing it is one undo step and an empty one leaves none.
@@ -423,10 +379,8 @@ function WorkflowEditor({
   useEffect(() => observeVisibleAnimation(canvasRef.current), []);
 
   /** Shows another copy as a whole. What it doesn't have is no longer selected. */
-  const showDoc = useCallback((next: WorkflowDefinition) => {
+  const pruneSelection = useCallback((next: WorkflowDefinition) => {
     nudged.current = null;
-    docRef.current = next;
-    setDocState(next);
     const ids = new Set<string>();
     for (const item of [...next.nodes, ...next.edges, ...(next.marks ?? [])]) ids.add(item.id);
     for (const node of next.nodes) {
@@ -439,209 +393,32 @@ function WorkflowEditor({
     setServerIssues([]);
   }, []);
 
-  const recordStep = useCallback(() => {
-    history.current.past = [...history.current.past.slice(-99), docRef.current];
-    history.current.future = [];
-    syncHistory();
-  }, [syncHistory]);
-
-  // Another device saved a newer copy: take it when nothing here is unsaved,
-  // otherwise ask before either side overwrites the other.
-  useEffect(() => {
-    const before = savedRef.current;
-    if (remote.updatedAt <= before.updatedAt || remote.updatedAt <= ownSavedAt.current) {
-      // The computer names a new workflow by itself. That is no edit: the copy keeps its stamp.
-      const same = remote.updatedAt >= before.updatedAt && remote.updatedAt >= ownSavedAt.current;
-      if (!same || remote.name === before.name || savingRef.current !== null) return;
-      const { name } = remote;
-      const named = { ...before, name };
-      const rename = (entry: WorkflowDefinition) =>
-        entry === before ? named : entry.name === before.name ? { ...entry, name } : entry;
-      history.current = {
-        past: history.current.past.map(rename),
-        future: history.current.future.map(rename),
-      };
-      savedRef.current = named;
-      docRef.current = rename(docRef.current);
-      setDocState(docRef.current);
-      return;
-    }
-    const failed = failedSave.current;
-    if (failed && remote.updatedAt === failed.updatedAt) {
-      failedSave.current = null;
-      ownSavedAt.current = failed.updatedAt;
-      savedRef.current = failed.doc;
-      if (docRef.current === failed.doc) setSaveState("saved");
-      return;
-    }
-    // While the question is open it stays open, about their newest copy.
-    if (conflictRef.current === null && docRef.current === savedRef.current) {
-      // As with Load theirs, Undo should take back only this change, and old Redo steps expire.
-      recordStep();
-      savedRef.current = remote;
-      showDoc(remote);
-      return;
-    }
-    conflictRef.current = remote;
-    setConflict(remote);
-  }, [recordStep, remote, showDoc]);
+  // Let text fields commit on unmount before flushing the drawing.
+  useEffect(
+    () =>
+      drawing.open((replace) => {
+        if (replace) pruneSelection(drawing.doc);
+        updateView(drawing.view());
+      }),
+    [drawing, pruneSelection],
+  );
+  useEffect(
+    () => drawing.receive(remote, connected && canEdit),
+    [canEdit, connected, drawing, remote],
+  );
 
   /** `record` pushes an undo step; drags and resizes record once, at their start. */
   const setDoc = useCallback(
     (update: (current: WorkflowDefinition) => WorkflowDefinition, record = true) => {
-      const current = docRef.current;
+      const current = drawing.doc;
       const next = withDerivedRoot(update(current));
       if (next === current) return;
-      if (record) recordStep();
-      docRef.current = next;
-      setDocState(next);
+      if (record) drawing.recordStep();
+      drawing.edit(next);
       setServerIssues([]);
     },
-    [recordStep],
+    [drawing],
   );
-  const undo = useCallback(() => {
-    const previous = history.current.past.pop();
-    if (!previous) return;
-    history.current.future.push(docRef.current);
-    showDoc(previous);
-    syncHistory();
-  }, [showDoc, syncHistory]);
-  const redo = useCallback(() => {
-    const next = history.current.future.pop();
-    if (!next) return;
-    history.current.past.push(docRef.current);
-    showDoc(next);
-    syncHistory();
-  }, [showDoc, syncHistory]);
-
-  const save = useCallback(async (): Promise<boolean> => {
-    // One save at a time, so an older copy can never land after a newer one.
-    while (savingRef.current) await savingRef.current;
-    const current = docRef.current;
-    if (conflictRef.current) return false;
-    if (!canEdit) return current === savedRef.current;
-    if (current === savedRef.current && failedSave.current === null) {
-      setSaveState("saved");
-      return true;
-    }
-    const run = (async () => {
-      setSaveState("saving");
-      // The server's echo of this save can arrive before the reply: mark it as ours first.
-      const previousOwn = ownSavedAt.current;
-      const updatedAt = stampAfter(
-        previousOwn,
-        savedRef.current.updatedAt,
-        failedSave.current?.updatedAt,
-      );
-      const workflow = { ...current, updatedAt };
-      ownSavedAt.current = workflow.updatedAt;
-      const result = await commands.mutate({ type: "save", workflow });
-      if (!result.ok) {
-        ownSavedAt.current = previousOwn;
-        failedSave.current = { updatedAt: workflow.updatedAt, doc: current };
-        setSaveState("error");
-        if (!result.interrupted) {
-          toastManager.add({
-            type: "error",
-            title: "Workflow not saved",
-            description: result.message,
-          });
-        }
-        return false;
-      }
-      failedSave.current = null;
-      savedRef.current = current;
-      // Edits made meanwhile already scheduled the next save.
-      setSaveState(docRef.current === current ? "saved" : "saving");
-      return true;
-    })();
-    savingRef.current = run;
-    try {
-      return await run;
-    } finally {
-      if (savingRef.current === run) savingRef.current = null;
-    }
-  }, [canEdit, commands]);
-
-  const resolveConflict = useCallback(
-    (keep: "theirs" | "mine") => {
-      const theirs = conflictRef.current;
-      if (!theirs) return;
-      conflictRef.current = null;
-      setConflict(null);
-      if (keep === "mine") {
-        // Their copy has been seen and is the one saved now; this one saves over it.
-        ownSavedAt.current = theirs.updatedAt;
-        savedRef.current = theirs;
-        void save();
-        return;
-      }
-      // Loading theirs is one undo step, so this device's edits aren't lost for good.
-      recordStep();
-      savedRef.current = theirs;
-      showDoc(theirs);
-      setSaveState("saved");
-    },
-    [recordStep, save, showDoc],
-  );
-
-  // Autosave shortly after edits settle, and again once a lost connection is back. The wait
-  // also lets a newer copy from another device arrive first, so it is asked about.
-  useEffect(() => {
-    if (conflict) return;
-    // Undone before it was saved. A save under way still holds the undone edit, and one that got
-    // no answer may have, so save after it.
-    if (doc === savedRef.current && savingRef.current === null && failedSave.current === null) {
-      setSaveState("saved");
-      return;
-    }
-    setSaveState(connected ? "saving" : "error");
-    if (!connected) return;
-    const timer = setTimeout(() => void save(), 600);
-    return () => clearTimeout(timer);
-  }, [conflict, connected, doc, save]);
-  const visitRef = useRef(0);
-  useEffect(() => {
-    const visit = ++visitRef.current;
-    // This visit now guards its own drawing, including the choice to load theirs.
-    if (left && unsavedDrawings.get(unsavedKey) === left) unsavedDrawings.delete(unsavedKey);
-    const ask = (event: BeforeUnloadEvent) => {
-      if (
-        docRef.current !== savedRef.current ||
-        savingRef.current ||
-        failedSave.current ||
-        conflictRef.current
-      )
-        event.preventDefault();
-    };
-    let leaving: Promise<boolean> | undefined;
-    const flush = (event: Event) => {
-      if (event instanceof CustomEvent) event.detail?.waitUntil?.(leaving ?? save());
-    };
-    if (window.desktopBridge === undefined) window.addEventListener("beforeunload", ask);
-    window.addEventListener("t3code:flush-pending-storage", flush);
-    return () => {
-      leaving = save();
-      void leaving.then((saved) => {
-        window.removeEventListener("t3code:flush-pending-storage", flush);
-        window.removeEventListener("beforeunload", ask);
-        // A replayed effect or a change of editing rights kept this editor open.
-        if (visitRef.current !== visit) return;
-        if (saved) {
-          // The save of an earlier visit may have failed since: its drawing waits for the next one.
-          if (unsavedDrawings.get(unsavedKey) === kept.current) unsavedDrawings.delete(unsavedKey);
-          return;
-        }
-        kept.current = {
-          doc: docRef.current,
-          saved: savedRef.current,
-          ownSavedAt: ownSavedAt.current,
-          failedSave: failedSave.current,
-        };
-        unsavedDrawings.set(unsavedKey, kept.current);
-      });
-    };
-  }, [left, save, unsavedKey]);
 
   const issues = useMemo(() => {
     const local = validateWorkflow(doc);
@@ -804,14 +581,14 @@ function WorkflowEditor({
       if (selects.length > 0) setSelectedNodes((current) => applySelection(current, selects));
       if (moves.size > 0 && !proposal) {
         // Arrow keys move boxes without a drag start. A drag ends where it already is.
-        const { nodes, marks = [] } = docRef.current;
+        const { nodes, marks = [] } = drawing.doc;
         const byKeys = changes.some((change) => {
           if (change.type !== "position" || change.dragging !== false) return false;
           const item = [...nodes, ...marks].find((entry) => entry.id === change.id);
           const move = moves.get(change.id);
           return item && move && (item.x !== move.x || item.y !== move.y);
         });
-        if (byKeys && docRef.current !== nudged.current) recordStep();
+        if (byKeys && drawing.doc !== nudged.current) drawing.recordStep();
         setDoc((current) => {
           const marks = current.marks?.map((mark) => {
             const move = moves.get(mark.id);
@@ -830,10 +607,10 @@ function WorkflowEditor({
             marks ?? [],
           );
         }, false);
-        if (byKeys) nudged.current = docRef.current;
+        if (byKeys) nudged.current = drawing.doc;
       }
     },
-    [proposal, recordStep, setDoc],
+    [drawing, proposal, setDoc],
   );
   const onEdgesChange = useCallback((changes: EdgeChange<WorkflowFlowEdge>[]) => {
     const selects = changes.filter((change) => change.type === "select");
@@ -873,15 +650,18 @@ function WorkflowEditor({
   );
 
   /** Whether `adding` more boxes are too many, and says so: a workflow with more is never saved. */
-  const boxesFull = useCallback((adding: number) => {
-    if (docRef.current.nodes.length + adding <= WORKFLOW_MAX_NODES) return false;
-    toastManager.add({
-      type: "error",
-      title: "Canvas is full",
-      description: `A workflow keeps up to ${WORKFLOW_MAX_NODES} boxes and notes. Delete some first.`,
-    });
-    return true;
-  }, []);
+  const boxesFull = useCallback(
+    (adding: number) => {
+      if (drawing.doc.nodes.length + adding <= WORKFLOW_MAX_NODES) return false;
+      toastManager.add({
+        type: "error",
+        title: "Canvas is full",
+        description: `A workflow keeps up to ${WORKFLOW_MAX_NODES} boxes and notes. Delete some first.`,
+      });
+      return true;
+    },
+    [drawing],
+  );
 
   const addNode = useCallback(
     (kind: "agent" | "note", center: { x: number; y: number }, edit = true) => {
@@ -908,12 +688,12 @@ function WorkflowEditor({
       // Dropping an arrow on empty canvas draws the box it points at.
       const center = flow.screenToFlowPosition({ x: point.clientX, y: point.clientY });
       const from = state.fromNode.id;
-      const fromKind = docRef.current.nodes.find((node) => node.id === from)?.kind;
+      const fromKind = drawing.doc.nodes.find((node) => node.id === from)?.kind;
       if (fromKind !== "agent") return;
       const node = addNode("agent", { x: center.x, y: center.y + AGENT_BOX.height / 2 });
       if (node) connect(from, node.id);
     },
-    [addNode, canEdit, connect, flow],
+    [addNode, canEdit, connect, drawing, flow],
   );
 
   /** Removes boxes, notes, marks (by node id) and arrows (by edge id) in one undo step. */
@@ -951,17 +731,12 @@ function WorkflowEditor({
 
   const duplicateSelection = useCallback(() => {
     if (selectedNodes.size === 0) return;
-    const { nodes: copies, edges: edgeCopies } = duplicateNodes(
-      docRef.current,
-      selectedNodes,
-      32,
-      32,
-    );
+    const { nodes: copies, edges: edgeCopies } = duplicateNodes(drawing.doc, selectedNodes, 32, 32);
     if (copies.length > 0 && boxesFull(copies.length)) return;
-    const markCopies = (docRef.current.marks ?? [])
+    const markCopies = (drawing.doc.marks ?? [])
       .filter((mark) => selectedNodes.has(mark.id))
       .map((mark) => copyMark(mark, 32, 32))
-      .slice(0, WORKFLOW_MAX_MARKS - (docRef.current.marks?.length ?? 0));
+      .slice(0, WORKFLOW_MAX_MARKS - (drawing.doc.marks?.length ?? 0));
     setDoc((current) =>
       withMarks(
         {
@@ -973,17 +748,17 @@ function WorkflowEditor({
       ),
     );
     setSelectedNodes(new Set([...copies, ...markCopies].map((item) => item.id)));
-  }, [boxesFull, selectedNodes, setDoc]);
+  }, [boxesFull, drawing, selectedNodes, setDoc]);
 
   const marksFull = useCallback(() => {
-    if ((docRef.current.marks?.length ?? 0) < WORKFLOW_MAX_MARKS) return false;
+    if ((drawing.doc.marks?.length ?? 0) < WORKFLOW_MAX_MARKS) return false;
     toastManager.add({
       type: "error",
       title: "Canvas is full",
       description: `A workflow keeps up to ${WORKFLOW_MAX_MARKS} drawings and texts. Erase some first.`,
     });
     return true;
-  }, []);
+  }, [drawing]);
 
   const placeText = useCallback(
     (point: { x: number; y: number }) => {
@@ -992,21 +767,21 @@ function WorkflowEditor({
         { x: point.x - 4, y: point.y - MARK_TEXT_SIZES[markStyle.size] * 0.7 },
         markStyle,
       );
-      pendingText.current = { id: mark.id, before: docRef.current };
+      pendingText.current = { id: mark.id, before: drawing.doc };
       setDoc((current) => withMarks(current, [...(current.marks ?? []), mark]), false);
       setSelectedNodes(new Set([mark.id]));
       setSelectedEdges(new Set());
       setEditingId(mark.id);
       doneWithTool();
     },
-    [doneWithTool, markStyle, marksFull, setDoc],
+    [drawing, doneWithTool, markStyle, marksFull, setDoc],
   );
 
   const commitMarkText = useCallback(
     (id: string, text: string) => {
       const pending = pendingText.current?.id === id ? pendingText.current : null;
       if (pending) pendingText.current = null;
-      const mark = docRef.current.marks?.find((entry) => entry.id === id);
+      const mark = drawing.doc.marks?.find((entry) => entry.id === id);
       if (!mark || mark.kind !== "text") return;
       if (!text.trim()) {
         // Cleared text goes away; a fresh empty one leaves no undo step.
@@ -1023,9 +798,7 @@ function WorkflowEditor({
       }
       if (mark.text === text) return;
       if (pending) {
-        history.current.past = [...history.current.past.slice(-99), pending.before];
-        history.current.future = [];
-        syncHistory();
+        drawing.remember(pending.before);
       }
       setDoc(
         (current) =>
@@ -1038,7 +811,7 @@ function WorkflowEditor({
         !pending,
       );
     },
-    [setDoc, syncHistory],
+    [drawing, setDoc],
   );
 
   const selectedMarks = useMemo(
@@ -1174,13 +947,13 @@ function WorkflowEditor({
     async (kind: "prompt" | "drawing") => {
       if (!canEdit || compiling !== null) return;
       const stillCompiling = setCompiling(kind);
-      const saved = await save();
+      const saved = await drawing.save();
       if (!stillCompiling()) return;
       if (!saved) {
         setCompiling(null);
         return;
       }
-      const base = docRef.current;
+      const base = drawing.doc;
       const result = await commands.compile({
         workflow: base,
         ...(kind === "prompt" && prompt.trim() ? { prompt: prompt.trim() } : {}),
@@ -1205,7 +978,7 @@ function WorkflowEditor({
         () => void flow.fitView({ padding: 0.2, duration: canvasDuration(320) }),
       );
     },
-    [canEdit, commands, compileModel, compiling, flow, prompt, save],
+    [canEdit, commands, compileModel, compiling, drawing, flow, prompt, setCompiling, setProposal],
   );
 
   const applyProposal = useCallback(() => {
@@ -1215,13 +988,20 @@ function WorkflowEditor({
     // Words that were not part of the question stay for the next one.
     if (prompt === proposal.prompt) setPrompt("");
     setAiOpen(false);
-  }, [prompt, proposal, setDoc, setPrompt]);
+  }, [prompt, proposal, setDoc, setPrompt, setProposal]);
 
   const start = useCallback(
     async (task: string) => {
       const requestedFrom = router.state.location.href;
-      if (!(await save())) return "Save the workflow first.";
-      const result = await commands.start({ workflowId: docRef.current.id, task });
+      const shown = drawing.doc;
+      if (!(await drawing.save())) return "Save the workflow first.";
+      if (shown !== drawing.doc || drawing.conflict)
+        return "This workflow changed. Check it and try again.";
+      const result = await commands.start({
+        workflowId: shown.id,
+        task,
+        expectedUpdatedAt: drawing.stamp,
+      });
       if (!result.ok) {
         if (result.issues.length > 0) {
           setServerIssues(result.issues);
@@ -1234,7 +1014,7 @@ function WorkflowEditor({
       }
       setStartOpen(false);
       // Whoever went to another page meanwhile stays there; the run is in the lists.
-      if (router.state.location.href === requestedFrom) {
+      if (canvasRef.current && router.state.location.href === requestedFrom) {
         void router.navigate({
           to: "/workflows/$environmentId/runs/$runId",
           params: { environmentId, runId: result.value.runId },
@@ -1242,7 +1022,7 @@ function WorkflowEditor({
       }
       return null;
     },
-    [commands, environmentId, router, save],
+    [commands, drawing, environmentId, router],
   );
 
   // Excalidraw-style shortcuts, ignored while typing.
@@ -1278,8 +1058,8 @@ function WorkflowEditor({
         event.preventDefault();
         setSelectedNodes(
           new Set([
-            ...docRef.current.nodes.map((node) => node.id),
-            ...(docRef.current.marks ?? []).map((mark) => mark.id),
+            ...drawing.doc.nodes.map((node) => node.id),
+            ...(drawing.doc.marks ?? []).map((mark) => mark.id),
           ]),
         );
         return;
@@ -1329,9 +1109,7 @@ function WorkflowEditor({
         // A button or link with the focus is what Enter is for.
         if (target?.closest("button,a,[role=button]")) return;
         const id = [...selectedNodes][0]!;
-        const stroke = docRef.current.marks?.some(
-          (mark) => mark.id === id && mark.kind === "stroke",
-        );
+        const stroke = drawing.doc.marks?.some((mark) => mark.id === id && mark.kind === "stroke");
         if (stroke) return;
         event.preventDefault();
         setEditingId(id);
@@ -1348,12 +1126,14 @@ function WorkflowEditor({
     return () => window.removeEventListener("keydown", onKey);
   }, [
     canEdit,
+    drawing,
     duplicateSelection,
     flow,
     proposal,
     redo,
     removeSelection,
     selectedNodes,
+    setProposal,
     tool,
     undo,
   ]);
@@ -1367,17 +1147,17 @@ function WorkflowEditor({
       editingId,
       onEditText: setEditingId,
       onCommitText: (id, text) => {
-        if (docRef.current.marks?.some((mark) => mark.id === id)) {
+        if (drawing.doc.marks?.some((mark) => mark.id === id)) {
           commitMarkText(id, text);
           return;
         }
         updateNode(id, (node) => (node.text === text ? node : ({ ...node, text } as WorkflowNode)));
       },
-      onResizeStart: recordStep,
+      onResizeStart: drawing.recordStep,
       onResizeEnd: () => {},
       onPickAgent: (_agent: WorkflowRunAgent) => {},
     }),
-    [canEdit, catalog.describe, commitMarkText, editingId, proposal, recordStep, tool, updateNode],
+    [canEdit, catalog.describe, commitMarkText, drawing, editingId, proposal, tool, updateNode],
   );
 
   const selectedNode =
@@ -1399,7 +1179,7 @@ function WorkflowEditor({
       <EditorHeader
         title={
           <>
-            <h1 className="sr-only">{doc.name}</h1>
+            <h1 className="sr-only">{displayedName}</h1>
             <WorkflowNameInput
               name={doc.name}
               readOnly={!canEdit}
@@ -1503,7 +1283,7 @@ function WorkflowEditor({
               ariaLabelConfig={EDITOR_KEYS}
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
-              onNodeDragStart={recordStep}
+              onNodeDragStart={drawing.recordStep}
               onConnect={(connection: Connection) => {
                 connect(connection.source, connection.target);
                 doneWithTool();
@@ -1715,9 +1495,11 @@ function WorkflowEditor({
         </div>
       </div>
       <WorkflowStartDialog
+        draftKey={`workflow-start:${environmentId}:${remote.id}`}
         open={startOpen}
         onOpenChange={setStartOpen}
-        workflowName={doc.name}
+        workflowName={displayedName}
+        updatedAt={doc.updatedAt}
         issues={issues}
         nodes={doc.nodes}
         onShowIssues={() => setShowAllIssues(true)}
@@ -1738,6 +1520,9 @@ function WorkflowNameInput({
   readonly onCommit: (name: string) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const hidden = usePrivacyMode();
+  const shown = draft ?? name;
+  const label = usePrivacyLabel()("Task", shown, shown);
   const cancelBlur = useRef(false);
   const commit = () => {
     if (cancelBlur.current) {
@@ -1754,9 +1539,10 @@ function WorkflowNameInput({
     <input
       aria-label="Workflow name"
       className="min-w-0 max-w-80 flex-1 truncate rounded-md bg-transparent px-1.5 py-0.5 text-sm font-medium outline-none hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-      value={draft ?? name}
+      value={label}
+      onCopy={copyHiddenField(hidden, shown)}
       maxLength={120}
-      readOnly={readOnly}
+      readOnly={readOnly || hidden}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={commit}
       onKeyDown={(event) => {

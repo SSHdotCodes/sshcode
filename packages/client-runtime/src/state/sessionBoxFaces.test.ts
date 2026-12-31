@@ -34,3 +34,21 @@ it("gives a long list its paintings by topic without shortening every title", ()
     );
   }
 });
+
+it("leaves a computer's paintings alone when another computer answers", () => {
+  const chat = (computer: string, index: number, boxFace: string | null) => {
+    const shell = presentThreadShell(EnvironmentId.make(computer), { ...v2ThreadShell, boxFace });
+    return {
+      ...shell,
+      id: ThreadId.make(`${computer}-${index}`),
+      createdAt: `2026-0${index}-01T00:00:00.000Z`,
+    };
+  };
+  const near = [2, 4, 6].map((index) => chat("near", index, "topic-mobile-3"));
+  const far = [1, 3, 5].map((index) => chat("far", index, "topic-mobile-3"));
+  const alone = sessionBoxFacesFor(near);
+  expect(new Set(alone.values()).size).toBe(near.length);
+  const together = sessionBoxFacesFor([far, near].flat());
+  for (const { id } of near) expect(together.get(id)).toBe(alone.get(id));
+  expect(sessionBoxFacesFor(far).get(far[2]!.id)).toBe(together.get(far[2]!.id));
+});

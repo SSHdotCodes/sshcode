@@ -217,4 +217,4 @@ export function resolveContinueOnModelDispatch(input: {
   };
 }
 
-export { canContinueOnAnotherModel } from "@t3tools/shared/continueOnModel";
+export { canContinueOnAnotherModel, canTryAgain } from "@t3tools/shared/continueOnModel";

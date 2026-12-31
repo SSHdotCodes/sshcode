@@ -310,9 +310,12 @@ export function HtmlRenderDocument(props: {
   useEffect(() => {
     const openImage = (event: MessageEvent) => {
       const frame = frameRef.current;
-      const request = readHtmlRenderImageRequest(event.data);
+      const request = readHtmlRenderImageRequest(event.data, {
+        parentOrigin: window.location.origin,
+      });
       if (
         request === undefined ||
+        isEncryptedEnvironmentUrl(request.src) ||
         frame === null ||
         event.source !== frame.contentWindow ||
         document.activeElement !== frame ||

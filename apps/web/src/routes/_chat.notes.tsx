@@ -1,5 +1,6 @@
 import { usePrivateComputers } from "../hooks/usePrivacyMode";
 import { DefaultHarnessMascot } from "../components/DefaultHarnessMascot";
+import { confirmIdeas } from "../components/notes/pendingIdeas";
 import { NoteAddField } from "../components/NoteAddField";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -18,7 +19,9 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import {
+  type AtomCommandResult,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -32,7 +35,15 @@ import {
   MessageSquarePlusIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import {
+  type ClipboardEvent,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
 import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
@@ -41,6 +52,7 @@ import { Button } from "../components/ui/button";
 import { Checkbox } from "../components/ui/checkbox";
 import { SidebarInset } from "../components/ui/sidebar";
 import { Skeleton } from "../components/ui/skeleton";
+import { toastManager } from "../components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../components/ui/tooltip";
 import { isElectron } from "../env";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
@@ -57,7 +69,7 @@ import {
   usePrimaryEnvironmentPending,
 } from "../state/environments";
 import { useEnvironmentQuery } from "../state/query";
-import { sendOnceWithinMinutes } from "../state/sendOnce";
+import { useAddNote, useNotesComputer } from "../hooks/useNotes";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 
@@ -128,9 +140,11 @@ function NoteRow({
   const base = savedText === draft?.pending ? savedText : (draft?.base ?? savedText);
   const changed = !!trimmed && trimmed !== savedText && trimmed !== base;
   const conflict = deleted || (changed && base !== savedText);
+  // After a restart the list may be the only confirmation that this edit was saved.
+  const confirmed = !deleted && savedText === trimmed && savedText !== draft?.item.text;
   useEffect(() => {
-    if (deleted && !changed) setDraft(null);
-  }, [changed, deleted, setDraft]);
+    if (confirmed || (deleted && !changed)) setDraft(null);
+  }, [changed, confirmed, deleted, setDraft]);
   const cancelBlur = useRef(false);
   const saving = useRef<{ draft: IdeaDraft; result: Promise<boolean> } | null>(null);
   const save = async () => {
@@ -185,14 +199,14 @@ function NoteRow({
         transition: transition,
       }}
       className={cn(
-        "group flex items-start gap-2 py-1.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:gap-2.5",
+        "group flex items-start gap-2 py-0.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:gap-2.5",
         isDragging && "relative z-10 rounded-md bg-background shadow-md",
         conflict && "flex-wrap",
       )}
     >
       {/* Controls sit in first-line-high boxes so they stay level with the
           idea's first line when it wraps. */}
-      <span className="flex h-9 shrink-0 items-center">
+      <span className="flex h-8 shrink-0 items-center">
         {!item.done ? (
           <Button
             variant="ghost-muted"
@@ -208,7 +222,7 @@ function NoteRow({
           <span aria-hidden className="size-8 shrink-0 sm:size-7" />
         )}
       </span>
-      <span ref={keepIdeaFocus} data-idea={item.id} className="flex h-9 shrink-0 items-center">
+      <span ref={keepIdeaFocus} data-idea={item.id} className="flex h-8 shrink-0 items-center">
         <Checkbox
           checked={item.done}
           disabled={!canEdit}
@@ -224,7 +238,7 @@ function NoteRow({
         maxLength={10_000}
         readOnly={!canEdit}
         className={cn(
-          "field-sizing-content min-w-0 flex-1 resize-none bg-transparent py-2 text-sm wrap-anywhere outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring rounded-sm",
+          "field-sizing-content min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm wrap-anywhere outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring rounded-sm",
           item.done && "text-muted-foreground line-through",
         )}
         value={text ?? item.text}
@@ -257,7 +271,7 @@ function NoteRow({
           }
         }}
       />
-      <div className="flex h-9 shrink-0 items-center opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 group-focus-within:opacity-100">
+      <div className="flex h-8 shrink-0 items-center opacity-100 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 group-focus-within:opacity-100">
         <Tooltip>
           <TooltipTrigger
             render={
@@ -296,6 +310,21 @@ function NoteRow({
   );
 }
 
+// Textareas silently clip a paste to maxLength, even when replacing a selection.
+function preventClippedPaste(event: ClipboardEvent) {
+  const field = event.target;
+  if (!(field instanceof HTMLTextAreaElement) || field.readOnly || field.maxLength < 0) return;
+  const kept = field.value.length - (field.selectionEnd - field.selectionStart);
+  const text = event.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+  if (kept + text.length <= field.maxLength) return;
+  event.preventDefault();
+  toastManager.add({
+    type: "error",
+    title: "Text too long to paste",
+    description: `An idea can have up to ${field.maxLength.toLocaleString()} characters. Paste a shorter selection.`,
+  });
+}
+
 function EnvironmentNotes({
   environmentId,
   connected,
@@ -310,18 +339,34 @@ function EnvironmentNotes({
   const { openScratchProject } = useScratchProject();
   const newThread = useNewThreadHandler();
   const [text, setText] = useKeptText(`note:${environmentId}`);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{
+    message: string;
+    unconfirmed?: Pick<Note, "id" | "text">;
+  } | null>(null);
   const [doneOpen, setDoneOpen] = useState(false);
   const startingChat = useRef(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const items = query.data?.items ?? [];
+  const unconfirmed = error?.unconfirmed;
+  if (
+    unconfirmed &&
+    items.some((item) => item.id === unconfirmed.id && item.text === unconfirmed.text)
+  ) {
+    setError(null);
+  }
   // Keep the same keyed row and its focus if another window deletes an idea mid-edit.
   const prefix = `idea:${environmentId}:`;
-  const ids = new Set<string>(items.map((item) => item.id));
+  const ids = useMemo(
+    () => new Set<string>(query.data?.items.map((item) => item.id)),
+    [query.data],
+  );
+  useEffect(() => {
+    if (ids.size > 0) confirmIdeas(environmentId, ids);
+  }, [environmentId, ids]);
   const drafts = useKeptKeys();
   const deleted =
     query.data && query.isSuccess
@@ -334,26 +379,32 @@ function EnvironmentNotes({
   const loading = query.data === null && query.error === null;
   const active = items.filter((item) => !item.done);
   const done = items.filter((item) => item.done);
+  const onlyDone = done.length > 0 && active.length === 0 && deleted.length === 0;
 
   const send = (input: NoteOperation) => runMutation({ environmentId, input });
-  const heard = (result: Awaited<ReturnType<typeof send>>) => {
+  const heard = (result: AtomCommandResult<unknown, unknown>, operation: NoteOperation) => {
     if (result._tag === "Success") {
       setError(null);
       return true;
     }
     if (!isAtomCommandInterrupted(result)) {
       const cause = squashAtomCommandFailure(result);
-      setError(cause instanceof Error ? cause.message : "Could not save this idea.");
+      setError({
+        message: cause instanceof Error ? cause.message : "Could not save this idea.",
+        ...(isUnanswered(result) && (operation.type === "add" || operation.type === "updateText")
+          ? { unconfirmed: operation }
+          : {}),
+      });
     }
     return false;
   };
-  const mutate = async (operation: NoteOperation) => heard(await send(operation));
+  const mutate = async (operation: NoteOperation) => heard(await send(operation), operation);
   // A second window can edit an idea or mark more done while the question is open.
   const removeConfirmed = useStableCallback((shown: Note | readonly Note[]) => {
     if (!canEdit) return;
     const current = "id" in shown ? items.find((item) => item.id === shown.id) : done;
     if (!Equal.equals(shown, current)) {
-      setError("The ideas changed. Check them and try again.");
+      setError({ message: "The ideas changed. Check them and try again." });
       return;
     }
     void mutate(
@@ -369,12 +420,7 @@ function EnvironmentNotes({
     const firstLine = item.text.split("\n", 1)[0]!.slice(0, 120);
     if (await confirmDelete(`Delete this idea?\n${firstLine}`)) removeConfirmed(item);
   };
-  const add = async (idea: string) =>
-    heard(
-      await sendOnceWithinMinutes(["idea", environmentId, idea], (id) =>
-        send({ type: "add", id: NoteId.make(id), text: idea }),
-      ),
-    );
+  const add = useAddNote(environmentId, heard);
   const startChat = async (idea: string) => {
     if (startingChat.current) return;
     startingChat.current = true;
@@ -384,15 +430,15 @@ function EnvironmentNotes({
       const draft = await newThread(scopeProjectRef(environmentId, project.id));
       if (draft) useComposerDraftStore.getState().setPrompt(draft.draftId, idea);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not start a chat.");
+      setError({ message: cause instanceof Error ? cause.message : "Could not start a chat." });
     } finally {
       startingChat.current = false;
     }
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="mx-auto w-full max-w-4xl px-5 pt-6 sm:px-6">
+    <div className="flex min-h-0 flex-1 flex-col" onPaste={preventClippedPaste}>
+      <div className="mx-auto w-full max-w-4xl px-5 pt-3 sm:px-6">
         <NoteAddField
           inputRef={inputRef}
           value={text}
@@ -405,10 +451,7 @@ function EnvironmentNotes({
             if (!idea || !canEdit) return;
             setText("");
             inputRef.current?.focus();
-            if (!(await add(idea))) {
-              // The add field is one line, so a newline would just vanish.
-              setText((current) => (current ? `${idea} ${current}` : idea));
-            }
+            await add(idea, "draft");
           }}
         />
         {error || query.error ? (
@@ -416,7 +459,7 @@ function EnvironmentNotes({
             role="alert"
             className="mt-3 flex flex-wrap items-center gap-2 text-sm text-destructive"
           >
-            <span className="min-w-0 wrap-anywhere">{query.error ?? error}</span>
+            <span className="min-w-0 wrap-anywhere">{query.error ?? error?.message}</span>
             {connected && query.error ? (
               <Button size="sm" variant="outline" onClick={query.refresh}>
                 Try again
@@ -430,8 +473,8 @@ function EnvironmentNotes({
           </p>
         ) : null}
       </div>
-      <div data-ideas className="min-h-0 flex-1 overflow-y-auto">
-        <WorkspacePageContainer className="gap-4 pt-3">
+      <WorkspacePageContainer data-ideas className="min-h-0 flex-1 gap-0 pt-2 pb-1">
+        <div className="min-h-0 overflow-y-auto">
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -477,7 +520,7 @@ function EnvironmentNotes({
                 className="divide-y divide-border/60"
               >
                 {(["medium", "long", "short"] as const).map((width) => (
-                  <div key={width} className="flex h-12 items-center gap-2 sm:gap-2.5">
+                  <div key={width} className="flex h-9 items-center gap-2 sm:gap-2.5">
                     <span className="flex w-8 shrink-0 justify-center sm:w-7">
                       <Skeleton className="size-4" />
                     </span>
@@ -503,52 +546,58 @@ function EnvironmentNotes({
               </div>
             )
           ) : null}
-          {done.length > 0 ? (
-            <section className="flex flex-col gap-1 border-t border-border/60 pt-2">
-              <div className="flex items-center justify-between">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={doneOpen}
-                  aria-controls="notes-done"
-                  onClick={() => setDoneOpen((open) => !open)}
-                >
-                  <ChevronDownIcon className={cn("size-4", !doneOpen && "-rotate-90")} />
-                  Done ({done.length})
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={!canEdit}
-                  onClick={async () => {
-                    const what = done.length === 1 ? "1 done idea" : `${done.length} done ideas`;
-                    if (await confirmDelete(`Delete ${what}?`)) {
-                      removeConfirmed(done);
-                    }
-                  }}
-                >
-                  Clear done
-                </Button>
-              </div>
-              {doneOpen ? (
-                <ul id="notes-done" className="divide-y divide-border/60">
-                  {done.map((item) => (
-                    <NoteRow
-                      key={item.id}
-                      environmentId={environmentId}
-                      entry={item}
-                      canEdit={canEdit}
-                      mutate={mutate}
-                      remove={remove}
-                      startChat={(idea) => void startChat(idea)}
-                    />
-                  ))}
-                </ul>
-              ) : null}
-            </section>
-          ) : null}
-        </WorkspacePageContainer>
-      </div>
+        </div>
+        {/* Moving focus to Done must not scroll the remaining ideas out of view. */}
+        {done.length > 0 ? (
+          <section
+            className={cn(
+              "flex min-h-0 flex-col border-t border-border",
+              !onlyDone && "max-h-2/5 shrink-0",
+            )}
+          >
+            <div className="flex shrink-0 items-center justify-between py-1.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={doneOpen}
+                aria-controls="notes-done"
+                onClick={() => setDoneOpen((open) => !open)}
+              >
+                <ChevronDownIcon className={cn("size-4", !doneOpen && "-rotate-90")} />
+                Done ({done.length})
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={!canEdit}
+                onClick={async () => {
+                  const what = done.length === 1 ? "1 done idea" : `${done.length} done ideas`;
+                  if (await confirmDelete(`Delete ${what}?`)) {
+                    removeConfirmed(done);
+                  }
+                }}
+              >
+                Clear done
+              </Button>
+            </div>
+            {doneOpen ? (
+              <ul id="notes-done" className="min-h-0 divide-y divide-border/60 overflow-y-auto">
+                {done.map((item) => (
+                  <NoteRow
+                    key={item.id}
+                    environmentId={environmentId}
+                    entry={item}
+                    canEdit={canEdit}
+                    mutate={mutate}
+                    remove={remove}
+                    startChat={(idea) => void startChat(idea)}
+                  />
+                ))}
+              </ul>
+            ) : null}
+          </section>
+        ) : null}
+      </WorkspacePageContainer>
     </div>
   );
 }
@@ -556,7 +605,7 @@ function EnvironmentNotes({
 function NotesPage() {
   const primary = usePrimaryEnvironmentId();
   const environments = usePrivateComputers(useEnvironments().environments);
-  const [selected, setSelected] = useKeptState<EnvironmentId | null>("notes-computer", null);
+  const [selected, setSelected] = useNotesComputer();
   // Saved computers load before this one: until it is here, theirs are not the notes to show.
   const primaryPending = usePrimaryEnvironmentPending();
   const environment =

@@ -161,6 +161,32 @@ it.each(["side-question", "user-input"] as const)(
   },
 );
 
+it("keeps a delayed answer for retry when another device archived its chat", async () => {
+  const message = "This chat was archived. Unarchive it to send your answer.";
+  const send: PendingSend = {
+    ...base,
+    kind: "user-input",
+    requestId: RuntimeRequestId.make("card"),
+    answers: { a: "keep these words" },
+    requireUnarchived: true,
+  };
+  h.connected = true;
+  h.saved.set(send.id, send);
+  h.answer.mockImplementation(async ({ input }) =>
+    input.requireUnarchived
+      ? AsyncResult.failure(Cause.fail(new Error(message)))
+      : AsyncResult.success({ sequence: 1 }),
+  );
+  await render();
+  await act(async () => h.wake());
+  expect(h.saved.get(send.id)).toEqual({ ...send, error: message });
+  expect(h.answer).toHaveBeenCalledOnce();
+  h.answer.mockResolvedValue(AsyncResult.success({ sequence: 1 }));
+  await act(async () => pendingSends.retry(h.saved.get(send.id)!));
+  expect(h.saved.size).toBe(0);
+  expect(h.answer.mock.calls[1]?.[0].input.answers).toEqual(send.answers);
+});
+
 it("retries a lost acknowledgment immediately on a network wake with the same id", async () => {
   h.connected = true;
   h.saved.set(base.id, {

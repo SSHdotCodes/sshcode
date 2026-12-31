@@ -11,20 +11,24 @@ import { formatDuration } from "./usageLimits.ts";
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"] as const;
 const TRASH_WORTH_SHOWING_BYTES = 1024 * 1024;
 
-/** Binary units (`20 TB` is 20 TiB), two or three significant digits. */
-export function formatStorageBytes(bytes: number): string {
+/**
+ * Two or three significant digits in binary units (`20 TB` is 20 TiB). Name the computer's
+ * system for its own disk: macOS counts in thousands, and people compare with the Finder.
+ */
+export function formatStorageBytes(bytes: number, os?: string): string {
+  const step = os === "darwin" ? 1000 : 1024;
   let value = Math.max(0, bytes);
   let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024;
+  while (value >= step && unit < UNITS.length - 1) {
+    value /= step;
     unit += 1;
   }
   if (unit === 0) return `${Math.round(value)} B`;
   let text = value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2);
   // 1023.7 GB rounds to "1024": say "1 TB" instead.
-  if (Number(text) >= 1024 && unit < UNITS.length - 1) {
+  if (Number(text) >= step && unit < UNITS.length - 1) {
     unit += 1;
-    text = (value / 1024).toFixed(2);
+    text = (value / step).toFixed(2);
   }
   // Number() drops trailing zeros: "1.20" reads "1.2", "20.0" reads "20".
   return `${Number(text)} ${UNITS[unit]}`;

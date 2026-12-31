@@ -32,6 +32,8 @@ const ThreadSearchCursor = Schema.Struct({
   words: Schema.optionalKey(MessageSearchPosition),
   fragments: Schema.optionalKey(MessageSearchPosition),
   corrections: Schema.optionalKey(Schema.NullOr(NameSearchPosition)),
+  /** The first page read "today" or "yesterday" beside the topic as a day. */
+  dated: Schema.optionalKey(Schema.Boolean),
 });
 
 // Bound input and payload size for remote clients as well as local search.
@@ -54,6 +56,7 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
   archived: Schema.optionalKey(Schema.Boolean),
   /** The chat this one became when it moved to another computer. */
   movedTo: Schema.optionalKey(Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId })),
+  matchedPullRequest: Schema.optionalKey(Schema.String),
   matchedModel: Schema.optionalKey(Schema.String),
   matchedHarness: Schema.optionalKey(Schema.String),
   titleCorrection: Schema.optionalKey(Schema.String),
@@ -61,7 +64,7 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
   activityAt: Schema.optionalKey(IsoDateTime),
   /** The title, workspace context or opening user message matched. */
   about: Schema.optionalKey(Schema.Boolean),
-  /** All query terms appear in the title or chat messages, including typing prefixes. */
+  /** Matches the chat's words or identifying details, including typing prefixes. */
   literal: Schema.optionalKey(Schema.Boolean),
   /**
    * Keyword hits start at one, plus any title strength and how well the words belong together.

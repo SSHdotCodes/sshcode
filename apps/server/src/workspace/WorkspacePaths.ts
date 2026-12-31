@@ -123,6 +123,8 @@ export class WorkspacePaths extends Context.Service<
     readonly resolveRelativePathWithinRoot: (input: {
       workspaceRoot: string;
       relativePath: string;
+      /** A missing name must never fall back to a different file during editing. */
+      exact?: boolean;
     }) => Effect.Effect<
       { absolutePath: string; relativePath: string },
       WorkspacePathOutsideRootError
@@ -678,7 +680,15 @@ export const make = Effect.gen(function* () {
 
   const resolveRelativePathWithinRoot: WorkspacePaths["Service"]["resolveRelativePathWithinRoot"] =
     Effect.fn("WorkspacePaths.resolveRelativePathWithinRoot")(function* (input) {
-      const normalizedInputPath = input.relativePath.trim();
+      const trimmedPath = input.exact ? input.relativePath : input.relativePath.trim();
+      // Agents write paths with spaces around them. A name on disk can have them as well.
+      const isExact =
+        trimmedPath !== input.relativePath &&
+        !path.isAbsolute(input.relativePath) &&
+        (yield* fileSystem
+          .exists(path.resolve(input.workspaceRoot, input.relativePath))
+          .pipe(Effect.orElseSucceed(() => false)));
+      const normalizedInputPath = isExact ? input.relativePath : trimmedPath;
       if (path.isAbsolute(normalizedInputPath)) {
         return yield* new WorkspacePathOutsideRootError({
           workspaceRoot: input.workspaceRoot,

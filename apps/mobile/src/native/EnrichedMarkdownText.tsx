@@ -13,6 +13,7 @@ import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import {
   expandAbbreviatedInlineCodePaths,
   linkInlineCodeUrls,
+  markdownWithSpacedFileLinks,
 } from "@t3tools/shared/markdownLinks";
 import {
   markdownWithBlockImages,
@@ -285,7 +286,9 @@ export function MobileEnrichedMarkdownText(
       markdownWithTableBreaks(
         markdownWithHtml(
           compactGithubMarkdownLinks(
-            linkInlineCodeUrls(expandAbbreviatedInlineCodePaths(emojiMarkdown)),
+            markdownWithSpacedFileLinks(
+              linkInlineCodeUrls(expandAbbreviatedInlineCodePaths(emojiMarkdown)),
+            ),
           ),
         ),
       ),

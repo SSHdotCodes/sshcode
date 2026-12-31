@@ -1,4 +1,5 @@
 import type { RuntimeMode } from "@t3tools/contracts";
+import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 import { type LucideIcon, LockIcon, LockOpenIcon, PenLineIcon, SparklesIcon } from "lucide-react";
 
 export const runtimeModeConfig: Record<
@@ -28,3 +29,13 @@ export const runtimeModeConfig: Record<
 };
 
 export const runtimeModeOptions = Object.keys(runtimeModeConfig) as RuntimeMode[];
+
+/** Keep each option's full description for screen readers, but show a common warning once. */
+export function commonRuntimeModeNotice(driver: string) {
+  const note = runtimeModeEnforcementLabel(driver, "full-access");
+  return runtimeModeOptions.every((mode) =>
+    runtimeModeEnforcementLabel(driver, mode).endsWith(note),
+  )
+    ? note
+    : null;
+}

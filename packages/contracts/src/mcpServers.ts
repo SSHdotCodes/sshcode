@@ -266,6 +266,17 @@ export class AgentToolsListError extends Schema.TaggedError<AgentToolsListError>
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+/** Starts one saved server once, to see whether it works. It need not be switched on. */
+export const McpServerCheckInput = Schema.Struct({ name: McpServerName });
+export const McpServerCheck = Schema.Struct({
+  /** Null when it can't be told outside a chat. */
+  works: Schema.NullOr(Schema.Boolean),
+  /** One or two short sentences: how many tools it has, or what is wrong. */
+  text: Schema.String,
+});
+export type McpServerCheck = typeof McpServerCheck.Type;
+
 // ── Servers agents configure themselves ─────────────────────────────
 
 /** Where an agent's own config names a server. */

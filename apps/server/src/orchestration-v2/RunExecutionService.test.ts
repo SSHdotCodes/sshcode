@@ -76,12 +76,19 @@ const ingestingEach = <
     })) satisfies ProviderEventIngestor.ProviderEventIngestorV2Shape["ingestTogether"],
 });
 
+/** A sink for these tests; every run tells it which stop is on its way, so that call always answers. */
+const eventSinkTest = (sink: Partial<EventSink.EventSinkV2["Service"]>) =>
+  Layer.mock(EventSink.EventSinkV2)({
+    setUnrecordedTurnInterrupt: () => Effect.void,
+    ...sink,
+  });
+
 const layerRunExecutionTest = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       McpAppModelContext.layerEmpty,
       Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-      Layer.mock(EventSink.EventSinkV2)({}),
+      eventSinkTest({}),
       IdAllocator.layer,
       Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
         ingestingEach({
@@ -1108,7 +1115,7 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({}),
+            eventSinkTest({}),
             IdAllocator.layer,
             Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
               ingestingEach({
@@ -1137,7 +1144,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             writeIfRunCurrent: (input) =>
               Ref.update(writes, (current) => [...current, ...input.events]).pipe(
                 Effect.as({ committed: true, storedEvents: [] }),
@@ -1485,7 +1492,7 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
                 }),
               ),
           }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             writeWithEffects: (input) =>
               Ref.update(writes, (current) => [
                 ...current,
@@ -1603,7 +1610,7 @@ it.effect.each([
             captureBaseline: () =>
               scenario === "start-guard" ? Effect.void : Effect.die("not reached"),
           }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             writeIfRunCurrent: (input) =>
               Effect.gen(function* () {
                 assert.equal(input.threadId, threadId);
@@ -1786,7 +1793,7 @@ it.effect("releases the event consumer when interruption hits during app-context
           Layer.mock(CheckpointService.CheckpointServiceV2)({
             captureBaseline: () => Effect.void,
           }),
-          Layer.mock(EventSink.EventSinkV2)({}),
+          eventSinkTest({}),
           IdAllocator.layer,
           Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)(
             ingestingEach({
@@ -1890,7 +1897,7 @@ it.effect("ingests new member threads of an owned child after the root turn term
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: () => Effect.succeed([]),
             writeWithEffects: (input) =>
               Effect.gen(function* () {
@@ -2121,7 +2128,7 @@ it.effect("ends a nested native subagent and its thread when the root run is int
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: () => Effect.succeed([]),
             writeWithEffects: (input) =>
               Effect.as(
@@ -2258,7 +2265,7 @@ it.effect(
                 Layer.mock(CheckpointService.CheckpointServiceV2)({
                   captureBaseline: () => Effect.void,
                 }),
-                Layer.mock(EventSink.EventSinkV2)({
+                eventSinkTest({
                   write: () => Effect.succeed([]),
                   writeWithEffects: (input) =>
                     Effect.as(
@@ -2715,7 +2722,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               write: () => Effect.succeed([]),
               writeWithEffects: (input) =>
                 Effect.gen(function* () {
@@ -2921,7 +2928,7 @@ it.effect("a report read after Stop ended the run still clears its background wo
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: () => Effect.succeed([]),
             writeWithEffects: () => Effect.succeed([]),
             writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
@@ -3080,7 +3087,7 @@ it.effect("drops late root provider-thread writes from a superseded attempt", ()
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: () => Effect.succeed([]),
             writeWithEffects: (input) =>
               Effect.gen(function* () {
@@ -3289,7 +3296,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               write: () => Effect.succeed([]),
               writeWithEffects: (input) =>
                 Effect.gen(function* () {
@@ -3466,7 +3473,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               write: () => Effect.succeed([]),
               writeWithEffects: (input) =>
                 Effect.gen(function* () {
@@ -3638,7 +3645,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               write: () => Effect.succeed([]),
               writeWithEffects: (input) =>
                 Effect.gen(function* () {
@@ -4081,7 +4088,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               write: () => Effect.succeed([]),
               writeWithEffects: (input) =>
                 Effect.gen(function* () {
@@ -5759,7 +5766,7 @@ function captureRootRunTermination(input: {
             forThread: () => input.appContext ?? Effect.succeed([]),
           }),
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: (payload) =>
               Effect.gen(function* () {
                 for (const event of payload.events) {
@@ -6286,7 +6293,7 @@ function runBackgroundItemScenario(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             write: () => Effect.succeed([]),
             writeWithEffects: (input) =>
               Effect.gen(function* () {
@@ -6478,7 +6485,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               writeWithEffects: () => Effect.succeed([]),
               writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
             }),
@@ -6718,7 +6725,7 @@ it.effect(
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               captureBaseline: () => Effect.void,
             }),
-            Layer.mock(EventSink.EventSinkV2)({
+            eventSinkTest({
               writeWithEffects: () => Effect.succeed([]),
               writeIfRunCurrent: () => Effect.succeed({ committed: true, storedEvents: [] }),
             }),
@@ -6832,7 +6839,7 @@ it.effect("a turn goes on when its first report finds the database locked for a 
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(EventSink.EventSinkV2)({
+          eventSinkTest({
             writeIfRunCurrent: (input) =>
               Effect.sync(() => {
                 saved(input.events);

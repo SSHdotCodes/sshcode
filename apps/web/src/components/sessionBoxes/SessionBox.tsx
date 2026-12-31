@@ -2,9 +2,11 @@ import { usePrivacyMode, usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { SessionBoxPresentation } from "@t3tools/client-runtime/state/session-boxes";
 import { sessionBoxBaseIconId, type SessionBoxIconId } from "@t3tools/shared/sessionBoxes";
 import { PinIcon } from "lucide-react";
-import { type CSSProperties, type ReactNode, useEffect, useState } from "react";
+import { type CSSProperties, type ReactNode, useState } from "react";
 
+import { useProgressClock } from "~/hooks/useProgressClock";
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { HarnessMascot } from "../HarnessMascot";
 import { SESSION_BOX_FALLBACK_ICONS } from "./sessionBoxFallbackIcons";
 import { sessionBoxIconUrl } from "./sessionBoxIcons";
@@ -99,21 +101,20 @@ export function SessionBoxPainting({
 
 /** Whole minutes of work so far ("12m", "1h 5m"); nothing in the first minute. */
 export function useElapsed(since: string | null): string | null {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (since === null) return;
-    const timer = setInterval(() => setNow(Date.now()), 15_000);
-    return () => clearInterval(timer);
-  }, [since]);
-  if (since === null) return null;
-  const started = Date.parse(since);
-  if (Number.isNaN(started)) return null;
-  const minutes = Math.floor(Math.max(0, now - started) / 60_000);
+  const started = since === null ? NaN : Date.parse(since);
+  const minutes = useProgressClock(Number.isFinite(started), (now) =>
+    Math.floor(Math.max(0, now - started) / 60_000),
+  );
   if (minutes < 1) return null;
   return minutes < 60
     ? `${minutes}m`
     : `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
 }
+
+// Drop offscreen loops altogether. Once the window has paused and played a CSS animation,
+// its play state can override the card's own CSS pause on the next scroll.
+const watchBox = (box: HTMLDivElement | null) =>
+  observeVisibleAnimation(box, (visible) => box?.toggleAttribute("data-box-offscreen", !visible));
 
 /**
  * One chat as a box. The face (topic painting) and hue never change for a chat, so it
@@ -162,6 +163,7 @@ export function SessionBox({
           size={17}
           state={box.mascot}
           still={box.mascot === "idle"}
+          workingCard={box.tone === "working"}
         />
       ) : null}
     </span>
@@ -170,19 +172,22 @@ export function SessionBox({
   const status = (
     <span
       className={cn(
-        "flex min-w-0 items-center gap-1 opacity-70",
-        board ? "text-xs leading-4" : "mt-0.5 text-3xs leading-tight",
+        "flex min-w-0 gap-1 opacity-70",
+        board ? "items-end text-xs leading-4" : "mt-0.5 items-center text-3xs leading-tight",
         box.tone === "asking" && "font-medium text-(--box-asking-ink) opacity-100",
         box.tone === "failed" && "font-medium text-(--box-failed-ink) opacity-100",
       )}
     >
-      <span className="truncate">{board && !privacy ? box.status : box.statusShort}</span>
+      {/* "2 subagents paused until 6:17 AM" is wider than a Board box. */}
+      <span className={board ? "line-clamp-2 min-w-0 text-balance" : "truncate"}>
+        {board && !privacy ? box.status : box.statusShort}
+      </span>
       {elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
       {box.tone === "unread" ? (
         <span
           role="img"
           aria-label="Unread"
-          className="ml-auto size-1.5 shrink-0 rounded-full bg-primary"
+          className="ml-auto size-1.5 shrink-0 self-center rounded-full bg-primary"
         />
       ) : null}
     </span>
@@ -201,6 +206,7 @@ export function SessionBox({
   return (
     <div className={cn("@container w-full", board && "h-full")}>
       <div
+        ref={box.tone === "working" || box.tone === "asking" ? watchBox : undefined}
         data-tone={box.tone}
         style={{ "--box-hue": box.hue } as CSSProperties}
         className={cn(
@@ -224,8 +230,11 @@ export function SessionBox({
               </div>
             </div>
             <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-2">
-              <span className="flex min-w-[30px] justify-center">{marks}</span>
-              {status}
+              {/* A computer's name may take the next line; a long status stays beside the mascot. */}
+              <span className="flex max-w-full min-w-0 items-center gap-2">
+                <span className="flex min-w-[30px] shrink-0 justify-center">{marks}</span>
+                {status}
+              </span>
               {machine ? (
                 <span className="ml-auto max-w-full truncate text-xs text-muted-foreground">
                   {machine}

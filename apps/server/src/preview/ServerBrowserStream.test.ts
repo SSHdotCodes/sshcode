@@ -23,6 +23,7 @@ import { HttpBody, HttpClient, HttpRouter, HttpServer } from "effect/http";
 
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as PreviewBrowser from "./PreviewBrowser.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { routeLayer } from "./ServerBrowserStream.ts";
@@ -386,28 +387,15 @@ it.effect("passes uploaded files to the page's open picker and needs operate sco
 
 const decodeHostSetup = Schema.decodeUnknownEffect(Schema.fromJsonString(PreviewStreamHostSetup));
 
-it.effect.each([
-  {
-    error: new PreviewBrowserHost.PreviewBrowserSandboxError({
-      setupCommand: "sudo sshcode browser setup",
-    }),
-    need: "sandbox",
-  },
-  {
-    error: new PreviewBrowserHost.PreviewBrowserLibrariesError({
-      setupCommand: "sudo sshcode browser setup",
-      libraries: ["libnss3.so"],
-    }),
-    need: "libraries",
-  },
-])("tells viewers the command that sets up the host ($need)", ({ error, need }) =>
+/** What a viewer's socket carries when the page it asks for cannot open. */
+const viewingFails = (cause: unknown) =>
   Effect.gen(function* () {
     const browser = ServerBrowser.ServerBrowser.of({
       clearProfile: () => Effect.void,
       reportProfiles: () => Effect.void,
       openDownload: () => Effect.succeedNone,
       answerFileChooser: () => Effect.succeed(false),
-      attachViewer: () => Effect.fail(new ServerBrowser.ServerBrowserLaunchError({ cause: error })),
+      attachViewer: () => Effect.fail(new ServerBrowser.ServerBrowserLaunchError({ cause })),
     });
     const services = yield* Layer.build(
       HttpRouter.serve(
@@ -427,11 +415,13 @@ it.effect.each([
       .replace("0.0.0.0", "127.0.0.1")
       .replace("[::]", "[::1]");
     const closed = Promise.withResolvers<{ code: number; reason: string }>();
+    const messages: string[] = [];
     yield* Effect.acquireRelease(
       Effect.sync(() => {
         const socket = new WebSocket(
           `${origin}/api/preview-stream/ws?threadId=thread&tabId=tab&wsTicket=one-use-ticket`,
         );
+        socket.addEventListener("message", (event) => messages.push(String(event.data)));
         socket.addEventListener("close", (event) =>
           closed.resolve({ code: event.code, reason: event.reason }),
         );
@@ -439,11 +429,78 @@ it.effect.each([
       }),
       (socket) => Effect.sync(() => socket.close()),
     );
-    const { code, reason } = yield* Effect.promise(() => closed.promise);
+    return { ...(yield* Effect.promise(() => closed.promise)), messages };
+  });
+
+it.effect.each([
+  {
+    error: new PreviewBrowserHost.PreviewBrowserSandboxError({
+      setupCommand: "sudo sshcode browser setup",
+    }),
+    need: "sandbox",
+  },
+  {
+    error: new PreviewBrowserHost.PreviewBrowserLibrariesError({
+      setupCommand: "sudo sshcode browser setup",
+      libraries: ["libnss3.so"],
+    }),
+    need: "libraries",
+  },
+])("tells viewers the command that sets up the host ($need)", ({ error, need }) =>
+  Effect.gen(function* () {
+    const { code, reason, messages } = yield* viewingFails(error);
+    expect(messages).toEqual([]);
     expect(code).toBe(PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE);
     expect(yield* decodeHostSetup(reason)).toEqual({
       need,
       command: "sudo sshcode browser setup",
     });
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  {
+    name: "a failed download",
+    cause: new PreviewBrowser.PreviewBrowserInstallError({ detail: "The disk is full." }),
+    message: "SSHCode could not install its browser: The disk is full.",
+    retrying: false,
+    // What a client that does not know the message takes as a refusal.
+    code: 1008,
+  },
+  {
+    name: "a Chrome that does not start",
+    cause: PreviewBrowserHost.startFailure(
+      new Error("browserType.launch: Timeout 30000ms exceeded."),
+    ),
+    message: "The browser could not start: Chrome gave no answer within 30 seconds.",
+    retrying: false,
+    code: 1008,
+  },
+  {
+    name: "a download that still runs",
+    cause: new PreviewBrowser.PreviewBrowserInstallingError({
+      downloadedBytes: 1,
+      totalBytes: 2,
+      unpacking: false,
+    }),
+    message:
+      "SSHCode is still downloading its browser. The page opens by itself once that is done.",
+    retrying: true,
+    code: 1013,
+  },
+  {
+    name: "a page that closed while it opened",
+    cause: new Error("browserContext.newPage: Target page, context or browser has been closed"),
+    message: "The page could not open. Trying again…",
+    retrying: true,
+    code: 1013,
+  },
+])("tells viewers why the page did not open: $name", ({ cause, message, retrying, code }) =>
+  Effect.gen(function* () {
+    const failed = yield* viewingFails(cause);
+    expect(failed.messages.map((text) => JSON.parse(text))).toEqual([
+      { type: "unavailable", message, retrying },
+    ]);
+    expect(failed.code).toBe(code);
   }).pipe(Effect.scoped),
 );

@@ -1,7 +1,7 @@
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
-import { isComputerAwayBehindRelay } from "./errors.ts";
+import { isRelayOutageError } from "./errors.ts";
 import type { SupervisorConnectionState } from "./model.ts";
 
 function issueKind(state: SupervisorConnectionState) {
@@ -13,14 +13,7 @@ function issueKind(state: SupervisorConnectionState) {
     if (failure.source === "cloud-session") return "cloud-sign-in";
     return "blocked";
   }
-  // The service may have answered that only the computer behind it is away.
-  if (
-    failure?.source === "relay" &&
-    !isComputerAwayBehindRelay(failure) &&
-    (failure.reason === "relay-unavailable" || failure.reason === "timeout")
-  )
-    return "relay";
-  return "unreachable";
+  return isRelayOutageError(failure) ? "relay" : "unreachable";
 }
 
 export interface ConnectionIssue {

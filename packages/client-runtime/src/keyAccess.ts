@@ -8,20 +8,37 @@ import {
 
 import { displayThreadTitle } from "./privacy.ts";
 
+/** What every card says whose yes lets commands get a key that otherwise stays behind an address. */
+export const KEY_ITSELF = "Commands in this chat can also get the key itself";
+
 export type AccessScope = "chat" | "repo";
-export function accessDetails(access: ProjectKeyAccess, scope: AccessScope) {
-  const env = access.keys.some((k) => k.endpoint === null);
+/** `alone`: the chat's computer has no second one, so a folder needs no computer's name. */
+export function accessDetails(
+  access: ProjectKeyAccess,
+  scope: AccessScope,
+  alone = false,
+  itself = false,
+) {
+  // Keys that reach the command itself: a Modal pair, and any key without a known address.
+  const direct = access.keys.filter((k) => k.endpoint === null);
   const { repo } = access;
-  const paths = repo
-    ? [
-        access.chat.device + " · " + repo.root,
-        ...(repo.otherRoot
-          ? [(access.chat.device === "Mac" ? "Remote" : "Mac") + " · " + repo.otherRoot]
-          : []),
-      ]
-    : [];
+  const [only, ...others] = access.keys;
+  const where = scope === "repo" && repo ? "these repo chats" : "this chat and its subagents";
+  const paths = !repo
+    ? []
+    : alone
+      ? [repo.root]
+      : [
+          access.chat.device + " · " + repo.root,
+          ...(repo.otherRoot
+            ? [(access.chat.device === "Mac" ? "Remote" : "Mac") + " · " + repo.otherRoot]
+            : []),
+        ];
   return {
-    heading: "Allow key access?",
+    heading:
+      only && !others.length
+        ? `Use your ${only.title} key in ${scope === "repo" && repo ? "this repo" : "this chat"}?`
+        : "Allow key access?",
     rows: access.keys.map((k) => ({
       id: k.id,
       label: k.title,
@@ -29,13 +46,14 @@ export function accessDetails(access: ProjectKeyAccess, scope: AccessScope) {
     })),
     repo,
     paths,
-    summary:
-      scope === "repo" && repo
-        ? "Any command in these repo chats can use them until you revoke access in Settings."
-        : "Any command in this chat and its subagents can use them until you revoke access in Settings.",
-    notice: env
-      ? "Modal reads its ID and secret from the command’s environment. Only run code you trust."
-      : undefined,
+    summary: `Any command in ${where} can use ${access.keys.length === 1 ? "it" : "them"} until you revoke access in Settings.`,
+    notice: !direct.length
+      ? itself
+        ? `${KEY_ITSELF}. Only run code you trust.`
+        : undefined
+      : direct.every((k) => k.partnerId)
+        ? "Modal reads its ID and secret from the command’s environment. Only run code you trust."
+        : "SSHCode doesn’t know this provider, so each command gets the key itself. Only run code you trust.",
     confirm: scope === "repo" && repo ? "Allow for this repo" : "Allow for this chat",
   };
 }
@@ -87,7 +105,11 @@ export function activeKeyApprovals(keys: readonly ApiKeyMetadata[], now: number)
       return {
         id: grant.id,
         title: grant.repo?.name ?? displayThreadTitle(grant.chat.title),
-        scope: grant.repo ? "All chats in repo" : "Chat",
+        scope: grant.repo
+          ? "All chats in repo"
+          : grant.itself
+            ? "Chat, commands get the key"
+            : "Chat",
         date,
         onMac,
         copied,

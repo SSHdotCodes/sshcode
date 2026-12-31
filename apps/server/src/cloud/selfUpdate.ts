@@ -21,6 +21,7 @@ import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
 
 import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
+import { announcePlannedRestart } from "../orchestration-v2/PlannedRestart.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import {
   ensurePinnedRuntimeInstalled,
@@ -213,6 +214,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             ),
           ),
           Effect.tap(() => onHandoffAccepted()),
+          Effect.tap(() => announcePlannedRestart),
         ),
       );
 

@@ -63,7 +63,7 @@ import {
 } from "./workflowGraph";
 import type { ModelDescription } from "./workflowModels";
 import { useNow } from "./useNow";
-import { ModelChip } from "./WorkflowStatus";
+import { agentNeedsYou, ModelChip } from "./WorkflowStatus";
 import styles from "./workflows.module.css";
 
 export type Highlight = "added" | "changed";
@@ -374,6 +374,7 @@ function AgentFan({ box }: { readonly box: RunBox }) {
                   type="button"
                   className={`${styles.fanCard} ${styles.noDrag}`}
                   data-status={agent.status}
+                  data-needs={agentNeedsYou(agent) || undefined}
                   data-selected={agent.threadId === canvas.selectedThreadId ? "true" : undefined}
                   style={style}
                   aria-label={`${agent.title}: ${AGENT_STATUS_LABEL[agent.status]}`}
@@ -447,6 +448,7 @@ export const AgentNodeView = memo(function AgentNodeView({
       data-issue={issue ? "true" : "false"}
       data-highlight={highlight}
       data-status={status}
+      data-needs={box?.agents.some(agentNeedsYou) || undefined}
       data-clickable={box ? "true" : undefined}
       style={accentStyle(node.color)}
       onDoubleClick={(event) => {

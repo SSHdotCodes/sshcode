@@ -3,11 +3,12 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   resolveSubagentMetadata,
   subagentActivityLine,
+  subagentAwayLabel,
   subagentLine,
-  SUBAGENT_WAITS_ON_LEAD,
+  subagentSilence,
+  subagentWaitLine,
   type SubagentNeed,
 } from "@t3tools/client-runtime/state/subagent-display";
-import { subagentWaitsOn } from "@t3tools/client-runtime/state/threads";
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
 import type {
@@ -19,13 +20,14 @@ import type {
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
-import { subagentBackgroundWaitLabel } from "@t3tools/shared/chatControls";
 import { SquareIcon } from "lucide-react";
 import { memo, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
 import { useProject, useThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { useNowMinuteValue } from "../../hooks/useNowMinute";
+import { useClockTimeFormatter } from "../../hooks/useClockTimeFormatter";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
@@ -95,7 +97,8 @@ export function SubagentListRowLink(
 ) {
   const { agent, rowEnvironmentId, title } = props;
   const elsewhere = rowEnvironmentId !== props.environmentId;
-  const label = useEnvironment(elsewhere ? rowEnvironmentId : null)?.label;
+  const otherComputer = useEnvironment(elsewhere ? rowEnvironmentId : null);
+  const label = otherComputer?.label;
   const privateLabel = usePrivacyLabel();
   const computer = label && privateLabel("Computer", rowEnvironmentId, label);
   const childRef = scopeThreadRef(rowEnvironmentId, props.threadId);
@@ -103,6 +106,11 @@ export function SubagentListRowLink(
   // A subagent the lead kept no record of still has its own chat's state and words.
   const status = agent?.status ?? recordlessStatus(props.status);
   const working = isActiveSubagentStatus(status);
+  // The lead's own computer being away is said once, above the message box.
+  const away =
+    props.needsYou === null && agent?.usageLimitPause === undefined
+      ? subagentAwayLabel(status, otherComputer?.connection.phase)
+      : null;
   const childProject = useProject(
     shell === null ? null : { environmentId: rowEnvironmentId, projectId: shell.source.projectId },
   );
@@ -113,20 +121,17 @@ export function SubagentListRowLink(
     modelOptions: agent?.modelSelection?.options,
     provider: props.provider,
   });
+  const formatClockTime = useClockTimeFormatter();
+  const silence = useNowMinuteValue((now) =>
+    working ? (subagentSilence(shell?.source, now, formatClockTime) ?? "") : "",
+  );
   const line = subagentLine({
     status,
     needsYou: props.needsYou,
     usageLimitPause: agent?.usageLimitPause,
-    waitLabel:
-      working && shell !== null
-        ? subagentWaitsOn(shell.source) === "lead"
-          ? SUBAGENT_WAITS_ON_LEAD
-          : subagentBackgroundWaitLabel({
-              runtimeStatus: shell.runtime?.status ?? null,
-              longRunningWork: shell.longRunningWork,
-            })
-        : null,
-    activity: working ? subagentActivityLine(shell?.source) : null,
+    away,
+    waitLabel: working && shell !== null ? subagentWaitLine(shell) : null,
+    activity: working ? silence || subagentActivityLine(shell?.source) : null,
     progress: agent?.progress,
     result: agent?.result ?? agent?.error ?? (working ? null : shell?.source.replyPreview),
   });
@@ -136,7 +141,7 @@ export function SubagentListRowLink(
     .join(" · ");
   const finishedAt = agent?.completedAt ?? shell?.latestRun?.completedAt ?? null;
   const time: ReactNode =
-    agent?.usageLimitPause !== undefined ? null : working ? (
+    agent?.usageLimitPause !== undefined || away !== null ? null : working ? (
       agent === undefined ? null : (
         <AgentElapsed agent={agent} compact />
       )
@@ -149,7 +154,7 @@ export function SubagentListRowLink(
         model={model}
         driver={agent?.driver ?? props.provider?.driver}
         provider={props.provider}
-        status={agent?.usageLimitPause === undefined ? props.status : null}
+        status={agent?.usageLimitPause === undefined && away === null ? props.status : null}
         needsYou={props.needsYou !== null}
       />
       <span className="min-w-0 flex-1 text-left">
@@ -224,7 +229,7 @@ export function SubagentListRowLink(
             provider={props.provider}
             providers={props.providers}
             driver={agent.driver}
-            elapsed={agent.usageLimitPause ? null : <AgentElapsed agent={agent} />}
+            elapsed={agent.usageLimitPause || away !== null ? null : <AgentElapsed agent={agent} />}
             status={agent.status}
             result={agent.result}
             progress={agent.progress}

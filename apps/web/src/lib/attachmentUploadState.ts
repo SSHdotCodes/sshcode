@@ -56,6 +56,28 @@ export function attachmentUploadBlockReason(input: {
   return null;
 }
 
+interface SentAttachment {
+  readonly id: string;
+  readonly sizeBytes: number;
+}
+
+/** How much of a sent message's files has arrived, from 0 to 1. Null once none is on its way. */
+export function sentFilesProgress(
+  attachments: ReadonlyArray<SentAttachment>,
+  uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>,
+): number | null {
+  let uploading = false;
+  let total = 0;
+  let arrived = 0;
+  for (const { id, sizeBytes } of attachments) {
+    const upload = uploadsByImageId[id];
+    if (upload?.status === "uploading") uploading = true;
+    total += sizeBytes;
+    arrived += sizeBytes * (upload?.status === "uploading" ? upload.progress : 1);
+  }
+  return uploading && total > 0 ? arrived / total : null;
+}
+
 export function formatAttachmentUploadProgress(progress: number): string {
   const bounded = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
   return `${Math.floor(bounded * 100)}%`;

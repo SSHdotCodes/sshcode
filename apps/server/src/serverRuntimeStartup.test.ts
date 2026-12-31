@@ -7,6 +7,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -274,6 +275,80 @@ it.effect("finds the first active, non-subagent bootstrap chat in the project", 
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
+it.effect("tells first-run setup which project and chat this start created", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const sql = yield* SqlClient.SqlClient;
+    const projectId = ProjectId.make("first-folder");
+    const threadId = ThreadId.make("first-chat");
+    const now = "2026-01-01T00:00:00.000Z";
+    const welcome = (created: boolean) =>
+      ServerRuntimeStartup.resolveAutoBootstrapWelcomeTargets.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, {
+          ...config,
+          autoBootstrapProjectFromCwd: true,
+        }),
+        Effect.provide(
+          Layer.merge(
+            Layer.mock(ProjectService.ProjectService)({
+              bootstrap: (input) =>
+                Effect.succeed({
+                  created,
+                  project: {
+                    id: projectId,
+                    title: input.title,
+                    workspaceRoot: input.workspaceRoot,
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: now,
+                    updatedAt: now,
+                    deletedAt: null,
+                  },
+                }),
+            }),
+            Layer.mock(ThreadLaunch.ThreadLaunchService)({
+              launch: () =>
+                Effect.succeed({ threadId, resumed: false } as ThreadLaunch.ThreadLaunchResult),
+            }),
+          ),
+        ),
+      );
+    const ids = { bootstrapProjectId: projectId, bootstrapThreadId: threadId };
+    assert.deepEqual(yield* welcome(true), {
+      ...ids,
+      bootstrapProjectCreated: true,
+      bootstrapThreadCreated: true,
+    });
+    assert.deepEqual(yield* welcome(false), {
+      ...ids,
+      bootstrapProjectCreated: false,
+      bootstrapThreadCreated: true,
+    });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_threads (
+        thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+        payload_json, created_at, updated_at, archived_at, deleted_at
+      ) VALUES (${threadId}, ${projectId}, '', 'codex', 'full-access', 'default', '{}', ${now}, ${now}, NULL, NULL)
+    `;
+    assert.deepEqual(yield* welcome(false), {
+      ...ids,
+      bootstrapProjectCreated: false,
+      bootstrapThreadCreated: false,
+    });
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-first-folder-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+        SqlitePersistenceMemory,
+        ServerSettings.layerTest(),
+        NodeServices.layer,
+      ),
+    ),
+  ),
+);
+
 it.effect("starts without a first chat when the start folder's provider is switched off", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("start-folder");
@@ -420,7 +495,7 @@ it.effect.each(["saved", "built-in", "all"])("skips hidden startup models (%s)",
     );
     if (kind === "all") {
       assert.isEmpty(launched);
-      assert.deepEqual(targets, { bootstrapProjectId: projectId });
+      assert.deepEqual(targets, { bootstrapProjectId: projectId, bootstrapProjectCreated: true });
     } else {
       assert.deepEqual(launched, [{ instanceId, model: "shown" }]);
     }

@@ -11,7 +11,12 @@ import {
 import type { EnvironmentThread } from "@t3tools/client-runtime/state/shell";
 import * as media from "@t3tools/client-runtime/thread-media";
 import { EMPTY_THREAD_HISTORY_META } from "@t3tools/client-runtime/state/threads";
-import { MessageId, type MonitorInfo, RunId } from "@t3tools/contracts";
+import {
+  MessageId,
+  type MonitorInfo,
+  RunId,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
+} from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -239,6 +244,37 @@ const onlyTheTimeline = {
   MessagesTimeline: ["timelineEntries"],
 };
 
+it("drops the previous provider's context limit at selection and restores it on return", async () => {
+  const usage = { usedTokens: 42_000, maxTokens: 200_000 };
+  also = {
+    thread: { ...base.thread, activeProviderThreadId: "original" },
+    providerThreads: [
+      {
+        id: "original",
+        providerInstanceId: thread.providerInstanceId,
+        updatedAt: now,
+        contextUsage: usage,
+      },
+    ],
+  };
+  chatShows(question);
+  live.shell = thread;
+  await draw();
+  const meter = () => drawn.get("ChatComposer")!.at(-1)!.activeContextWindow;
+  expect(meter()).toMatchObject(usage);
+  live.shell = {
+    ...thread,
+    providerInstanceId: "claude",
+    modelSelection: { instanceId: "claude", model: "other-model" },
+  };
+  await draw();
+  expect(meter()).toBeNull();
+  expect(drawn.get("ThreadDetailsPanel")!.at(-1)!.usage).toMatchObject({ contextWindow: null });
+  live.shell = thread;
+  await draw();
+  expect(meter()).toMatchObject(usage);
+});
+
 it("streamed text and tool output redraw the timeline, not the message box beside it", async () => {
   expect(await changedBy(() => {})).toEqual({ ...onlyTheTimeline, MessagesTimeline: [] });
   expect(await changedBy(() => chatShows(question, answer("One two")))).toEqual(onlyTheTimeline);
@@ -271,6 +307,17 @@ it("an unrelated change to the chat leaves the timeline alone", async () => {
   expect(drawn.get("ChatComposer")!.length).toBeGreaterThan(composer);
   expect(drawn.get("ChatComposer")!.at(-1)!.stopHelperSummary).toContain("Watch tests");
   expect(drawn.get("MessagesTimeline")!.length).toBe(timeline);
+});
+
+it("measuring a long chat leaves the expanded composer alone when collapse is off", async () => {
+  const composer = drawn.get("ChatComposer")!;
+  const report = drawn.get("MessagesTimeline")!.at(-1)!.onContentOverflowChange as (
+    overflows: boolean,
+  ) => void;
+  for (const overflows of [true, false]) {
+    await act(() => report(overflows));
+    expect(drawn.get("ChatComposer")).toHaveLength(composer.length);
+  }
 });
 
 it("a word reaches the timeline without waking the rest of the chat", async () => {
@@ -427,6 +474,50 @@ it("a chat with subagents and a task list keeps its message box while text arriv
   also = { subagents: [{ ...subagent, status: "completed", completedAt: now }], plans: [] };
   const finished = await changedBy(() => chatShows(question, answer("One two")));
   expect(finished.ChatComposer).toEqual(expect.arrayContaining(["bannerItems"]));
+});
+
+it("points to a key request whose card is out of sight, and steadily while text arrives", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const id = `${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}api-key:stripe`;
+    const request = row(id, {
+      type: "secret_request",
+      secretStatus: "pending",
+      label: "Stripe test key",
+      reason: "To call Stripe",
+    });
+    const notice = () =>
+      (drawn.get("ChatComposer")!.at(-1)!.bannerItems as Array<Props>).find(
+        ({ title }) => title === "Needs a key",
+      );
+    const shell = live.shell as typeof thread;
+    live.shell = {
+      ...shell,
+      source: {
+        ...shell.source,
+        pendingRuntimeRequest: { id, kind: "user_input", createdAt: now },
+      },
+    };
+    await changedBy(() => chatShows(question, request, answer("One")));
+    expect(notice()).toBeUndefined();
+    await act(async () => vi.advanceTimersByTime(300));
+    expect(notice()).toMatchObject({ description: "Stripe test key" });
+    expect(await changedBy(() => chatShows(question, request, answer("One two")))).toEqual(
+      onlyTheTimeline,
+    );
+
+    const show = (notice()!.actions as { props: { onClick: () => void } }).props.onClick;
+    await act(async () => show());
+    expect(drawn.get("MessagesTimeline")!.at(-1)!.mediaJump).toMatchObject({
+      item: { sourceItemId: id },
+    });
+
+    live.shell = shell;
+    await draw();
+    expect(notice()).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([true, false])(

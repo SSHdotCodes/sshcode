@@ -3,7 +3,11 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
 
-vi.mock("../ChatMarkdown", () => ({ default: ({ text }: { text: string }) => <p>{text}</p> }));
+vi.mock("../ChatMarkdown", () => ({
+  default: ({ text, externalContent }: { text: string; externalContent?: boolean }) => (
+    <p data-external={String(externalContent === true)}>{text}</p>
+  ),
+}));
 vi.mock("../media/MediaVideoPlayer", () => ({ MediaVideoPlayer: "video" }));
 
 import { PullRequestMarkdown, PullRequestMarkdownContext } from "./PullRequestMarkdown";
@@ -29,9 +33,9 @@ it("shows a picture that was uploaded to a merge request", async () => {
       </PullRequestMarkdownContext>,
     );
   });
-  expect(page.root.findByType("p").children).toEqual([
-    `Before\n\n![shot](https://gitlab.com/acme/web/${upload})`,
-  ]);
+  const rendered = page.root.findByType("p");
+  expect(rendered.children).toEqual([`Before\n\n![shot](https://gitlab.com/acme/web/${upload})`]);
+  expect(rendered.props["data-external"]).toBe("true");
   await act(async () => page.unmount());
   vi.unstubAllGlobals();
 });

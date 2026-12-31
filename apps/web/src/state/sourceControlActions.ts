@@ -20,6 +20,7 @@ import {
   type SourceControlProviderKind,
   type SourceControlRepositoryVisibility,
   type ThreadId,
+  type VcsUndoCommitInput,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -37,6 +38,7 @@ import { vcsActionManager, vcsEnvironment } from "./vcs";
 export type SourceControlActionKind =
   | "init"
   | "pull"
+  | "undoCommit"
   | "publishRepository"
   | "runStackedAction"
   | "preparePullRequestThread";
@@ -67,6 +69,7 @@ interface SourceControlActionState<
 const ACTION_OPERATION = {
   init: "init",
   pull: "pull",
+  undoCommit: "undo_commit",
   publishRepository: "publish_repository",
   runStackedAction: "run_change_request",
   preparePullRequestThread: "prepare_pull_request_thread",
@@ -184,30 +187,59 @@ export function useVcsInitAction(scope: SourceControlActionScope) {
 
 export function useVcsPullAction(scope: SourceControlActionScope) {
   const pull = useAtomCommand(vcsEnvironment.pull, { reportFailure: false });
-  const action = useCallback(async () => {
-    const target = resolveScope(scope);
-    if (target === null) {
-      return AsyncResult.failure<never, VcsActionUnavailableError>(
-        Cause.fail(
-          new VcsActionUnavailableError({
-            operation: "pull",
-            environmentId: scope.environmentId,
-            cwd: scope.cwd,
-          }),
-        ),
-      );
-    }
-    return pull({
-      environmentId: target.environmentId,
-      input: { cwd: target.cwd },
-    });
-  }, [pull, scope]);
+  const action = useCallback(
+    async (options?: { readonly joinDiverged: boolean }) => {
+      const target = resolveScope(scope);
+      if (target === null) {
+        return AsyncResult.failure<never, VcsActionUnavailableError>(
+          Cause.fail(
+            new VcsActionUnavailableError({
+              operation: "pull",
+              environmentId: scope.environmentId,
+              cwd: scope.cwd,
+            }),
+          ),
+        );
+      }
+      return pull({
+        environmentId: target.environmentId,
+        input: { cwd: target.cwd, ...(options?.joinDiverged ? { joinDiverged: true } : {}) },
+      });
+    },
+    [pull, scope],
+  );
   return useAction({
     kind: "pull",
     label: "Pulling latest changes…",
     scope,
     action,
   });
+}
+
+export function useVcsUndoCommitAction(scope: SourceControlActionScope) {
+  const undoCommit = useAtomCommand(vcsEnvironment.undoCommit, { reportFailure: false });
+  const action = useCallback(
+    async (expected: Omit<VcsUndoCommitInput, "cwd">) => {
+      const target = resolveScope(scope);
+      if (target === null) {
+        return AsyncResult.failure<never, VcsActionUnavailableError>(
+          Cause.fail(
+            new VcsActionUnavailableError({
+              operation: "undo_commit",
+              environmentId: scope.environmentId,
+              cwd: scope.cwd,
+            }),
+          ),
+        );
+      }
+      return undoCommit({
+        environmentId: target.environmentId,
+        input: { cwd: target.cwd, ...expected },
+      });
+    },
+    [scope, undoCommit],
+  );
+  return useAction({ kind: "undoCommit", label: "Undoing the commit…", scope, action });
 }
 
 export function useGitStackedAction(scope: SourceControlActionScope) {

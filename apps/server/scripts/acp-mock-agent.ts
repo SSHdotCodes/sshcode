@@ -2214,7 +2214,10 @@ const program = Effect.gen(function* () {
       if (qaFixture && promptMentions(request.prompt, "qa:hold")) {
         const gatePath = promptArgument(request.prompt, "qa:hold").split(/\s+/u, 1)[0] ?? "";
         if (gatePath.length > 0) {
-          if (qaSteering) heldQaSessions.add(requestedSessionId);
+          if (qaSteering) {
+            heldQaSessions.add(requestedSessionId);
+            NodeFS.appendFileSync(qaSteering + ".holds", gatePath + "\n", { mode: 0o600 });
+          }
           const deadline = (yield* Clock.currentTimeMillis) + 300_000;
           while ((yield* Clock.currentTimeMillis) < deadline) {
             if (cancelledSessions.has(requestedSessionId)) {

@@ -76,6 +76,7 @@ export function TerminalSessionChat(props: {
   );
   const allowed = useAtomValue(claudeRcEnvironment.command.permissionAtom(props.environmentId));
   const run = useAtomCommand(claudeRcEnvironment.command, { reportFailure: false });
+  const sessionKey = `terminal-session:${props.environmentId}:${props.session.id}`;
   const [text, setText] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -114,6 +115,7 @@ export function TerminalSessionChat(props: {
       setSendError("That message is too long.");
       return;
     }
+    const requestId = terminalReplyIds.forSend(sessionKey, draft, uuidv4);
     setSending(true);
     setSendError(null);
     const result = await run({
@@ -122,13 +124,13 @@ export function TerminalSessionChat(props: {
         action: "send",
         sessionId: props.session.id,
         text: draft,
-        requestId: terminalReplyIds.forSend(props.session.id, draft, uuidv4),
+        requestId,
       },
     });
     setSending(false);
     if (result._tag === "Success") {
-      terminalReplyIds.sent(props.session.id);
-      setText((current) => composerTextAfterSend(current, draft, true));
+      if (terminalReplyIds.sent(sessionKey, requestId))
+        setText((current) => composerTextAfterSend(current, draft, true));
       return;
     }
     if (!isAtomCommandInterrupted(result)) {
@@ -271,7 +273,7 @@ export function TerminalSessionChat(props: {
                 value={text}
                 placeholder="Message the terminal session"
                 onChangeText={(next) => {
-                  terminalReplyIds.edited(props.session.id, next);
+                  terminalReplyIds.edited(sessionKey, next);
                   setText(next);
                 }}
                 onSubmit={() => void send()}

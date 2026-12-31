@@ -47,6 +47,7 @@ export const CodexScanState = Schema.Struct({
   speed: Schema.mutableKey(Schema.Literals(["standard", "fast", "ultrafast"])),
   sessionId: Schema.mutableKey(Schema.String),
   lastUsageSignature: Schema.mutableKey(Schema.NullOr(Schema.String)),
+  lastTotalTokens: Schema.mutableKey(Schema.NullOr(Schema.Finite)),
   sawSessionMeta: Schema.mutableKey(Schema.Boolean),
   /** While true, leading usage events are re-stamped copies of parent history. */
   suppressingForkCopies: Schema.mutableKey(Schema.Boolean),
@@ -63,6 +64,7 @@ export function initialCodexScanState(): CodexScanState {
     speed: "standard",
     sessionId: "",
     lastUsageSignature: null,
+    lastTotalTokens: null,
     sawSessionMeta: false,
     suppressingForkCopies: false,
     forkCopyAnchorMs: 0,
@@ -209,17 +211,26 @@ function parseCodexRecord(parsed: unknown, state: CodexScanState): UsageRecord |
   if (timestampMs === null) return null;
   if (state.model.length === 0) return null;
 
-  // Codex re-emits an unchanged token_count on some stream boundaries. Summing
-  // those would double count, so identical consecutive payloads are skipped.
+  // Stream boundaries replay the last counts. Two real responses can also
+  // cost exactly the same; only an advancing session total tells them apart.
+  const cumulative = (info as Record<string, unknown>)["total_token_usage"];
+  const total =
+    typeof cumulative === "object" && cumulative !== null
+      ? tokenCount((cumulative as Record<string, unknown>)["total_tokens"]) || null
+      : null;
   const signature = JSON.stringify(lastRecord);
-  if (signature === state.lastUsageSignature) {
-    // An identical payload cannot tell a replay from an equal new response.
+  if (
+    signature === state.lastUsageSignature &&
+    (total === null || state.lastTotalTokens === null || total <= state.lastTotalTokens)
+  ) {
+    if (total !== null) state.lastTotalTokens = total;
     // Do not let an ambiguous completion stretch the next measured response.
     state.responseStartMs = null;
     state.responseEndMs = null;
     return null;
   }
   state.lastUsageSignature = signature;
+  state.lastTotalTokens = total;
 
   // In a forked rollout the copied parent history was already counted from the
   // parent's own file. Drop the leading burst; the first usage event separated
@@ -311,7 +322,7 @@ export const codexUsageFormat: TranscriptUsageFormat<CodexScanState> = {
       thread_settings: { service_tier: true },
       forked_from_id: true,
       source: { subagent: { thread_spawn: { parent_thread_id: true } } },
-      info: { last_token_usage: true },
+      info: { last_token_usage: true, total_token_usage: { total_tokens: true } },
     },
   },
   // `turn_context`, `thread_settings_applied` and `session_meta` lines hold no

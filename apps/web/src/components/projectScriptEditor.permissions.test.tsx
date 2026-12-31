@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const permissions = vi.hoisted(() => ({ canWriteSettings: false, canEditProject: true }));
 
-vi.mock("~/state/session", () => ({
+vi.mock("~/state/session", async (original) => ({
+  ...(await original<typeof import("~/state/session")>()),
   readEnvironmentScope: (_id: EnvironmentId, scope: AuthEnvironmentScope) =>
     scope === AuthOrchestrationOperateScope
       ? permissions.canEditProject

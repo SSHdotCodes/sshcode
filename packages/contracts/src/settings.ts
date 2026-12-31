@@ -23,6 +23,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { AnnouncedReset } from "./providerUsageLimits.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
@@ -1326,6 +1327,15 @@ export const StorageCleanupReport = Schema.Struct({
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
+/** How full a computer's disk is and what SSHCode has on it, for Settings > Storage. */
+export const StorageUse = Schema.Struct({
+  freeBytes: Schema.NullOr(Schema.Number),
+  totalBytes: Schema.NullOr(Schema.Number),
+  /** Named for people. A size is null when it took too long to read. */
+  parts: Schema.Array(Schema.Struct({ name: Schema.String, bytes: Schema.NullOr(Schema.Number) })),
+});
+export type StorageUse = typeof StorageUse.Type;
+
 /** Exact names relative to a checkout, portable across computers. */
 export function parseKeptWorktreePaths(value: string) {
   if (value.trim() === "") return [];
@@ -1374,6 +1384,25 @@ export const SharedKey = Schema.Struct({
 });
 export type SharedKey = typeof SharedKey.Type;
 
+const isDoneTime = Schema.is(Schema.Int);
+// A newer mark must not make all the other offers reappear. Files keep the
+// unrecognized entries separately, while a client only sees dates it can use.
+const OverviewDone = Schema.Record(
+  Schema.String,
+  Schema.Union([Schema.Int, Schema.Unknown.annotate({ neverWritten: true })]),
+).pipe(
+  Schema.decodeTo(
+    Schema.Record(Schema.String, Schema.Int),
+    SchemaTransformation.transform({
+      decode: (marks) =>
+        Object.fromEntries(
+          Object.entries(marks).filter((pair): pair is [string, number] => isDoneTime(pair[1])),
+        ),
+      encode: (marks) => marks,
+    }),
+  ),
+);
+
 /**
  * Choices the owner's devices share, each with when it was made (epoch ms). Servers and devices
  * combine copies with `mergeSharedChoices`, so the newest choice ends up on all of them.
@@ -1399,7 +1428,7 @@ export const SharedChoices = Schema.Struct({
     Schema.Struct({ value: Schema.Literals(["rings", "bars"]), at: Schema.Int }),
   ),
   /** Overview offers already acted on, by offer id, with when. */
-  overviewDone: Schema.optionalKey(Schema.Record(Schema.String, Schema.Int)),
+  overviewDone: Schema.optionalKey(OverviewDone),
 });
 export type SharedChoices = typeof SharedChoices.Type;
 
@@ -1739,6 +1768,12 @@ export const ServerSettings = Schema.Struct({
   usagePlanPrices: Schema.Record(TrimmedNonEmptyString, UsagePlanPrice).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Early limit resets providers announced, by driver. */
+  announcedResets: Schema.Record(ProviderDriverKind, AnnouncedReset).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** Look for posts on X that announce an early Codex reset. Needs X search. */
+  watchAnnouncedResets: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
    * Exact model ID to the model its usage counts as, such as a preview slug to
    * its released name. The mapped model is priced and reported as its target.
@@ -2181,6 +2216,9 @@ export const ServerSettingsPatch = Schema.Struct({
   usagePlanPrices: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(UsagePlanPrice)),
   ),
+  /** Each entry replaces one driver's. Taking one back sets its `by` to now. */
+  announcedResets: Schema.optionalKey(Schema.Record(ProviderDriverKind, AnnouncedReset)),
+  watchAnnouncedResets: Schema.optionalKey(Schema.Boolean),
   /** Each entry replaces one model's mapping; `null` removes it. */
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),

@@ -59,6 +59,141 @@ it.live("keeps leading file filters in case-insensitive regex searches", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live(
+  "filters files before filling a result page without interpreting paths as search text",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "filtered-content-" });
+      for (const name of [
+        "build/out.ts",
+        "src/one.test.ts",
+        "src/old draft/two.ts",
+        "src/[id]/two.ts",
+        "docs/readme.md",
+      ]) {
+        const file = path.join(cwd, name);
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(
+          file,
+          name === "build/out.ts" ? "Retry\n".repeat(150) : "Retry\n",
+        );
+      }
+      const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+      const search = (include: string, exclude: string, limit = 10) =>
+        index.searchContents({
+          query: "^retry$",
+          useRegex: true,
+          caseSensitive: false,
+          wholeWord: true,
+          limit,
+          fileFilters: { include, exclude },
+        });
+      const selected = yield* search("src/**/*.ts, *.md", "*.test.ts, src/old draft/");
+      expect(selected.matches.map((match) => match.path).toSorted()).toEqual([
+        "docs/readme.md",
+        "src/[id]/two.ts",
+      ]);
+      expect(selected.fileFiltersApplied).toBe(true);
+      expect(selected.truncated).toBe(false);
+      const single = yield* search("src/[id]/", "", 1);
+      expect(single.matches.map((match) => match.path)).toEqual(["src/[id]/two.ts"]);
+      expect((yield* search("", "build/, *.ts")).matches.map((match) => match.path)).toEqual([
+        "docs/readme.md",
+      ]);
+      expect((yield* search("*.ts", "**/*.ts")).matches).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("plain search keeps alignment, tabs and literal backslashes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const lines = [
+      "id = 1",
+      "  id  =  1  ",
+      "a\tb",
+      "a b",
+      "C:\\new",
+      "Å  b.c",
+      "Å  bxc",
+      "  a = b/c[i];",
+      "  ok && !check();",
+    ];
+    for (const name of ["values.txt", "values.log"])
+      yield* fs.writeFileString(path.join(cwd, name), lines.join("\n"));
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+    for (const caseSensitive of [false, true]) {
+      const find = (query: string) =>
+        index
+          .searchContents({ query, limit: 20, caseSensitive, wholeWord: false, useRegex: false })
+          .pipe(Effect.map(({ matches }) => matches.map((match) => match.lineNumber)));
+      expect(yield* find("  id  =  1  ")).toEqual([2, 2]);
+      expect(yield* find("a\tb")).toEqual([3, 3]);
+      expect(yield* find("C:\\new")).toEqual([5, 5]);
+      expect(yield* find("\\n")).toEqual([5, 5]);
+      expect(yield* find("*.txt id  =  1")).toEqual([2]);
+      expect(yield* find("  a = b/c[i];")).toEqual([8, 8]);
+      expect(yield* find("  ok && !check();")).toEqual([9, 9]);
+      expect(yield* find("å  b.c")).toEqual(caseSensitive ? [] : [6, 6]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("whole words and phrases still match after more than 100 partial matches", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const lines =
+      "WHERE thread_id = 1\n".repeat(110) +
+      "WHERE thread.id = 1\nwhere thread\nwhere threadπ\na a a\n";
+    yield* fs.writeFileString(path.join(cwd, "query.sql"), lines);
+    yield* fs.writeFileString(path.join(cwd, "other.txt"), "WHERE thread\n");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+    const search = (query: string, caseSensitive = false) =>
+      index.searchContents({ query, limit: 20, caseSensitive, wholeWord: true, useRegex: false });
+    for (const query of ["*.sql WHERE thread", "WHERE thread *.sql", "*.sql thread"]) {
+      const result = yield* search(query);
+      expect(
+        result.matches.map(({ lineNumber }) => lineNumber),
+        query,
+      ).toEqual([111, 112]);
+      expect(result.truncated).toBe(false);
+    }
+    expect(
+      (yield* search("WHERE thread", true)).matches
+        .map(({ lineNumber }) => lineNumber)
+        .sort((a, b) => a - b),
+    ).toEqual([1, 111]);
+    expect((yield* search("a a")).matches[0]?.matchRanges).toEqual([
+      { start: 0, end: 3 },
+      { start: 2, end: 5 },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("regex search preserves indentation before an escaped brace", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    yield* fs.writeFileString(path.join(cwd, "notes.md"), "{ item\n  { item\n  {  item\n");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+    for (const caseSensitive of [false, true]) {
+      const find = (query: string) =>
+        index
+          .searchContents({ query, limit: 20, caseSensitive, wholeWord: false, useRegex: true })
+          .pipe(Effect.map(({ matches }) => matches.map((match) => match.lineNumber)));
+      expect(yield* find("  \\{ item")).toEqual([2]);
+      expect(yield* find("*.md   \\{  item")).toEqual([3]);
+      expect(yield* find("^ {2}\\{  item")).toEqual([3]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("finds a file in a folder whose name has square brackets", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -372,6 +507,63 @@ it.effect("keeps returned FileFinder creation diagnostics out of the cause chain
     });
     expect(error.cause).toBeUndefined();
   }),
+);
+
+it.effect(
+  "reads ignore rules during content scans and applies the new rules on the next search",
+  () =>
+    Effect.gen(function* () {
+      const ok = <A>(value: A) => ({ ok: true as const, value });
+      let scanning = true;
+      const reads: boolean[] = [];
+      const finder = {
+        destroy: vi.fn(),
+        waitForIndexReady: async () => {
+          scanning = false;
+          return ok(true);
+        },
+        getScanProgress: () => ok({ isScanning: scanning, isWarmupComplete: !scanning }),
+        scanFiles: () => {
+          scanning = true;
+          return ok(undefined);
+        },
+        grep: () =>
+          ok({
+            items: ["a.ts", "b.ts"].map((relativePath) => ({
+              relativePath,
+              lineNumber: 1,
+              lineContent: "lamp",
+              matchRanges: [[0, 4]],
+            })),
+            nextCursor: null,
+          }),
+      } as unknown as FileFinder;
+      vi.spyOn(FileFinder, "create").mockReturnValueOnce(ok(finder));
+      let ignore = "b.ts";
+      const index = yield* WorkspaceSearchIndex.make(
+        "/project",
+        "content",
+        Effect.sync(() => {
+          reads.push(scanning);
+          return { paths: new Set([ignore]), filters: "" };
+        }),
+      );
+      const paths = index
+        .searchContents({
+          query: "lamp",
+          limit: 10,
+          wholeWord: false,
+          caseSensitive: false,
+          useRegex: false,
+        })
+        .pipe(Effect.map((result) => result.matches.map((match) => match.path)));
+      expect(yield* paths).toEqual(["a.ts"]);
+      expect(yield* paths).toEqual(["a.ts"]);
+      ignore = "a.ts";
+      yield* TestClock.adjust("31 seconds");
+      expect(yield* paths).toEqual(["b.ts"]);
+      expect(reads).toEqual([true, true]);
+    }).pipe(Effect.scoped),
 );
 
 it.effect("waits for the full content index warmup before returning", () =>

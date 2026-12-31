@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import type {
   EnvironmentId,
   ThreadId,
@@ -33,6 +34,7 @@ import { useWorkflowModelCatalog } from "./workflowModels";
 interface PendingWorkflow {
   readonly workflowId: WorkflowId;
   readonly name: string;
+  readonly updatedAt: string;
 }
 
 const useComposerWorkflowStore = create<{
@@ -70,6 +72,7 @@ export function matchComposerWorkflowItems(
         id: `workflow:${workflow.id}`,
         type: "workflow" as const,
         workflowId: workflow.id,
+        updatedAt: workflow.updatedAt,
         label: workflow.name,
         description: `Workflow · ${agents} ${agents === 1 ? "agent" : "agents"}`,
       };
@@ -104,21 +107,28 @@ export function ComposerWorkflowPicker({
   readonly onPicked: () => void;
 }) {
   const { state, loading } = useWorkflowsState(environmentId);
+  const privateLabel = usePrivacyLabel();
   const { describe } = useWorkflowModelCatalog(environmentId);
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
-  const [active, setActive] = useState(0);
   const workflows = useMemo(
     () => state.workflows.toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     [state.workflows],
   );
+  const [activeId, setActiveId] = useState(workflows[0]?.id);
+  if (activeId === undefined && workflows[0]) setActiveId(workflows[0].id);
+  const active = workflows.findIndex((workflow) => workflow.id === activeId);
   const close = useCallback(() => useComposerWorkflowStore.getState().setPickerFor(null), []);
   const pick = useCallback(
     (index: number) => {
       const workflow = workflows[index];
       if (!workflow) return;
       const store = useComposerWorkflowStore.getState();
-      store.setPending(targetKey, { workflowId: workflow.id, name: workflow.name });
+      store.setPending(targetKey, {
+        workflowId: workflow.id,
+        name: workflow.name,
+        updatedAt: workflow.updatedAt,
+      });
       store.setPickerFor(null);
       onPicked();
     },
@@ -138,8 +148,14 @@ export function ComposerWorkflowPicker({
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        const next = (active + step + workflows.length) % Math.max(1, workflows.length);
-        setActive(next);
+        if (workflows.length === 0) return;
+        const next =
+          active < 0
+            ? step === 1
+              ? 0
+              : workflows.length - 1
+            : (active + step + workflows.length) % workflows.length;
+        setActiveId(workflows[next]?.id);
         listRef.current?.children[next]?.scrollIntoView({ block: "nearest" });
       } else if (event.key === "Enter" && !inList) {
         event.preventDefault();
@@ -149,7 +165,7 @@ export function ComposerWorkflowPicker({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [active, anchor, close, pick, workflows.length]);
+  }, [active, anchor, close, pick, workflows]);
 
   return (
     <ComposerBanner.Surface className="flex min-h-0 w-full flex-col overflow-hidden pb-(--chat-composer-attachment-overlap)">
@@ -192,12 +208,14 @@ export function ComposerWorkflowPicker({
                   index === active && "bg-accent",
                 )}
                 // Not on enter: the arrow keys scroll rows under a resting pointer.
-                onMouseMove={() => setActive(index)}
+                onMouseMove={() => setActiveId(workflow.id)}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => pick(index)}
               >
                 <WorkflowIcon className="size-4 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">{workflow.name}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  {privateLabel("Task", workflow.name, workflow.name)}
+                </span>
                 <span className="shrink-0 text-xs text-muted-foreground">
                   {lead?.model ? `${describe(lead.model)?.name ?? lead.model.model} leads · ` : ""}
                   {agents.length === 1 ? "1 box" : `${agents.length} boxes`}
@@ -218,14 +236,15 @@ export function ComposerWorkflowChip({
   readonly targetKey: string;
   readonly workflow: PendingWorkflow;
 }) {
+  const name = usePrivacyLabel()("Task", workflow.name, workflow.name);
   return (
     <span className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 pr-1 pl-2 text-xs">
       <WorkflowIcon className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="text-muted-foreground">Workflow</span>
-      <span className="truncate font-medium">{workflow.name}</span>
+      <span className="truncate font-medium">{name}</span>
       <button
         type="button"
-        aria-label={`Don't use ${workflow.name}`}
+        aria-label={`Don't use ${name}`}
         className="inline-flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
         onClick={() => useComposerWorkflowStore.getState().setPending(targetKey, null)}
       >
@@ -269,22 +288,27 @@ export async function startPendingWorkflow(
   if (!pending || !prompt.trim() || starting.has(input.targetKey)) return null;
   const projectId = input.chatThreadId ? undefined : drafts.getDraftThread(input.target)?.projectId;
   starting.add(input.targetKey);
+  // The next task can have the very same words. A new model or account is no new task.
+  let edited = false;
+  const stopWatching = useComposerDraftStore.subscribe((store) => {
+    if ((store.getComposerDraft(input.target)?.prompt ?? "") !== prompt) edited = true;
+  });
   try {
     const result = await start({
       workflowId: pending.workflowId,
+      expectedUpdatedAt: pending.updatedAt,
       task: prompt.trim(),
       ...(input.chatThreadId ? { chatThreadId: input.chatThreadId } : {}),
       ...(projectId ? { projectId } : {}),
     });
-    if (result.ok) {
-      useComposerWorkflowStore.getState().setPending(input.targetKey, null);
-      // Text written while the run started stays.
-      const latest = useComposerDraftStore.getState();
-      if (latest.getComposerDraft(input.target)?.prompt === prompt)
-        latest.setPrompt(input.target, "");
-    }
-    return { name: pending.name, result };
+    const workflows = useComposerWorkflowStore.getState();
+    const samePick = workflows.pending[input.targetKey] === pending;
+    const sameDraft = samePick && !edited;
+    if (result.ok && samePick) workflows.setPending(input.targetKey, null);
+    if (result.ok && sameDraft) useComposerDraftStore.getState().setPrompt(input.target, "");
+    return { name: pending.name, result, sameDraft };
   } finally {
+    stopWatching();
     starting.delete(input.targetKey);
   }
 }
@@ -306,7 +330,11 @@ export function useStartComposerWorkflow(environmentId: EnvironmentId) {
             description: result.issues[0]?.message ?? result.message,
           });
         }
-      } else if (!input.chatThreadId && router.state.location.href === requestedFrom) {
+      } else if (
+        started.sameDraft &&
+        !input.chatThreadId &&
+        router.state.location.href === requestedFrom
+      ) {
         // Whoever opened another chat meanwhile stays there; the run is in the lists.
         void router.navigate({
           to: "/workflows/$environmentId/runs/$runId",

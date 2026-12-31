@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import {
   BOT_COLOR_KEYS,
   BOT_PERMISSION_ROWS,
@@ -101,8 +102,15 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
   const [opened] = useState(() => initialDraft(environmentId, bot));
   const [draft, setDraft] = useState(opened);
   const [saving, setSaving] = useState(false);
+  const hidden = usePrivacyMode() && bot !== null;
+  const label = usePrivacyLabel();
+  const savedName = bot && label("Bot", bot.id, bot.name);
   const name = cleanBotName(draft.name);
-  const canSave = name.length > 0 && draft.target !== null && !saving;
+  const nameOver = draft.name.trim().length - BOT_NAME_MAX;
+  const personality = draft.personality.trim();
+  const personalityOver = personality.length - BOT_PERSONALITY_MAX;
+  const canSave =
+    name.length > 0 && nameOver <= 0 && personalityOver <= 0 && draft.target !== null && !saving;
   const update = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
 
   const save = async () => {
@@ -110,7 +118,6 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
     // Cancel can be followed by another edit of the very same bot.
     const request = useBotSheetRequest.getState().request;
     setSaving(true);
-    const personality = draft.personality.trim();
     if (bot === null) {
       const created = await runBotCommand(
         environmentId,
@@ -146,10 +153,12 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
       {
         type: "update",
         botId: bot.id,
-        ...(name !== opened.name ? { name } : {}),
+        ...(name !== opened.name ? { name, expectedName: opened.name } : {}),
         ...(draft.color !== opened.color ? { color: draft.color } : {}),
         ...(draft.target !== opened.target ? { target: draft.target } : {}),
-        ...(personality !== opened.personality ? { personality } : {}),
+        ...(personality !== opened.personality
+          ? { personality, expectedPersonality: opened.personality }
+          : {}),
         permissions,
       },
       "Couldn't save the bot",
@@ -162,7 +171,7 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
     <Dialog open onOpenChange={(open) => (open ? undefined : closeBotSheet())}>
       <DialogPopup className="max-w-md">
         <DialogHeader>
-          <DialogTitle>{bot === null ? NEW_BOT_LABEL : `Edit ${bot.name}`}</DialogTitle>
+          <DialogTitle>{bot === null ? NEW_BOT_LABEL : `Edit ${savedName}`}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
           <div className="flex flex-col items-center gap-3">
@@ -195,12 +204,14 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor={`${id}-name`}>Name</Label>
+            <Label htmlFor={`${id}-name`}>
+              Name{nameOver > 0 ? ` · ${nameOver} over the ${BOT_NAME_MAX} character limit` : ""}
+            </Label>
             <Input
               id={`${id}-name`}
-              value={draft.name}
-              disabled={saving}
-              maxLength={BOT_NAME_MAX}
+              value={hidden ? (savedName ?? "") : draft.name}
+              disabled={saving || hidden}
+              aria-invalid={nameOver > 0}
               autoComplete="off"
               onChange={(event) => update({ name: event.target.value })}
               onKeyDown={(event) => {
@@ -227,13 +238,17 @@ function BotSheet({ environmentId, bot }: { environmentId: EnvironmentId; bot: B
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-personality`} className="flex items-baseline justify-between">
               <span>Personality</span>
-              <span className="text-xs font-normal text-muted-foreground">Optional</span>
+              <span className="text-xs font-normal text-muted-foreground">
+                {personalityOver > 0
+                  ? `${personalityOver} over the ${BOT_PERSONALITY_MAX} character limit`
+                  : "Optional"}
+              </span>
             </Label>
             <Textarea
               id={`${id}-personality`}
               value={draft.personality}
               disabled={saving}
-              maxLength={BOT_PERSONALITY_MAX}
+              aria-invalid={personalityOver > 0}
               placeholder={BOT_PERSONALITY_PLACEHOLDER}
               rows={2}
               onChange={(event) => update({ personality: event.target.value })}

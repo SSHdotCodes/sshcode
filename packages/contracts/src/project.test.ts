@@ -7,6 +7,10 @@ import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
 import {
   ProjectFaviconPath,
+  ProjectListEntriesInput,
+  ProjectListEntriesResult,
+  ProjectReadFileInput,
+  ProjectSaveFileInput,
   ReceivedProjectIcon,
   StoredProjectIcon,
   ProjectReadFileError,
@@ -25,6 +29,29 @@ const decodeProjectUpdatePayload = Schema.decodeUnknownSync(ProjectUpdatePayload
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
 const decodeSearchEntriesInput = Schema.decodeUnknownSync(ProjectSearchEntriesInput);
 const decodeSearchContentsInput = Schema.decodeUnknownSync(ProjectSearchContentsInput);
+
+describe("project file paths", () => {
+  it.each([" first.txt", "docs/last.txt ", `${"deep/".repeat(200)}file.txt`])(
+    "arrive as they are on disk: %j",
+    (path) => {
+      const sent = <S extends Schema.Codec<unknown, unknown>>(schema: S, value: S["Type"]) =>
+        Schema.decodeUnknownSync(schema)(Schema.encodeSync(schema)(value));
+      const cwd = "/workspace";
+      const listed = { entries: [{ path, kind: "file" as const }], truncated: false };
+      expect(sent(ProjectListEntriesResult, listed)).toEqual(listed);
+      expect(sent(ProjectListEntriesInput, { cwd, directoryPath: path })).toEqual({
+        cwd,
+        directoryPath: path,
+      });
+      expect(sent(ProjectReadFileInput, { cwd, relativePath: path })).toEqual({
+        cwd,
+        relativePath: path,
+      });
+      const saved = { cwd, relativePath: path, contents: "" };
+      expect(sent(ProjectSaveFileInput, saved)).toEqual(saved);
+    },
+  );
+});
 
 describe("project search inputs", () => {
   it("allows an empty entries query for bounded frecency browsing", () => {
@@ -47,6 +74,20 @@ describe("project search inputs", () => {
       useRegex: false,
     });
     expect(decoded.query).toBe(" foo ");
+  });
+
+  it("keeps file patterns separate from the text and accepts older clients", () => {
+    const input = {
+      cwd: "/workspace",
+      query: " foo ",
+      limit: 20,
+      caseSensitive: false,
+      wholeWord: true,
+      useRegex: false,
+    };
+    const fileFilters = { include: "src/old draft/, *.md", exclude: "*.test.ts" };
+    expect(decodeSearchContentsInput(input)).toEqual(input);
+    expect(decodeSearchContentsInput({ ...input, fileFilters })).toEqual({ ...input, fileFilters });
   });
 });
 

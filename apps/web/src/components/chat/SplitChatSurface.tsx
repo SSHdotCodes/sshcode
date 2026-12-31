@@ -35,6 +35,7 @@ import {
   type SplitOrientation,
   useSplitChatStore,
 } from "../../splitChatStore";
+import { keepResultWalk, useSubagentResults } from "../../subagentResults";
 import { SplitChatPaneContext } from "./SplitChatPaneContext";
 import { KeptChatPane } from "./KeptChatPane";
 import {
@@ -67,6 +68,7 @@ function SplitPaneAvailability({
 }) {
   const thread = useThreadShell(threadRef);
   const status = useThreadStatus(threadRef);
+  const results = useSubagentResults(threadRef);
   const shellStatusAtom = useMemo(
     () =>
       Atom.map(environmentShell.stateValueAtom(threadRef.environmentId), (state) => {
@@ -94,16 +96,17 @@ function SplitPaneAvailability({
     status === "deleted";
   const navigate = useNavigate();
   useEffect(() => {
-    if (!unavailable) return;
+    if (!unavailable || results) return;
     const survivor = useSplitChatStore.getState().prune((ref) => !sameSplitThread(ref, threadRef));
     if (survivor && active && sameSplitThread(active, threadRef)) {
       void navigate({
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(survivor),
+        state: keepResultWalk(active),
         replace: true,
       });
     }
-  }, [active, navigate, unavailable, threadRef]);
+  }, [active, navigate, unavailable, threadRef, results]);
   return null;
 }
 
@@ -360,6 +363,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
     void navigate({
       to: "/$environmentId/$threadId",
       params: buildThreadRouteParams(ref),
+      state: keepResultWalk(active),
       replace: true,
     });
   };
@@ -431,7 +435,11 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
     if (shown && remembered) store.placeInPane(index === 0 ? 0 : 1, dropped);
     else if (active && isSplittableChat(active)) store.openBeside(active, dropped);
     else return;
-    void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(dropped) });
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams(dropped),
+      state: keepResultWalk(active),
+    });
   });
   useEffect(() => {
     const node = container.current;
@@ -485,7 +493,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
             if (!pane) {
               const warmingUp = cold && key === readyDraftId;
               return (
-                <KeptChatPane key={key} hidden={!warmingUp}>
+                <KeptChatPane key={key} hidden={!warmingUp} preparing={key === prepared?.key}>
                   {/* The same tree as a shown pane's, so hiding never remounts the chat. */}
                   <section
                     className={cn(

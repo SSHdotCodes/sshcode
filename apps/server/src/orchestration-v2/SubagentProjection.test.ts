@@ -970,6 +970,46 @@ describe("a wake reply never replaces the task's report", () => {
     ]);
   });
 
+  // A subagent on another computer waits for its open question, which is answered for it after a
+  // while. "Fine, red it is." answers that and is not what its lead asked for.
+  it("keeps the report when the last reply only takes in the answer to its own question", () => {
+    const answerTo = (target: OrchestrationV2Run) => ({
+      id: target.userMessageId,
+      role: "user" as const,
+      createdBy: "user" as const,
+    });
+    const answered = { ...wake, userMessageId: MessageId.make("async-answer:question") };
+    const cut = { ...answered, status: "failed" as const };
+    const continued = { ...taskRun(3), delegatedLimitContinuationOfRunId: cut.id };
+    for (const last of [answered, continued])
+      assert.equal(
+        delegatedTaskResult(
+          {
+            messages: [reply(first, report).message, reply(last, "Fine, red it is.").message],
+            turnItems: [reply(first, report).turnItem, reply(last, "Fine, red it is.").turnItem],
+          },
+          last,
+          {
+            runs: last === answered ? [first, answered] : [first, cut, continued],
+            messages: [answerTo(first), answerTo(answered)],
+          },
+        ).text,
+        `Fine, red it is.\n\nEarlier reply in this task:\n\n${report}`,
+      );
+    // Work that waited for the answer replaces the shorter words before it.
+    assert.equal(
+      delegatedTaskResult(
+        {
+          messages: [reply(first, "Which one?").message, reply(answered, report).message],
+          turnItems: [reply(first, "Which one?").turnItem, reply(answered, report).turnItem],
+        },
+        answered,
+        { runs: [first, answered], messages: [answerTo(first), answerTo(answered)] },
+      ).text,
+      report,
+    );
+  });
+
   it("keeps a failed, cancelled or interrupted wake run's result", () => {
     for (const status of ["failed", "cancelled", "interrupted"] as const) {
       const ended = { ...wake, status };

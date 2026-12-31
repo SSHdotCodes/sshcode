@@ -3,14 +3,24 @@ import {
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListItem,
   OrchestratorMcpThreadListResult,
+  OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpListScheduledTasksResult,
+  OrchestratorMcpScheduledTask,
+  OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadReadInput,
-  type OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadSendResult,
+  OrchestratorMcpThreadTimelineItem,
   OrchestratorMcpThreadWaitResult,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import type { UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
+import {
+  shortRate,
+  shortTime,
+  type UsageLimitsAnswer,
+  type UsageLimitsResult,
+} from "./OrchestratorUsageLimits.ts";
 
 /**
  * What a chat's agent reads back from a tool. An agent re-reads every answer on each later step,
@@ -19,6 +29,23 @@ import type { UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
  */
 type ThreadRead = OrchestratorMcpThreadReadResult;
 type ThreadReadItem = ThreadRead["items"][number];
+const { fields: detail } = OrchestratorMcpThreadDetail;
+export const ThreadReadAnswer = Schema.Struct({
+  ...OrchestratorMcpThreadReadResult.fields,
+  thread: Schema.Struct({
+    ...detail,
+    threadId: Schema.optionalKey(detail.threadId),
+    title: Schema.optionalKey(detail.title),
+  }),
+  items: Schema.Array(
+    Schema.Struct({
+      ...OrchestratorMcpThreadTimelineItem.fields,
+      /** To the minute, and only where it differs from the item above. */
+      updatedAt: Schema.optionalKey(OrchestratorMcpThreadTimelineItem.fields.updatedAt),
+    }),
+  ),
+});
+type ThreadReadAnswer = typeof ThreadReadAnswer.Type;
 
 /** `2026-12-26T22:07:57.000Z` to the minute, which is as close as an agent needs. */
 export const minute = (iso: string) => iso.replace(/^(\d{4}-\d\d-\d\dT\d\d:\d\d):[\d.]+Z$/u, "$1Z");
@@ -34,6 +61,7 @@ function agentThread(thread: ThreadRead["thread"]): ThreadRead["thread"] {
     runCount: _runCount,
     pinned: _pinned,
     createdAt: _createdAt,
+    updatedAt,
     interactionMode,
     pendingRequestCount,
     archived,
@@ -43,6 +71,7 @@ function agentThread(thread: ThreadRead["thread"]): ThreadRead["thread"] {
   } = thread;
   return {
     ...rest,
+    ...(updatedAt === undefined ? {} : { updatedAt: minute(updatedAt) }),
     ...(createdBy === "user" ? {} : { createdBy }),
     ...(interactionMode === "default" ? {} : { interactionMode }),
     ...(pendingRequestCount ? { pendingRequestCount } : {}),
@@ -62,7 +91,11 @@ function author({ createdBy, creationSource }: ThreadReadItem) {
   };
 }
 
-function agentItem(item: ThreadReadItem): ThreadReadItem {
+function agentItem(
+  item: ThreadReadItem,
+  index: number,
+  items: ReadonlyArray<ThreadReadItem>,
+): ThreadReadAnswer["items"][number] {
   const {
     itemId,
     runId: _runId,
@@ -71,10 +104,14 @@ function agentItem(item: ThreadReadItem): ThreadReadItem {
     creationSource: _creationSource,
     visibility,
     status,
+    updatedAt,
     ...rest
   } = item;
+  const at = minute(updatedAt);
+  const above = items[index - 1];
   return {
     ...rest,
+    ...(above !== undefined && minute(above.updatedAt) === at ? {} : { updatedAt: at }),
     ...(visibility === "local" ? {} : { visibility }),
     // The id reads the rest of the text; a whole item has no rest.
     ...(item.textTruncated === true || item.snippet !== undefined ? { itemId } : {}),
@@ -94,13 +131,13 @@ function ownSubagent({
   return thread;
 }
 
-/** One page of a chat. Pages after the first name the chat instead of describing it again. */
+/** One page of a chat. Pages after the first don't describe the chat again. */
 export function agentThreadRead(
   result: ThreadRead,
   input: OrchestratorMcpThreadReadInput,
   reader: ThreadId,
-): ThreadRead {
-  const { thread, recentRuns, items, ...paging } = result;
+): ThreadReadAnswer {
+  const { thread, recentRuns, items, prevPosition, ...paging } = result;
   const continues =
     input.itemId !== undefined ||
     input.afterPosition !== undefined ||
@@ -109,13 +146,17 @@ export function agentThreadRead(
   const described = agentThread(thread);
   return {
     thread: continues
-      ? { threadId: thread.threadId, title: thread.title, status: thread.status }
+      ? {
+          ...(input.threadId === thread.threadId ? {} : { threadId: thread.threadId }),
+          status: thread.status,
+        }
       : own
         ? ownSubagent(described)
         : described,
     ...(recentRuns?.length ? { recentRuns } : {}),
     items: items.map(agentItem),
     ...paging,
+    ...(prevPosition == null ? {} : { prevPosition }),
   };
 }
 
@@ -126,6 +167,30 @@ export function agentThreadSend({
   ...answer
 }: OrchestratorMcpThreadSendResult): OrchestratorMcpThreadSendResult {
   return answer;
+}
+
+const { fields: task } = OrchestratorMcpDelegateTaskResult;
+/** `workState` only where `status` does not already say it. */
+export const DelegateTaskAnswer = Schema.Struct({
+  ...task,
+  workState: Schema.optionalKey(task.workState),
+});
+
+export function agentTask({
+  workState,
+  ...result
+}: OrchestratorMcpDelegateTaskResult): typeof DelegateTaskAnswer.Type {
+  const { status } = result;
+  const implied =
+    status === "paused"
+      ? "paused"
+      : status === "completed" ||
+          status === "failed" ||
+          status === "cancelled" ||
+          status === "interrupted"
+        ? "result_available"
+        : "working";
+  return workState === implied ? result : { ...result, workState };
 }
 
 /** The answers below as tool results: a chat's agent is not sent back what it sent, or defaults. */
@@ -207,7 +272,68 @@ export function agentThreadList({
   };
 }
 
+// Only old servers sent a webhook URL. This one returns setup instructions.
+const { webhookUrl: _legacyUrl, ...scheduled } = OrchestratorMcpScheduledTask.fields;
+/** What is left out: on, never run, a new chat per run, no next run, the project asked about. */
+export const ScheduledTaskAnswer = Schema.Struct({
+  ...scheduled,
+  enabled: Schema.optionalKey(scheduled.enabled),
+  projectId: Schema.optionalKey(scheduled.projectId),
+  boundThreadId: Schema.optionalKey(scheduled.boundThreadId),
+  /** In place of boundThreadId when it runs in the caller's own chat. */
+  thisChat: Schema.optionalKey(Schema.Literal(true)),
+  nextRunAt: Schema.optionalKey(scheduled.nextRunAt),
+  lastRunStatus: Schema.optionalKey(
+    Schema.Literals([...scheduled.lastRunStatus.literals, "sending", "sent"]),
+  ),
+});
+export const ScheduledTaskListAnswer = Schema.Struct({
+  ...OrchestratorMcpListScheduledTasksResult.fields,
+  tasks: Schema.Array(ScheduledTaskAnswer),
+});
+
+export function agentScheduledTask(
+  {
+    enabled,
+    projectId: _projectId,
+    boundThreadId,
+    nextRunAt,
+    lastRunStatus,
+    ...task
+  }: OrchestratorMcpScheduledTask,
+  reader: ThreadId,
+): typeof ScheduledTaskAnswer.Type {
+  // Schedules track delivery. The agent's outcome lives in scheduled_task_runs.
+  const delivery =
+    lastRunStatus === "succeeded"
+      ? "sent"
+      : lastRunStatus === "running"
+        ? "sending"
+        : lastRunStatus;
+  return {
+    ...task,
+    ...(enabled ? {} : { enabled }),
+    ...(boundThreadId === null
+      ? {}
+      : boundThreadId === reader
+        ? { thisChat: true }
+        : { boundThreadId }),
+    ...(nextRunAt === null
+      ? {}
+      : { nextRunAt: nextRunAt.replace(/\.000Z$/u, "Z").replace(/(T\d\d:\d\d):00Z$/u, "$1Z") }),
+    ...(delivery === "never" ? {} : { lastRunStatus: delivery }),
+  };
+}
+
 const letters = (text: string) => text.toLowerCase().replaceAll(/[^a-z0-9]/gu, "");
+
+/** A provider's name, unless its id says the same: `codex_work` is "Codex Work", `claudeAgent` "Claude". */
+const unreadName = (id: string, displayName: string | null | undefined) =>
+  displayName == null ||
+  letters(displayName) ===
+    letters(id.replace(/^acpRegistry_/u, "").replace(/^claudeAgent/u, "claude"))
+    ? {}
+    : { displayName };
 
 /** The only constraint of a provider the user switched off. */
 export const PROVIDER_DISABLED = "Provider instance is disabled.";
@@ -231,15 +357,19 @@ export function agentCapabilities(
       : { disabled: disabled.map((provider) => provider.providerInstanceId) }),
     providers: providers
       .filter((provider) => !switchedOff(provider))
-      .map(({ driverKind, runtimeModes, models, ...provider }) => ({
+      .map(({ driverKind, runtimeModes, models, displayName, ...provider }) => ({
         ...provider,
+        ...unreadName(provider.providerInstanceId, displayName),
         ...(driverKind !== undefined && !provider.providerInstanceId.startsWith(driverKind)
           ? { driverKind }
           : {}),
         models: models.map(({ label, family, ...model }) => ({
           ...model,
           ...(label != null && letters(label) !== letters(model.id) ? { label } : {}),
-          ...(family !== undefined && !family.split(":").every((part) => model.id.includes(part))
+          // `instance:` stands for a family nobody knows.
+          ...(family !== undefined &&
+          !family.startsWith("instance:") &&
+          !family.split(":").every((part) => model.id.includes(part))
             ? { family }
             : {}),
         })),
@@ -260,69 +390,55 @@ type Window = Account["windows"][number];
 /** One decimal, and never a full 100 that the provider did not report. */
 const percent = (used: number) => (used < 100 ? Math.min(99.9, Math.round(used * 10) / 10) : used);
 
-function agentWindow(window: Window, note: string | undefined): Window {
-  const {
-    kind: _kind,
-    windowDurationMins: _minutes,
-    modelIds,
-    recentPercentPerHour,
-    limited,
-    resetsAt,
-    ...rest
-  } = window;
-  return {
-    ...rest,
-    usedPercent: percent(window.usedPercent),
-    // The label names the models a limit covers; an empty list says it covers none.
-    ...(modelIds?.length === 0 ? { modelIds } : {}),
-    ...(recentPercentPerHour === undefined || note?.includes(`${window.label}: `)
-      ? {}
-      : { recentPercentPerHour: percent(recentPercentPerHour) }),
+/** One limit in a line. The label names the models it covers. */
+function limitLine(window: Window): string {
+  const { limited, usedPercent, recentPercentPerHour: rate, resetsAt, restartedAt } = window;
+  const pace = window.recentPace ?? (rate === undefined ? undefined : shortRate(rate));
+  return [
+    `${window.label} ${percent(usedPercent)}% used`,
     // Below the edge "not limited" is plain from the number; at it, only the provider knows.
-    ...(limited === undefined || (!limited && window.usedPercent < 99) ? {} : { limited }),
-    ...(resetsAt === undefined ? {} : { resetsAt: minute(resetsAt) }),
-  };
+    limited ? "limited" : limited === false && usedPercent >= 99 ? "not limited" : undefined,
+    window.modelIds?.length === 0 || window.providerIds?.length === 0
+      ? "covers no models"
+      : undefined,
+    pace,
+    restartedAt === undefined ? undefined : `counted since ${shortTime(restartedAt)}`,
+    resetsAt === undefined ? undefined : `resets ${shortTime(resetsAt)}`,
+    window.announcedResetAt === undefined
+      ? undefined
+      : `early reset announced by ${shortTime(window.announcedResetAt)}`,
+  ]
+    .filter((part) => part !== undefined)
+    .join(", ");
 }
 
-function agentReading<T extends Account>(account: T) {
-  const {
-    checkedAt,
-    stale,
-    windows,
-    pace,
-    resetCredits,
-    externalUsage: _externalUsage,
-    ...rest
-  } = account;
-  // A note without figures only says that there are none, or repeats `stale`.
-  const measured = pace?.label !== undefined || pace?.unusedExpiresAt !== undefined;
+function agentReading<T extends Account>({
+  checkedAt,
+  stale,
+  windows,
+  pace: _pace,
+  resetCredits,
+  externalUsage: _externalUsage,
+  ...rest
+}: T) {
   return {
     ...rest,
     ...(stale ? { stale, checkedAt } : {}),
-    windows: windows.map((window) => agentWindow(window, measured ? pace?.note : undefined)),
+    windows: windows.map(limitLine),
     ...(resetCredits?.availableCount
       ? {
-          resetCredits: {
-            ...resetCredits,
-            ...(resetCredits.nextExpiresAt === undefined
-              ? {}
-              : { nextExpiresAt: minute(resetCredits.nextExpiresAt) }),
-          },
-        }
-      : {}),
-    ...(measured && pace !== undefined
-      ? {
-          pace: {
-            note: pace.note,
-            ...(pace.runsOutAt === undefined ? {} : { runsOutAt: minute(pace.runsOutAt) }),
-          },
+          resetCredits: `${resetCredits.availableCount}${
+            resetCredits.nextExpiresAt === undefined
+              ? ""
+              : `, next expires ${shortTime(resetCredits.nextExpiresAt)}`
+          }`,
         }
       : {}),
   };
 }
 
 /** Limits to choose a provider by. Accounts that report none share one list. */
-export function agentUsageLimits(result: UsageLimitsResult): UsageLimitsResult {
+export function agentUsageLimits(result: UsageLimitsResult): UsageLimitsAnswer {
   const reportsNothing = (provider: UsageLimitsResult["providers"][number]) =>
     provider.windows.length === 0 &&
     provider.unavailable?.reason === "unsupported" &&
@@ -335,20 +451,17 @@ export function agentUsageLimits(result: UsageLimitsResult): UsageLimitsResult {
     createdAt: minute(result.createdAt),
     providers: result.providers
       .filter((provider) => !reportsNothing(provider))
-      .map((provider) => {
-        const { driver: _driver, ...rest } = agentReading(provider);
-        return rest;
-      }),
+      .map(({ driver: _driver, displayName, ...provider }) => ({
+        ...agentReading(provider),
+        ...unreadName(provider.providerInstanceId, displayName),
+      })),
     ...(withoutLimits.length === 0
       ? {}
       : { withoutLimits: withoutLimits.map((provider) => provider.providerInstanceId) }),
     sources: result.sources.map(({ checkedAt, stale, accounts, ...source }) => ({
       ...source,
       ...(stale ? { stale, checkedAt } : {}),
-      accounts: accounts.map((account) => {
-        const { displayName: _displayName, ...rest } = agentReading(account);
-        return rest;
-      }),
+      accounts: accounts.map(({ displayName: _displayName, ...account }) => agentReading(account)),
     })),
   };
 }

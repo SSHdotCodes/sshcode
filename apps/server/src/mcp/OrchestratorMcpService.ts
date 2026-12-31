@@ -108,6 +108,7 @@ import {
   type OrchestratorMcpDeleteScheduledTaskResult,
   type OrchestratorMcpListScheduledTasksResult,
   type OrchestratorMcpScheduledTask,
+  SCHEDULED_TASK_HELD,
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
   type OrchestratorMcpTarget,
@@ -182,8 +183,10 @@ import {
   type DelegateTaskDetails,
   delegateAttemptKey,
   reusedTaskKey,
+  changedTaskWorkspace,
   noWorktreeRefusalMessage,
   clipSummary,
+  MAX_SUMMARY_BYTES,
 } from "./delegateTaskDetails.ts";
 import { commitKey, makeCheckoutReads } from "./delegateCheckout.ts";
 import * as Clock from "effect/Clock";
@@ -201,6 +204,7 @@ import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
@@ -221,6 +225,7 @@ import {
   isLeadManagedTask,
   type ProjectionRecordField,
   type ProjectionRecordFilter,
+  type ProjectionRecords,
   type ProjectionTimelinePage,
 } from "../orchestration-v2/ProjectionStore.ts";
 import {
@@ -285,6 +290,7 @@ import {
 } from "./McpInvocationContext.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import { makeChatKeyScope } from "../secrets/ChatKeyScope.ts";
+import { replacesConnect, type ConnectRequests } from "../secrets/ConnectRequest.ts";
 import {
   cardText,
   sameSecretCard,
@@ -440,6 +446,11 @@ type BeforeDelegate = (
 
 export interface OrchestratorMcpServiceShape {
   readonly keyCaller?: ReturnType<typeof makeChatKeyScope>["caller"];
+  /** The requests for a saved key that a new one from the calling chat has to fit in with. */
+  readonly connectRequests: (
+    scope: McpInvocationScope,
+    keyId: string,
+  ) => Effect.Effect<ConnectRequests, OrchestratorMcpFailure>;
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -674,6 +685,25 @@ function scheduledTaskWorkspaceStrategy(
     : { type: "worktree", baseRef: "main", startFromOrigin: true };
 }
 
+/** Check the saved launch, even if the folder or its edits have changed since dispatch. */
+function matchesTaskWorkspace(
+  input: OrchestratorMcpDelegateTaskInput,
+  saved: OrchestrationV2WorkspacePreparation | undefined,
+) {
+  if (saved?.type !== "worktree")
+    return (
+      input.isolation !== "worktree" &&
+      input.repositoryPath ===
+        (saved?.type === "existing_worktree" ? saved.worktreePath : undefined)
+    );
+  return (
+    input.isolation === "worktree" &&
+    (input.withEdits === true) === (saved.parentSnapshot !== undefined) &&
+    // The saved source can be a scratch checkout the parent has since left.
+    (input.repositoryPath === undefined || input.repositoryPath === saved.sourcePath)
+  );
+}
+
 /** Run times alone don't capture catch-up or webhook settings. */
 function matchesTrigger(
   saved: ScheduledTask["schedule"],
@@ -718,7 +748,7 @@ function scheduledTaskSummary(
     boundThreadId: task.threadId,
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
-    lastRunStatus: task.lastRunStatus,
+    lastRunStatus: task.lastRunHeldByBot ? SCHEDULED_TASK_HELD : task.lastRunStatus,
 
     ...(task.webhook === undefined
       ? {}
@@ -910,7 +940,10 @@ function teamTaskState(task: OrchestrationV2Subagent, now: number) {
   };
 }
 
-function isLocalSubagentOf(thread: OrchestrationV2ThreadProjection["thread"], parentId: ThreadId) {
+function isLocalSubagentOf(
+  thread: Pick<OrchestrationV2ThreadProjection["thread"], "lineage">,
+  parentId: ThreadId,
+) {
   return (
     thread.lineage.relationshipToParent === "subagent" &&
     thread.lineage.parentEnvironmentId === undefined &&
@@ -1114,7 +1147,14 @@ function eligibleTerminalResultRuns(
         (!monitorMessageIds.has(run.userMessageId) || finalMonitorRuns.has(run.id)) &&
         !supersededRunIds.has(run.id) &&
         run.status !== "rolled_back" &&
-        (run.id === delegatedRun?.id || run.startedAt !== null),
+        // A cancelled queue entry may finish before the task ahead of it. A task that
+        // never started has no later reply, even if the child keeps working.
+        (run.id === delegatedRun?.id ||
+          (delegatedRun !== undefined &&
+            delegatedRun.startedAt !== null &&
+            run.startedAt !== null &&
+            run.ordinal > delegatedRun.ordinal &&
+            runRanAfter(run, delegatedRun))),
     )
     .toSorted((left, right) => (runRanAfter(left, right) ? -1 : runRanAfter(right, left) ? 1 : 0));
 }
@@ -1351,7 +1391,7 @@ function threadListPage(
 }
 
 function threadDetail(
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "runtimeRequests">,
+  projection: ProjectionRecords<"runs" | "runtimeRequests">,
   itemCount: number,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
@@ -1402,7 +1442,7 @@ function threadDetail(
     ...(projection.thread.lineage.relationshipToParent === null
       ? {}
       : { relationshipToParent: projection.thread.lineage.relationshipToParent }),
-    runCount: projection.runs.length,
+    runCount: projection.totalRunCount ?? projection.runs.length,
     itemCount,
     pendingRequestCount: projection.runtimeRequests.filter(
       (request) => request.status === "pending",
@@ -1439,6 +1479,25 @@ function jsonText(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/** A tool's answer as text: what it wrote as it stands, and data as JSON. */
+function toolOutputText(output: unknown): string {
+  const answer = singleToolOutput(output);
+  if (typeof answer === "string") return answer;
+  const failed = Predicate.isObject(answer) && answer.isError === true;
+  const other = Predicate.isObject(answer)
+    ? Object.keys(answer).filter((key) => key !== "content" && key !== "isError")
+    : [];
+  const blocks: unknown =
+    Predicate.isObject(answer) && other.length === 0 ? answer.content : answer;
+  if (!Array.isArray(blocks) || blocks.length === 0) return jsonText(answer);
+  const texts = blocks.map((block: unknown) =>
+    Predicate.isObject(block) && block.type === "text" && typeof block.text === "string"
+      ? block.text
+      : jsonText(block),
+  );
+  return `${failed ? "Failed: " : ""}${texts.join("\n")}`;
 }
 
 function turnItemText(item: OrchestrationV2TurnItem): string | null {
@@ -1513,11 +1572,11 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
         "\n\n",
       );
     case "dynamic_tool":
-      return jsonText({
-        toolName: item.toolName,
-        input: item.input,
-        output: singleToolOutput(item.output),
-      });
+      // Not as one JSON value: that would escape every quote and line a tool wrote.
+      return [
+        `${item.toolName ?? "Tool"} ${jsonText(item.input)}`,
+        ...(item.output == null ? [] : [toolOutputText(item.output)]),
+      ].join("\n");
   }
 }
 
@@ -2442,6 +2501,7 @@ const make = Effect.gen(function* () {
   const loadReadableThread = (
     scope: McpInvocationScope,
     reference: OrchestratorMcpThreadReference,
+    runLimit: number,
   ) =>
     Effect.gen(function* () {
       const { parent } = yield* loadCaller(scope);
@@ -2457,25 +2517,22 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       yield* refuseOutsideLinkedTree(threadManagement, parent?.thread, threadId, shell);
       if (shell === null || shell.deletedAt !== null) return yield* missingChat(reference);
+      // Only acknowledging a child's report needs its earlier turns, prompts and transfers.
+      const ownChild = parent !== undefined && isLocalSubagentOf(shell, parent.thread.id);
       const target = yield* threadManagement
         .getProjectThreadRecords(
           { projectId: shell.projectId, threadId },
-          parent === undefined
-            ? ["runs", "messages", "runtimeRequests"]
-            : ["runs", "messages", "runtimeRequests", "contextTransfers"],
+          ownChild
+            ? ["runs", "messages", "runtimeRequests", "contextTransfers"]
+            : ["runs", "runtimeRequests"],
           {
-            // Only child-result acknowledgement needs the target's original task messages.
-            messageRoles:
-              parent !== undefined &&
-              shell.lineage.parentEnvironmentId === undefined &&
-              shell.lineage.parentThreadId === parent.thread.id &&
-              shell.lineage.relationshipToParent === "subagent"
-                ? ["user"]
-                : [],
+            pendingRuntimeRequestsOnly: true,
+            messageRoles: ownChild ? ["user"] : [],
+            ...(ownChild ? {} : { recentRunLimit: runLimit }),
           },
         )
         .pipe(Effect.mapError(threadManagementFailure));
-      return { parent, target, shell } as const;
+      return { parent: ownChild ? parent : undefined, target, shell } as const;
     });
 
   /** The timeline item of a message, for an agent that names one by its message id. */
@@ -3454,6 +3511,7 @@ const make = Effect.gen(function* () {
       // existing summary rather than emitting EMPTY_CHILD_RESULT_TEXT.
       let latestTerminalText: string | null = null;
       if (readLaterReply) {
+        let replyRun = terminalRun;
         const directTerminalResult = subagentResultForRun(childProjection, terminalRun);
         if (
           terminalRun.status === "completed" &&
@@ -3484,7 +3542,8 @@ const make = Effect.gen(function* () {
                 if (derivedResult !== null && candidateReply.text.trim() === derivedResult.trim()) {
                   break;
                 }
-                latestTerminalText = `[From run #${candidate.ordinal}; latest run #${terminalRun.ordinal} had no assistant reply]\n\n${candidateReply.text}`;
+                replyRun = candidate;
+                latestTerminalText = candidateReply.text;
                 break;
               }
             }
@@ -3494,6 +3553,20 @@ const make = Effect.gen(function* () {
           }
         } else {
           latestTerminalText = directTerminalResult.text;
+        }
+        // A long follow-up has its own paged report, even after a silent wake.
+        const followup = replyRun.delegatedTaskId;
+        if (
+          latestTerminalText !== null &&
+          latestTerminalText !== derivedResult &&
+          followup !== undefined &&
+          followup !== task.id &&
+          Buffer.byteLength(latestTerminalText) > MAX_SUMMARY_BYTES &&
+          owned.some((entry) => entry.id === followup && entry.childThreadId === childThreadId)
+        ) {
+          latestTerminalText = `Read task_status({taskId:${encodeJsonText(taskReference(followup))}}).`;
+        } else if (replyRun !== terminalRun) {
+          latestTerminalText = `[From run #${replyRun.ordinal}; latest run #${terminalRun.ordinal} had no assistant reply]\n\n${latestTerminalText}`;
         }
       }
       const pendingChildRuns = hasPendingChildRuns(childProjection, childRun);
@@ -4239,6 +4312,12 @@ const make = Effect.gen(function* () {
   const service = {
     setThreadModel: modelUpdates.update,
     keyCaller: keyScope.caller,
+    connectRequests: (scope, keyId) =>
+      scope.thread === undefined
+        ? Effect.succeed({ mine: [], asked: [] })
+        : secretRequests
+            .connectRequests(scope.thread.threadId, keyId)
+            .pipe(Effect.mapError((error) => failure("orchestration_error", error.message))),
     scheduleTask: (scope, input) =>
       Effect.gen(function* () {
         const { parent, limits } = yield* loadCaller(scope);
@@ -4730,6 +4809,34 @@ const make = Effect.gen(function* () {
               secretStatus: "pending",
             })
             .pipe(Effect.mapError((error) => failure("orchestration_error", errorMessage(error))));
+          // The owner would otherwise allow a command this chat has changed since.
+          for (const { id, runId, nodeId, label, reason, apiKey, secretStatus } of cards)
+            if (
+              secretStatus === "pending" &&
+              runId !== null &&
+              nodeId !== null &&
+              replacesConnect(input.apiKey, apiKey)
+            )
+              yield* threadManagement
+                .dispatch({
+                  type: "secret_request.record",
+                  commandId: CommandId.make(`secret-request:${id}:replaced`),
+                  threadId,
+                  runId,
+                  nodeId,
+                  turnItemId: id,
+                  label,
+                  reason,
+                  ...(apiKey === undefined ? {} : { apiKey }),
+                  secretStatus: "cancelled",
+                })
+                .pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not close a replaced key request", {
+                      errorTag: error._tag,
+                    }),
+                  ),
+                );
           return { card: undefined, saved: undefined, earlier: false };
         }).pipe(secretCardLock.withPermits(1));
         const status = card?.secretStatus ?? "pending";
@@ -5289,7 +5396,12 @@ const make = Effect.gen(function* () {
                 "A user-named account requires providerInstanceId.",
               );
             }
-            if (input.withEdits && input.isolation !== "worktree") {
+            // A workflow retry can omit the isolation supplied by its box.
+            if (
+              input.withEdits &&
+              (input.isolation === "shared" ||
+                (!workflowDelegation && input.isolation !== "worktree"))
+            ) {
               return yield* failure(
                 "invalid_request",
                 "withEdits requires isolation: worktree. Shared isolation already sees parent edits.",
@@ -5347,9 +5459,7 @@ const make = Effect.gen(function* () {
               : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
             let workspaceStrategy: OrchestrationV2WorkspacePreparation | undefined;
             /** Tells the caller how its request was adjusted to run. */
-            let notice: string | undefined = input.withEdits
-              ? "The subagent started from the parent's edits."
-              : undefined;
+            let notice: string | undefined;
             if (input.repositoryPath !== undefined && !isRetryOfAcceptedDelegation) {
               if (!isAbsolutePath(input.repositoryPath)) {
                 return yield* failure(
@@ -5371,6 +5481,16 @@ const make = Effect.gen(function* () {
                     "A linked chat can only delegate inside its own workspace.",
                   );
                 }
+              }
+              if (Option.isSome(fileSystem)) {
+                const folder = yield* fileSystem.value
+                  .stat(input.repositoryPath)
+                  .pipe(Effect.option);
+                if (Option.isNone(folder) || folder.value.type !== "Directory")
+                  return yield* failure(
+                    "invalid_request",
+                    `Cannot open folder "${input.repositoryPath}". Check repositoryPath.`,
+                  );
               }
             }
             if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
@@ -5409,7 +5529,7 @@ const make = Effect.gen(function* () {
                 // check must not block the delegation.
                 const leftBehind = checkout?.trackedChanges ?? 0;
                 if (leftBehind > 0)
-                  notice = `${leftBehind} uncommitted ${leftBehind === 1 ? "file" : "files"} stayed behind; withEdits:true includes them.`;
+                  notice = `Edits to ${leftBehind} tracked ${leftBehind === 1 ? "file" : "files"} omitted. Use withEdits:true.`;
                 const sourcePath = input.repositoryPath ?? (parentIsSource ? cwd : undefined);
                 const baseBranch = checkout ? checkout.branch : yield* readBranch(cwd);
                 workspaceStrategy = {
@@ -5420,11 +5540,6 @@ const make = Effect.gen(function* () {
                   startFromOrigin: false,
                   ...(sourcePath === undefined ? {} : { sourcePath }),
                 };
-              } else if (input.repositoryPath !== undefined) {
-                return yield* failure(
-                  "invalid_request",
-                  `Unable to resolve HEAD in the checkout at "${cwd}". Pass repositoryPath with the absolute path to a Git repository with at least one commit, or use isolation: "shared" to work in that folder directly. A repository named in task text is not selected automatically.`,
-                );
               } else {
                 if (workflowDelegation)
                   return yield* failure(
@@ -5542,9 +5657,31 @@ const make = Effect.gen(function* () {
                 "invalid_request",
                 reusedTaskKey(taskReference(taskEvent.event.payload.id)),
               );
+            const taskId = taskEvent.event.payload.id;
+            const childThreadId = taskEvent.event.payload.childThreadId;
+            const childRunEvent = result.storedEvents.find(
+              (stored) =>
+                stored.event.type === "run.created" && stored.event.threadId === childThreadId,
+            );
+            if (
+              originalInput.clientRequestId !== undefined &&
+              !scope.requestNamespace.startsWith(WORKFLOW_START) &&
+              // A box supplies its own workspace. After a restart only the raw request
+              // and the receipt (including the plan checked above) may be left.
+              !workflowDelegation &&
+              prompt === originalInput.task &&
+              childRunEvent?.event.type === "run.created" &&
+              !matchesTaskWorkspace(input, childRunEvent.event.payload.workspacePreparation)
+            )
+              return yield* changedTaskWorkspace(taskReference(taskId));
+            if (
+              committedSnapshot !== undefined &&
+              (workspaceStrategy?.type !== "worktree" ||
+                workspaceStrategy.parentSnapshot !== committedSnapshot)
+            )
+              notice = "The subagent started from the parent's edits.";
             // Pairs with the owner's own Stop on a subagent (modelRouting/ownerSignals.ts);
             // a lead's task_cancel never counts.
-            const taskId = taskEvent.event.payload.id;
             if (Option.isSome(modelRouting) && modelRouting.value.observeSubagentDelegated) {
               const taskKind = AutoModel.taskKindForRole(input.role);
               yield* modelRouting.value
@@ -5558,11 +5695,6 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(Effect.ignoreCause);
             }
-            const childThreadId = taskEvent.event.payload.childThreadId;
-            const childRunEvent = result.storedEvents.find(
-              (stored) =>
-                stored.event.type === "run.created" && stored.event.threadId === childThreadId,
-            );
             if (
               childThreadId !== null &&
               childRunEvent?.event.type === "run.created" &&
@@ -6591,8 +6723,13 @@ const make = Effect.gen(function* () {
               : {}),
           };
         }
-        const { parent, target, shell } = yield* loadReadableThread(scope, input.threadId);
         const onlyUser = input.view === "user";
+        const runLimit = input.runLimit ?? (onlyUser ? 0 : DEFAULT_THREAD_RUN_LIMIT);
+        const { parent, target, shell } = yield* loadReadableThread(
+          scope,
+          input.threadId,
+          runLimit,
+        );
         const view = input.view === "activity" ? "activity" : "messages";
         if (
           onlyUser &&
@@ -6765,7 +6902,7 @@ const make = Effect.gen(function* () {
         );
         const recentRuns = target.runs
           .toSorted((left, right) => right.ordinal - left.ordinal)
-          .slice(0, input.runLimit ?? (onlyUser ? 0 : DEFAULT_THREAD_RUN_LIMIT))
+          .slice(0, runLimit)
           .map(threadRun);
         const allItems = timeline.items.map((row) =>
           timelineItem({

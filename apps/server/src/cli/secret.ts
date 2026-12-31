@@ -22,6 +22,10 @@ export const TICKET_USED =
 // the CLI can only name the retry step.
 export const PROJECT_TICKET_REFUSED =
   "This ticket was already used or has expired. Call prepare_api_key again and run the new command it returns right away, on the same computer.";
+// Only a server that gives one request at a time hands out these tickets, and it connects no
+// program or address either, so the way out is a copy the user allows.
+export const NO_KNOWN_PROVIDER =
+  "SSHCode knows no address for this key, so this command cannot use it. Call request_secret for it; the user can pick the saved key on that card.";
 const PLAN_SIGN_IN = "Use the existing provider plan sign-in.";
 
 class SecretRunError extends Error {
@@ -114,10 +118,7 @@ export async function runSecretCommand(input: {
     // Direct loopback socket only: ignores HTTP_PROXY / NODE_USE_ENV_PROXY and never follows redirects.
     const response = await exchangeLoopbackTicket(endpoint, input.ticket);
     if (response.status === 410) throw new SecretRunError(TICKET_USED);
-    if (response.status === 409)
-      throw new SecretRunError(
-        "No approved provider for this key. Propose an API connection with prepare_api_key and check Settings.",
-      );
+    if (response.status === 409) throw new SecretRunError(NO_KNOWN_PROVIDER);
     if (response.status !== 200) throw new SecretRunError();
     const payload = decodeKeyResponse(response.body);
     const base = new URL(payload.base);
@@ -211,8 +212,12 @@ const project = Command.make("project", {
       // ticket or command and never prints a stack trace.
       Effect.promise(async () => {
         try {
-          const { runProjectCommand, localRead } = await import("./projectSecret.ts");
-          return await runProjectCommand(input, localRead(platform));
+          const { runProjectCommand, localRead, localList, localChat } =
+            await import("./projectSecret.ts");
+          return await runProjectCommand(input, localRead(platform), {
+            list: localList(platform),
+            chat: localChat(platform),
+          });
         } catch (error) {
           process.stderr.write(
             `${
@@ -246,9 +251,11 @@ const exec = Command.make("exec", {
     Effect.flatMap(HostProcess.Platform, (platform) =>
       Effect.tryPromise({
         try: async () => (await import("./connectedTool.ts")).runConnectedTool(input, platform),
-        catch: () =>
+        catch: (error) =>
           new SecretRunError(
-            "Could not start this tool. Use prepare_api_key with connect and the exact executable and public arguments. The owner can approve it in Settings › API keys.",
+            error instanceof Error && error.name === "ToolRefusal"
+              ? error.message
+              : "Could not start this tool. Call prepare_api_key with connect, the exact executable and its public arguments; the owner is asked.",
           ),
       }),
     ).pipe(

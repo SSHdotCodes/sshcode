@@ -63,6 +63,7 @@ import {
   WARM_WORKTREES_DIRECTORY,
 } from "./worktreesDirectory.ts";
 import { cleanGitLeftovers } from "./retention/gitLeftovers.ts";
+import { intervalPassed } from "./scheduling/Scheduler.ts";
 import { branchNameFromHeadRef } from "./vcs/gitRefs.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isUncPath } from "@t3tools/shared/path";
@@ -356,7 +357,7 @@ const make = Effect.gen(function* () {
     Effect.provideService(Crypto.Crypto, yield* Crypto.Crypto),
   );
   // Once a day, and at every sweep while a pass left something for the next one.
-  let cleanGitAt = 0;
+  let lastGitCleanup: number | null = null;
   // Turn startup leases a checkout's stored path; Git mutations lease its canonical path,
   // which differs under a linked worktrees folder. Removal holds both, stored path first.
   const withRemovalLease = <A, E, R>(worktreePath: string, effect: Effect.Effect<A, E, R>) =>
@@ -1656,7 +1657,9 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     yield* removeDeletedSideChats();
     yield* sweepChatTemp;
-    if (now >= cleanGitAt) cleanGitAt = (yield* cleanGit) ? now : now + DAY_MS;
+    if (lastGitCleanup === null || intervalPassed(lastGitCleanup, now, DAY_MS)) {
+      lastGitCleanup = (yield* cleanGit) ? null : now;
+    }
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];

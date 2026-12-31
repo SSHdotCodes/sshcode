@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { PullRequestReviewGuideNote } from "@t3tools/contracts";
 
 import { cn } from "~/lib/utils";
@@ -24,6 +25,7 @@ export function GuideNotes({
   notes: ReadonlyArray<{ readonly marker: string; readonly note: PullRequestReviewGuideNote }>;
   className?: string;
 }) {
+  const privateLabel = usePrivacyLabel();
   if (notes.length === 0) return null;
   return (
     <section className={cn("flex min-w-0 flex-col gap-2", className)}>
@@ -41,7 +43,7 @@ export function GuideNotes({
               <p className="flex flex-wrap items-baseline gap-x-2 text-xs">
                 <span className="font-medium text-foreground">{note.title}</span>
                 <span className="truncate font-mono text-2xs text-muted-foreground">
-                  {note.path.split("/").at(-1)}:{note.line}
+                  {privateLabel("File", note.path, note.path.split("/").at(-1)!)}:{note.line}
                 </span>
               </p>
               {note.body.trim() !== "" ? (

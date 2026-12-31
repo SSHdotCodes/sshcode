@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useAtomCommand } from "~/state/use-atom-command";
 /**
  * Putting a label on, and taking one off, from the row that says which it already wears.
@@ -15,8 +16,11 @@ import { useEnvironmentQuery } from "~/state/query";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 
 import { toastManager } from "../ui/toast";
-import { PullRequestCandidatePicker } from "./PullRequestCandidatePicker";
-import { readableFailure } from "./pullRequestDetail.logic";
+import {
+  CandidateName,
+  CandidateFailure,
+  PullRequestCandidatePicker,
+} from "./PullRequestCandidatePicker";
 import { pullRequestLabelColor } from "./pullRequestList.logic";
 
 /** Narrows only what arrived: the host is asked once, when the menu opens. */
@@ -40,6 +44,8 @@ export function PullRequestLabelPicker({
    * than hidden, like the reviewer control beside it. */
   allowed: boolean;
 }) {
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [pending, setPending] = useState<string | null>(null);
@@ -66,14 +72,15 @@ export function PullRequestLabelPicker({
     });
     setPending(null);
     if (result._tag === "Failure") {
+      const name = <CandidateName kind="Tag" name={candidate.name} />;
       toastManager.add({
         type: "error",
-        title: candidate.isApplied
-          ? `Could not take ${candidate.name} off`
-          : `Could not put ${candidate.name} on`,
-        description: readableFailure(
-          squashAtomCommandFailure(result),
-          "The host refused it. Check that you have triage access on this repository.",
+        title: candidate.isApplied ? <>Could not take {name} off</> : <>Could not put {name} on</>,
+        description: (
+          <CandidateFailure
+            failure={squashAtomCommandFailure(result)}
+            hint="The host refused it. Check that you have triage access on this repository."
+          />
         ),
       });
       return;
@@ -113,8 +120,8 @@ export function PullRequestLabelPicker({
               {...(dot ? { style: { backgroundColor: dot } } : {})}
             />
             <span className="min-w-0 flex-1 truncate">
-              {candidate.name}
-              {candidate.description ? (
+              {privateLabel("Tag", candidate.name.toLowerCase(), candidate.name)}
+              {!hidden && candidate.description ? (
                 <span className="text-muted-foreground"> · {candidate.description}</span>
               ) : null}
             </span>

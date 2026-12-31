@@ -6,12 +6,20 @@ import {
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
+import * as Layer from "effect/Layer";
 import * as Fiber from "effect/Fiber";
 import * as Deferred from "effect/Deferred";
 import * as TestClock from "effect/testing/TestClock";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
+import {
+  fetchRemoteEnvironmentDescriptor,
+  fetchRecentRemoteEnvironmentDescriptor,
+  layerRecentEnvironmentDescriptors,
+  RecentEnvironmentDescriptors,
+  RECENT_DESCRIPTOR_TTL_MS,
+} from "@t3tools/client-runtime/environment";
 import { PlatformConnectionSource } from "@t3tools/client-runtime/platform";
 import { __resetDesktopPrimaryAuthForTests } from "../environments/primary/desktopAuth";
 import * as Effect from "effect/Effect";
@@ -22,6 +30,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 
 import {
+  connectionHttpClient,
   layerPlatformConnectionSource,
   layerWakeups,
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
@@ -453,10 +462,77 @@ describe("primary topology cache", () => {
   });
 });
 
+it.effect("a descriptor request can pass a stalled copy in the browser cache", () =>
+  Effect.gen(function* () {
+    let attempts = 0;
+    const client = connectionHttpClient(yield* HttpClient.HttpClient);
+    const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: "https://studio.example.test",
+      connecting: "direct",
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, client),
+      Effect.provideService(FetchHttpClient.RequestInit, { credentials: "omit" }),
+      Effect.provideService(FetchHttpClient.Fetch, async (_, init) => {
+        // Chromium serializes simultaneous GETs for the same cache entry.
+        if (++attempts === 1 || init?.cache !== "no-store") return new Promise<Response>(() => {});
+        expect(init.credentials).toBe("omit");
+        return Response.json({
+          environmentId: "studio",
+          label: "Studio",
+          platform: { os: "darwin", arch: "arm64" },
+          serverVersion: "0.0.0-test",
+          capabilities: { repositoryIdentity: true },
+        });
+      }),
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("600 millis");
+    expect(descriptor.pollUnsafe()).toBeDefined();
+    expect((yield* Fiber.join(descriptor)).environmentId).toBe("studio");
+    expect(attempts).toBe(2);
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
 describe("platform startup isolation", { concurrent: false }, () => {
   afterEach(() => {
     __resetDesktopPrimaryAuthForTests();
     vi.unstubAllGlobals();
+  });
+
+  it.effect("uses one fresh descriptor for discovery and the first connection only", () => {
+    const httpBaseUrl = "http://127.0.0.1:42123/";
+    vi.stubGlobal("window", {
+      location: { href: httpBaseUrl, origin: new URL(httpBaseUrl).origin },
+    });
+    const fetch = vi.fn(async () =>
+      Response.json({
+        environmentId: "local-test",
+        label: "This computer",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0-test",
+        capabilities: { repositoryIdentity: true },
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    return Effect.gen(function* () {
+      const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+      const discovered = yield* source.registrations.pipe(Stream.runHead);
+      expect(Option.getOrThrow(discovered)[0]?.target.environmentId).toBe("local-test");
+      const recent = yield* Effect.serviceOption(RecentEnvironmentDescriptors);
+      const connect = fetchRecentRemoteEnvironmentDescriptor(recent, { httpBaseUrl });
+      expect((yield* connect).environmentId).toBe("local-test");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      yield* TestClock.adjust(RECENT_DESCRIPTOR_TTL_MS);
+      yield* connect;
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(layerPlatformConnectionSource, layerRecentEnvironmentDescriptors).pipe(
+          Layer.provideMerge(FetchHttpClient.layer),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+    );
   });
 
   it.effect("discovers the public primary without waiting for desktop sign-in", () => {

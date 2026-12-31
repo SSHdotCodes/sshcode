@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   getProviderSummary,
   getProviderVersionAdvisoryPresentation,
+  providerLimitNote,
   providerStatusKey,
 } from "./providerStatus";
 
@@ -71,6 +72,72 @@ describe("a provider whose last run ended on its account", () => {
     expect(providerStatusKey(provider)).toBe("ready");
     expect(providerStatusKey({ ...signedOut, status: "error" })).toBe("error");
     expect(providerStatusKey(undefined)).toBe("warning");
+  });
+});
+
+describe("providerLimitNote", () => {
+  const now = Date.parse("2026-08-23T12:00:00.000Z");
+  const limits = (
+    ...windows: NonNullable<ServerProvider["usageLimits"]>["windows"]
+  ): ServerProvider => ({
+    ...provider,
+    usageLimits: { checkedAt: "2026-08-23T11:55:00.000Z", windows },
+  });
+  const session = {
+    id: "five_hour",
+    kind: "session",
+    label: "Session",
+    usedPercent: 100,
+    resetsAt: "2026-08-23T14:12:00.000Z",
+  } as const;
+  const weekly = { ...session, id: "seven_day", kind: "weekly", label: "Weekly" } as const;
+
+  it("names the limit that holds longest", () => {
+    expect(
+      providerLimitNote(limits(session, { ...weekly, resetsAt: "2026-08-25T13:00:00.000Z" }), now),
+    ).toEqual({ text: "Weekly limit reached · resets in 2d 1h", wholeAccount: true });
+  });
+
+  it("puts a limit of the whole account before one of a single model", () => {
+    const model = {
+      ...weekly,
+      id: "seven_day_fable",
+      label: "Weekly · Fable",
+      resetsAt: "2026-08-28T12:00:00.000Z",
+    } as const;
+    expect(providerLimitNote(limits(model, session), now)?.text).toBe(
+      "Session limit reached · resets in 2h 12m",
+    );
+    expect(providerLimitNote(limits(model), now)).toEqual({
+      text: "Weekly · Fable limit reached · resets in 5d 0h",
+      wholeAccount: false,
+    });
+  });
+
+  it("says nothing while there is room, or once the reset has passed", () => {
+    expect(providerLimitNote(limits({ ...session, usedPercent: 99 }), now)).toBeNull();
+    expect(
+      providerLimitNote(limits({ ...session, resetsAt: "2026-08-23T11:59:00.000Z" }), now),
+    ).toBeNull();
+    expect(providerLimitNote(provider, now)).toBeNull();
+    expect(providerLimitNote(undefined, now)).toBeNull();
+  });
+
+  it("believes a refusal newer than the last reading", () => {
+    expect(
+      providerLimitNote(
+        {
+          ...limits({ ...session, usedPercent: 97 }),
+          recentFailure: {
+            kind: "usage_limit",
+            message: "You've hit your limit.",
+            occurredAt: "2026-08-23T11:58:00.000Z",
+            resetAt: "2026-08-23T14:12:00.000Z",
+          },
+        },
+        now,
+      ),
+    ).toEqual({ text: "Usage limit reached · resets in 2h 12m", wholeAccount: true });
   });
 });
 

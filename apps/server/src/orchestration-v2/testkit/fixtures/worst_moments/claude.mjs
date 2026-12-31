@@ -1,8 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off - A plain program, started by the code under test.
 /** Claude Code as the Agent SDK runs it: stream-json both ways. Shapes recorded in `simple`. */
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
-import { playTurn } from "./moments.mjs";
+import { playTurn, waitForSummary } from "./moments.mjs";
+
+const version = "2.1.300";
+if (process.argv.includes("--version")) {
+  await new Promise((resolve) => process.stdout.write(`${version} (Claude Code)\n`, resolve));
+  process.exit(0);
+}
 
 /** The SDK writes `--resume=<id>`. */
 const option = (name) =>
@@ -85,12 +93,28 @@ const errors = {
 };
 
 function run(text) {
+  // On a restart the adapter looks for the local conversation before resuming.
+  if (process.env.WORST_RESTART_HOME && /MOMENT:(?:worker|leader)/u.test(text)) {
+    const project = NodePath.join(process.env.WORST_RESTART_HOME, ".claude", "projects", "fixture");
+    NodeFS.mkdirSync(project, { recursive: true });
+    const row = {
+      type: "user",
+      uuid: NodeCrypto.randomUUID(),
+      sessionId: session_id,
+      parentUuid: null,
+      message: { role: "user", content: text },
+    };
+    NodeFS.appendFileSync(
+      NodePath.join(project, session_id + ".jsonl"),
+      JSON.stringify(row) + "\n",
+    );
+  }
   void send({
     type: "system",
     subtype: "init",
     agents: [],
     apiKeySource: "none",
-    claude_code_version: "2.1.300",
+    claude_code_version: version,
     cwd: process.cwd(),
     tools: ["Bash"],
     mcp_servers: [],
@@ -101,6 +125,18 @@ function run(text) {
     skills: [],
     plugins: [],
   });
+  if (text.trim() === "/compact") {
+    void send({ type: "system", subtype: "status", status: "compacting" });
+    return waitForSummary().then(async () => {
+      await send({ type: "system", subtype: "status", status: null, compact_result: "success" });
+      await send({
+        type: "system",
+        subtype: "compact_boundary",
+        compact_metadata: { trigger: "manual", pre_tokens: 5000, post_tokens: 500 },
+      });
+      await result({ num_turns: 0, stop_reason: null });
+    });
+  }
   const tool = async () => {
     const id = `toolu_${process.pid}_${++count}`;
     await assistant({ type: "tool_use", id, name: "Bash", input: { command: "pnpm build" } });

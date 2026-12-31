@@ -312,3 +312,19 @@ it("routes the project-root code link to the workspace explorer", () => {
     filePath: cwd,
   });
 });
+
+it("keeps home-relative links out of the workspace label in displayPath", () => {
+  expect(resolveInlineCodeFileLinkMeta("~/notes.md:10", "/work")).toMatchObject({
+    filePath: "~/notes.md",
+    targetPath: "~/notes.md:10",
+    displayPath: "~/notes.md:10",
+    workspaceRelativePath: null,
+    basename: "notes.md",
+    line: 10,
+  });
+  expect(resolveMarkdownFileLinkMeta("~/notes.md:10", "/work")).toMatchObject({
+    filePath: "~/notes.md",
+    displayPath: "~/notes.md:10",
+    workspaceRelativePath: null,
+  });
+});

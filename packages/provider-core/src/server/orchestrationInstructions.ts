@@ -8,6 +8,7 @@ import {
   type AgentBehaviorLevels,
   type ProviderInteractionMode,
 } from "@t3tools/contracts";
+import { restartJobsEnabled } from "./instanceEnvironment.ts";
 import { buildRuntimeInstructions } from "./runtimeInstructions.ts";
 
 /** The grading rule inside the review bullet; removed when Settings turns grading off. */
@@ -34,6 +35,34 @@ const DEFAULT_LEAD_BULLET = `- The user picked your model to lead (usually stron
 const DEFAULT_HIGH_SKIP_CLAUSE =
   "- Skip subagents for small or tightly coupled work, single lookups/analyses, work reserved for the chosen model, self-contained builds/demos the user judges by their result (unless lacking a capability), or shared bottlenecks (GPU, machine, queue, build, checkout); parallelize independent preparation anyway. Check routine edits and demos yourself; spare quota elsewhere, or your own below ~97%, is no reason.";
 
+const JOB_RULE =
+  "- Run every paid or 10m+ command via `monitor_start` `durable:true` + a fresh `clientRequestId`, never in your shell or its background: restarts can kill those (retry identically; check `monitor_list` before rerunning; line-buffered milestones or `wakeOn:false`). Shorter work running at turn end: native Monitor or exiting background command. Outside state: read-only `restartable:true` check or `schedule_task`. End your turn without narrating once only waiting remains.";
+const LOW_JOB_RULE =
+  "- Batch reads/searches. Paid/10m+ jobs: `monitor_start` durable:true + new clientRequestId, not shell; reuse only on retry. Read-only checks: restartable:true/`schedule_task`.";
+const LOW_CHILD_JOB_RULE =
+  "- Batch reads/searches. Paid/10m+ jobs: `monitor_start` durable:true + new clientRequestId, not shell. `schedule_task` for waits. `request_secret`/`request_api_key`. Use local time.";
+
+/** The same rules where jobs that outlive a restart are switched off. */
+const WITHOUT_RESTART_JOBS = [
+  [
+    JOB_RULE,
+    "- Before ending a turn while your own long work still runs, arrange a wake: waits under an hour can use a native Monitor or exiting background command; longer waits use `monitor_start` (`durable:true` for your own process, else a read-only check with `restartable:true` + optional `silenceMs`; durable takes neither; check `monitor_list` after a restart; line-buffered milestones or `wakeOn:false`), or `schedule_task`. End your turn without narrating once only waiting remains.",
+  ],
+  [
+    LOW_JOB_RULE,
+    "- Batch independent reads and searches. For long runs you wait on, use `monitor_start` (`durable:true` for your own process over 10m, else a read-only check with `restartable:true`) or `schedule_task`.",
+  ],
+  [
+    LOW_CHILD_JOB_RULE,
+    "- Batch independent reads and searches. Use `monitor_start`/`schedule_task` for long waits, `request_secret`/`request_api_key` for secrets, and this machine's local time zone for times.",
+  ],
+] as const;
+
+const forRestartJobs = (base: string) =>
+  restartJobsEnabled()
+    ? base
+    : WITHOUT_RESTART_JOBS.reduce((text, [rule, before]) => text.replace(rule, before), base);
+
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ## SSHCode orchestration
@@ -51,7 +80,7 @@ ${DEFAULT_HIGH_SKIP_CLAUSE} The user's word on subagents holds for the whole cha
 - Once delegated, don't also do that work yourself; work elsewhere or integrate. Have subagents save notes in a shared file and message mid-run only if blocked or the plan changes. Report milestones in your own words after checking any claim. Results wake you: never poll or watch subagents or their files (no \`monitor_start\`, native monitors or sleeps).
 - Answer subagent question cards via \`t3_pending_request_respond\` on \`taskId\` if the task or user already settles them; else ask via \`ask_user\` and relay.
 - Batch independent reads and searches in one tool round. Log verbose output, preserve the exit status and inspect key lines.
-- Before ending a turn while your own long work still runs, arrange a wake: waits under an hour can use a native Monitor or exiting background command; longer waits use \`monitor_start\` (\`durable:true\` for your own process, else a read-only check with \`restartable:true\` + optional \`silenceMs\`; durable takes neither; check \`monitor_list\` after a restart; line-buffered milestones or \`wakeOn:false\`), or \`schedule_task\`. End your turn without narrating once only waiting remains.
+${JOB_RULE}
 - Ask only when authorization doesn't settle scope/spend, hard-to-undo actions or preferences; else choose and state it. Use \`ask_user\`, not prose (tradeoffs in reply, '(Recommended)' first, prefer cards over blocking tools, continue independent work); don't end offering extra work.
 - Collect secrets with \`request_secret\` and reusable API keys with \`request_api_key\`; never ask for either in chat.
 - Use \`create_threads\` only for user-requested chats; link chats as \`[title](t3-thread://v1/<threadId>)\` with the exact returned id.
@@ -62,7 +91,7 @@ ${DEFAULT_HIGH_SKIP_CLAUSE} The user's word on subagents holds for the whole cha
 const ACP_DELEGATE_SENTENCE = ` Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."}}'\`.`;
 
 /** For ACP agents, which can accept the MCP server without exposing its tools. */
-const T3_CODE_ACP_FALLBACK_INSTRUCTIONS = `ACP fallback: if SSHCode MCP tools are absent and \`T3_ACP_MCP_NODE\` is set, run \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (supported T3 transport fallback, not shell delegation).${ACP_DELEGATE_SENTENCE}`;
+const T3_CODE_ACP_FALLBACK_INSTRUCTIONS = `ACP fallback: if SSHCode MCP tools are absent and \`T3_ACP_MCP_NODE\` is set, run \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (SSHCode transport fallback, not shell delegation).${ACP_DELEGATE_SENTENCE}`;
 
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -75,7 +104,7 @@ For browser work, first call \`preview_status\`. If no automation-capable previe
 \`preview_status\` lists every browser tab in this thread, including tabs the user opened. When the user asks about "this page" or a page they have open, read their tab: pass its \`tabId\` to \`preview_snapshot\` or \`preview_wait_for\`, or omit \`tabId\` when you have no tab of your own. You may act on the user's tab, including \`preview_evaluate\`, only while its owner is \`unclaimed\`; while it is \`human\`, the user is driving, so read it with \`preview_snapshot\` or open your own tab. To use a browser profile (a set of saved logins), pass \`profileId\` from \`preview_status\` profiles to \`preview_open\`.
 
 Do not switch to global browser skills, Chrome, Node REPL browser automation, standalone Playwright, or agent-browser merely because the preview is initially closed or a first call fails. Inspect a failed preview call and retry with corrected arguments when the error is actionable. Use another browser system when:
-- the T3 preview tools are absent, or \`preview_open\` returns an explicit unsupported/unavailable error;
+- preview tools are absent, or \`preview_open\` returns an explicit unsupported/unavailable error;
 - the user asks for another browser, or invokes a skill or documented repository workflow that names one; follow that workflow and report any prerequisite it is missing;
 - preview calls on an open tab have failed twice on the same step (timeouts, \`chrome-error://\` pages, a different client answering). Quote the raw error and switch without asking the user which browser to use.
 `;
@@ -145,7 +174,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW = `
 
 The \`t3-code\` MCP server adds app tools via \`t3_tool\` (omit \`input\` to read a tool's schema).
 ${DEFAULT_COMPACT_LEAD} "SSHCode agents" means these \`delegate_task\` subagents, not your harness's own. Write self-contained briefs (\`isolation:"worktree"\` when editing), review results, and wait for wakes without polling.
-- Batch independent reads and searches. For long runs you wait on, use \`monitor_start\` (\`durable:true\` for your own process over 10m, else a read-only check with \`restartable:true\`) or \`schedule_task\`.
+${LOW_JOB_RULE}
 - Ask unresolved user decisions via \`ask_user\` (never in chat), secrets/keys via \`request_secret\`/\`request_api_key\`, and write times in this machine's local time zone.
 `;
 
@@ -160,7 +189,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW_SUBAGENT = `
 
 The \`t3-code\` MCP server adds app tools via \`t3_tool\` (omit \`input\` to read a tool's schema).
 - You are a subagent: do the task yourself, ask via \`ask_user\` only when blocked, and keep your final reply concise (<5 KB): verdict first, checks run, open risks.
-- Batch independent reads and searches. Use \`monitor_start\`/\`schedule_task\` for long waits, \`request_secret\`/\`request_api_key\` for secrets, and this machine's local time zone for times.
+${LOW_CHILD_JOB_RULE}
 `;
 
 const AGENT_BEHAVIOR_SENTENCES = {
@@ -486,7 +515,7 @@ function orchestrationRules(
   const behavior = currentAgentBehavior();
   const subagentsAllowed = behavior.subagents !== "none" && enabled(threadId);
   const low = behavior.tokens === "low";
-  const base = isSubagent
+  const template = isSubagent
     ? low
       ? T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW_SUBAGENT
       : T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT
@@ -497,6 +526,7 @@ function orchestrationRules(
       : low
         ? T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW_SOLO
         : T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO;
+  const base = forRestartJobs(template);
   return withHeavy(
     withRouter(
       withAgentBehavior(
@@ -517,7 +547,7 @@ function subagentsOn(state: T3AcpInstructionState): boolean {
 /** Sent once when a session loses SSHCode tools it had. */
 const ACP_REVOKED_BLOCKS = {
   policy: "SSHCode MCP tools are not attached. Use only the tools exposed by your harness.",
-  transport: "The T3 ACP terminal fallback is unavailable.",
+  transport: "The ACP terminal fallback is unavailable.",
   tools: "The previous t3-code tool catalog is no longer available.",
 } as const;
 
@@ -569,11 +599,16 @@ export function t3AcpInstructionState(state: T3AcpInstructionState): T3AcpInstru
 export const isSlashCommand = (text: string) =>
   /^\s*\/(?:[^\s/]+|\S+:[a-z][\w-]*)(?:\s|$)/i.test(text);
 
+export const condensedHistoryReminder = (threadId: string) =>
+  `Your earlier messages in this chat were condensed, so facts you knew may be missing. Before you call something new or say you don't know it, search the whole chat: t3_thread_read({threadId:${JSON.stringify(threadId)},query:"<words>"}).`;
+
 /** ACP receives a full bootstrap for new context, then only changed blocks. */
 export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  /** The agent just condensed its own history. Its summary doesn't say where the rest is. */
+  readonly historyCondensed?: boolean;
 }): string {
   // Native slash commands must remain at the start, without marking blocks delivered.
   if (isSlashCommand(input.prompt)) return input.prompt;
@@ -589,6 +624,8 @@ export function t3AcpPromptWithInstructions(input: {
     const revoked = ACP_REVOKED_BLOCKS[key as keyof typeof ACP_REVOKED_BLOCKS];
     return before !== undefined && before.length > 0 && revoked !== undefined ? [revoked] : [];
   });
+  if (input.historyCondensed && input.state.hasT3Mcp && input.state.threadId !== undefined)
+    instructions.push(condensedHistoryReminder(input.state.threadId));
   return instructions.length === 0
     ? input.prompt
     : `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;

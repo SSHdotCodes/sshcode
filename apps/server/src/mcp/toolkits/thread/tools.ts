@@ -1,4 +1,5 @@
 import {
+  ScheduledTaskMcpRunStatus,
   AgentQueueInput,
   AgentQueueResult,
   ScheduledTaskId,
@@ -199,7 +200,7 @@ const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
   success: Schema.Struct({
     taskId: ScheduledTaskId,
     threadId: ScheduledTask.fields.threadId,
-    lastRunStatus: ScheduledTask.fields.lastRunStatus,
+    lastRunStatus: ScheduledTaskMcpRunStatus,
     lastRunError: ScheduledTask.fields.lastRunError,
     runCount: NonNegativeInt,
     nextRunAt: ScheduledTask.fields.nextRunAt,

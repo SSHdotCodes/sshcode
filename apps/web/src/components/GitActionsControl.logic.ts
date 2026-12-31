@@ -11,10 +11,13 @@ import * as GitActions from "@t3tools/client-runtime/state/vcs";
 
 export interface GitActionMenuItem extends GitActions.GitActionMenuItem {
   kind: "open_dialog";
+  useQuickAction?: true;
 }
 
 export interface GitQuickAction extends Omit<GitActions.GitQuickAction, "kind"> {
-  kind: "run_action" | "run_pull" | "open_publish" | "show_hint";
+  kind: "run_action" | "run_pull" | "open_publish" | "review_commit" | "show_hint" | "ask_agent";
+  /** The commit goes on a branch made for it. */
+  newBranch?: true;
 }
 
 export interface GitActionProgressPresentation {
@@ -95,10 +98,27 @@ export function buildMenuItems(
   isBusy: boolean,
   hasPrimaryRemote = true,
 ): GitActionMenuItem[] {
-  return GitActions.buildMenuItems(gitStatus, isBusy, hasPrimaryRemote).filter(
+  const items = GitActions.buildMenuItems(gitStatus, isBusy, hasPrimaryRemote).filter(
     (item): item is GitActionMenuItem =>
       item.kind === "open_dialog" && (hasPrimaryRemote || item.id === "commit"),
   );
+  // An empty merge has no files to pick. The quick action also knows when an older
+  // computer needs the agent to finish it.
+  if (gitStatus?.unfinishedWork?.kind !== "merge" || gitStatus.hasWorkingTreeChanges) return items;
+  return items.map((item) =>
+    item.id === "commit"
+      ? { ...item, label: "Finish merge", disabled: isBusy, useQuickAction: true }
+      : item,
+  );
+}
+
+/**
+ * Whether the last commit may still be on this computer alone. The server looks again before it
+ * takes one back, so this only keeps the menu from offering what cannot work.
+ */
+export function mayUndoCommit(gitStatus: VcsStatusResult | null): boolean {
+  if (!gitStatus?.isRepo || gitStatus.unfinishedWork || gitStatus.headCommit === null) return false;
+  return gitStatus.aheadCount > 0 || !(gitStatus.hasUpstream || gitStatus.hasPrimaryRemote);
 }
 
 /**
@@ -110,7 +130,22 @@ export function resolveQuickAction(
   isBusy: boolean,
   isDefaultRef = false,
   hasPrimaryRemote = true,
+  canFinishEmptyMerge = true,
 ): GitQuickAction {
+  const { kind, ...action } = GitActions.resolveQuickAction(
+    gitStatus,
+    isBusy,
+    isDefaultRef,
+    hasPrimaryRemote,
+    canFinishEmptyMerge,
+  );
+  // The chat's agent works in this folder, so the button can hand it what needs judgement.
+  if (action.handoff) {
+    return { ...action, disabled: false, hint: action.handoff.reason, kind: "ask_agent" };
+  }
+  if (action.diverged) return { ...action, disabled: false, kind: "run_pull" };
+  if (kind === "run_action" && gitStatus?.unfinishedWork?.kind === "merge")
+    return { ...action, kind };
   if (
     !isBusy &&
     !hasPrimaryRemote &&
@@ -122,12 +157,16 @@ export function resolveQuickAction(
     return { label: "Publish repository", disabled: false, kind: "open_publish" };
   }
 
-  const { kind, ...action } = GitActions.resolveQuickAction(
-    gitStatus,
-    isBusy,
-    isDefaultRef,
-    hasPrimaryRemote,
-  );
+  // Without a branch only this keeps the commit where it can be found and pushed.
+  if (!isBusy && gitStatus?.refName === null && gitStatus.hasWorkingTreeChanges) {
+    return {
+      label: "Commit on new branch",
+      disabled: false,
+      kind: "run_action",
+      action: "commit",
+      newBranch: true,
+    };
+  }
   return kind === "open_pr"
     ? {
         label: "Commit",

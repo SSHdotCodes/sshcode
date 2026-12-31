@@ -3,6 +3,8 @@ import type {
   ScheduledTaskWebhookDeliveryOutcome,
 } from "@t3tools/contracts";
 
+export const HELD_BOT_ROUTINE = "Held while the bot was paused";
+
 const RUN_DISPATCH_LABELS: Record<ScheduledTaskRunRecord["dispatchStatus"], string> = {
   dispatching: "Sending",
   dispatched: "Sent",
@@ -16,8 +18,10 @@ const RUN_DISPATCH_LABELS: Record<ScheduledTaskRunRecord["dispatchStatus"], stri
  * agent answers a run that never went out.
  */
 export function scheduledTaskRunResult(
-  run: Pick<ScheduledTaskRunRecord, "dispatchStatus" | "runStatus">,
+  run: Pick<ScheduledTaskRunRecord, "dispatchStatus" | "runStatus" | "heldByBot" | "needs">,
 ): string {
+  if (run.heldByBot) return HELD_BOT_ROUTINE;
+  if (run.needs) return run.needs === "approval" ? "Needs approval" : "Needs you";
   const outcome =
     run.runStatus?.replaceAll("_", " ") ??
     (run.dispatchStatus === "dispatched" ? "No agent outcome yet" : null);

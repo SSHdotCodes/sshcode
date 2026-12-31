@@ -6425,6 +6425,82 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it.effect.each(["streamed", "snapshot only"] as const)(
+    "keeps one actionable Codex question after a reconnect (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const nativeThreadId = "question-thread";
+        const nativeTurnId = "question-turn";
+        const prompt = "Ask a question.";
+        const item = {
+          type: "agentMessage",
+          id: "question",
+          text: "Which package?",
+          delivery: "async",
+          questions: [{ title: "Which package?" }],
+        };
+        const emit = (method: string, params: object) => ({
+          type: "emit_inbound" as const,
+          label: method,
+          frame: { method, params: { threadId: nativeThreadId, turnId: nativeTurnId, ...params } },
+        });
+        const completed = emit("item/completed", { item, completedAtMs: 1782622441000 });
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "reconnected-question",
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }),
+              ...(mode === "streamed"
+                ? [
+                    emit("item/started", {
+                      item: { ...item, text: "" },
+                      startedAtMs: 1782622440500,
+                    }),
+                    emit("item/agentMessage/delta", { itemId: item.id, delta: "Which pack" }),
+                    completed,
+                    completed,
+                    emit("item/agentMessage/delta", { itemId: item.id, delta: "age?" }),
+                  ]
+                : []),
+              emit("turn/completed", {
+                turn: {
+                  ...makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                  itemsView: "full",
+                  items: [item],
+                },
+              }),
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("question-attempt"),
+            text: prompt,
+          }),
+        );
+        yield* harness.firstTerminal;
+        assert.isEmpty(assistantMessages(harness.events));
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "runtime_request.updated" ? [event.runtimeRequest.status] : [],
+          ),
+          ["pending"],
+        );
+        const rows = harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" ? [event.turnItem] : [],
+        );
+        assert.equal(rows.at(-1)?.type, "user_input_request");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   it.effect("keeps an asynchronous Codex question actionable after the turn completes", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -7571,8 +7647,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   const makeCompactionRestoreScenario = Effect.fn(function* (input: {
     readonly scenario: string;
     readonly codexVersion?: string;
+    readonly catalog?: string;
     readonly afterCompaction: (wire: {
-      readonly params: unknown;
+      readonly params: Effect.Success<ReturnType<typeof CodexAdapterV2.buildCodexTurnStartParams>>;
       readonly paramsWithoutContext: unknown;
       readonly turn: (
         id: number,
@@ -7590,6 +7667,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
       modelSelection: CODEX_TEST_MODEL_SELECTION,
       hasT3Mcp: true,
+      toolDiscoveryCatalog: input.catalog,
       // The thread opened before the tools did, so Codex tells it about permissions itself.
       withoutPermissionsText: false,
     });
@@ -7704,6 +7782,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       endpoint: "http://127.0.0.1:43123/mcp",
       authorizationHeader: "Bearer test",
       browserToolsAvailable: true,
+      ...(input.catalog === undefined
+        ? {}
+        : { toolDiscoveryCatalog: Effect.succeed(input.catalog) }),
     });
     let runs = 0;
     const runTurn = Effect.fn(function* () {
@@ -7745,6 +7826,47 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       yield* awaitUntil(() => latestDigest() !== undefined, "restored digest");
       yield* runTurn();
       assert.deepEqual(requests.slice(-2), ["thread/inject_items", "turn/start"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect("offers history search once after Codex condenses a chat", () =>
+    Effect.gen(function* () {
+      const { runTurn, harness, latestDigest } = yield* makeCompactionRestoreScenario({
+        scenario: "search-history",
+        codexVersion: "0.180.0",
+        catalog: "t3_thread_list — List chats\nt3_thread_read — Read chat history",
+        afterCompaction: ({ params, paramsWithoutContext, turn }) => [
+          ...turn(5, "turn-3", {
+            ...params,
+            additionalContext: {
+              ...params.additionalContext,
+              t3_code_history: {
+                kind: "application",
+                value: `Your earlier messages in this chat were condensed, so facts you knew may be missing. Before you call something new or say you don't know it, search the whole chat: t3_thread_read({threadId:"thread-search-history",query:"<words>"}).`,
+              },
+            },
+          }),
+          // Clear the one-turn entry in Codex, then omit the unchanged context again.
+          ...turn(6, "turn-4", params),
+          ...turn(7, "turn-5", paramsWithoutContext),
+        ],
+      });
+      const pending = () =>
+        harness.events.findLast((event) => event.type === "provider_thread.updated")?.providerThread
+          .nativeMetadata?.codexHistoryCondensed;
+      assert.isTrue(pending(), "the reminder must survive a restart");
+      yield* runTurn();
+      assert.isUndefined(pending());
+      const reminded = latestDigest();
+      yield* runTurn();
+      assert.notEqual(latestDigest(), reminded);
+      yield* runTurn();
+      assert.lengthOf(harness.terminalEvents(), 5);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -8324,6 +8446,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         )?.providerThread;
         assert.isDefined(invalidatedThread);
         assert.isUndefined(invalidatedThread?.nativeMetadata?.codexAdditionalContextDigest);
+        assert.isTrue(invalidatedThread?.nativeMetadata?.codexHistoryCondensed);
         yield* compactRestart.runtime.startTurn(
           makeCodexTestTurnInput({
             threadId: compactRestart.threadId,
@@ -11580,6 +11703,56 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(Effect.provide(replyLayers)),
   );
 
+  it.effect.each(["same", "replacement", "no draft"] as const)(
+    "keeps a final answer reported only at turn completion without a retry notice (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const status = { id: "status", text: "Checking.", phase: "commentary" as const };
+        const draft = {
+          id: "original",
+          text: "Part",
+          streamed: true,
+          retry: "unreported" as const,
+        };
+        const { messages } = yield* replayReplies(
+          finalAnswerTranscript(
+            "unannounced-snapshot-answer",
+            scenario === "no draft" ? [status] : [status, draft],
+            {
+              view: scenario === "same" ? "full" : "summary",
+              replies: [{ id: scenario === "same" ? draft.id : "final", text: "Complete reply." }],
+            },
+          ),
+        );
+        assert.deepEqual(messages, [status.text, "Complete reply."]);
+      }).pipe(Effect.provide(replyLayers)),
+  );
+
+  it.effect("keeps a replayed assistant prefix once when Stop arrives before item completion", () =>
+    Effect.gen(function* () {
+      const scenario = "rejoined-answer";
+      const ids = { threadId: `native-${scenario}-thread`, turnId: `native-${scenario}-turn` };
+      const base = finalAnswerTranscript(scenario, [], undefined, "interrupted");
+      const { messages } = yield* replayReplies(
+        makeCodexReplayTranscript({
+          scenario,
+          entries: [
+            ...base.entries.slice(0, -1),
+            ...answerFrames(ids, "answer", [
+              ["item/started", ""],
+              ["item/agentMessage/delta", "Still"],
+              ["item/started", "Still working"],
+              ["item/started", "Still working"],
+              ["item/agentMessage/delta", " on it"],
+            ]),
+            ...base.entries.slice(-1),
+          ],
+        }),
+      );
+      assert.deepEqual(messages, ["Still working on it"]);
+    }).pipe(Effect.provide(replyLayers)),
+  );
+
   it.effect("marks a reply cut off by Stop interrupted", () =>
     Effect.gen(function* () {
       const scenario = "codex-stopped-reply";
@@ -12801,11 +12974,35 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
   it.effect.each([
     {
+      name: "neither command announced a start",
+      result: [null, "date"],
+      finished: true,
+      reused: false,
+      noStart: true,
+      rows: ["pwd:completed:old", "date:completed:result"],
+    },
+    {
+      name: "the same command again, neither with a start",
+      result: [null, "pwd"],
+      finished: true,
+      reused: false,
+      noStart: true,
+      rows: ["pwd:completed:old", "pwd:completed:result"],
+    },
+    {
       name: "another command under a finished id",
       result: [null, "date"],
       finished: true,
       reused: false,
       rows: ["pwd:completed:old", "date:completed:result"],
+    },
+    {
+      name: "an old result replayed while the same command runs again",
+      result: [null, "date"],
+      finished: true,
+      reused: false,
+      repeat: true,
+      rows: ["pwd:completed:old", "date:completed:result", "date:completed:again"],
     },
     {
       name: "a third command under an id used twice",
@@ -12865,11 +13062,13 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               nativeTurnId: BG_NATIVE_TURN,
               prompt: BG_PROMPT,
             }),
-            start(null, "pwd"),
+            ...("noStart" in example ? [] : [start(null, "pwd")]),
             ...(example.finished ? [end(null, "pwd", "old")] : []),
             ...(example.reused ? [start("4299", "ls")] : []),
             result,
+            ...("repeat" in example ? [start("4200", "date")] : []),
             result,
+            ...("repeat" in example ? [end("4200", "date", "again")] : []),
             ...(example.reused ? [end("4299", "ls", "list")] : []),
             backgroundExecTranscript.entries.at(-2)!,
           ],
@@ -12995,7 +13194,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  const commandSnapshot = (status: "inProgress" | "completed") =>
+  const commandSnapshot = (
+    status: "inProgress" | "completed",
+    turn: "completed" | "interrupted" | "failed" = "completed",
+  ) =>
     ({
       type: "emit_inbound",
       frame: {
@@ -13003,7 +13205,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         params: {
           threadId: BG_NATIVE_THREAD,
           turn: {
-            ...makeCodexReplayTurn({ id: BG_NATIVE_TURN, status: "completed" }),
+            ...makeCodexReplayTurn({ id: BG_NATIVE_TURN, status: turn }),
             itemsView: "full",
             items: [backgroundCommandItem(status)],
           },
@@ -13323,17 +13525,24 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect.each(["inProgress", "completed"] as const)(
-    "uses the turn's command snapshot when only it has the process handle (%s)",
-    (status) =>
+  it.effect.each([
+    { status: "inProgress", started: true, turn: "completed" },
+    { status: "completed", started: true, turn: "completed" },
+    { status: "inProgress", started: false, turn: "completed" },
+    { status: "completed", started: false, turn: "completed" },
+    { status: "completed", started: true, turn: "interrupted" },
+    { status: "completed", started: true, turn: "failed" },
+  ] as const)(
+    "uses the turn's command snapshot when only it has the process handle ($status, started $started, turn $turn)",
+    ({ status, started, turn }) =>
       Effect.gen(function* () {
         const late = yield* Deferred.make<void>();
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
             scenario: `codex-command-snapshot-${status}`,
             entries: [
-              ...startWithoutHandle(),
-              commandSnapshot(status),
+              ...(started ? startWithoutHandle() : startWithoutHandle().slice(0, -1)),
+              commandSnapshot(status, turn),
               ...(status === "inProgress" ? backgroundExecTranscript.entries.slice(-1) : []),
             ],
           }),
@@ -13366,10 +13575,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         assert.deepEqual(
           items.map((item) => item.status),
-          ["running", "completed"],
+          started || status === "inProgress" ? ["running", "completed"] : ["completed"],
         );
-        assert.equal(items[1]?.id, items[0]?.id);
-        assert.equal(items[1]?.output, "CODEX_BG_WAKE_DONE\n");
+        assert.equal(items.at(-1)?.id, items[0]?.id);
+        assert.equal(items.at(-1)?.output, "CODEX_BG_WAKE_DONE\n");
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -13660,12 +13869,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect.each([false, true])(
-    "only counts the tracked command's live terminal as proof of life (%s)",
-    (live) =>
+  it.effect.each([
+    { scenario: "unrelated", live: false, lastPage: { nextCursor: null } },
+    { scenario: "live", live: true, lastPage: { nextCursor: null } },
+    { scenario: "omitted", live: true, lastPage: {} },
+    { scenario: "repeated", live: false, lastPage: { nextCursor: "second" } },
+  ])(
+    "only counts the tracked command's live terminal as proof of life ($scenario)",
+    ({ scenario, live, lastPage }) =>
       Effect.gen(function* () {
         const transcript = makeCodexReplayTranscript({
-          scenario: `codex-check-terminal-${live}`,
+          scenario: `codex-check-terminal-${scenario}`,
           entries: [
             ...backgroundExecTranscript.entries.slice(0, -1),
             ...[4, 5].flatMap((id) => [
@@ -13683,14 +13897,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   id,
                   result: {
                     data: [{ processId: live && id === 5 ? "4242" : "unrelated" }],
-                    nextCursor: id === 4 ? "second" : null,
+                    ...(id === 4 ? { nextCursor: "second" } : lastPage),
                   },
                 },
               },
             ]),
           ],
         });
-        const harness = yield* makeCodexReplayHarness(transcript);
+        let pages = 0;
+        const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
+          Effect.sync(() => {
+            if (method === "thread/backgroundTerminals/list") pages++;
+          }),
+        );
         yield* harness.runtime.startTurn(
           makeCodexTestTurnInput({
             threadId: harness.threadId,
@@ -13702,6 +13921,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         yield* harness.firstTerminal;
         assert.equal(yield* harness.runtime.hasLiveBackgroundProcess!, live);
+        assert.equal(pages, 2);
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -14418,6 +14638,120 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       },
     ],
   });
+
+  it.effect.each([
+    "missing",
+    "without a handle",
+    "with a handle",
+    "a reused id",
+    "a wrapped command",
+  ])("Stop reaches a command in the final snapshot when its start was %s", (start) =>
+    Effect.gen(function* () {
+      const threadId = INTERRUPT_NATIVE_THREAD;
+      const turnId = INTERRUPT_NATIVE_TURN;
+      const command = start === "a wrapped command" ? "pwd" : INTERRUPT_COMMAND;
+      const item = {
+        ...interruptCommandItem("inProgress"),
+        command: start === "a wrapped command" ? "/bin/bash -lc 'pwd'" : command,
+        aggregatedOutput: "working",
+      };
+      const previous = {
+        ...interruptCommandItem("completed"),
+        processId: "57679",
+        command: "pwd",
+        aggregatedOutput: "/workspace",
+      };
+      const notify = (method: string, params: object) => ({
+        type: "emit_inbound" as const,
+        frame: { method, params: { threadId, ...params } },
+      });
+      const prior =
+        start === "a reused id"
+          ? notify("item/completed", { turnId, completedAtMs: 1782622440200, item: previous })
+          : notify("item/started", {
+              turnId,
+              startedAtMs: 1782622440500,
+              item: {
+                ...item,
+                command,
+                processId: start === "with a handle" ? "57680" : null,
+                aggregatedOutput: null,
+              },
+            });
+      const terminated: unknown[] = [];
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "stop-at-launch",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId: threadId,
+              nativeTurnId: turnId,
+              prompt: INTERRUPT_PROMPT,
+            }),
+            ...(start === "missing" ? [] : [prior]),
+            ...codexInterrupt(4, threadId, turnId),
+            notify("turn/completed", {
+              turn: {
+                ...makeCodexReplayTurn({ id: turnId, status: "interrupted" }),
+                itemsView: "full",
+                items: start === "a reused id" ? [previous, item] : [item],
+              },
+            }),
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 5,
+                method: "thread/backgroundTerminals/terminate",
+                params: { threadId, processId: "57680" },
+              },
+            },
+            { type: "emit_inbound", frame: { id: 5, result: { terminated: true } } },
+          ],
+        }),
+        () => Effect.void,
+        (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/backgroundTerminals/terminate") terminated.push(params);
+          }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("stop-at-launch"),
+          text: INTERRUPT_PROMPT,
+        }),
+      );
+      yield* harness.runtime.interruptTurn({
+        providerThread: harness.providerThread,
+        providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeTurnId: turnId,
+        }),
+        requestRuntimeRestart: true,
+      });
+      yield* harness.firstTerminal;
+      assert.deepEqual(terminated, [{ threadId, processId: "57680" }]);
+      const rows = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "command_execution" &&
+        event.turnItem.status !== "running"
+          ? [[event.turnItem.input, event.turnItem.status, event.turnItem.output]]
+          : [],
+      );
+      assert.deepEqual(rows, [
+        ...(start === "a reused id" ? [["pwd", "completed", previous.aggregatedOutput]] : []),
+        [command, "interrupted", "working"],
+      ]);
+      assert.isFalse(yield* harness.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
 
   it.effect("contains commands that start before and after the interrupt response", () =>
     Effect.scoped(
@@ -17397,6 +17731,111 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       : {}),
   });
 
+  it.effect("shows the latest MCP task progress only on its running call", () =>
+    Effect.gen(function* () {
+      const threadId = MCP_APP_NATIVE_THREAD;
+      const turnId = MCP_APP_NATIVE_TURN;
+      const notify = (method: string, params: Record<string, unknown>) => ({
+        type: "emit_inbound" as const,
+        label: method,
+        frame: { method, params: { threadId, turnId, ...params } },
+      });
+      const start = (id: string) =>
+        notify("item/started", {
+          item: { ...mcpAppToolItem("inProgress"), id, mcpAppResourceUri: null },
+          startedAtMs: 1782622440500,
+        });
+      const progress = (itemId: string, message: string, thread = threadId) =>
+        notify("item/mcpToolCall/progress", { itemId, message, threadId: thread });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-mcp-task-progress",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId: threadId,
+              nativeTurnId: turnId,
+              prompt: MCP_APP_PROMPT,
+            }),
+            start("first"),
+            start("second"),
+            start("third"),
+            start("fourth"),
+            progress("first", "Loading"),
+            progress("second", "Waiting"),
+            progress("third", "Reading"),
+            progress("fourth", "Retrying"),
+            progress("first", "Wrong chat", "other"),
+            progress("first", "Working"),
+            progress("first", "Working"),
+            notify("item/completed", {
+              item: { ...mcpAppToolItem("completed"), id: "first", mcpAppResourceUri: null },
+              completedAtMs: 1782622441000,
+            }),
+            progress("first", "Too late"),
+            notify("turn/completed", {
+              turn: {
+                ...makeCodexReplayTurn({ id: turnId, status: "interrupted" }),
+                itemsView: "full",
+                items: [
+                  { ...mcpAppToolItem("completed"), id: "first", mcpAppResourceUri: null },
+                  { ...mcpAppToolItem("completed"), id: "third", mcpAppResourceUri: null },
+                  {
+                    ...mcpAppToolItem("inProgress"),
+                    id: "fourth",
+                    mcpAppResourceUri: null,
+                    status: "failed",
+                    error: { message: "Offline" },
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-mcp-progress"),
+          text: MCP_APP_PROMPT,
+        }),
+      );
+      yield* harness.firstTerminal;
+      const rows = (id: string) =>
+        harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.nativeItemRef?.nativeId === id
+            ? [event.turnItem]
+            : [],
+        );
+      for (const [id, messages, status] of [
+        ["first", ["Loading", "Working"], "completed"],
+        ["second", ["Waiting"], "interrupted"],
+        ["third", ["Reading"], "completed"],
+        ["fourth", ["Retrying"], "failed"],
+      ] as const) {
+        const updates = rows(id);
+        assert.lengthOf(updates, messages.length + 2);
+        assert.equal(new Set(updates.map((item) => item.id)).size, 1);
+        for (const [index, message] of messages.entries()) {
+          assert.include(updates[index + 1]!.title, message);
+          assert.equal(updates[index + 1]!.status, "running");
+        }
+        assert.equal(updates.at(-1)!.status, status);
+        assert.equal(updates.at(-1)!.title, updates[0]!.title);
+      }
+      assert.deepEqual(rows("third").at(-1)?.output, rows("first").at(-1)?.output);
+      assert.deepEqual(rows("fourth").at(-1)?.output, { error: "Offline" });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   const mcpAppTranscript = makeCodexReplayTranscript({
     scenario: MCP_APP_SCENARIO,
     entries: [
@@ -18330,6 +18769,106 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  it.effect("closes every row before an interrupted child's last turn ends the subscription", () =>
+    Effect.gen(function* () {
+      const entries = resumeSubagentTranscript.entries;
+      const index = (label: string) =>
+        entries.findIndex((entry) => entry.type === "emit_inbound" && entry.label === label);
+      const rootEnd = index("turn/completed/root");
+      const stopped = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-interrupted-after-root",
+          entries: [
+            ...entries.slice(0, index(`turn/started/${RESUME_CHILD_TURN_1}`) + 1),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "item/started",
+                params: {
+                  threadId: RESUME_CHILD_THREAD,
+                  turnId: RESUME_CHILD_TURN_1,
+                  startedAtMs: 1782622442000,
+                  item: { type: "webSearch", id: "child-search", query: "SSHCode", action: null },
+                },
+              },
+            },
+            ...entries.slice(rootEnd - 1, rootEnd + 1),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: RESUME_NATIVE_THREAD,
+                  turnId: RESUME_NATIVE_TURN,
+                  completedAtMs: 1782622480000,
+                  item: {
+                    type: "subAgentActivity",
+                    id: "child-stop",
+                    kind: "interrupted",
+                    agentThreadId: RESUME_CHILD_THREAD,
+                    agentPath: "/root/resume_agent",
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: RESUME_CHILD_THREAD,
+                  turn: makeCodexReplayTurn({ id: RESUME_CHILD_TURN_1, status: "interrupted" }),
+                },
+              },
+            },
+          ],
+        }),
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "interrupted"
+            ? Deferred.succeed(stopped, undefined)
+            : Effect.void,
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-interrupted-after-root"),
+          text: RESUME_PROMPT,
+        }),
+      );
+      yield* Deferred.await(stopped);
+      const end = harness.events.findIndex(
+        (e) => e.type === "provider_turn.updated" && e.providerTurn.status === "interrupted",
+      );
+      const stored = harness.events.slice(0, end);
+      assert.isTrue(stored.some((e) => e.type === "turn.terminal" && e.status === "completed"));
+      assert.isTrue(
+        stored.some((e) => e.type === "subagent.updated" && e.subagent.status === "interrupted"),
+      );
+      assert.sameMembers(
+        stored.flatMap((e) =>
+          e.type === "node.updated" && e.node.status === "interrupted" ? [e.node.kind] : [],
+        ),
+        ["root_turn", "tool_call", "subagent"],
+      );
+      assert.isTrue(
+        stored.some(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "web_search" &&
+            e.turnItem.status === "interrupted",
+        ),
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("a subagent started after the turn ended has a chat the run takes in", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -18701,6 +19240,86 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it.effect.each([
+    { parent: "interrupted", child: "announced", expected: "interrupted" },
+    { parent: "failed", child: "announced", expected: "failed" },
+    { parent: "completed", child: "closed", expected: "interrupted" },
+    { parent: "completed", child: "announced", expected: "running" },
+    { parent: "completed", child: "reopened", expected: "completed" },
+  ] as const)(
+    "tracks the $child child when the parent is $parent",
+    ({ parent, child: activity, expected }) =>
+      Effect.gen(function* () {
+        const { entries } = resumeSubagentTranscript;
+        const childStart = entries.findIndex(
+          (entry) =>
+            entry.type === "emit_inbound" && entry.label === `turn/started/${RESUME_CHILD_TURN_1}`,
+        );
+        assert.isAbove(childStart, 0);
+        const closed = activity !== "announced";
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "announced-child",
+            entries: [
+              ...entries.slice(0, childStart),
+              ...(closed
+                ? [
+                    {
+                      type: "emit_inbound" as const,
+                      frame: { method: "thread/closed", params: { threadId: RESUME_CHILD_THREAD } },
+                    },
+                  ]
+                : []),
+              ...(activity === "reopened"
+                ? [childTurnStarted(RESUME_CHILD_TURN_1), childTurnCompleted(RESUME_CHILD_TURN_1)]
+                : []),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: RESUME_NATIVE_THREAD,
+                    turn: makeCodexReplayTurn({
+                      id: RESUME_NATIVE_TURN,
+                      status: parent,
+                    }),
+                  },
+                },
+              },
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("announced-child"),
+            text: RESUME_PROMPT,
+          }),
+        );
+        yield* harness.firstTerminal;
+        const child = harness.subagentUpdates().at(-1)?.subagent;
+        assert.isDefined(child);
+        assert.equal(child.status, expected);
+        assert.equal(yield* harness.hasPendingBackgroundWork, expected === "running");
+        const nodes = new Map<string, string>();
+        for (const event of harness.events) {
+          if (
+            event.type === "node.updated" &&
+            (event.node.id === child.id || event.node.threadId === child.childThreadId)
+          )
+            nodes.set(event.node.id, event.node.status);
+        }
+        assert.deepEqual([...nodes.values()], [expected, expected]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
   it.effect("preserves a subagent result across a trailing empty final and resume", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -18873,6 +19492,77 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
         ),
       ),
+  );
+
+  it.effect.each(["completed", "interrupted"] as const)(
+    "a delayed %s activity from the previous turn cannot settle a working subagent",
+    (kind) =>
+      Effect.gen(function* () {
+        const { entries } = resumeSubagentTranscript;
+        const first = entries.findIndex(
+          (entry) =>
+            entry.type === "emit_inbound" && entry.label === `turn/started/${RESUME_CHILD_TURN_1}`,
+        );
+        const rootEnd = entries.findIndex(
+          (entry) => entry.type === "emit_inbound" && entry.label === "turn/completed/root",
+        );
+        const harness = yield* makeCodexReplayHarness(
+          makeCodexReplayTranscript({
+            scenario: "codex-subagent-late-activity",
+            entries: [
+              ...entries.slice(0, first + 1),
+              childTurnCompleted(RESUME_CHILD_TURN_1),
+              childTurnStarted(RESUME_CHILD_TURN_2),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "item/completed",
+                  params: {
+                    threadId: RESUME_NATIVE_THREAD,
+                    turnId: RESUME_NATIVE_TURN,
+                    completedAtMs: 1782622449000,
+                    item: {
+                      type: "subAgentActivity",
+                      id: "first-ended",
+                      kind,
+                      agentThreadId: RESUME_CHILD_THREAD,
+                      agentPath: "/root/resume_agent",
+                    },
+                  },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: RESUME_CHILD_THREAD,
+                    turn: {
+                      ...makeCodexReplayTurn({ id: RESUME_CHILD_TURN_2, status: "failed" }),
+                      completedAt: 1782622480,
+                      error: { message: "Second task failed", codexErrorInfo: "badRequest" },
+                    },
+                  },
+                },
+              },
+              entries[rootEnd]!,
+            ],
+          }),
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-late-activity"),
+            text: RESUME_PROMPT,
+          }),
+        );
+        yield* harness.firstTerminal;
+        const last = harness.subagentUpdates().at(-1)?.subagent;
+        assert.equal(last?.status, "failed");
+        assert.include(last?.result, "Second task failed");
+      }).pipe(Effect.scoped, Effect.provide(replyLayers)),
   );
 
   it.effect("shows a subagent that its lead interrupted with new work as done, not stopped", () =>

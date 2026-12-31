@@ -38,6 +38,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
   >;
   readonly timeoutMs?: number;
   readonly snapshotUserTurnLimit?: number;
+  readonly imageSizes?: boolean;
   readonly diagnostic?: { readonly load: number; readonly attempt: number };
 }) {
   const snapshotUserTurnLimit = isModelManagerThreadId(input.threadId)
@@ -46,6 +47,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
   const endpoint = {
     params: { threadId: input.threadId },
     query: {
+      ...(input.imageSizes ? { imageSizes: "1" } : {}),
       compactIds: "1",
       compactTurnItems: "1",
       dedupeBodies: "1",
@@ -94,6 +96,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
  */
 export const layerWithOptions = (options: {
   readonly snapshotUserTurnLimit?: number;
+  readonly imageSizes?: boolean;
 }): Layer.Layer<ThreadSnapshotLoader.ThreadSnapshotLoader, never, HttpClient.HttpClient> =>
   Layer.effect(
     ThreadSnapshotLoader.ThreadSnapshotLoader,

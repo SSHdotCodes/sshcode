@@ -32,6 +32,7 @@ export async function results(page: Page, label: Filter, matches: string[], reta
     rows: retained ? [...matches, retained].sort() : matches.slice().sort(),
   };
   await settled(
+    page,
     "filtered chats",
     async () => {
       const { filter, counts, rows } = await page.evaluate(screen);
@@ -43,7 +44,6 @@ export async function results(page: Page, label: Filter, matches: string[], reta
     },
     (seen) => same(seen, expected),
     expected,
-    2000,
   );
 }
 
@@ -61,6 +61,7 @@ export async function checkWindows(
   // comes from the seed, and settling chat-6 puts a second one beside it.
   const counts = ["All", "Unread", "Needs you", ids.has("chat-6") ? "Settled1" : "Settled2"];
   await settled(
+    pages[0]!,
     "open windows after the action",
     async () => {
       const views = await Promise.all(pages.map((p) => p.evaluate(screen)));
@@ -87,6 +88,7 @@ export async function checkWindows(
         if (!same(seen, { ...expected, draft: expected.draft.join("") }))
           faults.push({ chat: v.chat, seen, expected });
         if (v.error) faults.push(v.error);
+        if (v.working || v.busy) faults.push({ chat: v.chat, working: v.working, busy: v.busy });
       }
       // An open row omits its draft dot because the draft itself is on screen.
       const sides = views.map((v) =>
@@ -103,7 +105,6 @@ export async function checkWindows(
     },
     (faults) => faults.length === 0,
     { rows, counts },
-    2000,
   );
 }
 
@@ -123,7 +124,7 @@ export async function changeSettings(page: Page, peer: Page, reload: boolean) {
   );
   await control(page).click();
   await page.getByRole("option", { name: "24-hour", exact: true }).click();
-  await control(peer).filter({ hasText: "24-hour" }).waitFor({ timeout: 2000 });
+  await control(peer).filter({ hasText: "24-hour" }).waitFor();
   if (reload) {
     await page.reload();
     await control(page).filter({ hasText: "24-hour" }).waitFor();
@@ -131,7 +132,7 @@ export async function changeSettings(page: Page, peer: Page, reload: boolean) {
   await front(peer, page);
   await control(peer).click();
   await peer.getByRole("option", { name: "System default", exact: true }).click();
-  await control(page).filter({ hasText: "System default" }).waitFor({ timeout: 2000 });
+  await control(page).filter({ hasText: "System default" }).waitFor();
   await Promise.all([page, peer].map((p) => p.keyboard.press("Escape")));
   await front(page, peer);
 }
@@ -166,11 +167,11 @@ export async function splitTerminal(page: Page, peer: Page, reload: boolean) {
   await page.keyboard.type("printf 'wind%s\\n' ow23");
   await page.keyboard.press("Enter");
   await settled(
+    peer,
     "shared shell",
     () => read(peer),
     (s) => s.split("window23").length === 2,
     "one window23",
-    2000,
   );
   const split = page.getByRole("button", { name: /^Split Terminal Horizontally/ }).first();
   await split.click();
@@ -179,27 +180,28 @@ export async function splitTerminal(page: Page, peer: Page, reload: boolean) {
   await page.keyboard.type("printf 'pane%s\\n' two");
   await page.keyboard.press("Enter");
   await settled(
+    page,
     "second pane",
     () => read(page, 1),
     (s) => s.split("panetwo").length === 2,
     "one panetwo",
-    2000,
   );
   if (reload) {
     // Closing a third shell also sends a session list to the window behind us.
     // Neither update should turn the two surviving panes into separate tabs.
     await split.click();
     const third = peer.getByRole("button", { name: "Terminal 3", exact: true });
-    await third.waitFor({ timeout: 2000 });
+    await third.waitFor();
     await input(page).nth(2).focus();
     await page.keyboard.type("exit");
     await page.keyboard.press("Enter");
     await input(page).nth(2).waitFor({ state: "detached" });
-    await third.waitFor({ state: "hidden", timeout: 2000 });
+    await third.waitFor({ state: "hidden" });
     await page.reload();
     await input(page).nth(1).waitFor({ state: "attached" });
   }
   await settled(
+    page,
     "split shell",
     async () => [await read(page), await read(page, 1)],
     ([left, right]) =>
@@ -208,7 +210,6 @@ export async function splitTerminal(page: Page, peer: Page, reload: boolean) {
       !left.includes("panetwo") &&
       !right.includes("window23"),
     "one marker in each pane",
-    2000,
   );
   for (const p of [peer, page]) await toggle(p).click();
 }

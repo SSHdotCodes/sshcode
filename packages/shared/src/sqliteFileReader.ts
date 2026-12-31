@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 
 export class SqliteFileReadError extends Schema.TaggedError<SqliteFileReadError>()(
   "SqliteFileReadError",
-  { detail: Schema.String },
+  { detail: Schema.String, notFound: Schema.optional(Schema.Boolean) },
 ) {
   override get message() {
     return `Could not read the database: ${this.detail}`;
@@ -25,7 +25,7 @@ const THREAD_IDLE_MS = 60_000;
 
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
-const { statSync } = require("node:fs");
+const { lstatSync, statSync } = require("node:fs");
 const { DatabaseSync } = require("node:sqlite");
 const files = new Map();
 let idle;
@@ -36,8 +36,22 @@ const close = (filename) => {
   clearTimeout(file.timer);
   try { file.db.close(); } catch {}
 };
-const open = (filename) => {
-  const { dev, ino } = statSync(filename, { bigint: true });
+const missingFile = (filename) => {
+  try {
+    lstatSync(filename);
+    return false;
+  } catch (error) {
+    return error != null && error.code === "ENOENT";
+  }
+};
+const open = (filename, noFollow) => {
+  const stat = noFollow ? lstatSync(filename, { bigint: true }) : statSync(filename, { bigint: true });
+  if (!stat.isFile()) {
+    const error = new Error(stat.isSymbolicLink() ? "refusing symbolic link" : "not a regular file");
+    error.code = "EINVAL";
+    throw error;
+  }
+  const { dev, ino } = stat;
   const known = files.get(filename);
   if (known !== undefined) {
     if (known.dev === dev && known.ino === ino) {
@@ -52,7 +66,7 @@ const open = (filename) => {
   files.set(filename, file);
   return file;
 };
-parentPort.on("message", ({ id, filename, sql, params }) => {
+parentPort.on("message", ({ id, filename, sql, params, noFollow }) => {
   clearTimeout(idle);
   idle = setTimeout(() => parentPort.postMessage(null), workerData.threadIdleMs);
   if (filename === undefined) {
@@ -61,20 +75,27 @@ parentPort.on("message", ({ id, filename, sql, params }) => {
     return;
   }
   try {
-    const { db, statements } = open(filename);
+    const { db, statements } = open(filename, noFollow === true);
     let statement = statements.get(sql);
     if (statement === undefined) statements.set(sql, (statement = db.prepare(sql)));
     parentPort.postMessage({ id, rows: statement.all(...params) });
   } catch (error) {
     close(filename);
-    parentPort.postMessage({ id, detail: String((error && error.message) || error) });
+    const notFound =
+      (error != null && error.code === "ENOENT") ||
+      (error != null && error.errcode === 14 && missingFile(filename));
+    parentPort.postMessage({
+      id,
+      detail: String((error && error.message) || error),
+      ...(notFound ? { notFound: true } : {}),
+    });
   }
 });
 `;
 
 type Reply = { readonly id: number } & (
   | { readonly rows: ReadonlyArray<any> }
-  | { readonly detail: string }
+  | { readonly detail: string; readonly notFound?: true }
 );
 
 interface Reader {
@@ -117,6 +138,7 @@ const ask = (request: {
   readonly filename?: string;
   readonly sql?: string;
   readonly params?: ReadonlyArray<string | number | null>;
+  readonly noFollow?: boolean;
 }) =>
   Effect.callback<ReadonlyArray<any>, SqliteFileReadError>((resume) => {
     const id = nextId++;
@@ -130,7 +152,12 @@ const ask = (request: {
       resume(
         "rows" in reply
           ? Effect.succeed(reply.rows)
-          : Effect.fail(new SqliteFileReadError({ detail: reply.detail })),
+          : Effect.fail(
+              new SqliteFileReadError({
+                detail: reply.detail,
+                ...(reply.notFound ? { notFound: true } : {}),
+              }),
+            ),
       ),
     );
     worker.ref();
@@ -143,7 +170,9 @@ export const readSqliteFile = <Row extends object>(
   filename: string,
   sql: string,
   params: ReadonlyArray<string | number | null> = [],
-): Effect.Effect<ReadonlyArray<Row>, SqliteFileReadError> => ask({ filename, sql, params });
+  options?: { readonly noFollow?: boolean },
+): Effect.Effect<ReadonlyArray<Row>, SqliteFileReadError> =>
+  ask({ filename, sql, params, ...(options?.noFollow === true ? { noFollow: true } : {}) });
 
 /** Closes every file at once, for a caller that needs them to be free. */
 export const releaseSqliteFiles: Effect.Effect<void> = Effect.suspend(() =>

@@ -1,3 +1,4 @@
+import { forkTitle } from "@t3tools/shared/String";
 import { assistantRowEnters, isFreshTimestamp } from "../../lib/feedEntrance";
 import { notificationWakeStamp } from "@t3tools/client-runtime/work-log/monitor-notification";
 import { createOpeningLayout, openingRows, type OpeningLayout } from "./thread-opening-layout";
@@ -548,7 +549,7 @@ function AssistantForkButton(props: {
             sourceThreadId: props.projectedItem.sourceThreadId,
             targetThreadId,
             runId,
-            title: `${props.sourceTitle} fork`,
+            title: forkTitle(props.sourceTitle),
             creationSource: "mobile",
           },
         })
@@ -2007,7 +2008,7 @@ function renderFeedEntry(
         >
           {presentation.attribution === "automation" ? (
             <Text className="mb-1 pr-1 font-t3-medium text-2xs text-foreground-muted opacity-60">
-              Sent by automation
+              Sent by a scheduled task
             </Text>
           ) : presentation.attribution === "t3code" ? (
             <Text className="mb-1 pr-1 font-t3-medium text-2xs text-foreground-muted opacity-60">

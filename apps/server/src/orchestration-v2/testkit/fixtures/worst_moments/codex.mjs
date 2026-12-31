@@ -73,7 +73,9 @@ let late;
 
 function run(id, threadId, text) {
   const notify = (method, params) => send({ method, params: { threadId, ...params } });
-  const turnId = `turn-${unique}-${++turns}`;
+  // Several chats can be waiting for the same outage to end in this process.
+  const sequence = ++turns;
+  const turnId = `turn-${unique}-${sequence}`;
   const shape = (status, error = null) => ({
     id: turnId,
     items: [],
@@ -93,7 +95,7 @@ function run(id, threadId, text) {
     });
   const command = (status, aggregatedOutput) => ({
     type: "commandExecution",
-    id: `exec-${unique}-${turns}-${count}`,
+    id: `exec-${unique}-${sequence}-${count}`,
     command: "pnpm build",
     cwd,
     processId: "1",
@@ -138,7 +140,9 @@ function run(id, threadId, text) {
     return (async () => {
       const first = () => event(1, true, !text.includes("first-end-omitted"));
       const second = () => event(2, true);
-      await event(1, false, !text.includes("first-late") && !text.includes("both-late"));
+      const startFirst = () =>
+        event(1, false, !text.includes("first-late") && !text.includes("both-late"));
+      if (!text.includes("start-last")) await startFirst();
       if (text.includes("serial")) await first();
       await event(2, false, !text.includes("second-late") && !text.includes("both-late"));
       await late?.();
@@ -146,6 +150,7 @@ function run(id, threadId, text) {
       if (!text.includes("serial")) await first();
       if (text.includes("replay")) await first();
       if (!text.includes("reverse")) await second();
+      if (text.includes("start-last")) await startFirst();
       await notify("turn/completed", { turn: shape("completed") });
     })();
   }
@@ -154,7 +159,7 @@ function run(id, threadId, text) {
     say: async (words) => {
       const message = {
         type: "agentMessage",
-        id: `msg-${unique}-${turns}-${++count}`,
+        id: `msg-${unique}-${sequence}-${++count}`,
         phase: "commentary",
       };
       await item("item/started", { ...message, text: "" });
@@ -178,7 +183,7 @@ function run(id, threadId, text) {
           kind: "command",
           threadId,
           turnId,
-          itemId: `exec-${unique}-${turns}-${count}`,
+          itemId: `exec-${unique}-${sequence}-${count}`,
           startedAtMs: at * 1000,
           command: "pnpm build",
           cwd,

@@ -25,6 +25,7 @@ const host = vi.hoisted(() => ({
   /** The commit that a file ticked now is ticked at. */
   tickedAt: undefined as string | undefined,
   viewed: null as string[] | null,
+  viewedLoaded: true,
   reveal: null as { path: string; nonce: number } | null,
   /** Says that a tick was refused. */
   revert: (_files: Array<{ path: string; viewed: boolean }>) => {},
@@ -66,6 +67,7 @@ vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
 vi.mock("./usePullRequestFilesViewed", () => {
   const view = {
     enabled: false,
+    loaded: false,
     refresh: () => {},
     setViewed: () => {},
     isViewed: () => false,
@@ -81,8 +83,9 @@ vi.mock("./usePullRequestFilesViewed", () => {
         : {
             ...view,
             enabled: true,
+            loaded: host.viewedLoaded,
             viewedCount: viewed.length,
-            isViewed: (path: string) => viewed.includes(path),
+            isViewed: (path: string) => host.viewedLoaded && viewed.includes(path),
             error: null,
           };
     },
@@ -156,6 +159,7 @@ vi.mock("../diffs/StyledDiffCodeView", () => ({
 
 import PullRequestCodeTab from "./PullRequestCodeTab";
 import { setKeptText } from "~/hooks/useKeptText";
+import { receiveWindowMessage } from "~/chatWindow/windowMessages";
 import { pullRequestReviewKey, usePullRequestReviewStore } from "./pullRequestReviewStore";
 
 const reference: PullRequestRef = {
@@ -170,6 +174,7 @@ const detail = {
   updatedAt: "2026-09-01T00:00:00Z",
   reviewThreads: [],
   commits: [],
+  changedFiles: 3,
   viewer: "me",
   capabilities: {
     edit: { changeRequest: true, comment: true },
@@ -204,14 +209,14 @@ const rebased = ["first", "second", "third"].map((oid) => ({
   committedDate: "2026-09-01T00:00:00Z",
 }));
 
-const patch = (path: string, line: number, text: string) =>
+const patch = (path: string, line: number, text: string, added = 1) =>
   [
     `diff --git a/${path} b/${path}`,
     `--- a/${path}`,
     `+++ b/${path}`,
-    `@@ -${line},1 +${line},2 @@`,
+    `@@ -${line},1 +${line},${added + 1} @@`,
     " kept",
-    `+${text}`,
+    ...Array.from({ length: added }, () => `+${text}`),
     "",
   ].join("\n");
 function answer(cursor: string | null, patchText: string, nextCursor: string | null = null) {
@@ -293,6 +298,7 @@ beforeEach(async () => {
     },
   );
   host.viewed = null;
+  host.viewedLoaded = true;
   host.reveal = null;
   host.pages.clear();
   host.cached.clear();
@@ -422,17 +428,158 @@ it("finds what a push changed on a later page only", async () => {
   expect(files()).toEqual(["a.ts", "new.ts"]);
 });
 
-it("keeps a file unfolded when a push changes it", async () => {
-  const folded = () => container.querySelector("[data-file='a.ts']")?.getAttribute("data-folded");
-  expect(folded()).toBe("true");
-  await act(async () =>
-    container.querySelector<HTMLElement>("[data-file='a.ts'] [aria-label='Expand diff']")!.click(),
+/** Opens another pull request with these files, as the first test's one was opened. */
+const openAnother = async (patches: string, changedFiles: number, next: string | null = null) => {
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  environmentId = EnvironmentId.make(`computer ${++computers}`);
+  head = `${changedFiles} files`;
+  details.set(head, { ...detailAt(head), changedFiles });
+  answer(null, patches, next);
+  await draw();
+};
+const foldedFiles = () =>
+  [...container.querySelectorAll("[data-folded='true']")].map((file) =>
+    file.getAttribute("data-file"),
   );
+
+it("opens a small file unfolded and a big one folded, and many files as a list", async () => {
+  expect(foldedFiles()).toEqual([]);
+  await openAnother(patch("a.ts", 1, "one") + patch("lock.json", 1, "two", 401), 2);
+  expect(foldedFiles()).toEqual(["lock.json"]);
+  await openAnother(patch("a.ts", 1, "one"), 13, "2");
+  expect(foldedFiles()).toEqual(["a.ts"]);
+});
+
+it("opens files that were viewed before folded, also when that is known later", async () => {
+  host.viewed = ["b.ts"];
+  await openAnother(patch("a.ts", 1, "one") + patch("b.ts", 1, "two"), 2);
+  expect(foldedFiles()).toEqual(["b.ts"]);
+
+  host.viewedLoaded = false;
+  await openAnother(patch("a.ts", 1, "one") + patch("b.ts", 1, "two"), 2);
+  expect(foldedFiles()).toEqual([]);
+  host.viewedLoaded = true;
+  await draw();
+  expect(foldedFiles()).toEqual(["b.ts"]);
+  // Another computer ticks a file: nothing folds while it is read.
+  host.viewed = ["a.ts", "b.ts"];
+  await draw();
+  expect(foldedFiles()).toEqual(["b.ts"]);
+});
+
+it.each(["unfold", "comment", "scroll", "reveal", "focus"])(
+  "does not fold the diff under a reader when viewed marks arrive after %s",
+  async (action) => {
+    host.viewed = ["a.ts"];
+    host.viewedLoaded = false;
+    await openAnother(patch("a.ts", 1, "one") + patch("b.ts", 1, "two"), 2);
+    if (action === "unfold") {
+      for (const label of ["Collapse diff", "Expand diff"]) {
+        await act(async () =>
+          container
+            .querySelector<HTMLElement>(`[data-file='a.ts'] [aria-label='${label}']`)!
+            .click(),
+        );
+      }
+    } else if (action === "comment") {
+      await commentOn("a.ts", 2);
+      await type("Keep this line");
+    } else if (action === "scroll") {
+      await act(async () => viewer.onScroll(120, instance));
+    } else if (action === "focus") {
+      await act(async () =>
+        container
+          .querySelector<HTMLElement>('[data-file="a.ts"] [aria-label="Collapse diff"]')!
+          .focus(),
+      );
+    } else {
+      host.reveal = { path: "a.ts", nonce: 1 };
+      await draw();
+    }
+    expect(foldedFiles()).toEqual([]);
+    host.viewedLoaded = true;
+    await draw();
+    expect(foldedFiles()).toEqual([]);
+    expect(container.textContent).toContain("1 / 2");
+  },
+);
+
+it("does not remember a late viewed mark as the reader's own fold", async () => {
+  host.viewed = ["a.ts"];
+  host.viewedLoaded = false;
+  await openAnother(patch("a.ts", 1, "one"), 1);
+  host.viewedLoaded = true;
+  await draw();
+  expect(foldedFiles()).toEqual(["a.ts"]);
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  host.viewed = [];
+  await draw();
+  expect(foldedFiles()).toEqual([]);
+});
+
+it("keeps an unfinished comment open when its page arrives after reopening the diff", async () => {
+  await commentOn("b.ts", 2);
+  await type("Keep this line");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  host.viewed = ["b.ts"];
+  await draw();
+  await readOn();
+  expect(box()?.value).toBe("Keep this line");
+  expect(foldedFiles()).toEqual([]);
+});
+
+it("brings files that are still to come the way all of them were asked to be", async () => {
+  await openAnother(patch("a.ts", 1, "one"), 3, "2");
+  await act(async () =>
+    container.querySelector<HTMLElement>('[aria-label="Collapse all files"]')!.click(),
+  );
+  await readOn();
+  expect(files()).toEqual(["a.ts", "b.ts"]);
+  expect(foldedFiles()).toEqual(["a.ts", "b.ts"]);
+  await act(async () =>
+    container.querySelector<HTMLElement>('[aria-label="Expand all files"]')!.click(),
+  );
+  await readOn();
+  expect(files()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  expect(foldedFiles()).toEqual([]);
+});
+
+it("collapses even a previously expanded page still loading on a return visit", async () => {
+  const toggle = (label: string) =>
+    act(async () => container.querySelector<HTMLElement>(`[aria-label="${label}"]`)!.click());
+  await toggle("Collapse all files");
+  await toggle("Expand all files");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await draw();
+  expect(files()).toEqual(["a.ts"]);
+  await toggle("Collapse all files");
+  await readOn();
+  await readOn();
+  expect(foldedFiles()).toEqual(["a.ts", "b.ts", "c.ts"]);
+});
+
+it("keeps a file folded or unfolded when a push changes it", async () => {
+  expect(foldedFiles()).toEqual([]);
   refreshToken = 1;
   await draw();
-  answer(null, patch("a.ts", 1, "pushed"), "2");
+  answer(null, patch("a.ts", 1, "pushed", 401), "2");
   await draw();
-  expect(folded()).toBe("false");
+  expect(files()).toContain("a.ts");
+  expect(foldedFiles()).toEqual([]);
+  await act(async () =>
+    container
+      .querySelector<HTMLElement>("[data-file='a.ts'] [aria-label='Collapse diff']")!
+      .click(),
+  );
+  refreshToken = 2;
+  await draw();
+  answer(null, patch("a.ts", 1, "pushed again"), "2");
+  await draw();
+  expect(foldedFiles()).toEqual(["a.ts"]);
 });
 
 it("lists an outdated conversation separately even when its old line still exists", async () => {
@@ -470,24 +617,24 @@ it("keeps a comment being written when a push changes its file", async () => {
 });
 
 it.each(["another tab of the panel", "one of its commits"])(
-  "still has the open comment box and the unfolded file after a look at %s",
+  "still has the open comment box and the folded file after a look at %s",
   async (place) => {
     const folded = () => container.querySelector('[data-file="b.ts"]')?.getAttribute("data-folded");
     await commentOn("a.ts", 2);
     await type("Why not two?");
     await act(async () =>
       container
-        .querySelector<HTMLElement>('[data-file="b.ts"] [aria-label="Expand diff"]')!
+        .querySelector<HTMLElement>('[data-file="b.ts"] [aria-label="Collapse diff"]')!
         .click(),
     );
-    expect(folded()).toBe("false");
+    expect(folded()).toBe("true");
 
     if (place === "one of its commits") {
       commit = "abc";
       await draw();
       expect(box()).toBeNull();
       await readOn();
-      expect(folded()).toBe("true");
+      expect(folded()).toBe("false");
       commit = null;
     } else {
       await act(async () => root.unmount());
@@ -496,7 +643,7 @@ it.each(["another tab of the panel", "one of its commits"])(
     await draw();
     await readOn();
     expect(box()?.value).toBe("Why not two?");
-    expect(folded()).toBe("false");
+    expect(folded()).toBe("true");
 
     // Once it is sent, coming back opens nothing.
     await press("Add to review");
@@ -506,6 +653,31 @@ it.each(["another tab of the panel", "one of its commits"])(
     expect(box()).toBeNull();
   },
 );
+
+it("unfolds a draft only in its own diff when switching commits", async () => {
+  const collapseFile = () =>
+    act(async () =>
+      container
+        .querySelector<HTMLElement>('[data-file="a.ts"] [aria-label="Collapse diff"]')!
+        .click(),
+    );
+  commit = "abc";
+  await draw();
+  await collapseFile();
+  expect(foldedFiles()).toEqual(["a.ts"]);
+  commit = null;
+  await draw();
+  await commentOn("a.ts", 2);
+  await type("Keep this in my review");
+  await collapseFile();
+  commit = "abc";
+  await draw();
+  expect.soft(foldedFiles()).toEqual(["a.ts"]);
+  commit = null;
+  await draw();
+  expect(foldedFiles()).toEqual([]);
+  expect(box()?.value).toBe("Keep this in my review");
+});
 
 it("names the commit of the diff on screen when the page already knows a newer one", async () => {
   head = "second";
@@ -566,7 +738,6 @@ it("unfolds a file again whose tick was refused", async () => {
   const isFolded = () => container.querySelector('[data-file="a.ts"]')!.getAttribute("data-folded");
   const fold = () =>
     act(async () => container.querySelector<HTMLElement>('[data-file="a.ts"] button')!.click());
-  await fold();
   expect(isFolded()).toBe("false");
   // As ticking it does.
   await fold();
@@ -583,6 +754,30 @@ it("offers the lines again when the file of a comment left the diff", async () =
   await draw();
   expect(files()).toEqual(["other.ts"]);
   expect(viewer.options.enableGutterUtility).toBe(true);
+});
+
+it("hides an open draft, its recovery banner and the pending comment without moving its line", async () => {
+  await commentOn("a.ts", 2);
+  await type("Please keep this");
+  expect(box()?.ariaLabel).toContain("a.ts:2");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(box()?.ariaLabel).toMatch(/File \w+:2$/);
+  head = "second";
+  answer(null, patch("other.ts", 1, "one"));
+  await draw();
+  expect(container.textContent).toMatch(/Draft from before the last push · File \w+:2/);
+  expect(box()?.ariaLabel).toMatch(/File \w+:2$/);
+  await press("Add to review");
+  expect(container.textContent).not.toContain("a.ts:2");
+  expect(usePullRequestReviewStore.getState().drafts[pullRequestReviewKey(reference)]).toEqual([
+    expect.objectContaining({ path: "a.ts", body: "Please keep this" }),
+  ]);
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: false } }),
+  );
+  expect(container.textContent).toContain("a.ts:2");
 });
 
 it("keeps an unfinished line comment reachable after a push removes its file", async () => {

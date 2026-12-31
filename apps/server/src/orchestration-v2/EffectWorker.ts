@@ -37,6 +37,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as HandoffBriefService from "./HandoffBriefService.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { RUNTIME_MODE_CHANGED } from "@t3tools/provider-core/server/failure";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -332,7 +333,7 @@ export const layerExecutor: Layer.Layer<
             );
           }
           case "provider-continuation.await":
-            // The grace is up: a delegated task whose continuation never came takes this run's result.
+            // Settle after a quiet turn's grace period or check for a delegated limit reset.
             return threads.recoverDelegatedTask(effect.threadId, effect.request.sourceRunId).pipe(
               Effect.mapError(
                 (cause) =>
@@ -676,7 +677,13 @@ export const layerExecutor: Layer.Layer<
                     return;
                   }
                   const owned = message.delegatedCompletion;
-                  if (stopped && owned === undefined) return;
+                  // Stop drops other news. Send now and Stop reply end only the turn it was sent into.
+                  if (
+                    owned === undefined &&
+                    (ProjectionStore.allWorkWasStopped(stops) ||
+                      (stopped && message.notification === undefined))
+                  )
+                    return;
                   if (owned !== undefined) {
                     // The agent can read a result itself while its turn decides on the steer, and
                     // Stop settles its subagents' results. A stop that lets them work on, as "Send

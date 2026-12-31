@@ -383,4 +383,42 @@ describe("usage pricing", () => {
     expect(lookupRate(table, "provider-b/example-model")?.inputCostPerToken).toBe(3);
     expect(lookupRate(table, "example-model")).toBeNull();
   });
+
+  it("prices a bare name as its maker does when resellers charge something else", () => {
+    const table = parseRateTable({
+      "gmi/google/gemini-4-carbon": rate(1),
+      "gemini/gemini-4-carbon": rate(2),
+      "databricks/gemini-4-carbon": rate(3),
+    });
+
+    expect(lookupRate(table, "gemini-4-carbon")?.inputCostPerToken).toBe(2);
+  });
+
+  it("follows a renamed model to its new name", () => {
+    const table = parseRateTable({
+      "gemini/gemini-4-helium": { alias_of: "gemini/gemini-helium" },
+      "gemini/gemini-helium": rate(2),
+      "example/lost": { alias_of: "example/gone" },
+    });
+
+    expect(lookupRate(table, "gemini-4-helium")?.inputCostPerToken).toBe(2);
+    expect(lookupRate(table, "lost")).toBeNull();
+  });
+
+  it("prices a name that carries its effort at the model's rate", () => {
+    const table = parseRateTable({
+      "claude-fable-5-2": rate(1),
+      "gpt-6.2-astra": rate(2),
+      "example-high": rate(3),
+      qwen5: rate(4),
+    });
+
+    expect(lookupRate(table, "claude-fable-5-2-high")?.inputCostPerToken).toBe(1);
+    expect(lookupRate(table, "gpt-6-2-astra-xhigh")?.inputCostPerToken).toBe(2);
+    expect(lookupRate(table, "example-high")?.inputCostPerToken).toBe(3);
+    // Its own model, not one at an effort.
+    expect(lookupRate(table, "qwen5-max")).toBeNull();
+    expect(lookupRate(table, "swe-2-1-high")).toBeNull();
+    expect(lookupRate(table, "opus-high")).toBeNull();
+  });
 });

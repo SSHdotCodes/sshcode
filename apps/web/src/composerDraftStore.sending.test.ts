@@ -50,6 +50,17 @@ afterEach(() => {
   vi.resetModules();
 });
 
+it("saves a long stretch of uninterrupted typing even if the tab never closes cleanly", async () => {
+  const app = await openWindow();
+  for (let count = 1; count <= 20; count++) {
+    app.drafts().setPrompt(chat, "x".repeat(count));
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  // No blur, beforeunload or pause between keys to flush the pending draft.
+  const reopened = await openWindow();
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("x".repeat(20));
+});
+
 /** What the chat view does when a message leaves the composer. */
 async function send(app: Awaited<ReturnType<typeof openWindow>>, text: string, name = "one") {
   app.drafts().setPrompt(chat, text);
@@ -266,6 +277,27 @@ it.each(["attachment-only", "same-prompt-with-attachment"] as const)(
   },
 );
 
+it("clears a saved upload whose inline reference was added on reload", async () => {
+  const app = await openWindow();
+  app.drafts().addFiles(chat, [
+    {
+      id: "a",
+      name: "a.txt",
+      type: "file",
+      mimeType: "text/plain",
+      sizeBytes: 1,
+      file: new File(["a"], "a.txt"),
+    },
+  ]);
+  app.drafts().setFileUpload(chat, "a", environmentId, "uploaded");
+  await save();
+  const reopened = await openWindow();
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toContain("a.txt");
+  reopened.drafts().removeFile(chat, "a");
+  await save();
+  expect((await openWindow()).drafts().getComposerDraft(chat)).toBeNull();
+});
+
 it("keeps the same words typed again while the first message is still on its way", async () => {
   const app = await openWindow();
   await send(app, "continue");
@@ -323,6 +355,43 @@ it.each(["before", "after"])(
   },
 );
 
+it("does not attach a delivered picture to the follow-up while saved pictures load", async () => {
+  const app = await openWindow();
+  const draftId = app.DraftId.make("draft");
+  const project = { environmentId, projectId: ProjectId.make("project") };
+  app.drafts().setProjectDraftThreadId(project, draftId, { threadId: chat.threadId });
+  const picture = (id: string) => ({
+    type: "image" as const,
+    id,
+    name: id + ".png",
+    mimeType: "image/png",
+    sizeBytes: 1,
+    file: new File(["x"], id + ".png", { type: "image/png" }),
+    previewUrl: "blob:" + id,
+  });
+  app.drafts().setPrompt(draftId, "Start this");
+  app.drafts().addImage(draftId, picture("sent"));
+  app.holdSentDraft(draftId, ids("one"));
+  app.drafts().clearComposerContent(draftId);
+  app.finalizePromotedDraftThreadByRef(chat);
+  app.drafts().setPrompt(chat, "And then this");
+  const next = picture("next");
+  app.drafts().addImage(chat, next);
+  const { id, name, mimeType, sizeBytes } = next;
+  await app
+    .drafts()
+    .syncPersistedAttachments(chat, [{ id, name, mimeType, sizeBytes, dataUrl: "" }]);
+
+  const reopened = await openWindow();
+  reopened.finalizePromotedDraftThreadByRef(chat);
+  const pending = () =>
+    reopened.awaitedPictures(reopened.drafts().getComposerDraft(chat)!).map(({ id }) => id);
+  expect(pending()).toEqual(["sent", "next"]);
+  reopened.discardDeliveredSentParts(chat, (id) => id === ids("one").messageId);
+  expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("And then this");
+  expect(pending()).toEqual(["next"]);
+});
+
 it("joins what was typed for one chat under both of its addresses", async () => {
   const app = await openWindow();
   const draftId = app.DraftId.make("draft");
@@ -371,6 +440,22 @@ it("does not add a draft from the old storage to a message the app closed on", a
 
   const reopened = await openWindow();
   expect(reopened.drafts().getComposerDraft(chat)?.prompt).toBe("What I sent instead");
+});
+
+it("keeps a recovered message when a second window saves the synced follow-up late", async () => {
+  const sender = await openWindow();
+  const peer = await openWindow();
+  await send(sender, "Still unsent");
+  sender.drafts().setPrompt(chat, "Another thought");
+  await save();
+  // The follow-up reached the draft service before the send reached the computer.
+  peer.applySyncedThreadDraft(chat, "Another thought");
+  expect(peer.drafts().getComposerDraft(chat)?.prompt).toBe("Another thought");
+  const back = await openWindow();
+  const recovered = "Still unsent\n\nAnother thought";
+  expect(back.drafts().getComposerDraft(chat)?.prompt).toBe(recovered);
+  windows[1]!.dispatchEvent(new Event("t3code:flush-pending-storage"));
+  expect((await openWindow()).drafts().getComposerDraft(chat)?.prompt).toBe(recovered);
 });
 
 it("takes a delivered message out from above the text typed since, once the chat shows it", async () => {

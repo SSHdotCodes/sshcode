@@ -16,6 +16,7 @@ import {
   type ServerProviderModel,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2UsageLimitPause,
   orchestrationV2RunWorkStartedAt,
   type ThreadId,
   type RunId,
@@ -38,7 +39,12 @@ import {
   type ThreadRunSummary,
   type ThreadRuntimeSummary,
 } from "./models.ts";
-import { formatSubagentDisplayTitle, subagentUsageLimitStatusLine } from "./subagentDisplay.ts";
+import type { ClockTimeFormatter } from "./providerErrorPresentation.ts";
+import {
+  formatSubagentDisplayTitle,
+  pausedSubagentsLine,
+  subagentUsageLimitStatusLine,
+} from "./subagentDisplay.ts";
 
 const ACTIVITY_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 const INTERRUPTIBLE_RUN_STATUSES = new Set(["preparing", "starting", "running"]);
@@ -679,16 +685,29 @@ export function monitorReport(
   return { subject: monitorSubject(description, summary ? 22 : 48), summary };
 }
 
-/** A server attaches the sibling counts once per launch group. A held
- * message is waiting for a decision and isn't a running subagent. */
-export function activeSubagentProgress(tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) {
+/** A server attaches the sibling counts once per launch group. A held message is waiting for a
+ * decision and isn't a running subagent; `heldLine` names it once nothing else goes on. */
+export function activeSubagentProgress(
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  formatClockTime?: ClockTimeFormatter,
+) {
+  const pauses: OrchestrationV2UsageLimitPause[] = [];
   let running = 0;
+  let held = 0;
   let done = 0;
   let failed = 0;
   let stopped = 0;
   let oldest: string | undefined;
   for (const task of tasks) {
-    if (task.kind !== "subagent" || task.held || task.usageLimitPause) continue;
+    if (task.kind !== "subagent") continue;
+    if (task.held) {
+      held++;
+      continue;
+    }
+    if (task.usageLimitPause) {
+      pauses.push(task.usageLimitPause);
+      continue;
+    }
     running++;
     done += task.finishedSiblingCount ?? 0;
     failed += task.failedSiblingCount ?? 0;
@@ -699,13 +718,22 @@ export function activeSubagentProgress(tasks: ReadonlyArray<OrchestrationV2Pendi
     .filter(Boolean)
     .join(" · ");
   const outcomes = [done && `${done} done`, issues].filter(Boolean).join(" · ");
-  return { running, done, oldest, issues, outcomes };
+  const pausedLine = pausedSubagentsLine(pauses, running > 0 ? "" : "subagent", formatClockTime);
+  const heldLine =
+    held > 0 && running === 0 && pausedLine === null
+      ? `${held} ${held === 1 ? "message" : "messages"} held`
+      : null;
+  return { running, done, oldest, issues, outcomes, paused: pauses.length, pausedLine, heldLine };
 }
 
-/** Compact progress for an idle lead. The id connects its line to live monitor output. */
+/**
+ * Compact progress for an idle lead. Its team comes first: how many still run, or failed, says
+ * more about the chat than the last line of a log. The id connects the line to live monitor output.
+ */
 export function waitingChatProgress(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   nowMs: number,
+  formatClockTime?: ClockTimeFormatter,
 ) {
   const age = (at: string | undefined) => {
     const elapsed = at ? nowMs - Date.parse(at) : NaN;
@@ -723,34 +751,45 @@ export function waitingChatProgress(
     )
       monitor = task;
   }
-  if (monitor) {
-    const { subject, summary } = monitorReport(monitor);
-    const elapsed = age(monitor.lastEventAt);
-    const when = elapsed === "0m" ? "just now" : `${elapsed} ago`;
-    const detail = summary && elapsed ? `${summary} · ${when}` : summary;
-    return {
-      taskId: monitor.taskId,
-      detail,
-      line: `Watching ${subject}${detail ? ` · ${detail}` : ""}`,
-    };
-  }
-  const { running, done, oldest, issues, outcomes } = activeSubagentProgress(tasks);
-  if (!running) return null;
+  const { running, done, oldest, issues, outcomes, paused, pausedLine, heldLine } =
+    activeSubagentProgress(tasks, formatClockTime);
+  if (!running && !paused && !heldLine && !monitor) return null;
   const oldestAge = age(oldest);
   const elapsed = oldestAge === "0m" ? "" : oldestAge;
   const active = `${running} ${running === 1 ? "subagent" : "subagents"} running`;
-  const label = issues
-    ? `${issues} · ${running} running`
-    : done
-      ? `${done}/${running + done} subagents done`
-      : active;
+  // The team in a few words, for a narrow row that adds `elapsed` itself.
+  const label = !running
+    ? paused
+      ? `${paused} ${paused === 1 ? "subagent" : "subagents"} paused`
+      : heldLine
+    : issues || paused
+      ? [issues, paused && `${paused} paused`, `${running} running`].filter(Boolean).join(" · ")
+      : done
+        ? `${done}/${running + done} subagents done`
+        : active;
   const duration = elapsed ? ` · ${running > 1 ? "longest " : ""}${elapsed}` : "";
+  const team = !running
+    ? (pausedLine ?? heldLine)
+    : issues || paused
+      ? [outcomes, active + duration, pausedLine].filter(Boolean).join(" · ")
+      : label + duration;
+  let detail = "";
+  let watching: string | null = null;
+  if (monitor) {
+    const { subject, summary } = monitorReport(monitor);
+    const since = age(monitor.lastEventAt);
+    detail =
+      summary && since ? `${summary} · ${since === "0m" ? "just now" : `${since} ago`}` : summary;
+    watching = `Watching ${subject}${detail ? ` · ${detail}` : ""}`;
+  }
   return {
-    taskId: null,
-    detail: "",
+    taskId: monitor?.taskId ?? null,
+    detail,
     label,
     elapsed,
-    line: (issues ? `${outcomes} · ${active}` : label) + duration,
+    team,
+    watching,
+    line: [team, watching].filter((part) => part !== null).join(" · "),
   };
 }
 

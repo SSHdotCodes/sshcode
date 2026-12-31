@@ -1,3 +1,5 @@
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   AuthFilesystemReadScope,
@@ -37,7 +39,10 @@ vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/rightPanelStore", () => ({
   useRightPanelStore: { getState: () => ({ openFile: state.openFile }) },
 }));
-vi.mock("~/state/session", () => ({ readEnvironmentScope: state.readScope }));
+vi.mock("~/state/session", async (original) => ({
+  ...(await original<typeof import("~/state/session")>()),
+  readEnvironmentScope: state.readScope,
+}));
 vi.mock("~/state/queries", () => ({
   useProjectContentSearch: ({ query }: { query: string }) => ({
     canReadFiles: state.canReadFiles,
@@ -58,7 +63,22 @@ vi.mock("~/state/queries", () => ({
         : NO_MATCHES,
   }),
 }));
-vi.mock("../CommandPaletteContent", () => ({ CommandPaletteContent: "section" }));
+vi.mock("../CommandPaletteContent", () => ({
+  CommandPaletteContent: ({
+    children,
+    inputAccessory,
+    ...props
+  }: {
+    children: ReactNode;
+    inputAccessory?: ReactNode;
+  }) => (
+    <section {...props}>
+      {inputAccessory}
+      {children}
+    </section>
+  ),
+}));
+vi.mock("../ui/input", () => ({ Input: "input" }));
 vi.mock("../chat/PierreEntryIcon", () => ({ PierreEntryIcon: () => null }));
 vi.mock("./HighlightedSearchLine", () => ({ HighlightedSearchLine: () => null }));
 vi.mock("../ui/scroll-area", () => ({ ScrollArea: "div" }));
@@ -157,6 +177,30 @@ it("stays open when Enter only picks a word in an input method", async () => {
   expect(state.openFile).toHaveBeenCalledWith(target.threadRef, "src/index.ts", 3);
 });
 
+it("navigates from a file filter but never opens a line from a pending search", async () => {
+  state.matchLines = [3, 9];
+  const root = await openSearch();
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  const toggle = () =>
+    act(() => root.findByProps({ "aria-label": "Filter files" }).props.onClick());
+  await toggle();
+  const field = () => root.findByProps({ "aria-label": "Files to exclude" });
+  const press = (key: string) =>
+    act(() => field().props.onKeyDown({ key, nativeEvent: {}, preventDefault() {} }));
+  state.isCheckingAccess = true;
+  await act(() => field().props.onChange({ currentTarget: { value: "*.md" } }));
+  await press("Enter");
+  expect(state.openFile).not.toHaveBeenCalled();
+  await toggle();
+  expect(root.findAllByType("input")).toHaveLength(0);
+  state.isCheckingAccess = false;
+  await toggle();
+  expect(field().props.value).toBe("*.md");
+  await press("ArrowDown");
+  await press("Enter");
+  expect(state.openFile).toHaveBeenCalledWith(target.threadRef, "src/index.ts", 9);
+});
+
 it("uses singular nouns when a search finds one result in one file", async () => {
   const root = await openSearch();
   await act(() => root.findByType("section").props.onValueChange("match"));
@@ -191,4 +235,22 @@ it("keeps the arrow keys' choice while the list scrolls under a resting pointer"
   await act(() => row(0).onMouseMove());
   await press("Enter");
   expect(state.openFile).toHaveBeenLastCalledWith(target.threadRef, "src/index.ts", 3);
+});
+
+it("opens the original match while keeping its file and directory out of the heading", async () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  try {
+    const root = await openSearch();
+    await act(() => root.findByType("section").props.onValueChange("match"));
+    const words = root
+      .findAllByType("span")
+      .flatMap((n) => n.children.filter((c) => typeof c === "string"))
+      .join(" ");
+    expect(words).not.toMatch(/index\.ts|src/);
+    expect(words).toMatch(/File \w+/);
+    await act(() => root.findByProps({ "data-content-search-result": 0 }).props.onClick());
+    expect(state.openFile).toHaveBeenCalledWith(target.threadRef, "src/index.ts", 3);
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  }
 });

@@ -17,6 +17,22 @@ import * as Effect from "effect/Effect";
 
 import type { ProjectionRecordField, ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
+/** Whether subagents outlasted this turn and were cut, or finished and nobody read their results. */
+export const leftSubagentsUnheard = (
+  run: Pick<OrchestrationV2Run, "completedAt">,
+  subagents: ReadonlyArray<
+    Pick<OrchestrationV2Subagent, "status" | "completedAt" | "completionDelivery">
+  >,
+) =>
+  subagents.some(
+    (task) =>
+      task.completionDelivery?.withNextTurn === true ||
+      ((task.status === "interrupted" || task.status === "cancelled") &&
+        run.completedAt != null &&
+        task.completedAt != null &&
+        DateTime.isGreaterThanOrEqualTo(task.completedAt, run.completedAt)),
+  );
+
 /** The latest of `runs` that started, when it ended at a usage limit of `account`. */
 export function usageLimitOn(
   account: ProviderInstanceId,

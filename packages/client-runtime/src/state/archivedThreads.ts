@@ -8,12 +8,23 @@ import { pipe } from "effect/Function";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { type EnvironmentPresentation, isOutOfReach } from "../connection/presentation.ts";
 import type { EnvironmentShellState } from "./shell.ts";
 import { threadArrayIndexMap } from "./shellReducer.ts";
 
 export interface ArchivedSnapshotEntry {
   readonly environmentId: EnvironmentId;
   readonly snapshot: OrchestrationV2ArchivedShellSnapshot;
+}
+
+/** Only the query's own unfiltered rows can answer a matching digest. */
+export function restoreArchivedThreads(
+  previous: OrchestrationV2ArchivedShellSnapshot | undefined,
+  snapshot: OrchestrationV2ArchivedShellSnapshot,
+): OrchestrationV2ArchivedShellSnapshot {
+  return previous?.threadsDigest !== undefined && previous.threadsDigest === snapshot.threadsDigest
+    ? { ...snapshot, threads: previous.threads }
+    : snapshot;
 }
 
 export interface ArchivedThreadSnapshotsState {
@@ -96,8 +107,19 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ArchivedShellSnapshot, E>>;
   /** The chat list. A chat it shows from after the archive was read is no longer archived. */
   readonly getShellStateAtom?: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
+  /** The connection. The list does not wait for a computer that is out of reach. */
+  readonly getPresentationAtom?: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<Pick<EnvironmentPresentation, "connection"> | null>;
   readonly labelPrefix: string;
 }) {
+  const outOfReachAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const presentation =
+        options.getPresentationAtom && get(options.getPresentationAtom(environmentId));
+      return presentation ? isOutOfReach(presentation.connection) : false;
+    }).pipe(Atom.withLabel(`${options.labelPrefix}:out-of-reach:${environmentId}`)),
+  );
   const archivedAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get): OrchestrationV2ArchivedShellSnapshot | null => {
       const snapshot = Option.getOrNull(
@@ -135,7 +157,8 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
 
       for (const environmentId of parseArchivedThreadsEnvironmentKey(environmentKey)) {
         const result = get(options.getSnapshotAtom(environmentId));
-        isLoading ||= result.waiting;
+        const outOfReach = result.waiting && get(outOfReachAtom(environmentId));
+        isLoading ||= result.waiting && !outOfReach;
 
         const snapshot = get(archivedAtom(environmentId));
         if (snapshot !== null) snapshots.push({ environmentId, snapshot });
@@ -143,6 +166,8 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
         if (result._tag === "Failure") {
           failedEnvironmentIds.push(environmentId);
           error ??= "Could not load archived threads.";
+        } else if (outOfReach && snapshot === null) {
+          failedEnvironmentIds.push(environmentId);
         }
       }
 

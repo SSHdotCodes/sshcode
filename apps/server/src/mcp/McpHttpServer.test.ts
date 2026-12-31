@@ -17,6 +17,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -368,12 +369,12 @@ it.effect.each([
         expect(snapshot.structuredContent).toMatchObject({
           url: page.url,
           title: `Snapshot ${call}`,
-          loading: false,
-          mode: "compact",
-          tabId: alternateTabId,
           tree: expect.stringContaining("Save your changes"),
           snapshotId: expect.any(String),
         });
+        // The agent named the tab, and an idle page needs no word.
+        expect(snapshot.structuredContent).not.toHaveProperty("tabId");
+        expect(snapshot.structuredContent).not.toHaveProperty("loading");
         const [text, ...rest] = snapshot.content;
         expect(text?.type === "text" ? decodeJsonText(text.text) : null).toEqual(
           snapshot.structuredContent,
@@ -390,6 +391,27 @@ it.effect.each([
             : [],
         );
       }
+
+      // Claude Code would show its model the escaped data, so it gets the same page as text only.
+      requests = 6;
+      const forClaude = yield* server
+        .callTool({ name: "preview_snapshot", arguments: { tabId: alternateTabId } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...invocation,
+            thread: {
+              ...invocation.thread,
+              providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            },
+          }),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(forClaude.isError).toBe(false);
+      expect(forClaude.structuredContent).toBeUndefined();
+      expect(forClaude.content).toEqual([
+        { type: "text", text: expect.stringMatching(/^url: .*\ntitle: .*[^]*\ntree:\n- /) },
+      ]);
+      requests = 6;
 
       // Output selection belongs to this call, not the MCP session's history.
       const nextDefault = yield* server
@@ -904,6 +926,63 @@ it.effect("terminates HTTP MCP sessions with DELETE", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "does not warn when teardown DELETE presents a revoked credential while POST, GET, and missing tokens still warn",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const warnings: Array<string> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(String(message));
+        });
+        const layerServer = McpHttpServer.layerMcpTransport.pipe(
+          Layer.provide(ServerSettings.layerTest({})),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: () => Effect.succeed(undefined),
+            }),
+          ),
+        );
+        yield* HttpRouter.serve(layerServer, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(Layer.build, Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+        const httpClient = yield* HttpClient.HttpClient;
+        const revokedClient = httpClient.pipe(
+          HttpClient.mapRequest(HttpClientRequest.bearerToken("revokedProviderToken")),
+        );
+
+        const deleteRevoked = yield* revokedClient.del("/mcp", {
+          headers: { "mcp-session-id": "ended-session" },
+        });
+        expect(deleteRevoked.status).toBe(401);
+        expect(warnings).toEqual([]);
+
+        const deleteMissing = yield* httpClient.del("/mcp", {
+          headers: { "mcp-session-id": "ended-session" },
+        });
+        expect(deleteMissing.status).toBe(401);
+        expect(warnings).toHaveLength(1);
+
+        const postRevoked = yield* revokedClient.post("/mcp", {
+          headers: { accept: "application/json, text/event-stream" },
+          body: HttpBody.text(
+            `{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}`,
+            "application/json",
+          ),
+        });
+        expect(postRevoked.status).toBe(401);
+        expect(warnings).toHaveLength(2);
+
+        const getRevoked = yield* revokedClient.get("/mcp", {
+          headers: { accept: "text/event-stream", "mcp-session-id": "ended-session" },
+        });
+        expect(getRevoked.status).toBe(401);
+        expect(warnings).toHaveLength(3);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 // Why the ACP stdio bridge starts a fresh session for every initialize it relays.
 it.effect("rejects an initialize that carries an existing session id", () =>
   Effect.scoped(
@@ -1038,10 +1117,7 @@ it.effect("registers annotated tools and preserves authenticated request context
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(status.isError).toBe(false);
-      expect(status.structuredContent).toMatchObject({
-        available: true,
-        tabId,
-      });
+      expect(status.structuredContent).toMatchObject({ tabId, url: pageUrl });
 
       const malformed = yield* server
         .callTool({ name: "preview_act", arguments: { action: "click", selector: "" } })
@@ -1100,13 +1176,10 @@ it.effect("registers annotated tools and preserves authenticated request context
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(evaluated.isError).toBe(false);
-      expect(evaluated.structuredContent).toEqual({
-        value: ["Connect", "Continue"],
-        url: pageUrl,
-      });
+      // The status above already said where the tab is.
+      expect(evaluated.structuredContent).toEqual({ value: ["Connect", "Continue"] });
       const evaluatedText = evaluated.content[0];
       expect(evaluatedText?.type === "text" ? decodeJsonText(evaluatedText.text) : null).toEqual({
-        url: pageUrl,
         value: ["Connect", "Continue"],
       });
 
@@ -1126,8 +1199,7 @@ it.effect("registers annotated tools and preserves authenticated request context
             Effect.provideService(McpSchema.McpServerClient, client),
           );
         expect(result.isError).toBe(false);
-        const expected =
-          request.name === "preview_act" ? { page: { url: pageUrl } } : { url: pageUrl };
+        const expected = { ok: true };
         expect(result.structuredContent).toEqual(expected);
         // An action on an unobserved tab takes its URL from the post-action snapshot with no status IPC.
         // wait_for still reads status for the page URL.
@@ -1157,14 +1229,7 @@ it.effect("registers annotated tools and preserves authenticated request context
         "click",
         "snapshot",
       ]);
-      expect(observedAction.structuredContent).toMatchObject({
-        page: {
-          url: pageUrl,
-          baseSnapshotId: (snapshot.structuredContent as { snapshotId: string }).snapshotId,
-          unchanged: true,
-        },
-      });
-      expect(observedAction.structuredContent).not.toHaveProperty("toolIcon");
+      expect(observedAction.structuredContent).toEqual({ page: { unchanged: true } });
     }),
   ).pipe(Effect.provide(layerTest)),
 );
@@ -1195,7 +1260,17 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         issuedAt: 1,
       };
       const seen: Array<McpInvocationContext.McpInvocationScope> = [];
+      let refusal = new OrchestratorMcpFailure({
+        code: "model_unavailable",
+        message: "Model missing. Use an exact account and model.",
+      });
       const ProbeToolkit = Toolkit.make(
+        Tool.make("delegate_task", {
+          success: Schema.Struct({ ok: Schema.Boolean }),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+          dependencies: [McpInvocationContext.McpInvocationContext],
+        }),
         Tool.make("probe", {
           description: "Reports the caller.",
           success: Schema.Struct({ ok: Schema.Boolean }),
@@ -1207,6 +1282,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
       const serverLayer = McpHttpServer.toolkitRegistration(
         ProbeToolkit,
         McpToolAccess.toLayer(ProbeToolkit, {
+          delegate_task: McpToolAccess.reads(() => Effect.fail(refusal)),
           probe: McpToolAccess.reads(() =>
             McpInvocationContext.McpInvocationContext.pipe(
               Effect.tap((scope) => Effect.sync(() => seen.push(scope))),
@@ -1246,7 +1322,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         Layer.build,
       );
       const httpClient = yield* HttpClient.HttpClient;
-      const call = (token: string | undefined) =>
+      const call = (token: string | undefined, name = "probe") =>
         Effect.gen(function* () {
           const headers = {
             accept: "application/json, text/event-stream",
@@ -1267,7 +1343,7 @@ it.effect("admits provider and OAuth client credentials and points only clients 
               "mcp-protocol-version": "2025-06-18",
             },
             body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe","arguments":{}}}`,
+              `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"${name}","arguments":{}}}`,
               "application/json",
             ),
           });
@@ -1279,6 +1355,56 @@ it.effect("admits provider and OAuth client credentials and points only clients 
         "provider-session",
         "client:session-1",
       ]);
+
+      // The program reads an actionable line. Keep the typed result for external clients.
+      const decodeRefusal = Schema.decodeUnknownEffect(
+        Schema.fromJsonString(
+          Schema.Struct({
+            result: Schema.Struct({
+              isError: Schema.Boolean,
+              content: Schema.Array(
+                Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+              ),
+            }),
+          }),
+        ),
+      );
+      const rejected = (token: string) =>
+        call(token, "delegate_task").pipe(
+          Effect.flatMap((response) => response.text),
+          Effect.flatMap((body) => decodeRefusal(body.match(/\{[\s\S]*\}/)?.[0])),
+          Effect.map(({ result }) => result),
+        );
+      const agent = yield* rejected(providerToken);
+      expect(agent.isError).toBe(true);
+      expect(agent.content).toEqual([
+        { type: "text", text: `[${refusal.code}] ${refusal.message}` },
+      ]);
+      const external = yield* rejected(clientToken);
+      expect(external.isError).toBe(true);
+      expect(JSON.parse(external.content[0]!.text)).toMatchObject({
+        _tag: refusal._tag,
+        code: refusal.code,
+        message: refusal.message,
+      });
+      refusal = new OrchestratorMcpFailure({
+        code: "account_unavailable",
+        message: "Wait for the limit to reset.",
+        failure: {
+          class: "usage_limit",
+          message: "Try later.",
+          code: null,
+          retryable: true,
+          resetAt: "2026-04-18T11:00:00.000Z",
+        },
+      });
+      const detailed = yield* rejected(providerToken);
+      expect(detailed.isError).toBe(true);
+      expect(JSON.parse(detailed.content[0]!.text)).toMatchObject({
+        code: refusal.code,
+        message: refusal.message,
+        failure: refusal.failure,
+      });
 
       const missing = yield* call(undefined);
       expect(missing.status).toBe(401);

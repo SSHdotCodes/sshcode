@@ -4,16 +4,21 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SCHEDULE_PAUSED_CHAT_DELETED,
   ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { receiveWindowMessage } from "../../chatWindow/windowMessages";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS, DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+
+import { toastManager } from "../ui/toast";
 
 const h = vi.hoisted(() => ({
   tasks: [] as ReadonlyArray<unknown>,
@@ -27,10 +32,14 @@ const h = vi.hoisted(() => ({
       ) => void)
     | null,
   sameName: false,
+  isRepo: true as boolean | null,
+  branches: [] as string[],
   readers: new Set<() => void>(),
   save: vi.fn(),
   rotate: vi.fn(),
   confirm: vi.fn<() => Promise<boolean>>(),
+  deletedThreadIds: new Set<ThreadId>(),
+  shellAtom: null as unknown,
   computer: {
     environmentId: "local",
     label: "Mac",
@@ -47,19 +56,44 @@ vi.mock("@tanstack/react-router", async (importOriginal) => ({
   useNavigate: () => vi.fn(),
   useLocation: () => "",
 }));
-vi.mock("@effect/atom-react", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@effect/atom-react")>()),
-  useAtomValue: (atom: unknown) => (atom === "providers" ? (h.providers ?? [provider]) : true),
-}));
-vi.mock("../../state/server", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../state/server")>();
+vi.mock("../../state/shell", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/shell")>();
+  const { Atom } = await import("effect/reactivity");
+  const shellAtom = Atom.make({
+    status: "live",
+    removedAt: new Map(),
+    deletedIds: h.deletedThreadIds,
+    snapshot: { _tag: "None" },
+  });
+  h.shellAtom = shellAtom;
   return {
     ...actual,
-    serverEnvironment: { ...actual.serverEnvironment, providersValueAtom: () => "providers" },
+    environmentShell: {
+      ...actual.environmentShell,
+      stateValueAtom: () => shellAtom,
+    },
   };
 });
+vi.mock("../../state/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/server")>();
+  const { Atom } = await import("effect/reactivity");
+  const allowed = Atom.make(true);
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      providersValueAtom: () => Atom.make(h.providers ?? [provider]),
+      upsertScheduledTask: { permissionAtom: () => allowed },
+      rotateScheduledTaskWebhookToken: { permissionAtom: () => allowed },
+    },
+  };
+});
+vi.mock("../../state/vcs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/vcs")>()),
+  vcsEnvironment: { listRefs: ({ input }: { input: { query?: string } }) => input },
+}));
 vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: () => {
+  useEnvironmentQuery: (query: unknown) => {
     const tasks = useSyncExternalStore(
       (reader) => {
         h.readers.add(reader);
@@ -67,6 +101,24 @@ vi.mock("../../state/query", () => ({
       },
       () => h.tasks,
     );
+    if (query && typeof query === "object" && "cwd" in query) {
+      const search = "query" in query ? String(query.query) : "";
+      const limit = "limit" in query ? Number(query.limit) : h.branches.length;
+      const refs = h.branches
+        .filter((name) => name.includes(search))
+        .map((name) => ({ name, current: name === h.branches[0] }));
+      return h.isRepo === null
+        ? { data: null, error: "Could not check Git." }
+        : {
+            data: {
+              isRepo: h.isRepo,
+              refs: refs.slice(0, limit),
+              hasPrimaryRemote: false,
+              nextCursor: refs.length > limit ? limit : null,
+            },
+            error: null,
+          };
+    }
     return { data: { tasks }, error: null, refresh: vi.fn() };
   },
 }));
@@ -129,7 +181,9 @@ vi.mock("../../confirmDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../confirmDialog")>()),
   requestConfirmDialog: h.confirm,
 }));
-vi.mock("../WorktreeBaseBranchPicker", () => ({ WorktreeBaseBranchPicker: () => null }));
+vi.mock("../../state/queries", () => ({
+  usePaginatedBranches: () => ({ refs: [], data: null }),
+}));
 vi.mock("../chat/ProviderModelPicker", () => ({
   ProviderModelPicker: (props: {
     onInstanceModelChange: (
@@ -153,6 +207,8 @@ vi.mock("./SettingsScopeContext", () => ({
   }),
 }));
 
+import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { setRepeatedMessage } from "./repeatedMessage";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 
 const provider = {
@@ -212,6 +268,7 @@ const write = (id: string, text: string) =>
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   Element.prototype.getAnimations = () => [];
   h.save.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   h.confirm.mockReset().mockResolvedValue(true);
@@ -225,11 +282,127 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   h.sameName = false;
+  h.isRepo = true;
+  h.branches = [];
   h.providers = null;
   h.pickModel = null;
+  h.deletedThreadIds = new Set();
+  appAtomRegistry.set(h.shellAtom as never, {
+    status: "live",
+    removedAt: new Map(),
+    deletedIds: h.deletedThreadIds,
+    snapshot: { _tag: "None" },
+  });
   await act(async () => root.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+it("does not open a cancelled repeat on a later visit to Scheduled tasks", async () => {
+  setRepeatedMessage({
+    ...task,
+    environmentId: EnvironmentId.make("local"),
+    timeOfDay: "07:30",
+    prompt: "Do not repeat this",
+  });
+  // The person went elsewhere before the settings route mounted, then opened it normally.
+  await act(async () =>
+    root.render(<ScheduledTasksSettings key="later" environmentId={EnvironmentId.make("local")} />),
+  );
+  expect(document.querySelector('[data-slot="dialog-title"]')).toBeNull();
+  expect(h.save).not.toHaveBeenCalled();
+});
+
+it("starts a new daily task with the message a chat hands over, once", async () => {
+  const open = async () => {
+    await act(async () => root.unmount());
+    document.body.replaceChildren();
+    root = createRoot(document.body.appendChild(document.createElement("div")));
+    await act(async () =>
+      root.render(
+        <ScheduledTasksSettings
+          environmentId={EnvironmentId.make("local")}
+          repeatedMessageId={repeatedMessageId}
+        />,
+      ),
+    );
+  };
+  const repeatedMessageId = setRepeatedMessage({
+    environmentId: EnvironmentId.make("local"),
+    timeOfDay: "07:30",
+    prompt: "Read the new issues\nand answer the easy ones",
+    projectId: ProjectId.make("project"),
+    threadId: ThreadId.make("bound"),
+    workspaceStrategy: { type: "root" },
+    modelSelection: task.modelSelection,
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+  });
+  await open();
+  const heading = () => document.querySelector('[data-slot="dialog-title"]')?.textContent;
+  expect(heading()).toBe("New task");
+  expect(document.body.textContent).toContain("Daily at 7:30 AM");
+  expect(document.body.textContent).toContain("Sends to Release prep.");
+  await act(async () =>
+    [...document.querySelectorAll("button")]
+      .find((button) => button.textContent === "Create task")!
+      .click(),
+  );
+  expect(h.save).toHaveBeenCalledOnce();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    title: "Read the new issues",
+    prompt: "Read the new issues\nand answer the easy ones",
+    enabled: true,
+    schedule: { type: "fixed_time", timeOfDay: "07:30" },
+    projectId: "project",
+    threadId: "bound",
+    runtimeMode: "approval-required",
+  });
+  expect(h.save.mock.lastCall?.[0].input).not.toHaveProperty("id");
+
+  await open();
+  expect(heading()).toBeUndefined();
+});
+
+it("saves a repeated new chat with its worktree, modes and account", async () => {
+  const environmentId = EnvironmentId.make("local");
+  const workspaceStrategy = {
+    type: "worktree",
+    baseRef: "release",
+    startFromOrigin: true,
+  } as const;
+  const repeatedMessageId = setRepeatedMessage({
+    ...task,
+    environmentId,
+    timeOfDay: "07:30",
+    workspaceStrategy,
+    accountPinned: true,
+    interactionMode: "plan",
+  });
+  await act(async () =>
+    root.render(
+      <ScheduledTasksSettings
+        key="repeat"
+        environmentId={environmentId}
+        repeatedMessageId={repeatedMessageId}
+      />,
+    ),
+  );
+  await act(async () =>
+    [...document.querySelectorAll("button")]
+      .find((button) => button.textContent === "Create task")!
+      .click(),
+  );
+  expect(h.save.mock.lastCall?.[0]).toMatchObject({
+    environmentId,
+    input: {
+      workspaceStrategy,
+      accountPinned: true,
+      runtimeMode: "full-access",
+      interactionMode: "plan",
+      threadId: null,
+    },
+  });
 });
 
 it("identifies the selected folder for a task when project names repeat", async () => {
@@ -240,8 +413,86 @@ it("identifies the selected folder for a task when project names repeat", async 
   expect(h.save.mock.lastCall?.[0].input.projectId).toBe("project");
 });
 
+it.each([
+  { branches: ["sprout", "master-backup", "main-backup"], base: "sprout" },
+  { branches: ["sprout", "master"], base: "master" },
+  { branches: ["sprout", "master", "main"], base: "main" },
+])("shows and saves the local base $base for a new task", async ({ branches, base }) => {
+  h.branches = branches;
+  await dismiss();
+  await press("New task");
+  expect(document.getElementById("scheduled-task-base-ref")?.textContent).toBe(`From ${base}`);
+  await write("scheduled-task-prompt", "Review the guide");
+  await press("Create task");
+  expect(h.save.mock.lastCall?.[0].input.workspaceStrategy.baseRef).toBe(base);
+});
+
+it("shows where a new task runs when its folder has no Git repository", async () => {
+  h.isRepo = false;
+  await dismiss();
+  await press("New task");
+  await write("scheduled-task-prompt", "Review the guide");
+  expect(document.getElementById("scheduled-task-workspace")?.textContent).toBe("Use this folder");
+  expect(document.body.textContent).not.toContain("Base branch");
+  await press("Create task");
+  expect(h.save.mock.lastCall?.[0].input.workspaceStrategy).toEqual({ type: "root" });
+});
+
+it("shows the folder outside Git without replacing a saved worktree on a prompt edit", async () => {
+  h.isRepo = false;
+  const workspaceStrategy = {
+    type: "worktree",
+    baseRef: "release",
+    branch: "reports",
+    startFromOrigin: true,
+  } as const;
+  await serverHas([{ ...task, workspaceStrategy }]);
+  expect(document.getElementById("scheduled-task-workspace")?.textContent).toBe("Use this folder");
+  expect(document.body.textContent).not.toContain("Base branch");
+  await write("scheduled-task-prompt", "Check the guide");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    id: task.id,
+    prompt: "Check the guide",
+    workspaceStrategy,
+  });
+});
+
+it("does not switch a task to the project folder if the branch check failed", async () => {
+  h.isRepo = null;
+  await dismiss();
+  await press("New task");
+  await write("scheduled-task-prompt", "Review the guide");
+  expect(document.body.textContent).toContain("Base branch");
+  await press("Create task");
+  expect(h.save.mock.lastCall?.[0].input.workspaceStrategy.type).toBe("worktree");
+});
+
 const dismiss = () =>
   act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+
+it("starts in Name and gives focus back to New task on Escape", async () => {
+  await dismiss();
+  const opener = [...document.querySelectorAll("button")].find(
+    (button) => button.textContent === "New task",
+  )!;
+  await act(async () => {
+    opener.focus();
+    opener.click();
+  });
+  // The dialog sets initial focus on the next frame.
+  await act(async () => {
+    await new Promise(requestAnimationFrame);
+  });
+  const name = document.getElementById("scheduled-task-title")!;
+  expect(document.activeElement).toBe(name);
+  await act(async () => {
+    name.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(document.activeElement).toBe(opener);
+});
 
 it("keeps unsaved edits when a dismissal is cancelled", async () => {
   await write("scheduled-task-prompt", "Check incoming orders");
@@ -462,6 +713,23 @@ it("creates one task when Create task is pressed again after a lost answer", asy
   expect(ids[1]).toBe(ids[0]);
 });
 
+it("puts the cursor where the prompt is missing, names a task by its prompt and takes the notice away", async () => {
+  const notices = vi.spyOn(toastManager, "add");
+  const gone = vi.spyOn(toastManager, "close");
+  const name = () => document.querySelector<HTMLInputElement>("#scheduled-task-title")!;
+  await dismiss();
+  await press("New task");
+  await press("Create task");
+  expect(notices.mock.lastCall?.[0].description).toBe("Fill in Prompt.");
+  expect(document.activeElement?.id).toBe("scheduled-task-prompt");
+  expect(gone).not.toHaveBeenCalled();
+  await write("scheduled-task-prompt", "Look at the stuck pull requests\nand say why");
+  expect(name().placeholder).toBe("Look at the stuck pull requests");
+  expect(gone).toHaveBeenCalledExactlyOnceWith(notices.mock.results.at(-1)?.value);
+  await press("Create task");
+  expect(h.save.mock.lastCall?.[0].input.title).toBe("Look at the stuck pull requests");
+});
+
 it("previews the unsaved schedule on the selected computer's clock and follows a pause", async () => {
   const preview = () => document.querySelector('[data-slot="dialog-description"]')?.textContent;
   expect(preview()).toContain("Daily at");
@@ -626,6 +894,47 @@ it("uses the chat's project when editing a routine saved against a different pro
   });
 });
 
+it.each(["Paused: its chat was deleted.", "Its chat was deleted."])(
+  "shows a deleted destination in the list and editor even with names hidden (%s)",
+  async (lastRunError) => {
+    await serverHas([
+      {
+        ...task,
+        threadId: ThreadId.make("removed"),
+        enabled: false,
+        lastRunStatus: "failed",
+        lastRunError,
+      },
+    ]);
+    for (const screenRecordingPrivacy of [false, true]) {
+      await act(async () =>
+        receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy } }),
+      );
+      expect(document.querySelector("article")?.textContent).toContain("Chat deleted");
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+        "This chat was deleted.",
+      );
+      expect(document.body.textContent).not.toContain("existing chat");
+    }
+  },
+);
+
+it("does not infer deletion from an unloaded chat or expose an arbitrary error", async () => {
+  await serverHas([
+    {
+      ...task,
+      threadId: ThreadId.make("unavailable"),
+      lastRunStatus: "failed",
+      lastRunError: "Its chat was deleted. Private details",
+    },
+  ]);
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(document.body.textContent).not.toMatch(/deleted|Private details/);
+  expect(document.querySelector("article")?.textContent).toContain("Chat unavailable");
+});
+
 it("names the target chat and hides ignored workspace and model fields for chat-bound tasks", async () => {
   await serverHas([
     {
@@ -667,6 +976,26 @@ async function editWebhook(signature: object | null) {
   );
   return webhookTask;
 }
+it("hides the open editor's name and webhook address without changing what Save sends", async () => {
+  await editWebhook(null);
+  const title = () => document.querySelector<HTMLInputElement>("#scheduled-task-title")!.value;
+  const url = () => document.querySelector<HTMLInputElement>('[aria-label="Webhook URL"]')!.value;
+  expect(title()).toBe(task.title);
+  expect(url()).toContain("token-1");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(title()).toMatch(/^Task \w+$/);
+  expect(url()).not.toContain("token-1");
+  expect(document.body.textContent).not.toContain(task.title);
+  await write("scheduled-task-prompt", "Review today's report");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    title: task.title,
+    prompt: "Review today's report",
+  });
+});
+
 const editSignedWebhook = () =>
   editWebhook({ header: "x-hub-signature-256", encoding: "hex", prefix: "sha256=" });
 const press = (text: string) =>
@@ -686,6 +1015,36 @@ async function duplicate() {
       .click(),
   );
 }
+
+it.each(["edit", "duplicate"])(
+  "keeps the real checkout behind a read-only name on %s",
+  async (mode) => {
+    const workspaceStrategy = {
+      type: "existing_worktree",
+      worktreePath: "/work/zuqcheckout",
+    } as const;
+    await serverHas([{ ...task, workspaceStrategy }]);
+    if (mode === "duplicate") {
+      await dismiss();
+      await duplicate();
+    }
+    const checkout = () => document.querySelector<HTMLInputElement>("#scheduled-task-checkout")!;
+    expect(checkout().value).toBe(workspaceStrategy.worktreePath);
+    expect(checkout().readOnly).toBe(false);
+    await act(async () =>
+      receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+    );
+    expect(checkout().value).toMatch(/^Folder \w+$/);
+    expect(checkout().readOnly).toBe(true);
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    const setData = vi.fn();
+    Object.defineProperty(copy, "clipboardData", { value: { setData } });
+    checkout().dispatchEvent(copy);
+    expect(setData).toHaveBeenCalledWith("text/plain", workspaceStrategy.worktreePath);
+    await press(mode === "edit" ? "Save task" : "Create task");
+    expect(h.save.mock.lastCall?.[0].input.workspaceStrategy).toEqual(workspaceStrategy);
+  },
+);
 
 it("duplicates into an independent paused draft for the same chat", async () => {
   await serverHas([{ ...task, threadId: ThreadId.make("bound") }]);
@@ -853,4 +1212,81 @@ it("allows saving edits to a signed webhook when the session omits webhook URL m
       },
     },
   });
+});
+
+it("keeps the path in a failed task out of the list and the suggested task name", async () => {
+  await serverHas([{ ...task, lastRunStatus: "failed", lastRunError: "Cannot open /zuqcheckout" }]);
+  await write("scheduled-task-prompt", "Inspect /zuqcheckout");
+  expect(document.body.textContent).toContain("Cannot open /zuqcheckout");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(
+    document.querySelector<HTMLInputElement>("#scheduled-task-title")!.placeholder,
+  ).not.toMatch(/zuq/i);
+  expect(document.body.textContent).not.toMatch(/Cannot open \/zuq/i);
+});
+
+it("lets a new checkout be typed past its first character, then hides it on blur", async () => {
+  await serverHas([
+    { ...task, workspaceStrategy: { type: "existing_worktree", worktreePath: "" } },
+  ]);
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  const input = document.querySelector<HTMLInputElement>("#scheduled-task-checkout")!;
+  await act(async () => input.focus());
+  await write(input.id, "/");
+  expect(input.readOnly).toBe(false);
+  await write(input.id, "/work/zuqcheckout");
+  await act(async () => input.blur());
+  expect(input.value).not.toContain("zuqcheckout");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input.workspaceStrategy.worktreePath).toBe("/work/zuqcheckout");
+});
+
+it("keeps deleted-chat wording when duplicating a task and when its chat was deleted in this session", async () => {
+  const deletedTask = {
+    ...task,
+    threadId: ThreadId.make("gone-chat"),
+    lastRunStatus: "failed",
+    lastRunError: SCHEDULE_PAUSED_CHAT_DELETED,
+  } as unknown as ScheduledTask;
+  await serverHas([deletedTask]);
+  expect(document.body.textContent).toContain("This chat was deleted.");
+  await dismiss();
+  expect(document.body.textContent).toContain("Chat deleted");
+
+  await duplicate();
+  expect(document.body.textContent).toContain("This chat was deleted.");
+  expect(document.body.textContent).not.toContain("Chat unavailable.");
+  await dismiss();
+
+  // A chat deleted during this session shows deleted wording even before any scheduled run fails.
+  const liveDeletedId = ThreadId.make("deleted-in-session");
+  await act(async () =>
+    root.render(
+      <AppAtomRegistryProvider>
+        <ScheduledTasksSettings environmentId={EnvironmentId.make("local")} />
+      </AppAtomRegistryProvider>,
+    ),
+  );
+  await serverHas([{ ...task, threadId: liveDeletedId } as unknown as ScheduledTask]);
+  expect(document.body.textContent).toContain("Chat unavailable");
+
+  h.deletedThreadIds = new Set([liveDeletedId]);
+  await act(async () => {
+    appAtomRegistry.set(h.shellAtom as never, {
+      status: "live",
+      removedAt: new Map(),
+      deletedIds: h.deletedThreadIds,
+      snapshot: { _tag: "None" },
+    });
+  });
+  expect(document.body.textContent).toContain("Chat deleted");
+  expect(document.body.textContent).not.toContain("Chat unavailable");
+
+  await duplicate();
+  expect(document.body.textContent).toContain("This chat was deleted.");
+  expect(document.body.textContent).not.toContain("Chat unavailable.");
 });

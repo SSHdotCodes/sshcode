@@ -3,6 +3,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { useWatchedSignals } from "@t3tools/shared/testing/watchedSignals";
@@ -156,6 +157,148 @@ it.live("names a process shutdown failure as stop", () =>
     Effect.scoped,
     Effect.provide(DurableJobProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   ),
+);
+
+it.live("a temporary failure publishing the exit status retries only the receipt", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped({ prefix: "job-exit-" });
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    expect(Number(yield* spawner.exitCode(ChildProcess.make("mkfifo", [`${base}/idle`])))).toBe(0);
+    // Fail the first rename. Signal when the supervisor considers its work complete.
+    yield* fs.writeFileString(
+      `${base}/mv`,
+      [
+        "#!/bin/sh",
+        "if [ ! -e refused ]; then touch refused; exit 1; fi",
+        'exec /bin/mv "$@"',
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    yield* fs.writeFileString(
+      `${base}/sleep`,
+      ["#!/bin/sh", 'if [ "$1" = 3600 ]; then echo idle > idle; fi', 'exec /bin/sleep "$@"'].join(
+        "\n",
+      ),
+      { mode: 0o700 },
+    );
+    yield* Effect.gen(function* () {
+      const jobs = yield* DurableJobProcess.DurableJobProcess;
+      const job = yield* jobs.start({
+        directory: base,
+        cwd: base,
+        command: "echo once >> launches; exit 17",
+      });
+      yield* Effect.addFinalizer(() => jobs.stop(job).pipe(Effect.ignoreCause));
+      yield* jobs.release(job);
+      expect(yield* fs.readFileString(`${base}/idle`)).toBe("idle\n");
+      expect(yield* fs.exists(`${base}/refused`)).toBe(true);
+      expect((yield* jobs.read(job)).exitCode).toBe(17);
+      expect(yield* fs.readFileString(`${base}/launches`)).toBe("once\n");
+    }).pipe(
+      Effect.provide(DurableJobProcess.layer),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: `${base}:/bin:/usr/bin`,
+        HOME: base,
+        SHELL: "/bin/sh",
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("a job ends when its folder, or everything above it, was deleted meanwhile", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped({ prefix: "job-gone-" });
+    // The supervisor's waits, shortened.
+    yield* fs.writeFileString(`${base}/sleep`, "#!/bin/sh\nexec /bin/sleep 0.05\n", {
+      mode: 0o700,
+    });
+    yield* Effect.gen(function* () {
+      const jobs = yield* DurableJobProcess.DurableJobProcess;
+      const round = Effect.fnUntraced(function* (deleted: string, exitCode: number | undefined) {
+        const directory = `${base}/state/jobs/one`;
+        yield* fs.remove(`${base}/go`, { force: true });
+        const job = yield* jobs.start({
+          directory,
+          cwd: base,
+          command: "echo once >> launches; while [ ! -e go ]; do sleep 1; done; exit 17",
+        });
+        yield* Effect.addFinalizer(() => jobs.stop(job).pipe(Effect.ignoreCause));
+        yield* jobs.release(job);
+        yield* jobs
+          .read(job)
+          .pipe(
+            Effect.andThen(fs.exists(`${base}/launches`)),
+            Effect.repeat({ until: (started) => started, schedule: Schedule.spaced("20 millis") }),
+          );
+        yield* fs.remove(`${base}/launches`);
+        yield* fs.remove(`${base}/${deleted}`, { recursive: true });
+        yield* fs.writeFileString(`${base}/go`, "");
+        // What the monitor service waits for.
+        const ended = yield* Effect.all({ read: jobs.read(job), alive: jobs.alive(job) }).pipe(
+          Effect.repeat({
+            until: ({ read, alive }) => read.exitCode !== undefined || !alive,
+            schedule: Schedule.spaced("20 millis"),
+          }),
+        );
+        expect(ended.read).toMatchObject({ end: true, exitCode });
+        expect(yield* fs.exists(directory)).toBe(exitCode !== undefined);
+        expect(yield* fs.exists(`${base}/launches`)).toBe(false);
+      }, Effect.scoped);
+      yield* round("state/jobs/one", 17);
+      yield* round("state", undefined);
+    }).pipe(
+      Effect.provide(DurableJobProcess.layer),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: `${base}:/bin:/usr/bin`,
+        HOME: base,
+        SHELL: "/bin/sh",
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// The terminal and every agent's shell are started without these too. One names the data folder
+// of the running server: a command that starts a server of its own must not land on it.
+it.live("a job runs without the settings and credentials of the server that started it", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped({ prefix: "job-env-" });
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    expect(Number(yield* spawner.exitCode(ChildProcess.make("mkfifo", [`${base}/done`])))).toBe(0);
+    yield* Effect.gen(function* () {
+      const jobs = yield* DurableJobProcess.DurableJobProcess;
+      const job = yield* jobs.start({
+        directory: `${base}/job`,
+        cwd: base,
+        command: "env > seen; echo done > done",
+      });
+      yield* Effect.addFinalizer(() => jobs.stop(job).pipe(Effect.ignoreCause));
+      yield* jobs.release(job);
+      expect(yield* fs.readFileString(`${base}/done`)).toBe("done\n");
+      const seen = (yield* fs.readFileString(`${base}/seen`)).split("\n");
+      expect(seen.filter((line) => /^(?:T3CODE_|T3_|OWN_)/.test(line)).toSorted()).toEqual([
+        "OWN_SETTING=kept",
+      ]);
+    }).pipe(
+      Effect.provide(DurableJobProcess.layer),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: "/bin:/usr/bin",
+        HOME: base,
+        SHELL: "/bin/sh",
+        OWN_SETTING: "kept",
+        T3CODE_HOME: `${base}/live`,
+        T3CODE_PORT: "1",
+        T3CODE_DEV_AUTH_TOKEN: "made-up",
+        T3CODE_OTLP_HEADERS: "authorization=made-up",
+        T3_SERVICE_LAUNCHER_CONTEXT: "service",
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 const watchSignals = useWatchedSignals();

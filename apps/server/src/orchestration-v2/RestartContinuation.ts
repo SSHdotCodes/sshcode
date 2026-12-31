@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { appDurableJobs } from "../monitors/appMonitorCounts.ts";
 import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { isAccountMoveContinuationSource, type AccountMoveRequest } from "./EffectOutbox.ts";
 import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
@@ -37,6 +38,7 @@ import {
   restartContinuationMessageId,
   restartStartsOver,
 } from "./RestartBackgroundNote.ts";
+import { delegatedTaskQuestionOf } from "./delegatedTaskQuestionNotice.ts";
 import { unreadMidTurnMessages, withUnreadMessages } from "./MidTurnMessageReplay.ts";
 import { reofferedWake } from "./NotificationMailbox.ts";
 import { WORKSPACE_PREPARATION_INPUT } from "./workspacePreparation.ts";
@@ -91,21 +93,31 @@ function restartContinuationBlocked(
  * question stays answerable and is not counted.
  */
 function restartClosedRequest(
-  projection: Pick<ProjectionRuntimeRecoveryState, "runtimeRequests" | "providerTurns">,
+  projection: Pick<ProjectionRuntimeRecoveryState, "runtimeRequests" | "providerTurns" | "runs">,
   source: OrchestrationV2Run,
 ): boolean {
-  const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
-  return (
-    turn !== undefined &&
-    projection.runtimeRequests.some(
-      (request) =>
-        // Tool calls and auth refreshes do not wait on a person.
-        request.kind !== "dynamic_tool_call" &&
-        request.kind !== "auth_refresh" &&
-        request.providerTurnId === turn.id &&
-        (request.status === "expired" || request.status === "cancelled") &&
-        request.responseCapability.type === "not_resumable",
-    )
+  if (projection.runtimeRequests.length === 0) return false;
+  // A second restart can cut the continuation before it delivers this warning.
+  // Only walk back across prompts the provider never received.
+  let current = source;
+  let turn = latestProviderTurnForAttempt(projection.providerTurns, current.activeAttemptId);
+  for (let n = 0; !turn || turn.promptDropped; n++) {
+    const previousId = current.restartContinuationOfRunId;
+    if (previousId === undefined || n >= projection.runs.length) return false;
+    const previous = projection.runs.find((run) => run.id === previousId);
+    if (!previous) return false;
+    current = previous;
+    turn = latestProviderTurnForAttempt(projection.providerTurns, current.activeAttemptId);
+  }
+  const turnId = turn.id;
+  return projection.runtimeRequests.some(
+    (request) =>
+      // Tool calls and auth refreshes do not wait on a person.
+      request.kind !== "dynamic_tool_call" &&
+      request.kind !== "auth_refresh" &&
+      request.providerTurnId === turnId &&
+      (request.status === "expired" || request.status === "cancelled") &&
+      request.responseCapability.type === "not_resumable",
   );
 }
 
@@ -153,6 +165,7 @@ export function restartContinuationRun(
     | "runs"
     | "providerThreads"
     | "providerSessions"
+    | "detachedSessionIds"
     | "providerTurns"
     | "runtimeRequests"
     | "turnItems"
@@ -201,10 +214,11 @@ export function restartContinuationRun(
   const session = projection.providerSessions.find(
     (candidate) => candidate.id === providerThread.providerSessionId,
   );
-  // Most adapters keep a live session "ready" through its turns, so only a
-  // stopped or failed session rules out a live turn.
+  // Most adapters stay "ready" through a turn. Recovery also reads sessions
+  // already detached from the chat to clean them up, even if still "ready".
   if (
     session === undefined ||
+    projection.detachedSessionIds?.has(session.id) ||
     session.providerInstanceId !== run.providerInstanceId ||
     session.driver !== providerThread.driver ||
     (!preparedContinuation && (session.status === "stopped" || session.status === "error"))
@@ -384,6 +398,18 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       // Nothing reached the provider: send the original message again, after
       // the workspace preparation the restart cut, if any.
       if (sourceMessage === undefined) return;
+      // The restart ended the question this turn was to tell of. The subagent asks again if it
+      // still needs the answer, and what waited behind the turn goes on.
+      const question =
+        input.accountMove === undefined ? delegatedTaskQuestionOf(sourceMessage) : undefined;
+      if (question !== undefined) {
+        const child = yield* threads.getThreadRecords(question.childThreadId, ["runtimeRequests"]);
+        const request = child.runtimeRequests.find(({ id }) => id === question.requestId);
+        if (request !== undefined && request.status !== "pending") {
+          yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId, "ended_question");
+          return;
+        }
+      }
       const { turnItems } = yield* threads.getThreadRecords(input.threadId, ["turnItems"], {
         turnItemRunIds: [source.id],
         turnItemTypes: ["command_execution"],
@@ -417,10 +443,10 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         projection.providerTurns,
         projection.attempts,
       );
-      const noteText =
-        note.work.length === 0
-          ? undefined
-          : restartCancelledBackgroundWorkNote(note.work, input.accountMove !== undefined);
+      const moved = input.accountMove !== undefined;
+      // An account can change often, and its jobs go on as if nothing happened.
+      const jobs = moved && note.work.length === 0 ? [] : appDurableJobs(input.threadId);
+      const noteText = restartCancelledBackgroundWorkNote(note.work, moved, jobs) || undefined;
       const settled = input.accountMove?.settled ?? note.settled;
       const notes = [
         ...(noteText === undefined ? [] : [noteText]),

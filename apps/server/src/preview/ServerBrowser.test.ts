@@ -36,6 +36,7 @@ import * as ServerBrowserTabs from "./ServerBrowserTabs.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import * as PreviewBrowser from "./PreviewBrowser.ts";
+import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 
 // Keep the manager, broker, ownership, refs, and viewer paths real; replace Chromium I/O only.
 vi.mock("./ServerBrowserContexts.ts", () => ({
@@ -368,6 +369,57 @@ beforeEach(() => {
   desktopConnections.length = 0;
 });
 
+it.live(
+  "evaluates once after a committed page finishes parsing even if images are still loading",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker, tabId } = yield* ready;
+        const { page, sessions } = contexts[0]!;
+        page.goto.mockImplementationOnce(async (url) => {
+          page.emit("request", {
+            isNavigationRequest: () => true,
+            frame: () => page,
+            url: () => url,
+          });
+        });
+        yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "navigate",
+          input: { url: "https://store.test/order", readiness: "none" },
+        });
+        let parsed = false;
+        let runs = 0;
+        page.waitForLoadState.mockImplementationOnce(async (...args: unknown[]) => {
+          parsed = args[0] === "domcontentloaded";
+        });
+        const expression = "document.querySelector('button').click()";
+        for (const session of sessions) {
+          const send = session.send.getMockImplementation()!;
+          session.send.mockImplementation(async (method, input) => {
+            if (
+              method === "Runtime.evaluate" &&
+              (input as { expression?: string }).expression === expression
+            ) {
+              runs++;
+              return { result: { value: parsed ? "submitted" : "missing button" } };
+            }
+            return send(method, input);
+          });
+        }
+        const value = yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "evaluate",
+          input: { expression },
+        });
+        expect(value).toBe("submitted");
+        expect(runs).toBe(1);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
 it.live("readiness none responds immediately but takeover input waits for navigation commit", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -592,6 +644,8 @@ it.live("enforces provider ownership and explicit targets when a session has mul
         _tag: "PreviewAutomationControlInterruptedError",
         reason: "tabRequired",
       });
+      expect(ambiguous.message).not.toContain("preview_status tabs");
+      expect(String(ambiguous.cause)).not.toContain("preview_status tabs");
       const ambiguousStop = yield* broker
         .invoke<void>({ scope, operation: "recordingStop", input: {} })
         .pipe(Effect.flip);
@@ -599,6 +653,8 @@ it.live("enforces provider ownership and explicit targets when a session has mul
         _tag: "PreviewAutomationControlInterruptedError",
         reason: "tabRequired",
       });
+      expect(ambiguousStop.message).not.toContain("preview_status tabs");
+      expect(String(ambiguousStop.cause)).not.toContain("preview_status tabs");
       const explicitStop = yield* broker
         .invoke<void>({ scope, tabId, operation: "recordingStop", input: {} })
         .pipe(Effect.flip);
@@ -2355,10 +2411,13 @@ it.live("an agent's tabs stop at the limit until an unwatched idle tab closes", 
         input: { reuseExistingTab: false, show: false },
       });
       for (let count = 1; count < 8; count += 1) yield* open;
-      expect(yield* Effect.flip(open)).toMatchObject({
+      const limited = yield* Effect.flip(open);
+      expect(limited).toMatchObject({
         _tag: "PreviewAutomationControlInterruptedError",
         reason: "tabLimit",
       });
+      expect(limited.message).not.toContain("preview_status tabs");
+      expect(String(limited.cause)).not.toContain("preview_status tabs");
       // Another agent session keeps its own budget.
       yield* broker.invoke({
         scope: asSession("agent-b"),
@@ -2434,6 +2493,7 @@ it.live("a call stuck in line fails alone, not with every other agent's call", (
         input: { reuseExistingTab: false, show: false },
       });
       contexts[0]!.page.locator.mockReturnValue({
+        count: async () => 1,
         scrollIntoViewIfNeeded: () => new Promise(() => {}),
       } as never);
       contexts[1]!.page.evaluate.mockResolvedValue(false as never);
@@ -2622,6 +2682,7 @@ it.live("viewers see the agent's pointer move to its target and click there", ()
       const viewer = yield* browser.attachViewer(viewerInput(tabId, false));
       const click = vi.fn(async () => {});
       page.locator.mockReturnValue({
+        count: async () => 1,
         scrollIntoViewIfNeeded: async () => {},
         boundingBox: async () => ({ x: 100, y: 40, width: 80, height: 20 }),
         click,
@@ -2958,6 +3019,36 @@ it.live("agents read a human's tab with no arguments and act on it only while no
         .invoke<void>({ scope, tabId, operation: "press", input: { key: "Enter" } })
         .pipe(Effect.flip);
       expect(retaken).toMatchObject({ reason: "humanControl" });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("status finds the remaining tab after the page in the last tab closes itself", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, broker, tabId } = yield* ready;
+      const second = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      const closed = PreviewTabId.make(second.tabId!);
+      const viewer = yield* browser.attachViewer(viewerInput(closed, true));
+      yield* Effect.promise(() => contexts[1]!.page.close());
+      let event = yield* Queue.take(viewer.output);
+      while (event._tag !== "gone") event = yield* Queue.take(viewer.output);
+
+      const status = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "status",
+        input: {},
+      });
+      expect((yield* status).tabId).toBe(tabId);
+      const missing = yield* broker
+        .invoke<PreviewAutomationStatus>({ scope, tabId: closed, operation: "status", input: {} })
+        .pipe(Effect.flip);
+      expect(missing._tag).toBe("PreviewAutomationTabNotFoundError");
+      expect((yield* status).tabId).toBe(tabId);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -3620,6 +3711,40 @@ const alertDialog = (answered: () => void = () => {}) => ({
   accept: vi.fn(async () => answered()),
   dismiss: vi.fn(async () => answered()),
 });
+
+it.live("a late answer from an agent or viewer cannot accept the next identical dialog", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, browser, tabId } = yield* ready;
+      const { page, sessions } = contexts[0]!;
+      const status = () =>
+        broker.invoke<PreviewAutomationStatus>({ scope, tabId, operation: "status", input: {} });
+      page.emit("dialog", alertDialog());
+      const first = (yield* status()).dialog!;
+      sessions[0]!.emit("Page.javascriptDialogClosed");
+      const second = alertDialog();
+      page.emit("dialog", second);
+      const answer = { accept: true, dialogId: first.dialogId };
+      const late = yield* broker
+        .invoke({ scope, tabId, operation: "dialog", input: answer })
+        .pipe(Effect.result);
+      expect(second.accept).not.toHaveBeenCalled();
+      expect(late._tag).toBe("Failure");
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      yield* viewer.input({ type: "dialog", ...answer });
+      expect(second.accept).not.toHaveBeenCalled();
+      const shown = (yield* Queue.takeAll(viewer.output)).findLast(
+        (event) => event._tag === "control",
+      );
+      const current = shown?.dialog?.dialogId;
+      expect(current).toBeTypeOf("string");
+      expect(current).not.toBe(first.dialogId);
+      yield* viewer.input({ type: "dialog", accept: true, dialogId: current });
+      expect(second.accept).toHaveBeenCalledOnce();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
 
 it.live("an action that opens a dialog answers with it instead of sitting out its timeout", () =>
   Effect.scoped(
@@ -4304,6 +4429,91 @@ it.live("status, denied actions and closing a restored tab never start a browser
         reader.tabId,
       ]);
       expect(contextRequests).toEqual([]);
+    }).pipe(Effect.provide(restart));
+  }).pipe(Effect.provide(restartFixture)),
+);
+
+it.live("keeps computer paths out of browser startup messages in shared chats", () =>
+  Effect.gen(function* () {
+    const broker = yield* Broker.PreviewAutomationBroker;
+    yield* Effect.yieldNow;
+    const open = (restrictedCaller: boolean) =>
+      Effect.flip(
+        broker.invoke<void>({
+          scope,
+          restrictedCaller,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        }),
+      );
+    contextFailure = PreviewBrowserHost.startFailure(
+      new Error("[pid=71][err] Could not open /fixture/browser at host.example.test"),
+    );
+    const shared = yield* open(true);
+    expect(shared.message).not.toContain("/fixture");
+    expect(shared.message).not.toContain("host.example.test");
+    expect(shared.message).toContain("browser");
+    expect((yield* open(false)).message).toContain("Could not open /fixture/browser");
+    contextFailure = new PreviewBrowser.PreviewBrowserInstallingError({
+      downloadedBytes: 2000,
+      totalBytes: 4000,
+      unpacking: false,
+    });
+    expect((yield* open(true)).message).toContain("installing its browser");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live("stops retrying a full disk while opening the profile after installation", () =>
+  Effect.gen(function* () {
+    const agent = yield* (yield* seedTabs).open(agentTab);
+    yield* Effect.gen(function* () {
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const broker = yield* Broker.PreviewAutomationBroker;
+      yield* Effect.yieldNow;
+      contextFailure = Object.assign(new Error("mkdir /fixture/profile"), { code: "ENOSPC" });
+      const failure = yield* Effect.flip(browser.attachViewer(viewerInput(agent.tabId, false)));
+      expect(failure).toMatchObject({ _tag: "ServerBrowserLaunchError", explained: true });
+      expect(failure.message).toContain("The disk is full");
+      const opened = yield* Effect.flip(
+        broker.invoke<void>({
+          scope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        }),
+      );
+      expect(opened.message).toContain("The disk is full");
+      expect(opened.message).not.toContain("/fixture");
+    }).pipe(Effect.scoped, Effect.provide(restart));
+  }).pipe(Effect.provide(restartFixture)),
+);
+
+it.live("tells an agent why the browser did not start, for a new tab and a restored one", () =>
+  Effect.gen(function* () {
+    const agent = yield* (yield* seedTabs).open(agentTab);
+    yield* Effect.gen(function* () {
+      const broker = yield* Broker.PreviewAutomationBroker;
+      yield* Effect.yieldNow;
+      contextFailure = new PreviewBrowser.PreviewBrowserInstallError({
+        detail: "The disk is full.",
+      });
+      const calls = [
+        broker.invoke<void>({
+          scope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false },
+        }),
+        broker.invoke<void>({
+          scope,
+          tabId: agent.tabId,
+          operation: "evaluate",
+          input: { expression: "1" },
+        }),
+      ];
+      for (const call of calls) {
+        expect((yield* Effect.flip(call)).message).toContain(
+          "SSHCode could not install its browser: The disk is full. Try again.",
+        );
+      }
     }).pipe(Effect.provide(restart));
   }).pipe(Effect.provide(restartFixture)),
 );

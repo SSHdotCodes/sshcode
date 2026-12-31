@@ -2,12 +2,30 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import type { Locator, Page } from "playwright-core";
+import { button, chatId, editor, enter, menu, open, row } from "./controls.ts";
+export { open } from "./controls.ts";
+import { servePullRequests } from "../performance/window-pull-requests.ts";
+import {
+  otherComputer,
+  sidebarReply,
+  notification,
+  checkReloadedSend,
+  preferences,
+  repeatMessage,
+  board,
+  review,
+  saveFile,
+  broadcast,
+  popOut,
+  resize,
+} from "./work.ts";
 import { installFaults, setHidden } from "./faults.ts";
 import {
   checkResources,
   compare,
   emptyChat,
-  readDelivered,
+  checkDeliveries,
+  logWait,
   savedSchedules,
   same,
   screen,
@@ -68,7 +86,33 @@ const races = [
   "filter changes",
   "schedule",
 ] as const;
+const work = [
+  "board",
+  "overview",
+  "change answer",
+  "review",
+  "save file",
+  "repeat",
+  "preferences",
+  "message selected",
+  "terminal draft",
+  "pop out",
+  "links",
+  "undo model",
+  "narrow",
+  "zoom",
+  "late picture",
+  "interrupted send",
+  "side draft",
+  "wake",
+  "browser",
+  "schedule",
+  "other computer",
+  "notice",
+  "sidebar reply",
+] as const;
 type Action =
+  | (typeof work)[number]
   | (typeof races)[number]
   | "reading"
   | "together"
@@ -135,47 +179,27 @@ export function makeRaceDay(seed: number): Day {
   return { paired: true, steps };
 }
 
-const row = (page: Page, id: string) =>
-  page.locator(`[data-thread-item$=":${id}"] [data-sidebar-thread-row]:visible`).first();
-const editor = (page: Page) =>
-  page.locator('.composer-tiptap[contenteditable="true"]:visible').first();
-const button = (page: Page, name: string) =>
-  page.getByRole("button", { name, exact: true }).filter({ visible: true }).first();
-const queueList = '[role=region][aria-label*="queued message"] ol li';
-const chatId = (page: Page) =>
-  decodeURIComponent(new URL(page.url()).pathname.split("/").at(-1) ?? "");
+/** Vary the order and detours, while covering every new move in each block. */
+export function makeWorkDay(seed: number): Day {
+  const day = makeDay(seed, 3);
+  const index = Math.abs(seed - 9_950_000) % work.length;
+  const offset = 1 + (Math.floor(Math.abs(seed) / work.length) % (work.length - 1));
+  day.steps[0]!.action = work[index]!;
+  day.steps[1]!.action = work[(index + offset) % work.length]!;
+  if (day.steps.some((s) => s.action === "wake")) day.paired = true;
+  // The regular scroll exercise expects a first visit to this history too.
+  if (day.steps.some((s) => s.action === "late picture") && day.steps[2]!.action === "scroll")
+    day.steps[2]!.action = "find";
+  return day;
+}
 
-// History changes before React replaces the previous chat. Don't focus the previous
-// editor by accident. The early typing action deliberately uses the keyboard alone.
-export async function open(page: Page, id: string, early?: string) {
-  const target = row(page, id);
-  if (chatId(page) !== id) {
-    await target.click();
-    if (early) await page.keyboard.type(early, { delay: 12 });
-  } else if (early) await page.keyboard.type(early);
-  await page.waitForFunction((id) => {
-    const row = document.querySelector<HTMLElement>(
-      `[data-thread-item$=":${id}"] [aria-current][data-sidebar-thread-row]`,
-    );
-    const title = [...document.querySelectorAll("nav h1")].find((n) => n.checkVisibility());
-    return row && title && row.ariaLabel?.startsWith(title.textContent.trim());
-  }, id);
-  if (id !== "chat-7") await editor(page).waitFor();
-}
-async function enter(page: Page, text: string, key = "Enter") {
-  await editor(page).focus();
-  await page.keyboard.insertText(text);
-  await page.keyboard.press(key);
-}
-async function menu(page: Page, id: string, name: string) {
-  await row(page, id).click({ button: "right" });
-  await page.getByRole("menuitem", { name, exact: true }).click();
-}
+const queueList = '[role=region][aria-label*="queued message"] ol li';
 
 // A broken thumbnail still has an img element. Check the decoded picture, including
 // after the optimistic queue row is replaced by the server's edit.
 async function picture(row: Locator) {
   await settled(
+    row.page(),
     "attached picture",
     () =>
       row
@@ -191,6 +215,7 @@ async function play(sandbox: Sandbox, day: Day) {
   const { context, signIn, home } = sandbox;
   const errors: string[] = [];
   let current: Action | undefined;
+  const startup = performance.now();
   context.on("page", (p) => watch(p, errors, () => current));
   if (day.steps.some(({ action }) => action === "browser")) {
     // The blank tab supplied by installFaults has no real browser on the server.
@@ -200,13 +225,34 @@ async function play(sandbox: Sandbox, day: Day) {
       (url) =>
         url.pathname === "/api/preview-stream/ws" &&
         url.searchParams.get("tabId") === "window-day-tab",
-      (socket) => socket.send(frame),
+      (socket) => {
+        socket.send(
+          JSON.stringify({
+            type: "control",
+            generation: 1,
+            canOperate: true,
+            controller: "you",
+            dialog: null,
+          }),
+        );
+        socket.send(frame);
+      },
     );
   }
-  await context.addInitScript(installFaults);
-  if (day.steps.some(({ action }) => action === "snooze" || action === "sleep"))
+  await context.addInitScript(
+    installFaults,
+    sandbox.second ? new URL(sandbox.second.origin).host : undefined,
+  );
+  if (
+    day.steps.some(({ action }) => action === "snooze" || action === "sleep" || action === "wake")
+  )
     await context.clock.install();
-  const first = await context.newPage();
+  const newPage = async () => {
+    const p = await context.newPage();
+    if (day.steps.some((s) => s.action === "review")) await servePullRequests(p, true);
+    return p;
+  };
+  const first = await newPage();
   await first.goto(signIn);
   // Let pairing and the first list load finish before timing the first sidebar click.
   await first.waitForURL((url) => url.pathname !== "/pair");
@@ -216,7 +262,7 @@ async function play(sandbox: Sandbox, day: Day) {
     .getByRole("button", { name: /QA Balanced,/ })
     .first()
     .waitFor();
-  const other = day.paired ? await context.newPage() : null;
+  const other = day.paired ? await newPage() : null;
   if (other) {
     await other.goto(first.url());
     await open(other, "chat-0");
@@ -238,6 +284,7 @@ async function play(sandbox: Sandbox, day: Day) {
       await fresh.close();
     }
   };
+  logWait("initial windows", startup);
   let index = 0;
   const word = () => `wd${++index}x`;
   let stage = "";
@@ -259,11 +306,24 @@ async function play(sandbox: Sandbox, day: Day) {
       await enter(page, note + suffix, submit);
       want.sent.push(want.draft.splice(0).join("") + note + suffix);
     };
+    const addFollowUp = async () => {
+      const follow = word();
+      await page.keyboard.insertText(follow);
+      want.draft.push(follow);
+    };
+    const verifyReload = async (outcome?: "draft" | "sent") => {
+      const restored = await checkReloadedSend(page, home, id, note, outcome, want.draft.join(""));
+      if (restored) {
+        want.sent.pop();
+        want.draft = [restored];
+      }
+    };
     const undoAndRedo = async (text: string) => {
       await editor(page).focus();
       await page.keyboard.type(text);
       await key("ControlOrMeta+z");
       await settled(
+        page,
         "undo",
         () => editor(page).innerText(),
         (value) => !value.trim(),
@@ -303,6 +363,7 @@ async function play(sandbox: Sandbox, day: Day) {
         }
       }
     };
+    const start = performance.now();
     try {
       current = action;
       stage = action;
@@ -320,6 +381,155 @@ async function play(sandbox: Sandbox, day: Day) {
       }
       await open(page, id, action === "type" ? note : undefined);
       switch (action) {
+        case "sidebar reply":
+          await sidebarReply(page, home, id, send);
+          break;
+        case "notice":
+          await notification(page, home, id, send);
+          break;
+        case "other computer":
+          if (!sandbox.second) throw new Error("Missing other computer");
+          await otherComputer(page, sandbox.second, id, note);
+          break;
+        case "board":
+          await board(page, home, id, send);
+          break;
+        case "preferences":
+          await preferences(page, note);
+          await open(page, id);
+          await interrupt();
+          break;
+        case "repeat":
+          await editor(page).focus();
+          await page.keyboard.insertText(note);
+          want.draft.push(note);
+          await repeatMessage(page, home, id, note);
+          await open(page, id);
+          await interrupt();
+          break;
+        case "review":
+          await review(page, note);
+          await open(page, id);
+          await interrupt();
+          break;
+        case "save file":
+          await saveFile(page, home, chat, note);
+          await interrupt();
+          break;
+        case "pop out": {
+          const more = word();
+          await popOut(page, id, note, more);
+          want.draft.push(note, more);
+          await interrupt();
+          break;
+        }
+        case "interrupted send": {
+          // Drop the write by navigating, or the acknowledgement after the write.
+          const before = detour === "reload" || detour === "switch";
+          await page.evaluate((before) => {
+            window.day.dropped = false;
+            if (before) window.day.dropDispatch = true;
+            else window.day.reply = "lost";
+          }, before);
+          await send();
+          if (detour === "switch" || detour === "background") await addFollowUp();
+          await page.waitForFunction(() => window.day.dropped);
+          await page.reload();
+          await open(page, id);
+          await verifyReload(before ? "draft" : "sent");
+          break;
+        }
+        case "message selected": {
+          await broadcast(page, home, id, note);
+          const second = expected.get("chat-0") ?? emptyChat();
+          second.sent.push(note);
+          expected.set("chat-0", second);
+          want.sent.push(note);
+          await interrupt();
+          break;
+        }
+        case "links": {
+          const url = "https://example.invalid/" + note;
+          await enter(page, url);
+          want.sent.push(url);
+          await click("Links");
+          await page.getByText("example.invalid/" + note, { exact: true }).waitFor();
+          await key("Escape");
+          await interrupt();
+          await click("Links");
+          await page.getByText("example.invalid/" + note, { exact: true }).waitFor();
+          await key("Escape");
+          break;
+        }
+        case "side draft": {
+          await open(page, "chat-7");
+          await click("Side chat");
+          const box = page.getByLabel("Message Side chat");
+          await box.fill(note);
+          await box.press("Escape");
+          await open(page, id);
+          await interrupt();
+          await open(page, "chat-7");
+          await click("Side chat");
+          await settled(
+            page,
+            "side chat draft",
+            () => box.inputValue(),
+            (v) => v === note,
+            note,
+          );
+          await key("Escape");
+          await open(page, id);
+          break;
+        }
+        case "terminal draft": {
+          await click("Toggle terminal drawer");
+          // Click back as soon as the drawer appears, even if it is still loading.
+          await page.locator("[data-terminal-owner=drawer]:visible").first().waitFor();
+          await editor(page).click();
+          await page.keyboard.type(note);
+          want.draft.push(note);
+          await page
+            .locator('[data-terminal-owner=drawer]:visible [aria-label="Terminal input"]')
+            .first()
+            .waitFor({ state: "attached" });
+          if (!(await editor(page).evaluate((el) => el === document.activeElement)))
+            throw new Error("the terminal took focus back while typing");
+          await click("Toggle terminal drawer");
+          await interrupt();
+          break;
+        }
+        case "narrow":
+        case "zoom":
+          await resize(page, action === "zoom", note);
+          want.draft.push(note);
+          await interrupt();
+          break;
+        case "overview":
+        case "change answer": {
+          await send(" qa:ask");
+          await button(page, "Send answer").waitFor();
+          if (action === "overview") {
+            await page.locator('[href="/overview"]').click();
+            await click("Second");
+            await button(page, "Second").waitFor({ state: "hidden" });
+            await open(page, id);
+          } else {
+            await page
+              .locator("button[data-question-option]:visible", { hasText: "Second" })
+              .click();
+            await button(page, "Change answer").click();
+            await page.getByText("Something else", { exact: true }).click();
+            const more = word();
+            await page.getByLabel("Your own answer").fill(more);
+            await click("Send new answer");
+            await page.getByRole("dialog").waitFor({ state: "hidden" });
+            want.sent.push("Changed answer\n" + more);
+          }
+          want.answers.push("Answered question\nSecond");
+          await interrupt();
+          break;
+        }
         case "sshcode open":
           await editor(page).focus();
           await page.keyboard.insertText(note);
@@ -352,6 +562,7 @@ async function play(sandbox: Sandbox, day: Day) {
               .click();
           await interrupt();
           await settled(
+            page,
             "unconfirmed draft",
             () => editor(page).innerText(),
             (text) => text.trim() === note,
@@ -380,6 +591,7 @@ async function play(sandbox: Sandbox, day: Day) {
           const target = page.locator('[data-message-id="user:big-chat:1"]:visible');
           await target.waitFor({ timeout: 15000 });
           await settled(
+            page,
             "first message in view during stream",
             () =>
               target.evaluate((node) => {
@@ -397,6 +609,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await click("Stop generation");
           for (const p of [page, peer]) {
             await settled(
+              p,
               "single stopped answer",
               () => p.evaluate(screen),
               ({ working, messages }) =>
@@ -430,6 +643,7 @@ async function play(sandbox: Sandbox, day: Day) {
             await popup.reload();
             await picture(popup.locator('[data-message-role="user"]:visible', { hasText: note }));
             await settled(
+              popup,
               "sent draft cleared",
               () => editor(popup).innerText(),
               (text) => !text.trim(),
@@ -472,6 +686,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await click("Restore");
           want.draft.push(secondWord + extra);
           await settled(
+            page,
             "saved edit",
             () => editor(page).innerText(),
             (t) => t.trim() === want.draft[0],
@@ -506,6 +721,7 @@ async function play(sandbox: Sandbox, day: Day) {
               .waitFor();
           }
           await settled(
+            page,
             "kept filter",
             () => field.inputValue(),
             (text) => text === "chat.ts",
@@ -513,6 +729,7 @@ async function play(sandbox: Sandbox, day: Day) {
           );
           await field.press("Escape");
           await settled(
+            page,
             "cleared filter",
             () => field.inputValue(),
             (text) => !text,
@@ -527,9 +744,13 @@ async function play(sandbox: Sandbox, day: Day) {
           if (!peer) throw new Error("Missing second window");
           await open(peer, id);
           const scroller = page.locator(".messages-timeline-scroll:visible").first();
-          await scroller.hover();
+          // The previous move may have left the same chat partway up.
+          const latest = page.getByRole("button", { name: /^Jump to latest/ });
+          if (await latest.isVisible()) await latest.click();
+          await scrollReady(page, scroller);
           await page.mouse.wheel(0, -500);
           await settled(
+            page,
             "reading above",
             () => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
             (gap) => gap > 300,
@@ -538,30 +759,14 @@ async function play(sandbox: Sandbox, day: Day) {
           await key("ControlOrMeta+f");
           const find = page.locator('input[aria-label="Find in chat"]:visible');
           await find.fill("absent phrase");
-          // Anchor to the text on screen. A virtualized list may legitimately
-          // change scrollTop when it measures earlier messages.
-          const position = () =>
-            scroller.evaluate((el) => {
-              const top = (node: Element) => node.getBoundingClientRect().top;
-              // The list reuses its rows, so their order in the page is not the order on screen.
-              const row = [...el.querySelectorAll<HTMLElement>("[data-message-id]")]
-                .filter(
-                  (node) => top(node) >= top(el) && top(node) < el.getBoundingClientRect().bottom,
-                )
-                .toSorted((a, b) => top(a) - top(b))[0];
-              return {
-                id: row?.dataset.messageId,
-                y: row?.getBoundingClientRect().top,
-                height: el.scrollHeight,
-                focus: document.activeElement?.ariaLabel,
-              };
-            });
+          const position = () => readingPosition(scroller);
           const before = await position();
           if (!before.id || before.y === undefined || before.focus !== "Find in chat")
             throw new Error("no visible message with Find focused");
           await enter(peer, note);
           want.sent.push(note);
           await settled(
+            peer,
             "new reply",
             () => peer.evaluate(screen),
             (v) =>
@@ -571,6 +776,7 @@ async function play(sandbox: Sandbox, day: Day) {
             note,
           );
           await settled(
+            page,
             "focus and reading position after a reply",
             position,
             (p) =>
@@ -590,6 +796,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await editor(page).focus();
           await page.keyboard.insertText(note);
           await settled(
+            page,
             "shared words",
             () => editor(peer).innerText(),
             (v) => v.trim() === note,
@@ -609,6 +816,7 @@ async function play(sandbox: Sandbox, day: Day) {
           want.sent.push(note);
           want.draft.push(more);
           await settled(
+            page,
             "first message delivered",
             () => page.evaluate(screen),
             (v) =>
@@ -622,6 +830,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await peer.reload();
           await open(peer, id);
           await settled(
+            peer,
             "words after reload",
             () => editor(peer).innerText(),
             (v) => v.trim() === more,
@@ -638,11 +847,11 @@ async function play(sandbox: Sandbox, day: Day) {
           await page.keyboard.insertText(note);
           const draft = async (p: Page, text: string) =>
             settled(
+              p,
               "other window's draft",
               () => editor(p).innerText(),
               (v) => v.trim() === text,
               text,
-              2000,
             );
           await draft(peer, note);
           await front(peer, page);
@@ -667,6 +876,7 @@ async function play(sandbox: Sandbox, day: Day) {
           break;
         }
         case "unread":
+        case "wake":
         case "snooze": {
           if (!peer) throw new Error("Missing second window");
           await open(peer, "chat-0");
@@ -674,7 +884,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await filter(peer, "Unread");
           await menu(page, id, "Mark unread");
           await results(peer, "Unread", [id]);
-          if (action === "snooze") {
+          if (action === "snooze" || action === "wake") {
             await row(page, id).click({ button: "right" });
             await page.getByRole("menuitem", { name: "Snooze", exact: true }).hover();
             await page.getByRole("menuitem", { name: /^In 1 hour/ }).click();
@@ -687,17 +897,23 @@ async function play(sandbox: Sandbox, day: Day) {
               await page.reload();
               await page.getByTestId("sidebar-snoozed-shelf-toggle").waitFor();
             }
-            if (detour === "background" || detour === "reload") {
-              // Sleep advances wall time while browser timers stand still.
-              await Promise.all(pages.map((p) => p.evaluate(setHidden, true)));
-              // @effect-diagnostics-next-line globalDate:off - Read the simulated clock inside Chrome.
-              await context.clock.setSystemTime(await page.evaluate(() => Date.now() + 3_601_000));
-              await Promise.all(pages.map((p) => p.evaluate(setHidden, false)));
-            } else await context.clock.fastForward("01:00:01");
-            await results(peer, "Unread", [id]);
-            await row(page, id)
-              .locator('[aria-label="Dismiss Woke notification"]')
-              .waitFor({ timeout: 2000 });
+            if (action === "wake") {
+              await page.getByTestId("sidebar-snoozed-shelf-toggle").click();
+              await menu(page, id, "Wake chat");
+              await results(peer, "Unread", [id]);
+            } else {
+              if (detour === "background" || detour === "reload") {
+                // Sleep advances wall time while browser timers stand still.
+                await Promise.all(pages.map((p) => p.evaluate(setHidden, true)));
+                await context.clock.setSystemTime(
+                  // @effect-diagnostics-next-line globalDate:off - Read the simulated clock inside Chrome.
+                  await page.evaluate(() => Date.now() + 3_601_000),
+                );
+                await Promise.all(pages.map((p) => p.evaluate(setHidden, false)));
+              } else await context.clock.fastForward("01:00:01");
+              await results(peer, "Unread", [id]);
+              await row(page, id).locator('[aria-label="Dismiss Woke notification"]').waitFor();
+            }
           } else if (detour === "reload") {
             await page.reload();
             await open(page, "chat-0");
@@ -707,16 +923,20 @@ async function play(sandbox: Sandbox, day: Day) {
           await open(peer, id);
           await results(peer, "Unread", [], id);
           await filter(peer, "All");
+          // A newly read chat keeps its place while it is open or under the pointer.
+          // Leave it before comparing this list with a freshly opened one.
+          await open(peer, "chat-0");
+          await peer.mouse.move(900, 300);
           await front(page, peer);
           await open(page, id);
           if (action === "unread") {
             // A reply in the visible window behind this one stays unread until focus returns.
-            await open(peer, "chat-0");
             await filter(peer, "Unread");
             await send();
             await front(peer, page);
             // Start timing the Unread filter only once the model's reply exists.
             await settled(
+              page,
               "reply in the background chat",
               () => page.evaluate(screen),
               ({ messages, working }) =>
@@ -762,15 +982,25 @@ async function play(sandbox: Sandbox, day: Day) {
         }
         case "attach": {
           await attach();
-          // Enter can be held while the picture compresses or uploads. Reload after
-          // dispatch while its reply is still in flight.
+          // Enter can be held while the picture compresses or uploads. On a
+          // reload, delay the reply in one window and lose the write in the other.
+          const drop = page === other;
           if (detour === "reload")
-            await page.evaluate(() => {
-              window.day.reply = "slow";
-            });
+            await page.evaluate((drop) => {
+              window.day.dropped = false;
+              if (drop) window.day.dropDispatch = true;
+              else window.day.reply = "slow";
+            }, drop);
           await send();
-          if (detour === "reload") await page.waitForFunction(() => window.day.reply === "normal");
+          if (detour === "reload")
+            await page.waitForFunction(
+              (drop) => (drop ? window.day.dropped : window.day.reply === "normal"),
+              drop,
+            );
           await interrupt();
+          // Reload can close the socket before even a dispatched write reaches
+          // the server. Retry only a restored, unsent draft, including its file.
+          if (detour === "reload") await verifyReload(drop ? "draft" : undefined);
           await picture(page.locator('[data-message-role="user"]:visible', { hasText: note }));
           break;
         }
@@ -786,14 +1016,11 @@ async function play(sandbox: Sandbox, day: Day) {
             }, action);
           await send();
           if (action === "twice") await key("Enter");
-          if (action === "follow") {
-            const follow = word();
-            await page.keyboard.insertText(follow);
-            want.draft.push(follow);
-          }
+          if (action === "follow") await addFollowUp();
           if (action === "lost") await page.waitForFunction(() => window.day.dropped);
           if (action === "slow") await page.waitForFunction(() => window.day.reply === "normal");
           await interrupt();
+          if (detour === "reload" && action !== "lost" && action !== "slow") await verifyReload();
           if (action === "lost") {
             // The retry must not put a sent message back into the undo history.
             await check(page, id, want);
@@ -913,6 +1140,7 @@ async function play(sandbox: Sandbox, day: Day) {
           await open(page, id);
           await send();
           await interrupt();
+          if (detour === "reload") await verifyReload();
           break;
         }
         case "new": {
@@ -957,16 +1185,24 @@ async function play(sandbox: Sandbox, day: Day) {
           break;
         }
         case "change model":
+        case "undo model":
         case "model": {
           if (action === "change model") {
-            await send(" qa:hold wait-for-stop");
+            const gate = "wait-for-stop-" + note;
+            await send(" qa:hold " + gate);
             await button(page, "Stop generation").waitFor();
-            // Stopped before the agent has read it, this message goes along as history with
-            // the next one, and the made-up agent would hold that one as well.
-            await page
-              .getByText(/^Working for [1-9]/)
-              .first()
-              .waitFor();
+            // Stop before the agent has read this message and it can go along as
+            // history with the next one. A running clock doesn't prove receipt.
+            const holds = NodePath.join(home, "steers.holds");
+            await settled(
+              page,
+              "fixture read prompt",
+              async () =>
+                NodeFS.existsSync(holds) &&
+                NodeFS.readFileSync(holds, "utf8").split("\n").includes(gate),
+              Boolean,
+              true,
+            );
           }
           await key("ControlOrMeta+Shift+m");
           await page
@@ -975,6 +1211,13 @@ async function play(sandbox: Sandbox, day: Day) {
             .click();
           await key("Escape");
           await button(page, "QA Fast, Effort: Medium").waitFor();
+          if (action === "undo model") {
+            await click("Undo");
+            await button(page, "QA Balanced, Effort: Medium").waitFor();
+            await interrupt();
+            await button(page, "QA Balanced, Effort: Medium").waitFor();
+            break;
+          }
           await interrupt();
           await button(page, "QA Fast, Effort: Medium").waitFor();
           if (action === "change model") {
@@ -1051,6 +1294,7 @@ async function play(sandbox: Sandbox, day: Day) {
         case "browser":
         case "files":
         case "changes":
+        case "late picture":
         case "scroll": {
           await panel(page, action);
           break;
@@ -1081,6 +1325,7 @@ async function play(sandbox: Sandbox, day: Day) {
           want.draft.push(note);
           if (action === "clear" || action === "full") {
             await settled(
+              page,
               "draft before storage change",
               () => page.evaluate(screen),
               (v) => v.draft?.includes(note) === true,
@@ -1120,11 +1365,32 @@ async function play(sandbox: Sandbox, day: Day) {
           break;
         }
       }
+      logWait(action, start, step);
+      const checks = performance.now();
       expected.set(id, want);
       stage = action + " settled";
       await checkWindows(home, pages, expected, ids);
+      // A page restored during a send may leave the body active. The app
+      // routes typing from there. Check the very first letter without clicking.
+      if ((await page.evaluate(screen)).body && !want.draft.length) {
+        await page.keyboard.type("q");
+        await settled(
+          page,
+          "first letter after reload",
+          () =>
+            editor(page).evaluate(
+              (el) => el === document.activeElement && el.textContent.trim() === "q",
+            ),
+          Boolean,
+          true,
+        );
+        await key("Backspace");
+      }
       await check(page, id, want);
+      checkDeliveries(home, expected);
+      logWait(action + " checks", checks, step);
     } catch (error) {
+      logWait(stage + " failed", start, step);
       const seen = await page.evaluate(screen).catch(() => null);
       throw new Error(
         stage +
@@ -1142,6 +1408,7 @@ async function play(sandbox: Sandbox, day: Day) {
   }
   current = undefined;
   if (day.steps.length > 1) {
+    const revisit = performance.now();
     // A second window can have a stale kept chat even when a fresh window is right.
     // Revisit earlier drafts after all later steps, including storage and network faults.
     const fresh = await context.newPage();
@@ -1163,22 +1430,12 @@ async function play(sandbox: Sandbox, day: Day) {
     }
     await front(first, other);
     await open(first, "chat-0");
+    logWait("revisit earlier chats", revisit);
+    const cycles = performance.now();
     await checkResources(first);
+    logWait("panel and palette cycles", cycles);
   }
-  const sent = Object.fromEntries(
-    [...expected]
-      .filter(([, chat]) => chat.sent.length)
-      .map(([id, chat]) => [id, chat.sent])
-      .sort(),
-  );
-  const actual = readDelivered(home);
-  if (!same(sent, actual.delivered) || actual.busy.length)
-    throw new Error(
-      "server deliveries and unfinished runs\nexpected " +
-        JSON.stringify({ delivered: sent, busy: [] }) +
-        "\nobserved " +
-        JSON.stringify(actual),
-    );
+  checkDeliveries(home, expected);
   if (errors.length) throw new Error(errors.join("\n"));
 }
 
@@ -1186,9 +1443,49 @@ export const playDay = (day: Day) =>
   inSandbox(
     (sandbox) => play(sandbox, day),
     day.steps.some((s) => s.action === "jump"),
+    day.steps.some((s) => s.action === "other computer"),
   );
 
-async function panel(page: Page, action: "scroll" | "files" | "changes" | "browser" | "terminal") {
+// A late image below the reader changes the distance from the bottom. Use the
+// same message on screen, even if the list reused its rows in another order.
+function readingPosition(scroller: Locator) {
+  return scroller.evaluate((el) => {
+    const view = el.getBoundingClientRect();
+    const top = (node: Element) => node.getBoundingClientRect().top;
+    const row = [...el.querySelectorAll<HTMLElement>("[data-message-id]")]
+      .filter((node) => top(node) < view.bottom && node.getBoundingClientRect().bottom > view.top)
+      .sort((a, b) => top(a) - top(b))[0];
+    return {
+      id: row?.dataset.messageId,
+      y: row?.getBoundingClientRect().top,
+      height: el.scrollHeight,
+      gap: el.scrollHeight - el.clientHeight - el.scrollTop,
+      held: window.day.pictureWaiting,
+      loaded:
+        !el.querySelector('[aria-label="Loading image"]') &&
+        !!el.querySelector<HTMLImageElement>('img[alt="The new screen"]')?.naturalWidth,
+      focus: document.activeElement?.ariaLabel,
+    };
+  });
+}
+
+// A virtual list can have a full scrollHeight while its first measurement is still
+// positioning the last row. A wheel event then races the initial jump to the bottom.
+async function scrollReady(page: Page, scroller: Locator) {
+  await scroller.hover();
+  await settled(
+    page,
+    "history ready for wheel",
+    () => readingPosition(scroller),
+    (p) => p.loaded && p.id !== undefined && Math.abs(p.gap) < 2,
+    "last message and decoded picture at bottom",
+  );
+}
+
+async function panel(
+  page: Page,
+  action: "late picture" | "scroll" | "files" | "changes" | "browser" | "terminal",
+) {
   const click = (name: string) => button(page, name).click();
   if (action === "terminal") {
     await click("Toggle terminal drawer");
@@ -1196,23 +1493,43 @@ async function panel(page: Page, action: "scroll" | "files" | "changes" | "brows
     await click("Toggle terminal drawer");
     return;
   }
-  if (action === "scroll") {
+  if (action === "scroll" || action === "late picture") {
     const back = chatId(page);
+    if (action === "late picture")
+      await page.evaluate(() => {
+        window.day.holdPicture = true;
+      });
     await open(page, "big-chat");
     const scroller = page.locator(".messages-timeline-scroll:visible").first();
-    await page.waitForFunction(() =>
-      [...document.querySelectorAll(".messages-timeline-scroll")].some(
-        (el) => el.checkVisibility() && el.scrollHeight - el.clientHeight > 500,
-      ),
-    );
-    await scroller.hover();
+    if (action === "late picture") {
+      await scroller.hover();
+      await settled(
+        page,
+        "picture still waiting for dimensions",
+        () => readingPosition(scroller),
+        (p) => p.held && p.id !== undefined && Math.abs(p.gap) < 2,
+        "placeholder at bottom",
+      );
+    } else await scrollReady(page, scroller);
     await page.mouse.wheel(0, -420);
-    const distance = () =>
-      scroller.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-    const top = await settled("could not scroll back", distance, (n) => n > 300, "over 300px up");
+    const position = () => readingPosition(scroller);
+    const before = await settled(
+      page,
+      "could not scroll back",
+      position,
+      (p) => !!p.id && p.gap > 300,
+      "message over 300px up",
+    );
     await open(page, back);
+    if (action === "late picture") await page.evaluate(() => window.day.releasePicture());
     await open(page, "big-chat");
-    await settled("lost scroll position", distance, (n) => Math.abs(n - top) < 4, top);
+    await settled(
+      page,
+      "lost scroll position",
+      position,
+      (p) => p.id === before.id && Math.abs(p.y! - before.y!) < 4 && p.loaded,
+      before,
+    );
     await open(page, back);
     return;
   }
@@ -1227,7 +1544,17 @@ async function panel(page: Page, action: "scroll" | "files" | "changes" | "brows
   }
   await page.locator("[data-right-panel-activate-tab]:visible").first().waitFor();
   if (action === "browser") {
-    await page.locator('input[aria-label="Address"]:visible').first().waitFor();
+    const address = page.locator('input[aria-label="Address"]:visible').first();
+    const current = await address.inputValue();
+    await address.fill("https://example.invalid/draft");
+    await address.press("Escape");
+    await settled(
+      page,
+      "cancel address edit",
+      () => address.inputValue(),
+      (v) => v === current,
+      current,
+    );
     await page
       .locator('[data-server-browser-surface="window-day-tab"] canvas[width]')
       .waitFor({ state: "attached" });

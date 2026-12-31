@@ -12,6 +12,9 @@ import {
   keepOlderHistory,
   mergeOlderHistoryIntoProjection,
   prependDisjointHistoryPages,
+  projectionForCache,
+  threadCacheWindow,
+  type ThreadHistoryMeta,
   shouldShowLoadEarlierControl,
 } from "./threadHistoryMerge.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
@@ -49,6 +52,82 @@ function row(index: number): OrchestrationV2ProjectedTurnItem {
 }
 
 describe("threadHistoryMerge", () => {
+  it("keeps both jump windows and the live edge until the pages actually meet", () => {
+    const point = (index: number) => ({ id: row(index).sourceItemId, ordinal: index + 1 });
+    let history: ThreadHistoryMeta = {
+      ...EMPTY_THREAD_HISTORY_META,
+      historyCursor: "c90",
+      hasMoreHistory: true,
+      latestLocalTurnOrdinal: 100,
+    };
+    const read = (first: number, next: number, cursor = "c90", skipped = true) => {
+      history = applyHistoryPageMeta(
+        history,
+        {
+          items: Array.from({ length: next - first }, (_, i) => row(first + i)),
+          nextCursor: first === 0 ? null : `c${first}`,
+          hasMoreHistory: first > 0,
+          ...(skipped && { jump: { next: point(next), anchor: point(90) } }),
+        },
+        cursor,
+      );
+      expect(history.latestLocalTurnOrdinal).toBe(100);
+      return history.windows?.map(({ first, next }) => [first.id, next?.id]);
+    };
+    read(40, 50);
+    expect(read(5, 15)).toEqual([
+      ["item-5", "item-15"],
+      ["item-40", "item-50"],
+      ["item-90", undefined],
+    ]);
+    expect(read(41, 44)).toHaveLength(3);
+    expect(read(0, 5, "c5", false)).toHaveLength(3);
+    expect(history.historyCursor).toBe("c90");
+    expect(history.hasMoreHistory).toBe(true);
+    expect(read(12, 31)).toHaveLength(3);
+    expect(read(30, 40, "c40", false)).toEqual([
+      ["item-0", "item-50"],
+      ["item-90", undefined],
+    ]);
+    expect(read(50, 90, "c90", false)).toBeUndefined();
+    expect(history.historyCursor).toBeNull();
+    expect(history.hasMoreHistory).toBe(false);
+  });
+
+  it("replaces a stale window cursor when a later page reaches the start at the same row", () => {
+    const point = (index: number) => ({ id: row(index).sourceItemId, ordinal: index + 1 });
+    let history: ThreadHistoryMeta = {
+      ...EMPTY_THREAD_HISTORY_META,
+      historyCursor: "c90",
+      hasMoreHistory: true,
+      latestLocalTurnOrdinal: 100,
+    };
+    // Earlier jump left cursor c5 while items 0..4 still existed.
+    history = applyHistoryPageMeta(
+      history,
+      {
+        items: Array.from({ length: 10 }, (_, i) => row(5 + i)),
+        nextCursor: "c5",
+        hasMoreHistory: true,
+        jump: { next: point(15), anchor: point(90) },
+      },
+      "c90",
+    );
+    // Later, items 0..4 were removed, and reading back from c90 reaches row 5 with no more history.
+    history = applyHistoryPageMeta(
+      history,
+      {
+        items: Array.from({ length: 85 }, (_, i) => row(5 + i)),
+        nextCursor: null,
+        hasMoreHistory: false,
+      },
+      "c90",
+    );
+    expect(history.windows).toBeUndefined();
+    expect(history.historyCursor).toBeNull();
+    expect(history.hasMoreHistory).toBe(false);
+  });
+
   it("fetches the next page once as the reader scrolls up and re-arms after a prepend", () => {
     const prefetch = createHistoryPrefetch();
     const page = { historyCursor: "a", hasMoreHistory: true, loading: false, error: null };
@@ -123,6 +202,9 @@ describe("threadHistoryMerge", () => {
     const older = [checkpoint(0, 1), checkpoint(2, 99)];
     const merged = mergeOlderHistoryIntoProjection(live, [turnRow(0), row(1)], older);
     expect(merged.checkpoints).toEqual([older[0], newest]);
+    expect(projectionForCache(merged, threadCacheWindow(live, "older")).checkpoints).toEqual([
+      newest,
+    ]);
     expect(mergeOlderHistoryIntoProjection(merged, [turnRow(0), row(1)], older)).toBe(merged);
 
     const again = keepOlderHistory(live, null, {
@@ -330,6 +412,11 @@ describe("threadHistoryMerge", () => {
       [v2ThreadId, "item-1"],
     ]);
     expect(merged.visibleTurnItems[1]?.item).toBe(preview.item);
+    const saved = projectionForCache(merged, threadCacheWindow(projection, "earlier"));
+    expect(saved.visibleTurnItems).toEqual([
+      { ...preview, position: 0 },
+      { ...local, position: 1 },
+    ]);
     expect(merged.turnItems).toEqual([local.item]);
     expect(mergeOlderHistoryIntoProjection(merged, [inherited(0), inherited(1)])).toBe(merged);
   });
@@ -468,6 +555,60 @@ describe("threadHistoryMerge", () => {
         status: "completed",
         completedAt: NOW,
       });
+    });
+
+    it("collapses bridged gaps when a reconnect snapshot starts inside an earlier jump window", () => {
+      const point = (index: number) => ({ id: row(index).sourceItemId, ordinal: index + 1 });
+      const withHoles: ThreadHistoryMeta = {
+        ...history,
+        historyCursor: "c90",
+        hasMoreHistory: true,
+        windows: [
+          { first: point(10), next: point(20), cursor: "c10" },
+          { first: point(90), next: null, cursor: "c90" },
+        ],
+      };
+      // Reconnect snapshot covers [15..100], bridging the old [20..90) gap.
+      const kept = keepOlderHistory(window(15, 16, 17, 90, 91), 92, {
+        projection: window(10, 11, 15, 16, 90, 91),
+        history: withHoles,
+      });
+      expect(kept).not.toBeNull();
+      expect(ids(kept!.projection)).toEqual([
+        "item-10",
+        "item-11",
+        "item-15",
+        "item-16",
+        "item-17",
+        "item-90",
+        "item-91",
+      ]);
+      expect(kept!.history.windows).toBeUndefined();
+      expect(kept!.history.historyCursor).toBe("c10");
+      expect(kept!.history.hasMoreHistory).toBe(true);
+    });
+
+    it("keeps chronological order when a reconnect snapshot overlaps a chat with holes and a late-updated row", () => {
+      const point = (index: number) => ({ id: row(index).sourceItemId, ordinal: index + 1 });
+      const withHoles: ThreadHistoryMeta = {
+        ...history,
+        historyCursor: "c90",
+        hasMoreHistory: true,
+        windows: [
+          { first: point(5), next: point(10), cursor: "c5" },
+          { first: point(90), next: null, cursor: "c90" },
+        ],
+      };
+      // Snapshot starts at item 91, and also carries a late-updated item 88 that precedes 90.
+      const kept = keepOlderHistory(window(91, 88, 92), 93, {
+        projection: window(5, 6, 90, 91),
+        history: withHoles,
+      });
+      expect(kept).not.toBeNull();
+      expect(kept!.projection.visibleTurnItems.map((entry) => entry.item.ordinal)).toEqual([
+        6, 7, 89, 91, 92, 93,
+      ]);
+      expect(kept!.history.windows).toEqual(withHoles.windows);
     });
   });
 

@@ -5,6 +5,7 @@ import type {
   ServerConfig,
   TurnItemId,
 } from "@t3tools/contracts";
+import { HELD_BOT_ROUTINE } from "./scheduledTaskHistory.ts";
 
 /**
  * A one-time task with nothing left to do: it already ran, or its time has passed
@@ -22,20 +23,25 @@ export function isFinishedOnceTask(
 
 /** What running a task by hand is called right now. A webhook only runs when it is called. */
 export function scheduledTaskRunAction(
-  task: Pick<ScheduledTask, "schedule" | "nextRunAt" | "lastRunStatus">,
+  task: Pick<ScheduledTask, "schedule" | "nextRunAt" | "lastRunStatus" | "lastRunHeldByBot">,
 ): { readonly label: string; readonly done: boolean } | null {
   if (task.schedule.type === "webhook") return null;
   if (task.schedule.type !== "once") return { label: "Run now", done: false };
   if (task.lastRunStatus === "succeeded" && task.nextRunAt === null)
-    return { label: "Already sent", done: true };
+    return { label: task.lastRunHeldByBot ? HELD_BOT_ROUTINE : "Already sent", done: true };
   return { label: task.lastRunStatus === "failed" ? "Send again" : "Send now", done: false };
 }
 
 /** What is still scheduled in its own order, and one-time tasks that are over, newest first. */
-export function splitScheduledTasks(tasks: ReadonlyArray<ScheduledTask>, nowMs: number) {
+export function splitScheduledTasks(
+  tasks: ReadonlyArray<ScheduledTask>,
+  nowMs: number,
+  needsLook: (task: ScheduledTask) => boolean = () => false,
+) {
   const scheduled: ScheduledTask[] = [];
   const finished: ScheduledTask[] = [];
-  for (const task of tasks) (isFinishedOnceTask(task, nowMs) ? finished : scheduled).push(task);
+  for (const task of tasks)
+    (isFinishedOnceTask(task, nowMs) && !needsLook(task) ? finished : scheduled).push(task);
   const ranAt = (task: ScheduledTask) =>
     task.schedule.type === "once"
       ? Date.parse(
@@ -54,13 +60,23 @@ export function scheduledMessageLocalDateTime(instant: string | number): string 
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}T${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
-/** Reject invalid dates, past times and local times skipped by daylight saving. */
-export function scheduledMessageInstant(value: string, now = Date.now()): string | null {
+/** Presets and native pickers know the instant. Keep its offset when the local hour repeats.
+ * Only a typed local time needs parsing and a check for skipped daylight-saving times. */
+export function scheduledMessageInstant(value: string | number, now = Date.now()): string | null {
+  if (typeof value === "number") {
+    const minute = new Date(Math.floor(value / 60_000) * 60_000);
+    return minute.getTime() > now ? minute.toISOString() : null;
+  }
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return null;
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime()) || date.getTime() <= now) return null;
-  if (scheduledMessageLocalDateTime(date.getTime()) !== value) return null;
-  return date.toISOString();
+  let at = new Date(value).getTime();
+  if (!Number.isFinite(at) || scheduledMessageLocalDateTime(at) !== value) return null;
+  if (at <= now) {
+    // On the night clocks go back, the second of two equal local times can still be ahead.
+    const offset = (instant: number) => new Date(instant).getTimezoneOffset();
+    at += (offset(at + 3 * 3_600_000) - offset(at)) * 60_000;
+    if (at <= now || scheduledMessageLocalDateTime(at) !== value) return null;
+  }
+  return new Date(at).toISOString();
 }
 
 /** Older environments must opt in before a client offers a one-shot write. */

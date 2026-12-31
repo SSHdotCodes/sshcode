@@ -14,6 +14,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 
 import { resolveDiffPathForWorkspace } from "./diffFileActions";
 import {
@@ -221,6 +222,16 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
               ? "Could not reveal file"
               : `Could not open in ${EDITOR_LABEL_BY_ID.get(editor) ?? editor}`,
         description: absolutePath,
+        data: {
+          whenNamesHidden: {
+            description: privacyLabel(
+              true,
+              target.isDirectory ? "Folder" : "File",
+              target.filePath,
+              absolutePath,
+            ),
+          },
+        },
       });
     };
 

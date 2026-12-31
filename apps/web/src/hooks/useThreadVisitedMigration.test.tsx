@@ -100,6 +100,55 @@ describe("useThreadVisitedMigration", () => {
     expect(useUiStateStore.getState().threadLastVisitedAtById[threadKey]).toBeUndefined();
   });
 
+  it("still imports marks made on an older server after first seeing chats without local visits", async () => {
+    const environmentId = EnvironmentId.make("test");
+    const ids = Array.from({ length: 12 }, (_, index) => ThreadId.make(`chat-${index}`));
+    const show = (lastVisitedAt: null | undefined) => {
+      state.threads = ids.map((id) => ({ environmentId, id, lastVisitedAt }));
+      return act(async () => root.render(<Probe />));
+    };
+    await show(null);
+    expect(state.visit).not.toHaveBeenCalled();
+    // The computer rolled back to a version that saves read marks locally.
+    await show(undefined);
+    for (const id of ids) {
+      useUiStateStore
+        .getState()
+        .markThreadVisited(`${environmentId}:${id}`, "2026-12-20T12:00:00Z");
+    }
+    await show(null);
+    await show(null);
+    expect(state.visit).toHaveBeenCalledTimes(ids.length);
+    expect(useUiStateStore.getState().threadLastVisitedAtById).toEqual({});
+  });
+
+  it("a late reply clears only the read mark it imported", async () => {
+    const environmentId = EnvironmentId.make("test");
+    const id = ThreadId.make("late-reply");
+    const key = `${environmentId}:${id}`;
+    const newer = "2026-12-20T12:01:00Z";
+    let reply!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    state.visit.mockImplementationOnce(async () => {
+      await waiting;
+      return { _tag: "Success", value: { sequence: 1 } };
+    });
+    useUiStateStore.getState().markThreadVisited(key, "2026-12-20T12:00:00Z");
+    state.threads = [{ environmentId, id, lastVisitedAt: null }];
+    await act(async () => root.render(<Probe />));
+    state.threads = [{ environmentId, id, lastVisitedAt: undefined }];
+    await act(async () => root.render(<Probe />));
+    useUiStateStore.getState().markThreadVisited(key, newer);
+    await act(async () => reply());
+    expect(useUiStateStore.getState().threadLastVisitedAtById[key]).toBe(newer);
+    state.threads = [{ environmentId, id, lastVisitedAt: null }];
+    await act(async () => root.render(<Probe />));
+    expect(state.visit).toHaveBeenCalledTimes(2);
+    expect(useUiStateStore.getState().threadLastVisitedAtById[key]).toBeUndefined();
+  });
+
   it("does not keep retrying while the computer cannot be reached", async () => {
     const environmentId = EnvironmentId.make("mac");
     const ids = [ThreadId.make("offline-a"), ThreadId.make("offline-b")];

@@ -5,7 +5,9 @@ import {
   ProviderDriverKind,
   SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.js";
 import {
   subagentSeenLine,
   subagentChatsNeedingYou,
@@ -23,10 +25,17 @@ import {
   researchSources,
   teamRingSlots,
   subagentActivityLine,
+  subagentSilence,
+  subagentWaitLine,
+  subagentAwayLabel,
   subagentLine,
   subagentNeedsYou,
+  subagentOutcome,
+  subagentReportText,
   subagentResultLine,
 } from "./subagentDisplay.js";
+
+import type { EnvironmentConnectionPhase } from "../connection/presentation.js";
 
 describe("subagent groups", () => {
   const group = (
@@ -261,6 +270,23 @@ describe("subagentDetailPreview", () => {
     ).toBe("Last progress");
     expect(subagentDetailPreview({ status: "pending" })).toBeNull();
   });
+
+  it("reads as plain words, without the marks of the report's formatting", () => {
+    const result =
+      "## Result\n\nThe page paints in **0.9 s**, see `paint.ts` and [the run](http://x/1).";
+    expect(subagentDetailPreview({ status: "completed", result })).toBe(
+      "Result The page paints in 0.9 s, see paint.ts and the run.",
+    );
+    expect(subagentDetailPreview({ status: "running", progress: "**Reading** files" })).toBe(
+      "Reading files",
+    );
+  });
+
+  it("cuts a long report short", () => {
+    const preview = subagentDetailPreview({ status: "completed", result: "word ".repeat(5_000) });
+    expect(preview).toHaveLength(280);
+    expect(preview?.endsWith("word…")).toBe(true);
+  });
 });
 
 it("keeps the lead agent's next step out of a failed subagent's card", () => {
@@ -284,6 +310,17 @@ it("says plainly that a subagent ended without a report", () => {
   const result = "Child task completed without an assistant result.";
   expect(subagentResultLine(result)).toBe("Finished without a report");
   expect(subagentDetailPreview({ status: "completed", result })).toBe("Finished without a report");
+});
+
+it("keeps the report intact, leaving out empty results and instructions to the lead", () => {
+  const report =
+    "Stopped early.\n\nLast assistant message before the run failed:\n\n    check --all";
+  expect(subagentReportText(report + "\n\nContinue this subagent with t3_thread_send.")).toBe(
+    report,
+  );
+  expect(subagentReportText("Child task completed without an assistant result.")).toBeNull();
+  expect(subagentReportText("Child task ended with status interrupted.")).toBeNull();
+  expect(subagentReportText(" \n ")).toBeNull();
 });
 
 it.each([279, 280, 281])("preserves the preview boundary at %i characters", (length) => {
@@ -481,6 +518,22 @@ describe("one line per subagent", () => {
     ).toEqual({ lead: "Failed", tone: "failed", detail: "The model stopped answering." });
   });
 
+  it.each([
+    [
+      "The agent's program stopped unexpectedly after signal SIGKILL. Try again to go on.",
+      "The agent stopped unexpectedly.",
+    ],
+    [
+      "Claude was killed by signal SIGKILL.\n\nLast assistant message before the run failed:\n\nChecking.",
+      "Claude stopped unexpectedly.",
+    ],
+  ])("names no signal when a subagent's program ended: %s", (result, detail) => {
+    expect(subagentLine({ status: "failed", result }).detail).toBe(detail);
+    // Find looks for the outcome and opens the card that says the same.
+    expect(subagentOutcome({ status: "failed", result })).toBe(detail);
+    expect(subagentCardDetail(result)).toContain(detail);
+  });
+
   it("puts what the owner must do before what it is doing, and always has a line", () => {
     const doing = "Writing a test that fails first.";
     expect(subagentLine({ status: "running", needsYou: "input", activity: doing })).toEqual({
@@ -499,6 +552,24 @@ describe("one line per subagent", () => {
     for (const status of ["pending", "running", "waiting", "idle", "completed"] as const)
       expect(subagentLine({ status }).detail).toBeTruthy();
     expect(subagentLine({ status: "interrupted" }).lead).toBe("Stopped");
+  });
+
+  it("does not pass off what a computer said before it went away as what happens now", () => {
+    const line = (status: OrchestrationV2TurnItemStatus, phase: EnvironmentConnectionPhase) =>
+      subagentLine({
+        status,
+        away: subagentAwayLabel(status, phase),
+        activity: "Writing a test.",
+        result: "It holds.",
+      }).detail;
+    expect(line("running", "connected")).toBe("Writing a test.");
+    expect(line("running", "reconnecting")).toBe("Reconnecting");
+    expect(line("pending", "available")).toBe("Offline");
+    // A result stays one, and so does an open question.
+    expect(line("completed", "offline")).toBe("It holds.");
+    expect(subagentLine({ status: "running", needsYou: "input", away: "Offline" }).lead).toBe(
+      "Needs your answer",
+    );
   });
 
   it("says a subagent that asked for a saved key needs a key, not an answer", () => {
@@ -529,4 +600,73 @@ describe("one line per subagent", () => {
     expect(subagentActivityLine({ currentStep, replyPreview: null })).toBe("Editing files");
     expect(subagentActivityLine(null)).toBeNull();
   });
+
+  it("names what a subagent waits on after its own turn", () => {
+    const task = { taskId: "t", kind: "background_task", wakeAt: "2026-07-28T22:00:00.000Z" };
+    const child = (runtime: string, work: object, pendingBackgroundTasks: object[]) =>
+      subagentWaitLine({
+        runtime: { status: runtime },
+        longRunningWork: {
+          monitorCount: 0,
+          backgroundTaskCount: 0,
+          runningSubagentCount: 0,
+          ...work,
+        },
+        source: { ...v2ThreadShell, pendingBackgroundTasks },
+      } as unknown as Parameters<typeof subagentWaitLine>[0]);
+    expect(child("idle", { backgroundTaskCount: 1 }, [task])).toMatch(/^Waiting on a timer · \d/);
+    expect(child("idle", { runningSubagentCount: 2 }, [])).toBe("Waiting on 2 subagents");
+    expect(child("running", { backgroundTaskCount: 1 }, [task])).toBeNull();
+  });
+
+  it("says what a working subagent is at once its last words are old", () => {
+    const now = DateTime.toEpochMillis(v2ThreadShell.updatedAt);
+    const at = (minutes: number) => DateTime.makeUnsafe(now - minutes * 60_000);
+    const silence = (fields: object) =>
+      subagentSilence(
+        {
+          ...v2ThreadShell,
+          status: "running",
+          activityRunStatus: "running",
+          activityRunStartedAt: at(200),
+          updatedAt: at(190),
+          replyPreview: "I run all of them now.",
+          ...fields,
+        } as OrchestrationV2ThreadShell,
+        now,
+      );
+    const command = (minutes: number) => ({
+      currentStep: {
+        itemType: "command_execution",
+        detail: "npm run test:all",
+        running: true,
+        startedAt: at(minutes),
+      },
+    });
+    const words = (minutes: number) => ({
+      latestVisibleMessage: { role: "assistant", text: "Still at it.", updatedAt: at(minutes) },
+    });
+    expect(silence(command(2))).toBeNull();
+    expect(silence({ ...command(40), ...words(41) })).toBe("Running a command");
+    // It has said something since.
+    expect(silence({ ...command(40), ...words(3) })).toBeNull();
+    expect(silence({})).toBe("Quiet 3h 10m");
+    const retry = { status: "failed", providerRetryAt: DateTime.formatIso(at(-1)) };
+    expect(silence({ ...retry, activityRunStatus: null })).toMatch(/^Trying again at /);
+    expect(
+      silence({
+        ...retry,
+        activityRunStatus: null,
+        turnWait: { connection: true, since: DateTime.formatIso(at(70)) },
+      }),
+    ).toBe("Waiting for connection");
+    // Its own turn is over: its result or what it waits on is the line.
+    expect(silence({ status: "completed", activityRunStatus: null })).toBeNull();
+    expect(subagentSilence(null, now)).toBeNull();
+  });
+});
+
+it("keeps a completed subagent's report about the exit code of the program it tested", () => {
+  const result = "The test process exited unexpectedly with code 42.\n\nReproduced on both builds.";
+  expect(subagentDetailPreview({ status: "completed", result })).toBe(result.replace("\n\n", " "));
 });

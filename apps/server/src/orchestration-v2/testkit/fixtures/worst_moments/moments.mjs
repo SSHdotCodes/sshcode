@@ -41,7 +41,10 @@ export async function playTurn(text, agent, home = process.env.HOME) {
       `${JSON.stringify({ text, offline, session: agent.session })}\n`,
     );
   if (offline) {
-    if (name === "cut-off") await agent.say("Part one.\n\n");
+    if (name === "cut-off") {
+      await agent.say("Part one.\n\n");
+      await agent.command("pnpm build");
+    }
     return agent.fail("offline");
   }
   if (name === "fine" || name === "offline" || name === "cut-off") {
@@ -59,6 +62,11 @@ export async function playTurn(text, agent, home = process.env.HOME) {
       // Killed from outside, once the question stands in the chat.
       NodeFS.writeFileSync(NodePath.join(process.env.HOME, "asking.pid"), String(process.pid));
       return void agent.ask();
+    case "leader":
+    case "worker":
+      await waitForSummary(name);
+      await agent.say(name === "worker" ? "Report ready." : "Waiting.");
+      return agent.end();
     case "silent":
       return;
     case "garbage":
@@ -95,8 +103,9 @@ export async function playTurn(text, agent, home = process.env.HOME) {
 }
 
 /** Keep the native summary in flight until the test has submitted the next prompts. */
-export function waitForSummary() {
-  const done = NodePath.join(process.env.HOME, "finish-summary");
+export function waitForSummary(gate = "summary") {
+  const done = NodePath.join(process.env.HOME, "finish-" + gate);
+  if (gate === "summary") NodeFS.writeFileSync(NodePath.join(process.env.HOME, "compacting"), "");
   return new Promise((resolve) => {
     const check = () => {
       if (!NodeFS.existsSync(done)) return;

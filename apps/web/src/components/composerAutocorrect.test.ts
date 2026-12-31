@@ -169,6 +169,17 @@ describe("ComposerAutocorrectExtension", () => {
     expect(editor.state.selection.head).toBe(editor.state.doc.content.size - 1);
   });
 
+  it("says so from the first letter somebody types, unless fixing is off", () => {
+    const typing = vi.fn();
+    mount({ ...fakeCorrector({}), typing });
+    editor.storage.composerAutocorrect.enabled = false;
+    type("a");
+    expect(typing).not.toHaveBeenCalled();
+    editor.storage.composerAutocorrect.enabled = true;
+    type("b");
+    expect(typing).toHaveBeenCalledOnce();
+  });
+
   it("looks at the previous kept word again once the next word is known", async () => {
     const corrector = fakeCorrector({ swiycjed: "switched", nacl: "back" }, { ot: "it" });
     mount(corrector);

@@ -1,3 +1,5 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { EnvironmentId, type T3ProjectFileScript } from "@t3tools/contracts";
@@ -41,6 +43,8 @@ import { useSettingsScope } from "./SettingsScopeContext";
  * binding on an environment.
  */
 export function ProjectActionsSettings() {
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const { scope, targets, target } = useSettingsScope();
   const { environments } = useEnvironments();
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
@@ -175,9 +179,17 @@ export function ProjectActionsSettings() {
                     >
                       <ScriptIcon icon={fileScript.icon ?? "play"} className="size-4 shrink-0" />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium">{fileScript.name}</div>
-                        <div className="truncate font-mono text-muted-foreground">
-                          {fileScript.command}
+                        <div
+                          className="truncate font-medium"
+                          onCopy={copyHiddenField(hidden, fileScript.name)}
+                        >
+                          {privateLabel("Tool", fileScript.name, fileScript.name)}
+                        </div>
+                        <div
+                          className="truncate font-mono text-muted-foreground"
+                          onCopy={copyHiddenField(hidden, fileScript.command)}
+                        >
+                          {hidden ? "Command hidden" : fileScript.command}
                         </div>
                       </div>
                     </MenuItem>

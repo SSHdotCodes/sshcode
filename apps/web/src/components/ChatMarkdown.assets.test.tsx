@@ -1,4 +1,4 @@
-import { AuthFilesystemReadScope, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { AuthFilesystemReadScope, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -90,6 +90,7 @@ vi.mock("~/lib/openPullRequestLink", () => ({
   useOpenChangeRequestLink: () => vi.fn(),
 }));
 
+import { OpeningImageSizes } from "./chat/OpeningImageSizes";
 import ChatMarkdown, { ChatMarkdownAssetImage } from "./ChatMarkdown";
 import { FileMarkdownPreview } from "./files/FileMarkdownPreview";
 
@@ -759,6 +760,51 @@ it("follows a link to the page about a picture, and shows a link to the picture 
   }
 });
 
+it("reserves the selected message's image size before its link arrives", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const threadRef = {
+    environmentId: EnvironmentId.make("chat-environment"),
+    threadId: ThreadId.make("chat"),
+  };
+  const sizes = [
+    { messageId: MessageId.make("earlier"), path: "/repo/photo.png", width: 200, height: 400 },
+    { messageId: MessageId.make("reply"), path: "/repo/photo.png", width: 180, height: 160 },
+  ];
+  const show = (scope: string) => (
+    <OpeningImageSizes value={sizes}>
+      <ChatMarkdown
+        cwd="/repo"
+        threadRef={threadRef}
+        text="![Photo](photo.png)"
+        assetScope={scope}
+      />
+    </OpeningImageSizes>
+  );
+  let renderer: ReactTestRenderer | undefined;
+  const slot = () => renderer!.root.findByProps({ "aria-label": "Loading image" }).props.style;
+  const previous = asset.state;
+  try {
+    asset.state = { _tag: "Loading" };
+    await act(async () => {
+      renderer = create(show("reply"));
+    });
+    expect(slot()).toMatchObject({ width: 180, aspectRatio: "180 / 160" });
+    await act(async () => renderer!.update(show("other")));
+    expect(slot()).toBeUndefined();
+    asset.state = {
+      _tag: "Success",
+      url: "https://host.test/asset",
+      imageDimensions: { width: 80, height: 40 },
+    };
+    await act(async () => renderer!.update(show("reply")));
+    expect(slot()).toMatchObject({ width: 80, aspectRatio: "80 / 40" });
+  } finally {
+    asset.state = previous;
+    await act(async () => renderer?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("keys a chat image's URL to the message that shows it", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   requestedAssets.length = 0;
@@ -982,6 +1028,52 @@ it("keeps a picture on screen while its renewed link downloads over an encrypted
   } finally {
     await act(async () => renderer?.unmount());
     asset.state = { _tag: "Loading" };
+    vi.unstubAllGlobals();
+  }
+});
+
+it("blocks local workspace images, internal app links, and artifact templates in external content", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  requestedAssets.length = 0;
+  const threadRef = { environmentId: EnvironmentId.make("pr-env"), threadId: ThreadId.make("pr") };
+  const onUseArtifactTemplate = vi.fn();
+  const text = [
+    "![secret](file:///Users/owner/Desktop/secret.png)",
+    "![sandbox](sandbox:/etc/secret.png)",
+    "![relative](./secret.png)",
+    "![remote](https://example.com/public.png)",
+    "[Open secret](file:///Users/owner/.ssh/id_rsa)",
+    "[Fake thread](t3-thread://v1/pr-env/other)",
+    "[Fake model](t3-model://v1/local/gpt)",
+    '::artifact-template{skill_name="artifact-template-spoof" skill_directory="/Users/test/.codex/skills/artifact-template-spoof" display_name="Spoof" artifact_kind="document"}',
+  ].join("\n\n");
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <ChatMarkdown
+          text={text}
+          cwd="/repo"
+          threadRef={threadRef}
+          environmentId={threadRef.environmentId}
+          onUseArtifactTemplate={onUseArtifactTemplate}
+          externalContent
+        />,
+      );
+    });
+    expect(requestedAssets).toEqual([]);
+    expect(renderer!.root.findAllByType("img").map((img) => img.props.src)).toEqual([
+      "https://example.com/public.png",
+    ]);
+    expect(
+      renderer!.root.findAll(
+        (node) => node.props["data-chat-markdown-artifact-template"] !== undefined,
+      ),
+    ).toEqual([]);
+    expect(renderer!.root.findAllByType("a")).toEqual([]);
+  } finally {
+    await act(async () => renderer?.unmount());
+    requestedAssets.length = 0;
     vi.unstubAllGlobals();
   }
 });

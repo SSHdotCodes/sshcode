@@ -101,3 +101,23 @@ it("keeps a chip that was clicked to open it when the person types on", async ()
   expect(editor.state.doc.textContent).toBe("look at  now please");
   expect(document.activeElement).toBe(editor.view.dom);
 });
+
+it("turns an open mention into a private label without rewriting the draft", async () => {
+  const { __setClientSettingsForTests } = await import("../hooks/useSettings");
+  const { DEFAULT_CLIENT_SETTINGS } = await import("@t3tools/contracts/settings");
+  const { receiveWindowMessage } = await import("../chatWindow/windowMessages");
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  const node = await show("chat", "see [zuqfile.jpg](/zuqfolder/zuqfile.jpg) please", 0);
+  const chip = () => node.querySelector<HTMLElement>("[data-composer-mention-chip]")!;
+  expect(chip().textContent).toContain("zuqfile.jpg");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(chip().textContent).not.toMatch(/zuq/i);
+  expect(chip().ariaLabel).not.toMatch(/zuq/i);
+  expect(node.editor.state.doc.firstChild?.child(1).attrs.path).toBe("/zuqfolder/zuqfile.jpg");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: false } }),
+  );
+  expect(chip().textContent).toContain("zuqfile.jpg");
+});

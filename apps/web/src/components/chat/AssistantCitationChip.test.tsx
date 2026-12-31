@@ -9,8 +9,11 @@ import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
 
-const mocks = vi.hoisted(() => ({ observeSource: vi.fn(), dispose: vi.fn() }));
+const mocks = vi.hoisted(() => ({ observeSource: vi.fn(), dispose: vi.fn(), hidden: false }));
+vi.mock("~/hooks/usePrivacyMode", () => ({ usePrivacyMode: () => mocks.hidden }));
 vi.mock("./AssistantCitationSource", () => ({
   observeAssistantCitationCommentSource: mocks.observeSource,
 }));
@@ -23,6 +26,8 @@ vi.mock("../ui/popover", () => ({
   Popover: ({ children }: { children: ReactNode }) => <>{children}</>,
   PopoverTrigger: ({ children }: { children: ReactNode }) => <button>{children}</button>,
   PopoverPopup: ({ children }: { children: ReactNode }) => <>{children}</>,
+  PopoverTitle: ({ children }: { children: ReactNode }) => <>{children}</>,
+  PopoverClose: () => null,
 }));
 vi.mock("../ui/button", () => ({
   Button: (props: React.ComponentProps<"button">) => <button {...props} />,
@@ -94,7 +99,58 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => renderer?.unmount());
+  mocks.hidden = false;
   vi.unstubAllGlobals();
+});
+
+it("shows the answer's file alias in draft and sent quotes while preserving the quoted path", () => {
+  const text = "Check src/almond.ts:12-18 for the list.";
+  const quote = { ...citation, text, end: text.length };
+  const shown = `Check ${privacyLabel(true, "File", "/project/src/almond.ts", "")} for the list.`;
+  mocks.hidden = true;
+  act(() => {
+    renderer = create(<AssistantCitationChip citation={quote} cwd="/project" composer />);
+  });
+  expect(renderer.root.findByType("a").findAllByType("span").at(-1)?.children).toEqual([shown]);
+  const copy = renderer.root.findByProps({ "data-assistant-citation-chip": "true" }).props[
+    "data-markdown-copy"
+  ];
+  expect(collectAssistantCitations(copy)[0]?.citation).toEqual(quote);
+  act(() => renderer.update(<AssistantCitationChip citation={quote} cwd="/project" />));
+  expect(renderer.root.findByType("blockquote").children).toEqual([shown]);
+  expect(renderer.root.findByType("button").findAllByType("span").at(-1)?.children).toEqual([
+    shown,
+  ]);
+  mocks.hidden = false;
+  act(() => renderer.update(<AssistantCitationChip citation={quote} cwd="/project" />));
+  expect(renderer.root.findByType("blockquote").children).toEqual([text]);
+});
+
+it("masks inline files alongside ranges and quoted names with spaces", () => {
+  const text = 'Try src/cinnamon.ts and src/apple.ts:8-10 with "src/red plum.ts:3".';
+  const quote = { ...citation, text, end: text.length };
+  const file = (name: string) => privacyLabel(true, "File", `/project/src/${name}.ts`, "");
+  mocks.hidden = true;
+  act(() => {
+    renderer = create(<AssistantCitationChip citation={quote} cwd="/project" />);
+  });
+  expect(renderer.root.findByType("blockquote").children).toEqual([
+    `Try ${file("cinnamon")} and ${file("apple")} with "${file("red plum")}".`,
+  ]);
+});
+
+it("masks route paths, root files, punctuated paths, and quoted spaced paths while leaving prose intact", () => {
+  const text =
+    'In src/secret-colon.ts: see root-secret.ts, app/(auth)/[id]/page.tsx, [src/bracket.ts], (src/paren.ts), and "src/my secret.ts" on node.js v1.2 at example.com.';
+  const quote = { ...citation, text, end: text.length };
+  const alias = (rel: string) => privacyLabel(true, "File", `/project/${rel}`, "");
+  mocks.hidden = true;
+  act(() => {
+    renderer = create(<AssistantCitationChip citation={quote} cwd="/project" />);
+  });
+  expect(renderer.root.findByType("blockquote").children).toEqual([
+    `In ${alias("src/secret-colon.ts")}: see ${alias("root-secret.ts")}, ${alias("app/(auth)/[id]/page.tsx")}, [${alias("src/bracket.ts")}], (${alias("src/paren.ts")}), and "${alias("src/my secret.ts")}" on node.js v1.2 at example.com.`,
+  ]);
 });
 
 describe("citation comment source disappearance", () => {

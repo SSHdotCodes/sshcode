@@ -12,8 +12,14 @@ export type ThreadHistoryLoadEarlierResult =
   | { readonly _tag: "busy" }
   | { readonly _tag: "error"; readonly message: string };
 
+/** Absent for sequential readers. Only clients that can render gaps opt in. */
+export type ThreadHistoryPosition = "around" | { readonly cursor: string };
+
 export type ThreadHistoryHandler = {
-  readonly loadEarlier: (throughEntryId?: string) => Effect.Effect<ThreadHistoryLoadEarlierResult>;
+  readonly loadEarlier: (
+    throughEntryId?: string,
+    position?: ThreadHistoryPosition,
+  ) => Effect.Effect<ThreadHistoryLoadEarlierResult>;
 };
 
 /**
@@ -43,6 +49,7 @@ export class ThreadHistoryController extends Context.Service<
       environmentId: EnvironmentId,
       threadId: ThreadId,
       throughEntryId?: string,
+      position?: ThreadHistoryPosition,
     ) => Effect.Effect<ThreadHistoryLoadEarlierResult>;
   }
 >()("@t3tools/client-runtime/state/threadHistoryController") {}
@@ -79,14 +86,14 @@ export const layer: Layer.Layer<ThreadHistoryController> = Layer.effect(
           next.delete(key);
           return next;
         }),
-      loadEarlier: (environmentId, threadId, throughEntryId) =>
+      loadEarlier: (environmentId, threadId, throughEntryId, position) =>
         Ref.get(handlers).pipe(
           Effect.flatMap((current) => {
             const handler = current.get(threadKey({ environmentId, threadId }));
             if (handler === undefined) {
               return Effect.succeed({ _tag: "noop" } satisfies ThreadHistoryLoadEarlierResult);
             }
-            return handler.loadEarlier(throughEntryId);
+            return handler.loadEarlier(throughEntryId, position);
           }),
         ),
     });

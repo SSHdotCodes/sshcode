@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
   EnvironmentId,
   WORKFLOW_MAX_NODES,
@@ -10,11 +12,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
-  connectedIds: ["mac"] as string[],
+  connectedIds: ["desk"] as string[],
   toast: vi.fn(),
   zoomIn: vi.fn(),
   fitView: vi.fn(),
-  router: { navigate: vi.fn(), state: { location: { href: "/workflows/mac/one" } } },
+  router: { navigate: vi.fn(), state: { location: { href: "/workflows/desk/one" } } },
   listeners: new Set<() => void>(),
   workflows: [] as unknown[],
   mutate: vi.fn(),
@@ -71,18 +73,26 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 vi.mock("../../state/environments", async () => {
   const { useSyncExternalStore } = await import("react");
+  const useConnectedEnvironmentIds = () =>
+    useSyncExternalStore(
+      (listener) => {
+        mocks.listeners.add(listener);
+        return () => mocks.listeners.delete(listener);
+      },
+      () => mocks.connectedIds,
+    );
   return {
+    useConnectedEnvironmentIds,
     useEnvironments: () => ({
-      environments: [{ environmentId, connection: { phase: "connected" } }],
-    }),
-    useConnectedEnvironmentIds: () =>
-      useSyncExternalStore(
-        (listener) => {
-          mocks.listeners.add(listener);
-          return () => mocks.listeners.delete(listener);
+      environments: [
+        {
+          environmentId,
+          connection: {
+            phase: useConnectedEnvironmentIds().includes(environmentId) ? "connected" : "offline",
+          },
         },
-        () => mocks.connectedIds,
-      ),
+      ],
+    }),
   };
 });
 vi.mock("../ui/toast", () => ({ toastManager: { add: mocks.toast } }));
@@ -127,9 +137,10 @@ vi.mock("./useWorkflows", () => ({
 vi.mock("./workflowsBeta", () => ({ useWorkflowsBeta: () => true }));
 import { WorkflowRunChatsTracker } from "./WorkflowRunChatsTracker";
 import { exampleWorkflow } from "./workflowExamples";
-import { unsavedDrawings, WorkflowEditorPage } from "./WorkflowEditor";
+import { WorkflowEditorPage } from "./WorkflowEditor";
+import { unsavedDrawings } from "./workflowProposals";
 
-const environmentId = EnvironmentId.make("mac");
+const environmentId = EnvironmentId.make("desk");
 const original = exampleWorkflow("2026-12-24T00:00:00.000Z", true);
 const box = original.nodes[0]!;
 let container: HTMLDivElement;
@@ -142,7 +153,7 @@ function render() {
 }
 function setConnected(connected: boolean) {
   act(() => {
-    mocks.connectedIds = connected ? ["mac"] : [];
+    mocks.connectedIds = connected ? ["desk"] : [];
     for (const listener of mocks.listeners) listener();
   });
 }
@@ -176,15 +187,16 @@ const shownX = () =>
 const boxX = (workflow: WorkflowDefinition) => workflow.nodes.find((node) => node.id === box.id)!.x;
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-12-24T12:00:00.000Z"));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  mocks.connectedIds = ["mac"];
+  mocks.connectedIds = ["desk"];
   mocks.canEdit = true;
   mocks.workflows = [original];
   mocks.router.navigate.mockReset();
   mocks.toast.mockReset();
-  mocks.router.state.location.href = "/workflows/mac/one";
+  mocks.router.state.location.href = "/workflows/desk/one";
   commands.compile.mockReset();
   commands.start.mockReset();
   mocks.mutate
@@ -300,6 +312,43 @@ it("knows its own copy when the answer to a save was lost", async () => {
   expect(label()).toBe("Saved");
   expect(mocks.mutate).toHaveBeenCalledTimes(1);
 });
+
+it("takes the computer's name for a save whose answer was lost", async () => {
+  mocks.mutate.mockResolvedValueOnce(LOST);
+  moveBox(500);
+  await settle();
+  setConnected(false);
+
+  setConnected(true);
+  mocks.workflows = [{ ...savedCopies()[0]!, name: "Check the release" }];
+  render();
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(mocks.mutate).toHaveBeenCalledTimes(1);
+  moveBox(600);
+  await settle();
+  expect(savedCopies().at(-1)!.name).toBe("Check the release");
+});
+
+it.each(["before", "after"])(
+  "keeps both drawings when a different save has the same time %s the refusal",
+  async (when) => {
+    let answer!: (result: unknown) => void;
+    mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    moveBox(500);
+    await settle();
+    const receiveOther = () => {
+      mocks.workflows = [{ ...original, updatedAt: savedCopies()[0]!.updatedAt }];
+      render();
+    };
+    if (when === "before") receiveOther();
+    await act(async () => answer(LOST));
+    if (when === "after") receiveOther();
+    expect(label()).toBe("Changed on another device");
+    expect(shownX()).toBe(500);
+    expect(mocks.mutate).toHaveBeenCalledOnce();
+  },
+);
 
 it("asks before saving over a newer copy from another device after a reconnect", async () => {
   setConnected(false);
@@ -509,6 +558,9 @@ it("tells the start dialog that a run with things to fix did not start", async (
   });
   // Null would mean that the run started, and the dialog would drop the task.
   expect(answer).not.toBeNull();
+  expect(commands.start).toHaveBeenCalledWith(
+    expect.objectContaining({ expectedUpdatedAt: original.updatedAt }),
+  );
 });
 
 const typeInto = (field: HTMLInputElement | HTMLTextAreaElement, value: string) =>
@@ -716,7 +768,7 @@ it("goes on with a drawing that could not be saved before you looked at another 
   moveBox(500);
   await act(async () => root.render(null));
   await settle();
-  expect(savedCopies()).toHaveLength(1);
+  expect(savedCopies()).toHaveLength(0);
 
   render();
   expect(shownX()).toBe(500);
@@ -761,13 +813,13 @@ it("still asks about another device's change after a visit to another page", asy
   await settle();
   expect(label()).toBe("Changed on another device");
   expect(shownX()).toBe(500);
-  expect(savedCopies()).toHaveLength(1);
+  expect(savedCopies()).toHaveLength(0);
 });
 
 it("shows the other computer's copy when you go straight to it", async () => {
   moveBox(500);
   const tower = EnvironmentId.make("tower");
-  mocks.connectedIds = ["mac", "tower"];
+  mocks.connectedIds = ["desk", "tower"];
   mocks.workflows = [{ ...original, name: "On Tower", updatedAt: "2026-12-23T00:00:00.000Z" }];
   await act(async () =>
     root.render(<WorkflowEditorPage environmentId={tower} workflowId={original.id} />),
@@ -864,6 +916,10 @@ it("saves a newer stamp than the copy it replaces, also where this device's cloc
   expect(stamps).toHaveLength(2);
   expect(stamps[0]! > "2026-12-24T12:05:00.000Z").toBe(true);
   expect(stamps[1]! > stamps[0]!).toBe(true);
+  expect(mocks.mutate.mock.calls.map(([operation]) => operation)).toMatchObject([
+    { expectedUpdatedAt: "2026-12-24T12:05:00.000Z" },
+    { expectedUpdatedAt: stamps[0] },
+  ]);
 });
 
 it("keeps what you did while the model drew, and says which boxes its drawing takes away", async () => {
@@ -903,18 +959,26 @@ it("keeps what you did while the model drew, and says which boxes its drawing ta
 });
 
 it.each([
-  { meanwhile: "/workflows/mac/one", opens: 1 },
-  { meanwhile: "/mac/other-chat", opens: 0 },
-])("opens the started run only from its own page: $meanwhile", async ({ meanwhile, opens }) => {
-  let answer!: (result: unknown) => void;
-  commands.start.mockReturnValue(new Promise((resolve) => (answer = resolve)));
-  const { onStart } = mocks.startDialog!;
-  await act(async () => void onStart("Ship it"));
-  mocks.router.state.location.href = meanwhile;
-  await act(async () => answer({ ok: true, value: { runId: "run" } }));
-  expect(commands.start).toHaveBeenCalledOnce();
-  expect(mocks.router.navigate).toHaveBeenCalledTimes(opens);
-});
+  { meanwhile: "/workflows/desk/one", revisit: false, opens: 1 },
+  { meanwhile: "/desk/other-chat", revisit: false, opens: 0 },
+  { meanwhile: "/workflows/desk/one", revisit: true, opens: 0 },
+])(
+  "opens the started run only from its own page: $meanwhile (revisit $revisit)",
+  async ({ meanwhile, revisit, opens }) => {
+    let answer!: (result: unknown) => void;
+    commands.start.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { onStart } = mocks.startDialog!;
+    await act(async () => void onStart("Ship it"));
+    mocks.router.state.location.href = meanwhile;
+    if (revisit) {
+      await act(async () => root.render(null));
+      render();
+    }
+    await act(async () => answer({ ok: true, value: { runId: "run" } }));
+    expect(commands.start).toHaveBeenCalledOnce();
+    expect(mocks.router.navigate).toHaveBeenCalledTimes(opens);
+  },
+);
 
 it("keeps a drawing whose save fails only after you came back to the page", async () => {
   let answer!: (result: unknown) => void;
@@ -959,4 +1023,1055 @@ it("says that the canvas is full instead of taking boxes that could never be sav
   const saved = savedCopies().at(-1)!;
   expect(saved.nodes).toHaveLength(WORKFLOW_MAX_NODES);
   expect(saved.edges.every((edge) => saved.nodes.some((node) => node.id === edge.to))).toBe(true);
+});
+
+it("keeps the real name behind the read-only workflow field through blur and autosave", async () => {
+  const field = container.querySelector<HTMLInputElement>("input[aria-label='Workflow name']")!;
+  expect(field.value).toBe(original.name);
+  act(() => field.focus());
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(field.value).toMatch(/^Task \w+$/);
+  expect(field.readOnly).toBe(true);
+  expect(container.querySelector("h1")?.textContent).toBe(field.value);
+  act(() => field.blur());
+  await settle();
+  expect(mocks.mutate).not.toHaveBeenCalled();
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
+  expect(field.value).toBe(original.name);
+  expect(field.readOnly).toBe(false);
+});
+
+/** A computer that keeps one copy and refuses a save made from another one, like the real one. */
+function strictComputer() {
+  let stored = original;
+  let loseAnswer = false;
+  mocks.mutate.mockImplementation(
+    async (operation: Extract<WorkflowOperation, { type: "save" }>) => {
+      if (
+        operation.expectedUpdatedAt !== undefined &&
+        operation.expectedUpdatedAt !== stored.updatedAt
+      )
+        return {
+          ...LOST,
+          message: "This workflow changed. Check it and try again.",
+          changed: true,
+        };
+      stored = operation.workflow;
+      return loseAnswer ? LOST : { ok: true, value: undefined };
+    },
+  );
+  return {
+    stored: () => stored,
+    loseAnswers: (lose: boolean) => void (loseAnswer = lose),
+    replace: (workflow: WorkflowDefinition) => void (stored = workflow),
+    /** The list of workflows arrives in the window. */
+    deliver: () => {
+      mocks.workflows = [stored];
+      render();
+    },
+  };
+}
+
+it("does not ask about its own copy when the list comes back after the second try", async () => {
+  const computer = strictComputer();
+  computer.loseAnswers(true);
+  moveBox(500);
+  await settle();
+  setConnected(false);
+  computer.loseAnswers(false);
+  setConnected(true);
+  // The list takes longer than the 600 ms the second try waits.
+  await settle();
+  computer.deliver();
+  await settle();
+  expect(label()).toBe("Saved");
+});
+
+it("sends what was drawn since, once its own copy turns up after a refusal", async () => {
+  const computer = strictComputer();
+  computer.loseAnswers(true);
+  moveBox(500);
+  await settle();
+  setConnected(false);
+  computer.loseAnswers(false);
+  moveBox(600);
+  setConnected(true);
+  await settle();
+  expect(label()).toBe("Not saved");
+  computer.deliver();
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(boxX(computer.stored())).toBe(600);
+});
+
+it.each(["mine", "theirs"])(
+  "asks when the computer went back to an older copy, and saves after keeping %s",
+  async (choice) => {
+    const computer = strictComputer();
+    moveBox(500);
+    await settle();
+    computer.deliver();
+    expect(label()).toBe("Saved");
+    // Another computer replaced the workflow.
+    computer.replace({ ...original, name: "From Desk" });
+    moveBox(600);
+    computer.deliver();
+    await settle();
+    expect(label()).toBe("Changed on another device");
+    const words = choice === "mine" ? "Keep mine" : "Load theirs";
+    const answer = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === words,
+    );
+    await act(async () => answer!.click());
+    await settle();
+    expect(label()).toBe("Saved");
+    if (choice === "theirs") expect(shownX()).toBe(boxX(original));
+    moveBox(700);
+    await settle();
+    expect(label()).toBe("Saved");
+    expect(boxX(computer.stored())).toBe(700);
+  },
+);
+
+async function answerConflict(choice: "Keep mine" | "Load theirs") {
+  const button = [...container.querySelectorAll("button")].find((b) => b.textContent === choice);
+  expect(button).toBeDefined();
+  await act(async () => button!.click());
+}
+
+it("keeps mine when the first save succeeded but its reply follows the choice", async () => {
+  const computer = strictComputer();
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await settle();
+  // The server applied my first edit. A second window saw it and moved the same box.
+  const mine = savedCopies()[0]!;
+  computer.replace(mine);
+  computer.deliver();
+  computer.replace({
+    ...mine,
+    updatedAt: "2026-12-24T13:00:00.000Z",
+    nodes: mine.nodes.map((node) => (node.id === box.id ? { ...node, x: 700 } : node)),
+  });
+  computer.deliver();
+  await answerConflict("Keep mine");
+  await act(async () => answer({ ok: true, value: undefined }));
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(shownX()).toBe(500);
+  expect(boxX(computer.stored())).toBe(500);
+});
+
+it("loading theirs after a lost reply does not write another revision", async () => {
+  const computer = strictComputer();
+  computer.loseAnswers(true);
+  moveBox(500);
+  await settle();
+  computer.loseAnswers(false);
+  computer.replace({ ...original, name: "Another copy", updatedAt: "2026-12-24T13:00:00.000Z" });
+  computer.deliver();
+  await answerConflict("Load theirs");
+  await settle();
+  expect(shownX()).toBe(box.x);
+  expect(savedCopies()).toHaveLength(1);
+});
+
+it("preserves a manual rename when the other window picked the same millisecond and only the reply was lost", async () => {
+  vi.setSystemTime(new Date("2026-12-23T12:00:00.000Z"));
+  const field = container.querySelector<HTMLInputElement>("input[aria-label='Workflow name']")!;
+  await act(async () => field.focus());
+  await typeInto(field, "My name");
+  await press("Enter", field);
+  mocks.mutate.mockResolvedValueOnce(LOST);
+  await settle();
+  expect(savedCopies()[0]!.name).toBe("My name");
+  mocks.workflows = [{ ...original, updatedAt: savedCopies()[0]!.updatedAt, name: "Their name" }];
+  render();
+  await settle();
+  expect({ name: field.value, status: label() }).toEqual({
+    name: "My name",
+    status: "Changed on another device",
+  });
+});
+
+it("saves the next edit after keeping mine over a restored copy with the clock still behind both", async () => {
+  const computer = strictComputer();
+  computer.replace({ ...original, updatedAt: "2026-12-26T00:00:00.000Z" });
+  computer.deliver();
+  computer.replace({ ...original, name: "Restored", updatedAt: "2026-12-25T00:00:00.000Z" });
+  moveBox(500);
+  computer.deliver();
+  await settle();
+  await answerConflict("Keep mine");
+  await settle();
+  computer.deliver();
+  expect(label()).toBe("Saved");
+  expect(boxX(computer.stored())).toBe(500);
+  moveBox(600);
+  await settle();
+  computer.deliver();
+  expect({ status: label(), x: boxX(computer.stored()) }).toEqual({ status: "Saved", x: 600 });
+});
+
+it("does not let the first visit's late refusal evict the second visit's unsaved edit", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await act(async () => root.render(null));
+  render();
+  // Visits share one sender. A dropped connection can still leave a reply behind.
+  setConnected(false);
+  await settle();
+  setConnected(true);
+  moveBox(700);
+  mocks.mutate.mockResolvedValueOnce(LOST);
+  await act(async () => root.render(null));
+  expect(savedCopies().map(boxX)).toEqual([500, 700]);
+  await act(async () => answer({ ...LOST, changed: true }));
+  render();
+  expect(shownX()).toBe(700);
+});
+
+it("keeps a server auto-name after a lost reply when another edit is already pending before the echo arrives", async () => {
+  const computer = strictComputer();
+  computer.loseAnswers(true);
+  moveBox(500);
+  await settle();
+  const first = savedCopies()[0]!;
+  // The server accepted the first save and auto-named it while the reply was lost.
+  computer.replace({ ...first, name: "Review pipeline" });
+  computer.loseAnswers(false);
+  // Another edit puts saveState into "saving" before the server's echo arrives.
+  moveBox(600);
+  computer.deliver();
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(computer.stored().name).toBe("Review pipeline");
+});
+
+it("keeps the computer's name if it arrives before the reply and a second save is waiting", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await settle();
+  moveBox(600);
+  await settle();
+  mocks.workflows = [{ ...savedCopies()[0]!, name: "Review pipeline" }];
+  render();
+  await act(async () => answer({ ok: true, value: undefined }));
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([500, 600]);
+  expect(savedCopies()[1]!.name).toBe("Review pipeline");
+  await press("z");
+  await settle();
+  expect(savedCopies().at(-1)!.name).toBe("Review pipeline");
+});
+
+it("does not let the first visit's late refusal resurrect its stale edit after the second visit saved cleanly", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await act(async () => root.render(null));
+  render();
+  // Visits share one sender. A dropped connection can still leave a reply behind.
+  setConnected(false);
+  await settle();
+  setConnected(true);
+  moveBox(700);
+  mocks.mutate.mockResolvedValueOnce({ ok: true, value: undefined });
+  await act(async () => root.render(null));
+  mocks.workflows = [savedCopies()[1]!];
+  await act(async () => answer({ ...LOST, changed: true }));
+  render();
+  expect(shownX()).toBe(700);
+});
+
+it("continues the pending drawing immediately and accepts the earlier reply without saving twice", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await act(async () => root.render(null));
+  render();
+  expect(shownX()).toBe(500);
+  expect(label()).toBe("Saving…");
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([500]);
+  await act(async () => answer({ ok: true, value: undefined }));
+  expect(label()).toBe("Saved");
+  expect(reloadWouldAsk()).toBe(false);
+  moveBox(700);
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([500, 700]);
+  expect(mocks.mutate.mock.calls[1]![0].expectedUpdatedAt).toBe(savedCopies()[0]!.updatedAt);
+});
+
+it("keeps the next edit when the earlier visit's save appears before its reply", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await settle();
+  await act(async () => root.render(null));
+  render();
+  moveBox(700);
+  mocks.workflows = [savedCopies()[0]!];
+  render();
+  await act(async () => answer({ ok: true, value: undefined }));
+  await settle();
+  expect(shownX()).toBe(700);
+  expect(label()).toBe("Saved");
+  expect(savedCopies().map(boxX)).toEqual([500, 700]);
+});
+
+it("retires the first visit's waiting save after the new visit takes over the drawing", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await settle();
+  moveBox(600);
+  await settle();
+  await act(async () => root.render(null));
+  render();
+  expect(shownX()).toBe(600);
+  moveBox(700);
+  await act(async () => answer({ ok: true, value: undefined }));
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([500, 700]);
+  expect(mocks.mutate.mock.calls[1]![0].expectedUpdatedAt).toBe(savedCopies()[0]!.updatedAt);
+});
+
+it("a superseded save does not hold up quitting or ask to keep a saved drawing", async () => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await act(async () => root.render(null));
+  render();
+  // Visits share one sender. A dropped connection can still leave a reply behind.
+  setConnected(false);
+  await settle();
+  setConnected(true);
+  moveBox(700);
+  await settle();
+  expect(label()).toBe("Saved");
+  const saves: Promise<unknown>[] = [];
+  await act(async () =>
+    window.dispatchEvent(
+      new CustomEvent("t3code:flush-pending-storage", {
+        detail: { waitUntil: (save: Promise<unknown>) => saves.push(save) },
+      }),
+    ),
+  );
+  const asked = reloadWouldAsk();
+  await act(async () => answer({ ...LOST, changed: true }));
+  expect({ asked, waits: saves.length }).toEqual({ asked: false, waits: 1 });
+  expect(await Promise.all(saves)).toEqual([true]);
+});
+
+it.each(["before", "after"])("forgets a drawing deleted %s its save is refused", async (when) => {
+  let answer!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+  moveBox(500);
+  await act(async () => root.render(null));
+  const refuse = () => act(async () => answer({ ...LOST, changed: true }));
+  if (when === "after") await refuse();
+  mocks.workflows = [];
+  await act(async () => root.render(<WorkflowRunChatsTracker />));
+  if (when === "before") await refuse();
+  const asked = reloadWouldAsk();
+  mocks.workflows = [original];
+  render();
+  expect({ asked, x: shownX() }).toEqual({ asked: false, x: box.x });
+});
+
+// The app shell still follows the list while the drawing is off screen.
+const leavePage = () => act(async () => root.render(<WorkflowRunChatsTracker />));
+function quit() {
+  const saves: Promise<boolean>[] = [];
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent("t3code:flush-pending-storage", {
+        detail: { quitting: true, waitUntil: (save: Promise<boolean>) => saves.push(save) },
+      }),
+    );
+  });
+  return saves;
+}
+/** Answers wait until asked for, as on a slow line. */
+function slowComputer() {
+  const waiting: Array<() => void> = [];
+  let stored = original;
+  mocks.mutate.mockImplementation(
+    (operation: Extract<WorkflowOperation, { type: "save" }>) =>
+      new Promise((resolve) => {
+        waiting.push(() => {
+          const ok = operation.expectedUpdatedAt === stored.updatedAt;
+          if (ok) stored = operation.workflow;
+          resolve(ok ? { ok: true, value: undefined } : { ...LOST, changed: true });
+        });
+      }),
+  );
+  return {
+    stored: () => stored,
+    answer: () => act(async () => waiting.shift()?.()),
+    list: () => (mocks.workflows = [stored]),
+  };
+}
+
+it("sends a drawing changed while the computer was away once it is back, also from another page", async () => {
+  const taken: number[] = [];
+  mocks.mutate.mockImplementation(
+    async (operation: Extract<WorkflowOperation, { type: "save" }>) => {
+      if (mocks.connectedIds.length === 0) return LOST;
+      taken.push(boxX(operation.workflow));
+      return { ok: true, value: undefined };
+    },
+  );
+  setConnected(false);
+  moveBox(500);
+  await settle();
+  expect(label()).toBe("Not saved");
+  await leavePage();
+  setConnected(true);
+  await settle();
+  expect(taken).toEqual([500]);
+});
+
+it("saves the last edit when the page was left, opened and left again before the first answer", async () => {
+  const computer = slowComputer();
+  moveBox(500);
+  await leavePage();
+  render();
+  moveBox(600);
+  await leavePage();
+  for (let round = 0; round < 4; round++) {
+    await computer.answer();
+    computer.list();
+    await settle();
+  }
+  expect(boxX(computer.stored())).toBe(600);
+});
+
+it("shows the drawing just saved when the page opens again before the list has it", async () => {
+  moveBox(500);
+  await leavePage();
+  render();
+  expect(shownX()).toBe(500);
+});
+
+it("does not call its own first save another device's when the line drops with a second one waiting", async () => {
+  let lose!: (result: unknown) => void;
+  mocks.mutate.mockReturnValueOnce(new Promise((resolve) => (lose = resolve)));
+  moveBox(500);
+  await settle();
+  const first = savedCopies()[0]!;
+  moveBox(600);
+  await settle();
+  // The computer kept the first copy. The line goes before its answer.
+  setConnected(false);
+  await act(async () => lose(LOST));
+  mocks.workflows = [first];
+  render();
+  setConnected(true);
+  await settle();
+  expect(label()).toBe("Saved");
+});
+
+it("reports that a drawing left offline cannot be saved on quit", async () => {
+  setConnected(false);
+  moveBox(500);
+  await leavePage();
+  expect(await Promise.all(quit())).toContain(false);
+});
+
+it("includes a name still being typed when quitting", async () => {
+  const field = container.querySelector<HTMLInputElement>("input[aria-label='Workflow name']")!;
+  act(() => field.focus());
+  await typeInto(field, "Release team");
+  await act(async () => void (await Promise.all(quit())));
+  expect(savedCopies().at(-1)?.name).toBe("Release team");
+});
+
+it("asks before a browser reload loses the name still being typed", async () => {
+  const field = container.querySelector<HTMLInputElement>("input[aria-label='Workflow name']")!;
+  act(() => field.focus());
+  await typeInto(field, "Release team");
+  act(() => expect(reloadWouldAsk()).toBe(true));
+  await settle();
+  expect(savedCopies().at(-1)?.name).toBe("Release team");
+  expect(reloadWouldAsk()).toBe(false);
+});
+
+it("waits for the queued edit on quit after the page closes", async () => {
+  const computer = slowComputer();
+  moveBox(500);
+  await settle();
+  moveBox(600);
+  await leavePage();
+  const waiting = quit();
+  let finished = false;
+  const saved = Promise.all(waiting).then((results) => {
+    finished = true;
+    return results;
+  });
+  await computer.answer();
+  expect(finished).toBe(false);
+  await computer.answer();
+  expect(await saved).toEqual([true]);
+  expect(boxX(computer.stored())).toBe(600);
+});
+
+it("does not mistake a list two saves behind for a restored copy after a refusal", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  await settle();
+  computer.loseAnswers(true);
+  moveBox(600);
+  await settle();
+  computer.loseAnswers(false);
+  moveBox(700);
+  await settle();
+  expect(label()).toBe("Not saved");
+  computer.deliver();
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(boxX(computer.stored())).toBe(700);
+});
+
+it("keeps the question answered even when the line drops before Keep mine", async () => {
+  setConnected(false);
+  moveBox(500);
+  mocks.workflows = [{ ...original, name: "Theirs", updatedAt: "2026-12-24T13:00:00.000Z" }];
+  render();
+  await answerConflict("Keep mine");
+  expect(label()).toBe("Not saved");
+  setConnected(true);
+  await settle();
+  expect(label()).toBe("Saved");
+  expect(savedCopies().map(boxX)).toEqual([500]);
+});
+
+it("sends the next edit once the list confirms a save even if its reply never comes", async () => {
+  mocks.mutate.mockReturnValueOnce(new Promise(() => {}));
+  moveBox(500);
+  await settle();
+  moveBox(600);
+  mocks.workflows = [savedCopies()[0]!];
+  render();
+  await settle();
+  expect(savedCopies().map(boxX)).toEqual([500, 600]);
+  expect(label()).toBe("Saved");
+});
+
+it("ends Saving when a reply never comes and accepts the copy from the list", async () => {
+  mocks.mutate.mockReturnValue(new Promise(() => {}));
+  moveBox(500);
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(label()).toBe("Not saved");
+  expect(reloadWouldAsk()).toBe(true);
+  mocks.workflows = [savedCopies()[0]!];
+  render();
+  expect(label()).toBe("Saved");
+});
+
+// Reproduce a single day by its seed. R100_COUNT=1000 runs 4,000 days through the actual editor.
+function mulberry(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+interface SentSave {
+  workflow: WorkflowDefinition;
+  expected: string | undefined;
+  resolve: (result: unknown) => void;
+  result: unknown;
+}
+async function day(
+  seed: number,
+  options: {
+    others: boolean;
+    lost: boolean;
+    leave: boolean;
+    naming: boolean;
+    steps: number;
+    restores?: boolean;
+  },
+) {
+  const random = mulberry(seed);
+  const log: string[] = [];
+  let stored: WorkflowDefinition = original;
+  let sent: SentSave[] = [];
+  let online = true;
+  let open = true;
+  let last = box.x;
+  let next = 1000;
+  let othersEdited = false;
+  let deleted = false;
+  const quits: Promise<boolean>[] = [];
+  let lists: WorkflowDefinition[] = [];
+  const problems: string[] = [];
+  mocks.mutate.mockImplementation(
+    (operation: { workflow: WorkflowDefinition; expectedUpdatedAt?: string }) =>
+      online
+        ? new Promise((resolve) =>
+            sent.push({
+              workflow: operation.workflow,
+              expected: operation.expectedUpdatedAt,
+              resolve,
+              result: undefined,
+            }),
+          )
+        : Promise.resolve(LOST),
+  );
+  const show = () => {
+    if (open) render();
+    else root.render(<WorkflowRunChatsTracker />);
+  };
+  const process = () => {
+    const request = sent.find((entry) => entry.result === undefined);
+    if (!request) return false;
+    if (!deleted && request.expected === stored.updatedAt) {
+      stored = request.workflow;
+      lists.push(stored);
+      request.result = { ok: true, value: undefined };
+    } else request.result = { ...LOST, changed: true };
+    log.push(
+      `process ${boxX(request.workflow)} ${(request.result as { ok: boolean }).ok ? "taken" : "refused"}`,
+    );
+    return true;
+  };
+  const answer = async (lose: boolean) => {
+    const request = sent[0];
+    if (!request || request.result === undefined) return false;
+    sent = sent.slice(1);
+    log.push(`answer ${boxX(request.workflow)}${lose ? " lost" : ""}`);
+    await act(async () => request.resolve(lose ? LOST : request.result));
+    return true;
+  };
+  const list = async () => {
+    const copy = lists.shift();
+    if (!copy) return false;
+    log.push(`list ${boxX(copy)} ${copy.name.slice(0, 6)}`);
+    mocks.workflows = [copy];
+    await act(async () => show());
+    return true;
+  };
+  const look = () => {
+    if (!open || deleted) return;
+    if (!othersEdited && shownX() !== last) problems.push("shows an old drawing");
+    if (!othersEdited && label() === "Saved" && shownX() !== boxX(stored))
+      problems.push("says Saved over another copy");
+    if (!othersEdited && label() === "Changed on another device")
+      problems.push("asks about its own copy");
+  };
+  for (let step = 0; step < options.steps; step++) {
+    const dice = random();
+    if (dice < 0.04 && open) {
+      await press("z");
+      last = shownX();
+      log.push(`undo to ${last}`);
+    } else if (dice < 0.08) {
+      log.push("quit");
+      const waits = quit();
+      if (!othersEdited && boxX(stored) !== last && !waits.length)
+        problems.push("quit ignores an unsaved edit");
+      quits.push(...waits);
+    } else if (dice < 0.26) {
+      if (open && label() !== "Changed on another device") {
+        last = next++;
+        log.push(`edit ${last}`);
+        act(() => mocks.flowProps!.onNodeDragStart?.());
+        moveBox(last);
+      }
+    } else if (dice < 0.38) {
+      const ms = random() < 0.5 ? 300 : 700;
+      log.push(`wait ${ms}`);
+      await act(() => vi.advanceTimersByTimeAsync(ms));
+    } else if (dice < 0.52 && options.leave) {
+      open = !open;
+      log.push(open ? "return" : "leave");
+      if (open) await act(async () => render());
+      else await leavePage();
+    } else if (dice < 0.66) process();
+    else if (dice < 0.78) await answer(options.lost && random() < 0.35);
+    else if (dice < 0.88) await list();
+    else if (dice < 0.89 && options.others && online) {
+      log.push("delete");
+      deleted = true;
+      lists = [];
+      mocks.workflows = [];
+      await leavePage();
+      break;
+    } else if (dice < 0.93 && options.restores && stored.updatedAt !== original.updatedAt) {
+      log.push("restore original");
+      stored = original;
+      othersEdited = true;
+      if (online) lists.push(stored);
+    } else if (dice < 0.93 && options.others) {
+      stored = {
+        ...stored,
+        updatedAt: new Date(Math.max(Date.now(), Date.parse(stored.updatedAt) + 1)).toISOString(),
+        nodes: stored.nodes.map((node) =>
+          node.id === box.id ? { ...node, x: 9000 + next++ } : node,
+        ),
+      };
+      othersEdited = true;
+      lists.push(stored);
+      log.push(`other window ${boxX(stored)}`);
+    } else if (dice < 0.95 && options.naming) {
+      stored = { ...stored, name: `Named ${next++}` };
+      lists.push(stored);
+      log.push(`computer names it ${stored.name}`);
+    } else if (options.lost) {
+      if (online) {
+        log.push("line down");
+        const waiting = sent;
+        sent = [];
+        lists = [];
+        online = false;
+        setConnected(false);
+        for (const request of waiting) {
+          if (request.result === undefined && random() < 0.5) {
+            sent = [request];
+            process();
+            sent = [];
+          }
+          lists = [];
+          await act(async () => request.resolve(LOST));
+        }
+      } else {
+        log.push("line up");
+        online = true;
+        lists = [stored];
+        if (random() < 0.5) await list();
+        setConnected(true);
+      }
+    }
+    look();
+  }
+  log.push("-- drain");
+  if (!online) {
+    online = true;
+    lists = [stored];
+    setConnected(true);
+  }
+  for (let round = 0; round < 12; round++) {
+    await settle();
+    while (process() || (await answer(false)) || (await list()));
+    look();
+  }
+  await Promise.all(quits);
+  if (deleted) {
+    if (reloadWouldAsk()) problems.push("still has the deleted drawing");
+    return { problems, log };
+  }
+  const waiting = reloadWouldAsk();
+  const finalX = boxX(stored);
+  if (open) {
+    const words = label();
+    if (words === "Saving…" || words === "Not saved") problems.push(`rests at ${words}`);
+    if (words === "Saved" && shownX() !== finalX) problems.push("says Saved over another copy");
+    if (words === "Saved" && !othersEdited && finalX !== last) problems.push("lost the last edit");
+  } else if (!othersEdited && finalX !== last) {
+    problems.push(waiting ? "left page: edit never sent" : "left page: edit lost");
+  }
+  if (!open) {
+    // Coming back must always end well.
+    open = true;
+    await act(async () => render());
+    for (let round = 0; round < 8; round++) {
+      await settle();
+      while (process() || (await answer(false)) || (await list()));
+      look();
+    }
+    const words = label();
+    if (words === "Saving…" || words === "Not saved")
+      problems.push(`after return rests at ${words}`);
+    if (words === "Saved" && shownX() !== boxX(stored))
+      problems.push("after return Saved over another copy");
+    if (!othersEdited && words === "Saved" && boxX(stored) !== last)
+      problems.push("after return edit lost");
+  }
+  if (label() === "Changed on another device") {
+    const keep = random() < 0.5;
+    const expected = keep ? shownX() : boxX(stored);
+    log.push(keep ? "keep mine" : "load theirs");
+    await answerConflict(keep ? "Keep mine" : "Load theirs");
+    await settle();
+    while (process() || (await answer(false)) || (await list()));
+    if (label() !== "Saved" || shownX() !== expected || boxX(stored) !== expected)
+      problems.push("wrong drawing after choice");
+  }
+  return { problems: [...new Set(problems)], log };
+}
+async function many(name: string, options: Parameters<typeof day>[1], count: number) {
+  const found = new Map<string, { seed: number; log: string[]; times: number }>();
+  let failures = 0;
+  for (let seed = 1; seed <= count; seed++) {
+    await act(async () => root.unmount());
+    unsavedDrawings.clear();
+    mocks.connectedIds = ["desk"];
+    mocks.workflows = [original];
+    vi.setSystemTime(new Date("2026-12-24T12:00:00.000Z"));
+    root = createRoot(container);
+    render();
+    const { problems, log } = await day(seed, options);
+    if (problems.length) failures++;
+    for (const problem of problems) {
+      const before = found.get(problem);
+      if (!before) found.set(problem, { seed, log, times: 1 });
+      else {
+        before.times++;
+        if (log.length < before.log.length) Object.assign(before, { seed, log });
+      }
+    }
+  }
+  const text = [...found]
+    .map(
+      ([problem, { seed, log, times }]) =>
+        `${name}: ${problem} (${times} of ${count}, seed ${seed})\n  ${log.join("\n  ")}`,
+    )
+    .join("\n");
+  expect(text, `${name}: ${failures} bad days of ${count}`).toBe("");
+}
+const COUNT = Number(process.env.R100_COUNT ?? 40);
+it(
+  "random days: slow line only",
+  () => many("slow", { others: false, lost: false, leave: true, naming: true, steps: 14 }, COUNT),
+  600_000,
+);
+it(
+  "random days: slow and lost line",
+  () => many("lost", { others: false, lost: true, leave: true, naming: true, steps: 14 }, COUNT),
+  600_000,
+);
+it(
+  "random days: slow and lost line, page kept open",
+  () =>
+    many("lost-open", { others: false, lost: true, leave: false, naming: true, steps: 14 }, COUNT),
+  600_000,
+);
+it(
+  "random days: second window too",
+  () => many("others", { others: true, lost: true, leave: true, naming: true, steps: 16 }, COUNT),
+  600_000,
+);
+
+it("random days with a restore and a slow connection", () =>
+  many(
+    "restore",
+    { others: false, restores: true, lost: true, leave: true, naming: true, steps: 24 },
+    COUNT,
+  ));
+
+/** The page beside the app shell's own follower of the list, as in the app. */
+const showBoth = () =>
+  act(async () =>
+    root.render(
+      <>
+        <WorkflowEditorPage environmentId={environmentId} workflowId={original.id} />
+        <WorkflowRunChatsTracker />
+      </>,
+    ),
+  );
+
+it("shows a restored drawing while open and when returning to it", async () => {
+  const computer = slowComputer();
+  await showBoth();
+  moveBox(500);
+  await settle();
+  await computer.answer();
+  computer.list();
+  await showBoth();
+  mocks.workflows = [original];
+  await showBoth();
+  expect([label(), shownX()]).toEqual(["Saved", box.x]);
+  await leavePage();
+  await settle();
+  await showBoth();
+  expect([label(), shownX()]).toEqual(["Saved", box.x]);
+  await leavePage();
+  expect(unsavedDrawings.size).toBe(0);
+});
+
+it("keeps a local edit if a restored drawing reuses a previous save time", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  await settle();
+  computer.deliver();
+  moveBox(600);
+  computer.replace({ ...original, name: "Restored", updatedAt: computer.stored().updatedAt });
+  computer.deliver();
+  await settle();
+  expect([label(), shownX()]).toEqual(["Changed on another device", 600]);
+  expect(savedCopies()).toHaveLength(1);
+});
+
+it("draws the page once for news about something else", async () => {
+  const { Profiler } = await import("react");
+  let commits = 0;
+  const page = () =>
+    act(async () =>
+      root.render(
+        <Profiler id="page" onRender={() => commits++}>
+          <WorkflowEditorPage environmentId={environmentId} workflowId={original.id} />
+          <WorkflowRunChatsTracker />
+        </Profiler>,
+      ),
+    );
+  await page();
+  await settle();
+  commits = 0;
+  for (let i = 0; i < 10; i++) {
+    // An agent of some run moved on. Every message carries all workflows, decoded anew.
+    mocks.workflows = JSON.parse(JSON.stringify(mocks.workflows)) as unknown[];
+    await page();
+  }
+  expect(commits).toBe(10);
+});
+
+it("retries an unsaved drawing after 5, 15 and then 60 seconds with one notice", async () => {
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  mocks.mutate.mockResolvedValue(LOST);
+  moveBox(500);
+  await advance(600);
+  for (const delay of [5_000, 15_000, 60_000, 60_000]) {
+    expect(label()).toBe("Not saved");
+    const sent = savedCopies().length;
+    await advance(delay - 1);
+    expect(savedCopies()).toHaveLength(sent);
+    await advance(1);
+    expect(savedCopies()).toHaveLength(sent + 1);
+  }
+  expect(mocks.toast).toHaveBeenCalledOnce();
+  mocks.mutate.mockResolvedValue({ ok: true, value: undefined });
+  await advance(60_000);
+  expect(label()).toBe("Saved");
+  await advance(60_000);
+  expect(savedCopies()).toHaveLength(6);
+});
+
+it("retries from the list and stops when the drawing goes away", async () => {
+  mocks.mutate.mockResolvedValue(LOST);
+  moveBox(500);
+  await leavePage();
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(savedCopies().map(boxX)).toEqual([500, 500]);
+  mocks.workflows = [];
+  await leavePage();
+  await act(() => vi.advanceTimersByTimeAsync(90_000));
+  expect(unsavedDrawings.size).toBe(0);
+  expect(savedCopies()).toHaveLength(2);
+});
+
+it("resumes saving when the other computer puts the original back during the question", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  computer.replace({ ...original, name: "Another", updatedAt: "2026-12-24T13:00:00.000Z" });
+  computer.deliver();
+  expect(label()).toBe("Changed on another device");
+  computer.replace(original);
+  computer.deliver();
+  await settle();
+  expect([label(), boxX(computer.stored())]).toEqual(["Saved", 500]);
+});
+
+it("does not ask to choose between identical edits", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  const doc = [...unsavedDrawings.values()][0]!.doc;
+  computer.replace({ ...doc, updatedAt: "2026-12-24T13:00:00.000Z" });
+  computer.deliver();
+  await settle();
+  expect([label(), shownX()]).toEqual(["Saved", 500]);
+  expect(mocks.mutate).not.toHaveBeenCalled();
+});
+
+it("does not ask about its own save that the computer named meanwhile", async () => {
+  const computer = slowComputer();
+  await showBoth();
+  const named = (name: string) => (mocks.workflows = [{ ...(mocks.workflows[0] as object), name }]);
+  moveBox(500);
+  await settle(); // on its way
+  named("Draft 1"); // the computer names the copy it has
+  await showBoth();
+  await computer.answer();
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  // The name alone is saved again, and that answer is lost with the line.
+  expect(savedCopies().at(-1)!.name).toBe("Draft 1");
+  const second = savedCopies().at(-1)!;
+  setConnected(false);
+  mocks.workflows = [{ ...second, name: "Draft 2" }];
+  setConnected(true);
+  await showBoth();
+  expect(label()).toBe("Saved");
+  expect(
+    container.querySelector<HTMLInputElement>("input[aria-label='Workflow name']")!.value,
+  ).toBe("Draft 2");
+});
+
+it("recognizes a later save even when the first reply was lost before a restore", async () => {
+  mocks.mutate.mockResolvedValue(LOST);
+  moveBox(500);
+  await settle();
+  moveBox(600);
+  await settle();
+  moveBox(700);
+  const [first, second] = savedCopies();
+  mocks.workflows = [first!];
+  render();
+  mocks.workflows = [original];
+  render();
+  mocks.workflows = [{ ...second!, name: "From the computer" }];
+  render();
+  mocks.mutate.mockResolvedValue({ ok: true, value: undefined });
+  await settle();
+  expect([label(), shownX()]).toEqual(["Saved", 700]);
+  expect(savedCopies().at(-1)!.name).toBe("From the computer");
+});
+
+it("reports an unsaved drawing to the desktop without starting another save", async () => {
+  const pending = () =>
+    !window.dispatchEvent(new Event("t3code:check-unsaved-workflows", { cancelable: true }));
+  moveBox(500);
+  expect(pending()).toBe(true);
+  await settle();
+  expect(pending()).toBe(false);
+  expect(mocks.mutate).toHaveBeenCalledOnce();
+});
+
+it("recognizes a restore when the list skips the last save and goes backwards", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  await settle();
+  computer.deliver();
+  moveBox(600);
+  await settle();
+  computer.replace(original);
+  computer.deliver();
+  await leavePage();
+  render();
+  expect([label(), shownX()]).toEqual(["Saved", box.x]);
+});
+
+it("asks after repeated refusals when the list never echoed a save before a restore", async () => {
+  const computer = strictComputer();
+  moveBox(500);
+  await settle();
+  computer.replace(original);
+  moveBox(600);
+  await settle();
+  expect(label()).toBe("Not saved");
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(label()).toBe("Changed on another device");
+  await answerConflict("Keep mine");
+  expect(boxX(computer.stored())).toBe(600);
 });

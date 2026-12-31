@@ -1,9 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ConnectionCatalogDocument } from "@t3tools/client-runtime/platform";
+import {
+  ConnectionCatalogDocument,
+  UNREADABLE_CONNECTION_CATALOG_NOTICE,
+} from "@t3tools/client-runtime/platform";
 import { EnvironmentId, type PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -292,14 +297,20 @@ describe("DesktopConnectionCatalogStore", () => {
         }
         const told = yield* Ref.getAndSet(repairs, []);
         assert.lengthOf(told, 1);
-        assert.include(told[0], catalogPath);
+        assert.equal(told[0], UNREADABLE_CONNECTION_CATALOG_NOTICE);
+        assert.notInclude(told[0], catalogPath);
 
         // A computer added now is saved, and what could not be read stays beside it.
-        assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":[]}'));
-        assert.deepStrictEqual(
-          yield* store.getForWindow,
-          Option.some('{"schemaVersion":1,"targets":[]}'),
-        );
+        const emptyCatalog = JSON.stringify({
+          schemaVersion: 1,
+          targets: [],
+          profiles: [],
+          credentials: [],
+          remoteDpopTokens: [],
+          disabledEnvironmentIds: [],
+        });
+        assert.isTrue(yield* store.set(emptyCatalog));
+        assert.deepStrictEqual(yield* store.getForWindow, Option.some(emptyCatalog));
         const kept = (yield* fileSystem.readDirectory(environment.stateDir)).filter((name) =>
           name.startsWith("connection-catalog.damaged-"),
         );
@@ -331,16 +342,30 @@ describe("DesktopConnectionCatalogStore", () => {
             );
           });
 
-          yield* store.set('{"schemaVersion":1,"targets":["first"]}');
+          const catalogWith = (...names: ReadonlyArray<string>) =>
+            JSON.stringify({
+              schemaVersion: 1,
+              targets: names.map((name) => ({
+                _tag: "RelayConnectionTarget",
+                environmentId: name,
+                label: name,
+              })),
+              profiles: [],
+              credentials: [],
+              remoteDpopTokens: [],
+              disabledEnvironmentIds: [],
+            });
+
+          yield* store.set(catalogWith("first"));
           const first = yield* fileSystem.readFileString(catalogPath);
           yield* fileSystem.writeFileString(catalogPath, "{not-json");
           assert.deepStrictEqual(yield* store.getForWindow, Option.none());
           yield* fileSystem.writeFileString(catalogPath, first);
-          yield* store.set('{"schemaVersion":1,"targets":["second"]}');
+          yield* store.set(catalogWith("second"));
           assert.deepStrictEqual(yield* keptAside, [first]);
 
           // The window has what is saved now, so the next saves replace it.
-          yield* store.set('{"schemaVersion":1,"targets":["second","third"]}');
+          yield* store.set(catalogWith("second", "third"));
           assert.lengthOf(yield* keptAside, 1);
 
           // The Mac asks for the keychain: refused at first, allowed later.
@@ -349,26 +374,91 @@ describe("DesktopConnectionCatalogStore", () => {
           assert.deepStrictEqual(yield* store.getForWindow, Option.none());
           yield* Ref.set(keychainOpen, true);
           // Two at once in the same instant as the copy above: neither replaces what was kept.
-          yield* Effect.all(
-            [
-              store.set('{"schemaVersion":1,"targets":["fourth"]}'),
-              store.set('{"schemaVersion":1,"targets":["fourth"]}'),
-            ],
-            { concurrency: "unbounded" },
-          );
+          yield* Effect.all([store.set(catalogWith("fourth")), store.set(catalogWith("fourth"))], {
+            concurrency: "unbounded",
+          });
           assert.sameMembers([...(yield* keptAside)], [first, second]);
 
           // Nothing is left to keep once the list was cleared.
           yield* fileSystem.writeFileString(catalogPath, "{not-json");
           assert.deepStrictEqual(yield* store.getForWindow, Option.none());
           yield* store.clear;
-          assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":["fifth"]}'));
-          assert.isTrue(yield* store.set('{"schemaVersion":1,"targets":["sixth"]}'));
+          assert.isTrue(yield* store.set(catalogWith("fifth")));
+          assert.isTrue(yield* store.set(catalogWith("sixth")));
           assert.lengthOf(yield* keptAside, 2);
         }),
         keychainOpen,
       );
     }),
+  );
+
+  it.effect("keeps the encrypted original when saving over fields from a newer version", () =>
+    withStore(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const catalog = {
+          schemaVersion: 1,
+          targets: [{ _tag: "RelayConnectionTarget", environmentId: "desk", label: "Desk" }],
+          profiles: [],
+          credentials: [],
+          remoteDpopTokens: [],
+        };
+        const future = JSON.stringify({ ...catalog, groups: [["desk"]] });
+        yield* store.set(future);
+        const read = (name: string) =>
+          fileSystem.readFileString(path.join(environment.stateDir, name));
+        const original = yield* read("connection-catalog.json");
+        assert.deepStrictEqual(yield* store.getForWindow, Option.some(future));
+        yield* store.set(JSON.stringify({ ...catalog, disabledEnvironmentIds: ["desk"] }));
+        const copies = (yield* fileSystem.readDirectory(environment.stateDir)).filter((name) =>
+          name.startsWith("connection-catalog.damaged-"),
+        );
+        assert.deepStrictEqual(yield* Effect.forEach(copies, read), [original]);
+      }),
+    ),
+  );
+
+  it.effect("keeps the original if a window closes while the replacement rename completes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-catalog-" });
+      const renamed = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const delayed = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        rename: (from, to) =>
+          fs
+            .rename(from, to)
+            .pipe(
+              Effect.andThen(Deferred.succeed(renamed, undefined)),
+              Effect.andThen(Deferred.await(finish)),
+            ),
+      });
+      yield* Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+        const dir = environment.stateDir;
+        yield* fs.makeDirectory(dir, { recursive: true });
+        yield* fs.writeFileString(path.join(dir, "connection-catalog.json"), "{partial");
+        const writing = yield* store.set('{"schemaVersion":1,"targets":[]}').pipe(Effect.forkChild);
+        yield* Deferred.await(renamed);
+        const closing = yield* Fiber.interrupt(writing).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(closing);
+        assert.deepStrictEqual(yield* store.get, Option.some('{"schemaVersion":1,"targets":[]}'));
+        const kept = (yield* fs.readDirectory(dir)).filter((name) =>
+          name.startsWith("connection-catalog.damaged-"),
+        );
+        assert.lengthOf(kept, 1);
+        assert.equal(yield* fs.readFileString(path.join(dir, kept[0]!)), "{partial");
+      }).pipe(Effect.provide(layerFor(baseDir, true, null, delayed)));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
   it.effect("leaves an unreadable list where it is while a new one can't be saved", () =>
@@ -606,5 +696,52 @@ describe("DesktopConnectionCatalogStore", () => {
         assert.equal(dirInfo.mode & 0o777, 0o700);
         assert.equal(fileInfo.mode & 0o777, 0o600);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "refuses a decrypted catalog whose contents are damaged, keeps it aside on next save, and shows one plain sentence",
+    () =>
+      withStore(
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const store = yield* DesktopConnectionCatalogStore.DesktopConnectionCatalogStore;
+          const repairs = yield* SettingsRepairs;
+          yield* Ref.set(repairs, []);
+          const catalogPath = path.join(environment.stateDir, "connection-catalog.json");
+
+          // Valid outer encryption wrapping damaged inner catalog JSON.
+          assert.isTrue(yield* store.set("{not-json"));
+          const rawOnDisk = yield* fileSystem.readFileString(catalogPath);
+
+          assert.deepStrictEqual(yield* store.getForWindow, Option.none());
+          assert.equal(yield* fileSystem.readFileString(catalogPath), rawOnDisk);
+
+          const told = yield* Ref.getAndSet(repairs, []);
+          assert.lengthOf(told, 1);
+          assert.notInclude(told[0], catalogPath);
+          assert.match(told[0]!, /^[^.]+\.$/);
+
+          // A real save preserves the damaged encrypted file aside before replacing it.
+          const empty = JSON.stringify({
+            schemaVersion: 1,
+            targets: [],
+            profiles: [],
+            credentials: [],
+            remoteDpopTokens: [],
+            disabledEnvironmentIds: [],
+          });
+          assert.isTrue(yield* store.set(empty));
+          const kept = (yield* fileSystem.readDirectory(environment.stateDir)).filter((name) =>
+            name.startsWith("connection-catalog.damaged-"),
+          );
+          assert.lengthOf(kept, 1);
+          assert.equal(
+            yield* fileSystem.readFileString(path.join(environment.stateDir, kept[0]!)),
+            rawOnDisk,
+          );
+        }),
+      ),
   );
 });

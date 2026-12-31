@@ -34,8 +34,9 @@ export function findRecordedWorktreeSetup(
  * once the user has sent a follow-up it is history and nothing about it is
  * shown again, whatever its outcome. Within that first turn, a clean finish
  * leaves no trace once the turn is live (the setup is a means to the reply,
- * not part of the conversation), while a failed script, a failed setup, or a
- * cancelled one stays so the outcome, exit code, and terminal are reachable.
+ * not part of the conversation), while a failed script, one that waits for the
+ * person, a failed setup, or a cancelled one stays so the outcome, exit code,
+ * and terminal are reachable.
  * Before the turn is live everything stays so nothing collapses in the
  * handoff gap. Visibility never depends on whether a turn happens to be
  * running, which would make the row come and go.
@@ -56,7 +57,9 @@ export function resolveVisibleWorktreeSetup(input: {
   if (input.followUpSent) return null;
   if (snapshot.phase !== "done") return snapshot;
   if (!input.turnStarted) return snapshot;
-  return snapshot.stages.some((stage) => stage.status === "failed") ? snapshot : null;
+  return snapshot.stages.some((stage) => stage.status === "failed" || stage.status === "warning")
+    ? snapshot
+    : null;
 }
 
 export function worktreeSetupAgentStarted(snapshot: WorktreeSetupSnapshot): boolean {

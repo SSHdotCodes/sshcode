@@ -193,6 +193,18 @@ it("preserves content query whitespace and options when access is granted", () =
   });
 });
 
+it("does not present an older computer's unfiltered results as filtered", () => {
+  state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
+  const fileFilters = { include: "docs/", exclude: "*.test.ts" };
+  const result = useProjectContentSearch({ ...contentTarget, fileFilters });
+  expect(result.matches).toEqual([]);
+  expect(result.error).toContain("Update SSHCode");
+  expect(state.contentRequests).toHaveBeenCalledWith({
+    environmentId: contentTarget.environmentId,
+    input: expect.objectContaining({ query: contentTarget.query, fileFilters }),
+  });
+});
+
 it("keeps confirmed content access during revalidation and drops results when it is revoked", () => {
   state.session = { authenticated: true, scopes: [AuthFilesystemReadScope] };
   state.sessionWaiting = true;

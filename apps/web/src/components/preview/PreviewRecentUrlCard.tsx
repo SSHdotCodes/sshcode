@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { X } from "lucide-react";
 
@@ -16,7 +17,12 @@ interface Props {
 export function PreviewRecentUrlCard({ threadRef, entry, onOpen, onRemove }: Props) {
   const parsed = new URL(entry.url);
   const path = parsed.pathname === "/" ? "" : parsed.pathname;
-  const label = `${parsed.host}${path}${parsed.search}${parsed.hash}`;
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel()(
+    "Site",
+    entry.url,
+    `${parsed.host}${path}${parsed.search}${parsed.hash}`,
+  );
   const visitedAt = isValidHistoryTimestamp(entry.lastVisitedAt) ? (
     <RelativeTimeLabel at={new Date(entry.lastVisitedAt).toISOString()} />
   ) : (
@@ -32,10 +38,10 @@ export function PreviewRecentUrlCard({ threadRef, entry, onOpen, onRemove }: Pro
         <PreviewFaviconIcon threadRef={threadRef} url={entry.url} />
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="truncate text-sm font-medium text-foreground">
-            {entry.title ?? label}
+            {hidden ? label : (entry.title ?? label)}
           </span>
           <span className="truncate text-xs text-muted-foreground">
-            {entry.title ? `${label} · ` : ""}
+            {!hidden && entry.title ? `${label} · ` : ""}
             {visitedAt}
           </span>
         </div>

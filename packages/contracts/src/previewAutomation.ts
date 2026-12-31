@@ -23,14 +23,14 @@ const TrimmedInput = (maxLength: number, description: string) =>
     .pipe(Schema.decodeTo(TrimmedNonEmptyString));
 const BoundedUrl = (description: string) => TrimmedInput(2048, description);
 const URL_GUIDANCE =
-  "Absolute http(s) URL or a schemeless host such as t3.chat or localhost:5173. Schemeless public hosts use https; loopback hosts use http.";
+  "http(s) URL or bare host such as t3.chat (gets https) or localhost:5173 (gets http).";
 const PROFILE_GUIDANCE =
-  "Browser profile for a new tab, by id or name (case-insensitive) from preview_status profiles. Omit to use the user's default profile. A tab keeps the profile it opened with.";
+  "Profile for a new tab: id or name (any case) from preview_status. Omit for the user's default. A tab keeps its profile.";
 const OptionalTimeoutMs = Schema.optional(
   Schema.Int.check(Schema.isGreaterThan(0))
     .check(Schema.isLessThanOrEqualTo(60_000))
-    .annotate({ description: "Maximum wait in milliseconds. Defaults to 15000; maximum 60000." }),
-).annotate({ description: "Maximum wait in milliseconds. Defaults to 15000; maximum 60000." });
+    .annotate({ description: "Longest wait. Default 15000." }),
+).annotate({ description: "Longest wait. Default 15000." });
 
 /** Operations understood by desktop hosts predating viewport resizing. */
 export const PREVIEW_AUTOMATION_V1_OPERATIONS = [
@@ -86,7 +86,7 @@ export const PreviewObservationOptions = Schema.Struct({
   }),
   since: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).annotate({
     description:
-      "snapshotId from a previous observation. Returns a smaller line patch or unchanged when possible; otherwise a full tree.",
+      "An earlier snapshotId: returns changed lines or unchanged where that is smaller, else a full tree.",
   }),
   includeDiagnostics: Schema.optional(Schema.Boolean).annotate({
     description: "Include bounded console, network and action logs. Default false.",
@@ -134,6 +134,7 @@ export const PreviewAutomationStatus = Schema.Struct({
   dialog: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
+        dialogId: Schema.optional(Schema.String),
         type: Schema.String,
         message: Schema.String,
         defaultValue: Schema.String,
@@ -187,22 +188,23 @@ export type PreviewAutomationStatus = typeof PreviewAutomationStatus.Type;
 
 export const PreviewAutomationDialogInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  accept: Schema.Boolean.annotate({
-    description: "Accept the pending browser dialog when true, or dismiss it when false.",
+  dialogId: Schema.optional(Schema.String).annotate({
+    description: "The dialog's id from preview_status.",
   }),
+  accept: Schema.Boolean.annotate({ description: "True accepts, false dismisses." }),
   promptText: Schema.optional(Schema.String).annotate({
-    description: "Optional text to submit when accepting a prompt dialog.",
+    description: "Answer to a prompt dialog.",
   }),
 });
 export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.Type;
 
 export const PreviewAutomationOpenInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  url: Schema.optional(BoundedUrl(`Initial page URL. ${URL_GUIDANCE} Omit for a blank tab.`)),
+  url: Schema.optional(BoundedUrl(`${URL_GUIDANCE} Omit for a blank tab.`)),
   open: Schema.optional(
     Schema.Boolean.annotate({
       description:
-        "Whether to open the thread-bound inline preview for the human. Defaults to true; set false for background-only automation.",
+        "Show the preview to the user. Default true; false works in the background only.",
     }),
   ),
   show: Schema.optional(
@@ -212,8 +214,7 @@ export const PreviewAutomationOpenInput = Schema.Struct({
   ),
   reuseExistingTab: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Defaults to true: reuse tabId, else this session's tab. false creates a new tab.",
+      description: "Default true: reuse tabId, else this session's tab. false creates a new tab.",
     }),
   ),
   profileId: Schema.optional(
@@ -240,7 +241,7 @@ export const BrowserNavigationTarget = Schema.Union([
     kind: Schema.Literal("url").annotate({
       description: "Selects direct URL navigation.",
     }),
-    url: BoundedUrl(`Website URL. ${URL_GUIDANCE}`),
+    url: BoundedUrl("As the outer url."),
   }),
   Schema.Struct({
     kind: Schema.Literal("environment-port").annotate({
@@ -248,15 +249,15 @@ export const BrowserNavigationTarget = Schema.Union([
     }),
     port: Schema.Int.check(Schema.isGreaterThan(0))
       .check(Schema.isLessThan(65_536))
-      .annotate({ description: "Dev-server TCP port inside the current environment." }),
+      .annotate({ description: "Dev-server port in this environment." }),
     protocol: Schema.optional(
       Schema.Literals(["http", "https"]).annotate({
-        description: "Dev-server protocol. Defaults to http.",
+        description: "Default http.",
       }),
     ),
     path: Schema.optional(
       Schema.String.annotate({
-        description: "Optional path, query, and fragment, for example /settings?tab=account.",
+        description: "With query and fragment, e.g. /settings?tab=account.",
       }),
     ),
   }),
@@ -265,28 +266,23 @@ export type BrowserNavigationTarget = typeof BrowserNavigationTarget.Type;
 
 export const PreviewAutomationNavigateInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
-  url: Schema.optional(
-    BoundedUrl(
-      `Website URL. ${URL_GUIDANCE} Use this for public pages and directly reachable URLs.`,
-    ),
-  ),
+  url: Schema.optional(BoundedUrl(`For public and directly reachable pages: ${URL_GUIDANCE}`)),
   target: Schema.optional(
     BrowserNavigationTarget.annotate({
       description:
-        "Environment-relative target. Prefer {kind:'environment-port',port:5173} for a dev server in the current environment.",
+        "Prefer {kind:'environment-port',port:5173} for a dev server in this environment.",
     }),
   ).annotate({
-    description:
-      "Environment-relative target. Prefer {kind:'environment-port',port:5173} for a dev server in the current environment.",
+    description: "Prefer {kind:'environment-port',port:5173} for a dev server in this environment.",
   }),
   readiness: Schema.optional(
     Schema.Literals(["load", "domContentLoaded", "none"]).annotate({
       description:
-        "'load' (default) waits for loading to stop, 'domContentLoaded' for an interactive document, 'none' returns immediately; use 'none' only when a later wait call verifies the page.",
+        "'load' (default) waits for loading to stop, 'domContentLoaded' for an interactive document, 'none' for nothing: only when a later wait checks the page.",
     }),
   ).annotate({
     description:
-      "'load' (default) waits for loading to stop, 'domContentLoaded' for an interactive document, 'none' returns immediately; use 'none' only when a later wait call verifies the page.",
+      "'load' (default) waits for loading to stop, 'domContentLoaded' for an interactive document, 'none' for nothing: only when a later wait checks the page.",
   }),
   timeoutMs: OptionalTimeoutMs,
 })
@@ -307,37 +303,35 @@ export const PreviewAutomationResizeInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
   mode: Schema.Literals(["fill", "freeform", "preset"]).annotate({
     description:
-      "fill follows the preview panel, freeform uses exact width and height, preset uses a named device size.",
+      "fill follows the preview panel, freeform takes width and height, preset a named device.",
   }),
   preset: Schema.optional(
     PreviewViewportPresetId.annotate({
-      description: "Chrome DevTools device size. Required only in preset mode.",
+      description: "Chrome DevTools device, for preset mode.",
     }),
   ).annotate({
-    description: "Chrome DevTools device size. Required only in preset mode.",
+    description: "Chrome DevTools device, for preset mode.",
   }),
   width: Schema.optional(
     PreviewViewportSize.fields.width.annotate({
-      description: "Freeform viewport width in CSS pixels. Required only in freeform mode.",
+      description: "CSS pixels, for freeform mode.",
     }),
   ).annotate({
-    description: "Freeform viewport width in CSS pixels. Required only in freeform mode.",
+    description: "CSS pixels, for freeform mode.",
   }),
   height: Schema.optional(
     PreviewViewportSize.fields.height.annotate({
-      description: "Freeform viewport height in CSS pixels. Required only in freeform mode.",
+      description: "CSS pixels, for freeform mode.",
     }),
   ).annotate({
-    description: "Freeform viewport height in CSS pixels. Required only in freeform mode.",
+    description: "CSS pixels, for freeform mode.",
   }),
   orientation: Schema.optional(
     Schema.Literals(["portrait", "landscape"]).annotate({
-      description:
-        "Preset orientation; defaults to the preset's own. Not accepted in fill or freeform mode.",
+      description: "Preset mode only; defaults to the preset's own.",
     }),
   ).annotate({
-    description:
-      "Preset orientation; defaults to the preset's own. Not accepted in fill or freeform mode.",
+    description: "Preset mode only; defaults to the preset's own.",
   }),
   timeoutMs: OptionalTimeoutMs,
 })
@@ -688,20 +682,19 @@ export const PreviewAutomationEvaluateInput = Schema.Struct({
   ...PreviewAutomationTabTargetFields,
   expression: TrimmedInput(
     64_000,
-    "JavaScript expression evaluated in the page's main frame, for example document.title or (() => ({href: location.href}))().",
+    "Runs in the main frame, e.g. document.title or (() => ({href: location.href}))().",
   ),
   awaitPromise: Schema.optional(
-    Schema.Boolean.annotate({ description: "Await a returned Promise. Defaults to true." }),
+    Schema.Boolean.annotate({ description: "Await a returned Promise. Default true." }),
   ),
   returnByValue: Schema.optional(
     Schema.Boolean.annotate({
-      description:
-        "Serialize and return the value instead of a remote object reference. Defaults to true.",
+      description: "Return the value, not an object reference. Default true.",
     }),
   ),
 }).annotate({
   description:
-    "Evaluates JavaScript in the page. Prefer snapshot and semantic actions; use evaluate for inspection or unsupported interactions.",
+    "Prefer preview_snapshot and preview_act; use this to inspect or for what they cannot do.",
 });
 export type PreviewAutomationEvaluateInput = typeof PreviewAutomationEvaluateInput.Type;
 
@@ -716,16 +709,16 @@ export const PreviewAutomationWaitForInput = Schema.Struct({
   }),
   text: Schema.optional(
     TrimmedNonEmptyString.annotate({
-      description: "Case-sensitive substring that must appear in visible document text.",
+      description: "Case-sensitive text that must be visible on the page.",
     }),
   ).annotate({
-    description: "Case-sensitive substring that must appear in visible document text.",
+    description: "Case-sensitive text that must be visible on the page.",
   }),
   urlIncludes: Schema.optional(
     TrimmedNonEmptyString.annotate({
-      description: "Substring that must appear in the current absolute URL.",
+      description: "Must appear in the current absolute URL.",
     }),
-  ).annotate({ description: "Substring that must appear in the current absolute URL." }),
+  ).annotate({ description: "Must appear in the current absolute URL." }),
   timeoutMs: OptionalTimeoutMs,
 })
   .check(
@@ -1030,6 +1023,8 @@ export class PreviewAutomationTabNotFoundError extends Schema.TaggedError<Previe
   }
 }
 
+export const PREVIEW_WAIT_TEXT_CASE_MISMATCH = "text differs in upper/lower case";
+
 export const PreviewAutomationTimeoutReason = Schema.Literals([
   "absent",
   "hidden",
@@ -1063,9 +1058,11 @@ export class PreviewAutomationTimeoutError extends Schema.TaggedError<PreviewAut
           : ` Target ${this.reason}.`;
     const recovery =
       this.operation === "evaluate"
-        ? "Retry unchanged: no; it was stopped and may have partly run. For long work, start it without awaiting, keep the result on window and read it later."
+        ? "Retry unchanged: no. Some steps may have run and async work may still finish. For long work, keep the result on window and read it later."
         : this.operation === "waitFor"
-          ? "Retry unchanged: yes; wait for loading or increase timeoutMs."
+          ? this.unmet?.split("; ").includes(PREVIEW_WAIT_TEXT_CASE_MISMATCH)
+            ? "Retry unchanged: no. Match the displayed case."
+            : "Retry unchanged: yes; wait for loading or increase timeoutMs."
           : this.operation === "snapshot" || this.operation === "status"
             ? "Retry unchanged: yes; wait for loading."
             : this.operation === "navigate"
@@ -1104,7 +1101,7 @@ export class PreviewAutomationControlInterruptedError extends Schema.TaggedError
     if (this.reason === "dialogPending")
       return "A browser dialog is pending. Read preview_status and resolve it with preview_dialog.";
     if (this.reason === "tabLimit")
-      return "Too many server browser tabs are open. Close one with t3_preview_close, or reuse a tabId from preview_status tabs.";
+      return "Too many server browser tabs are open. Close one with t3_preview_close, or reuse a tabId from preview_status.";
     if (this.reason === "closed") return "This browser tab is closed. Call preview_open.";
     if (this.reason === "interrupted")
       return "Browser control changed. Take a fresh snapshot before trying again.";

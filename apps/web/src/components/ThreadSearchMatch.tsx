@@ -1,6 +1,6 @@
 import type { OrchestrationThreadSearchMatch } from "@t3tools/contracts";
 import type { ThreadSearchResultsState } from "@t3tools/client-runtime/state/thread-search";
-import { focusThreadSearchSnippet, splitThreadSearchExcerpt } from "@t3tools/shared/threadSearch";
+import { threadSearchExcerpt, splitThreadSearchExcerpt } from "@t3tools/shared/threadSearch";
 import { ChevronDownIcon, RotateCwIcon } from "lucide-react";
 
 import { useNowMinuteValue } from "../hooks/useNowMinute";
@@ -20,7 +20,7 @@ export function threadSearchDetails(
   now: number,
 ) {
   const time = match.messageCreatedAt ?? match.activityAt;
-  return [match.archived ? "Archived" : null, computer, time && formatRelativeTimeLabel(time, now)]
+  return [match.archived ? "Archived" : null, time && formatRelativeTimeLabel(time, now), computer]
     .filter(Boolean)
     .join(" · ");
 }
@@ -28,10 +28,8 @@ export function threadSearchDetails(
 export function ThreadSearchMatchDetails(props: {
   readonly match: SearchDetails;
   readonly computer: string | undefined;
-  readonly inline?: boolean;
 }) {
-  const details = useNowMinuteValue((now) => threadSearchDetails(props.match, props.computer, now));
-  return props.inline && details ? ` · ${details}` : details;
+  return useNowMinuteValue((now) => threadSearchDetails(props.match, props.computer, now));
 }
 
 export function HighlightedSearchText(props: {
@@ -56,16 +54,23 @@ export function HighlightedSearchText(props: {
 /** A title-only match has no words to show under the chat's title. */
 export function threadSearchMatchHasExcerpt(match: {
   readonly messageId?: string | null;
+  readonly matchedPullRequest?: string;
   readonly matchedModel?: string;
   readonly matchedHarness?: string;
 }): boolean {
-  return match.messageId !== null || Boolean(match.matchedModel) || Boolean(match.matchedHarness);
+  return (
+    match.messageId !== null ||
+    Boolean(match.matchedPullRequest) ||
+    Boolean(match.matchedModel) ||
+    Boolean(match.matchedHarness)
+  );
 }
 
 export function ThreadSearchMatchExcerpt(props: {
   readonly match: Pick<OrchestrationThreadSearchMatch, "source" | "snippet"> & {
     readonly query: string;
     readonly messageId?: string | null;
+    readonly matchedPullRequest?: string;
     readonly matchedModel?: string;
     readonly matchedHarness?: string;
     readonly titleCorrection?: string;
@@ -73,27 +78,15 @@ export function ThreadSearchMatchExcerpt(props: {
   /** A sidebar row has room for a few words, so the match comes first. */
   readonly compact?: boolean;
 }) {
-  const { matchedModel, matchedHarness, query, snippet, source, titleCorrection } = props.match;
-  if (!threadSearchMatchHasExcerpt(props.match)) return null;
-  const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
+  const excerpt = threadSearchExcerpt(props.match, props.match.query, props.compact);
+  if (!excerpt) return null;
   return (
     <span className="truncate text-xs text-muted-foreground">
-      {matchedHarness
-        ? "Harness:"
-        : matchedModel
-          ? "Model:"
-          : source === "user"
-            ? "You:"
-            : props.compact
-              ? null
-              : "Agent:"}{" "}
+      {excerpt.label && `${excerpt.label} `}
       <HighlightedSearchText
-        text={
-          context ||
-          focusThreadSearchSnippet(snippet, titleCorrection ?? query, props.compact ? 6 : undefined)
-        }
-        query={query}
-        correction={titleCorrection}
+        text={excerpt.text}
+        query={props.match.query}
+        correction={props.match.titleCorrection}
       />
     </span>
   );

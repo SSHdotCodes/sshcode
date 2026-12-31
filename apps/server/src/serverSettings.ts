@@ -66,10 +66,12 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import { unknownSharedChoices } from "@t3tools/shared/sharedChoices";
 import { migrateModelRankings } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { defaultHeavySlots } from "./heavy/slots.ts";
 import * as ServerConfig from "./config.ts";
+import { openWatchFiles } from "./watchFiles.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import {
   formatSchemaError,
@@ -398,6 +400,7 @@ export class ServerSettingsService extends Context.Service<
         | "agentBehavior"
         | "modelRankings"
         | "remoteLinks"
+        | "announcedResets"
       >,
       ServerSettingsError
     >;
@@ -667,6 +670,9 @@ function collectUnknownSettings(
     )
       unknown.push({ key, raw, unknown: true });
   }
+  for (const item of unknownSharedChoices(original.sharedChoices)) {
+    unknown.push({ key: "sharedChoices", ...item, unknown: true });
+  }
   const projects = original.projectSettingsOverrides;
   if (!isSettingsObject(projects)) return unknown;
   for (const [entry, project] of Object.entries(projects)) {
@@ -719,7 +725,7 @@ interface UnreadableSetting {
   /** One entry of a keyed map; every other entry still counts. */
   readonly entry?: string;
   readonly raw: unknown;
-  /** One field of a project entry, independent of the rest of that project. */
+  /** One field of a project entry or an individual Overview mark. */
   readonly field?: string;
   /** Unknown key or choice kept across saves for rollback safety. */
   readonly unknown?: boolean;
@@ -766,8 +772,10 @@ const SETTINGS_WITH_OWN_ENTRIES = new Set([
   "usageLimitSources",
   "usagePriceOverrides",
   "usagePlanPrices",
+  "announcedResets",
   "usageModelAliases",
   "sourceControlHosts",
+  "sharedChoices",
 ]);
 
 function splitReadableSettings(
@@ -985,7 +993,7 @@ function stillUnreadable(
   if (field !== undefined) {
     const changes = isSettingsObject(patch[key]) ? patch[key][entry] : undefined;
     if (changes === undefined) return true;
-    if (Array.isArray(patch.projectSettingsOverrideKeys))
+    if (key === "projectSettingsOverrides" && Array.isArray(patch.projectSettingsOverrideKeys))
       return !patch.projectSettingsOverrideKeys.includes(field);
     return isSettingsObject(changes) && !Object.hasOwn(changes, field);
   }
@@ -1608,6 +1616,8 @@ const make = Effect.gen(function* () {
       return yield* writeFileStringAtomically({
         filePath: settingsPath,
         contents: `${sparseSettingsJson}\n`,
+        // Another editor can replace the destination as soon as the rename lands.
+        beforeRename: statFileStamp,
         flush: true,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
@@ -2255,7 +2265,7 @@ const make = Effect.gen(function* () {
         const persisted = yield* persistSettingsSecrets(current, updated);
         const remaining = dropped.filter((entry) => stillDropped(entry, patch));
         const next = withMcpIssues(yield* normalizeServerSettings(persisted.settings), remaining);
-        const materialized = yield* Effect.uninterruptibleMask(() =>
+        const { materialized, stamp } = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             materializedCache = undefined;
             const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
@@ -2271,10 +2281,9 @@ const make = Effect.gen(function* () {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(writeExit.cause);
             }
-            return materializedExit.value;
+            return { materialized: materializedExit.value, stamp: writeExit.value };
           }),
         );
-        lastSettingsFileStamp = yield* statFileStamp(settingsPath);
         yield* Cache.set(settingsCache, cacheKey, {
           settings: next,
           storedHeavySlots: slots,
@@ -2283,6 +2292,7 @@ const make = Effect.gen(function* () {
           blank: false,
           fromFile: true,
         });
+        lastSettingsFileStamp = stamp ?? null;
         yield* emitChange(next);
         return resolveTextGenerationProvider(materialized);
       }),
@@ -2349,26 +2359,6 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const watchFileChanges = (filePath: string) => {
-    const directory = pathService.dirname(filePath);
-    const fileName = pathService.basename(filePath);
-    const resolvedFilePath = pathService.resolve(filePath);
-    return fs.watch(directory).pipe(
-      // Running out of watches must not cancel the independent symlink and startup checks.
-      Stream.catchCause((cause) =>
-        Stream.fromEffect(
-          Effect.logWarning("Settings directory watch unavailable", { cause }),
-        ).pipe(Stream.drain),
-      ),
-      Stream.filter(
-        (event) =>
-          event.path === fileName ||
-          event.path === filePath ||
-          pathService.resolve(directory, event.path) === resolvedFilePath,
-      ),
-    );
-  };
-
   const startWatcher = Effect.gen(function* () {
     const settingsDir = pathService.dirname(settingsPath);
 
@@ -2385,6 +2375,37 @@ const make = Effect.gen(function* () {
 
     const revalidateAndEmitSafely = revalidateAndEmit.pipe(Effect.ignoreCause({ log: true }));
 
+    // Open one directory watch and attach both consumers synchronously in `watcherScope`
+    // before `start` returns, so writes immediately after startup cannot miss the watch.
+    const rawWatch = yield* openWatchFiles(settingsDir, [pathService.basename(settingsPath)]).pipe(
+      Scope.provide(watcherScope),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Settings directory watch unavailable", { cause }).pipe(
+          Effect.as(Stream.empty as Stream.Stream<string, PlatformError.PlatformError>),
+        ),
+      ),
+    );
+    const watchEvents = yield* PubSub.unbounded<string>();
+    const directWatch = Stream.fromSubscription(
+      yield* PubSub.subscribe(watchEvents).pipe(Scope.provide(watcherScope)),
+    );
+    const linkWatch = Stream.fromSubscription(
+      yield* PubSub.subscribe(watchEvents).pipe(Scope.provide(watcherScope)),
+    );
+    yield* rawWatch.pipe(
+      // Running out of watches must not cancel the independent symlink and startup checks.
+      Stream.catchCause((cause) =>
+        Stream.fromEffect(
+          Effect.logWarning("Settings directory watch unavailable", { cause }),
+        ).pipe(Stream.drain),
+      ),
+      Stream.runForEach((name) => PubSub.publish(watchEvents, name)),
+      Effect.ignoreCause({ log: true }),
+      Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>),
+      Effect.forkIn(watcherScope),
+      Effect.asVoid,
+    );
+
     // A target can be atomically replaced before a second directory watch attaches.
     // Capture its identity before start returns; stat follows repointed and dangling links.
     const targetStamp = fs.stat(settingsPath).pipe(
@@ -2397,7 +2418,7 @@ const make = Effect.gen(function* () {
     const stampAtStart = yield* targetStamp;
     const initialStamp = yield* linkedStamp;
     const linkTargetEvents = Stream.make(initialStamp).pipe(
-      Stream.concat(watchFileChanges(settingsPath).pipe(Stream.mapEffect(() => linkedStamp))),
+      Stream.concat(linkWatch.pipe(Stream.mapEffect(() => linkedStamp))),
       Stream.changes,
       Stream.switchMap(
         Option.match({
@@ -2421,7 +2442,7 @@ const make = Effect.gen(function* () {
     // Editors emit multiple events per save (truncate, write, rename) and
     // `fs.watch` can fire before the content has been flushed to disk.
     const debouncedSettingsEvents = Stream.merge(
-      watchFileChanges(settingsPath),
+      directWatch,
       Stream.merge(linkTargetEvents, editedMeanwhile),
     ).pipe(Stream.debounce(Duration.millis(100)));
 

@@ -4,6 +4,7 @@ import {
   buildMenuItems,
   getGitActionDisabledReason,
   requiresDefaultBranchConfirmation,
+  withReviewedPaths,
 } from "@t3tools/client-runtime/state/vcs";
 import {
   resolveThreadPullRequestChains,
@@ -181,7 +182,7 @@ function GitOverviewSheetContent(props: GitOverviewSheetProps) {
         navigation.goBack();
       }
       await gitActions.onRunSelectedThreadGitAction({
-        ...input,
+        ...withReviewedPaths(input, gitStatus.data),
         expectedBranch: branchName ?? null,
       });
     },

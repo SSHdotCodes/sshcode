@@ -10,12 +10,14 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 import * as Logger from "effect/Logger";
-import type * as Scope from "effect/Scope";
+import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -365,6 +367,9 @@ interface MadeUpProcess {
   readonly started?: number;
   readonly argv: ReadonlyArray<string>;
   readonly stdin: string;
+  /** What gets its output, and its errors when that is something else. */
+  readonly output?: string;
+  readonly errors?: string;
 }
 
 const agentPid = 4_194_300;
@@ -405,7 +410,9 @@ const inScope = (
     NodePath.join(group, "cgroup.procs"),
     processes.map(({ pid }) => `${pid}\n`).join(""),
   );
-  for (const { pid, ppid, pgid = pid, started = 123, argv, stdin } of processes) {
+  for (const process of processes) {
+    const { pid, ppid, pgid = pid, started = 123, argv, stdin } = process;
+    const { output = "socket:[4]", errors = output } = process;
     const proc = NodePath.join(cgroupRoot, "../proc", String(pid));
     NodeFS.rmSync(proc, { recursive: true, force: true });
     NodeFS.mkdirSync(NodePath.join(proc, "fd"), { recursive: true });
@@ -415,7 +422,9 @@ const inScope = (
     );
     NodeFS.writeFileSync(NodePath.join(proc, "cgroup"), `0::${controlGroup}\n`);
     NodeFS.writeFileSync(NodePath.join(proc, "cmdline"), `${argv.join("\0")}\0`);
-    NodeFS.symlinkSync(stdin, NodePath.join(proc, "fd/0"));
+    for (const [fd, target] of [stdin, output, errors].entries())
+      NodeFS.symlinkSync(target, NodePath.join(proc, `fd/${fd}`));
+    NodeFS.symlinkSync("/work", NodePath.join(proc, "cwd"));
   }
   units.set(unit, { activeState: "active", result: "success", controlGroup });
 };
@@ -428,6 +437,194 @@ const recordedIn = (stateDir: string): ReadonlyArray<{ readonly unit: string }> 
 const stopsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter(([, verb]) => verb === "stop");
 describe("AgentScope service", () => {
+  it.effect(
+    "finds a job's killed worker before cleanup and after a restart, without blaming another job",
+    () =>
+      withFakeSystemd(
+        ({ scope, restart, units, cgroupRoot, memory }) =>
+          Effect.gen(function* () {
+            memory.count = 7;
+            const start = () =>
+              scope.wrap({ command: "agent", args: [], name: "job", survivesRestart: true });
+            const first = yield* start();
+            const second = yield* start();
+            exitedAgent(units, cgroupRoot, first, { populated: true, oomKills: 2 });
+            exitedAgent(units, cgroupRoot, second, { populated: true, oomKills: 0 });
+            memory.count += 2;
+            const next = yield* restart;
+            expect(first.jobMemory).toBeDefined();
+            expect(yield* next.jobOom!(first.jobMemory!)).toBe("job");
+            expect(yield* next.jobOom!(second.jobMemory!)).toBeUndefined();
+            const path = NodePath.join(
+              cgroupRoot,
+              units.get(unitOf(second))!.controlGroup!,
+              "memory.events",
+            );
+            NodeFS.writeFileSync(path, "oom 4\noom_group_kill 1\n");
+            expect(yield* next.jobOom!(second.jobMemory!)).toBeUndefined();
+          }),
+        { shared: true },
+      ),
+  );
+
+  it.effect("reports only new shared kills, without assigning them to a single command", () =>
+    withFakeSystemd(
+      ({ scope, memory, restart }) =>
+        Effect.gen(function* () {
+          memory.count = 4;
+          const monitor = yield* scope.wrap({ command: "agent", args: [], name: "monitor" });
+          expect(monitor.jobMemory).toBeDefined();
+          expect(yield* scope.jobOom!(monitor.jobMemory!)).toBeUndefined();
+          memory.count++;
+          expect(yield* (yield* restart).jobOom!(monitor.jobMemory!)).toBe("shared");
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("two adopted commands share a scope, so even a fresh kill is uncertain", () =>
+    withFakeSystemd(
+      ({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const launch = yield* scope.wrap({
+            command: "agent",
+            args: [],
+            name: "claude",
+            threadId: "one",
+          });
+          const memory = { unit: unitOf(launch), scopeAtStart: 2 };
+          exitedAgent(units, cgroupRoot, launch, { populated: true, oomKills: 2 });
+          expect(yield* scope.jobOom!(memory)).toBeUndefined();
+          exitedAgent(units, cgroupRoot, launch, { populated: true, oomKills: 3 });
+          expect(yield* scope.jobOom!(memory)).toBe("shared");
+        }),
+      { shared: true },
+    ),
+  );
+
+  it.effect("uses only the vanished scope's own OOM record when its counter has gone", () =>
+    withFakeSystemd(
+      ({ scope, calls }) =>
+        Effect.gen(function* () {
+          const launch = yield* scope.wrap({ command: "agent", args: [], name: "monitor" });
+          expect(launch.jobMemory).toBeDefined();
+          expect(yield* scope.jobOom!(launch.jobMemory!)).toBe("job");
+          expect(calls.some((args) => args.includes(`USER_UNIT=${unitOf(launch)}`))).toBe(true);
+        }),
+      { journalTimestamp: "1234.123" },
+    ),
+  );
+
+  it.effect("a caller that stops waiting does not cut the slow start of systemd short", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const bin = yield* fs.makeTempDirectoryScoped({ prefix: "slow-systemd-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "slow-systemd-state-" });
+      for (const name of ["systemd-run", "systemctl", "journalctl"])
+        NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
+
+      let starts = 0;
+      const showStarted = yield* Deferred.make<void>();
+      const runner = ProcessRunner.ProcessRunner.of({
+        run: ({ command, args }) =>
+          Effect.gen(function* () {
+            if (args[1] === "show" && args[2]?.endsWith(".slice")) {
+              starts++;
+              yield* Deferred.succeed(showStarted, undefined);
+              yield* Effect.sleep("1500 millis");
+              return {
+                stdout: "ActiveState=inactive\nControlGroup=\n",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }
+            return {
+              stdout: NodePath.basename(command) === "journalctl" ? "1234.123 systemd: OOM\n" : "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      });
+
+      const scope = yield* make.pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, { PATH: bin, XDG_RUNTIME_DIR: bin }),
+        Effect.provideService(ProcessRunner.ProcessRunner, runner),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
+      );
+
+      // A recovering monitor waits a second for the answer, not for the whole start.
+      const first = yield* scope.jobOom!({ unit: "t3code-monitor-1.scope" }).pipe(
+        Effect.timeoutOption("1 second"),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(showStarted);
+      yield* TestClock.adjust("1 second");
+      expect(Option.isNone(yield* Fiber.join(first))).toBe(true);
+      yield* TestClock.adjust("500 millis");
+      expect(yield* scope.jobOom!({ unit: "t3code-monitor-2.scope" })).toBe("job");
+      expect(starts).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a server that closes while systemd starts launches no agent outside a scope", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const bin = yield* fs.makeTempDirectoryScoped({ prefix: "close-mid-systemd-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "close-mid-state-" });
+      for (const name of ["systemd-run", "systemctl", "journalctl", "claude", "env"])
+        NodeFS.writeFileSync(NodePath.join(bin, name), "#!/bin/sh\n", { mode: 0o755 });
+
+      const showStarted = yield* Deferred.make<void>();
+      const runner = ProcessRunner.ProcessRunner.of({
+        run: ({ args }) =>
+          Effect.gen(function* () {
+            if (args[1] === "show" && args[2]?.endsWith(".slice")) {
+              yield* Deferred.succeed(showStarted, undefined);
+              return yield* Effect.never;
+            }
+            return {
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      });
+
+      const layerScope = yield* Scope.make();
+      const scope = yield* make.pipe(
+        Effect.provideService(Scope.Scope, layerScope),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, { PATH: bin, XDG_RUNTIME_DIR: bin }),
+        Effect.provideService(ProcessRunner.ProcessRunner, runner),
+        Effect.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
+      );
+
+      const wrapped = yield* scope
+        .wrap({ command: "claude", args: [], name: "claude", threadId: "t1" })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(showStarted);
+      yield* Scope.close(layerScope, Exit.void);
+      const exit = yield* Fiber.await(wrapped);
+      expect(Exit.isFailure(exit)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("shares only memory across agents, helpers and durable jobs", () =>
     withFakeSystemd(
       ({ scope, calls, stateDir }) =>
@@ -1179,6 +1376,235 @@ describe("programs an idle agent leaves running", () => {
       { shared: true },
     ),
   );
+
+  describe("when a planned restart ends the agent", () => {
+    /** Claude Code's way: a child in its own group that writes into a file. */
+    const command = (host: { readonly stateDir: string }): MadeUpProcess => {
+      const output = NodePath.join(host.stateDir, "command.output");
+      NodeFS.writeFileSync(output, "epoch 1\n");
+      const [, own = ""] = NodeFS.readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ");
+      return {
+        pid: 4_194_307,
+        ppid: agentPid,
+        // Began together with this process, so it is as old.
+        started: Number(own.split(" ")[19]),
+        argv: ["bash", "-c", "python train.py"],
+        stdin: "/dev/null",
+        output,
+      };
+    };
+    const onLinux = NodeFS.existsSync("/proc/self/stat") ? it.effect : it.effect.skip;
+
+    onLinux("finds only commands that write into a file of their own", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const train = command(host);
+            const { unit } = yield* launch(host, [
+              mcpServer,
+              devServer,
+              train,
+              { ...train, pid: 4_194_308, output: "pipe:[5]" },
+              { ...train, pid: 4_194_309, errors: "pipe:[5]" },
+              { ...train, pid: 4_194_310, output: "/dev/null" },
+              { ...train, pid: 4_194_311, output: `${train.output} (deleted)` },
+              // What the command started, and one that would get the agent's own signals.
+              { ...train, pid: 4_194_312, ppid: train.pid },
+              { ...train, pid: 4_194_313, pgid: agentPid },
+            ]);
+            const found = yield* host.scope.ownOutput!(unit);
+            expect(found).toEqual([
+              {
+                pid: train.pid,
+                startTime: train.started,
+                ranMs: expect.any(Number),
+                commandLine: "bash -c python train.py",
+                cwd: "/work",
+                output: train.output,
+              },
+            ]);
+            expect(Math.abs(found[0]!.ranMs - process.uptime() * 1_000)).toBeLessThan(5_000);
+            expect(yield* host.scope.ownOutput!("t3code-claude-other.scope")).toEqual([]);
+          }),
+        { shared: true },
+      ),
+    );
+
+    onLinux("a closing output descriptor does not cost another command its handoff", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const train = command(host);
+            const closing = { ...train, pid: mcpServer.pid };
+            const { unit } = yield* launch(host, [train, closing]);
+            NodeFS.unlinkSync(
+              NodePath.join(host.cgroupRoot, "../proc", String(closing.pid), "fd/2"),
+            );
+            expect((yield* host.scope.ownOutput!(unit)).map(({ pid }) => pid)).toEqual([train.pid]);
+          }),
+        { shared: true },
+      ),
+    );
+
+    onLinux("ends the agent and its tools at once, and the next server finds the command", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const train = command(host);
+            const { unit } = yield* launch(host, [mcpServer, train]);
+            const programs = yield* host.scope.ownOutput!(unit);
+            const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+            try {
+              yield* host.scope.endLeaving!(unit);
+              expect(kill.mock.calls).toEqual([]);
+              expect(
+                yield* host.scope.leave!({ unit, threadId: "a", instanceId: "work", programs }),
+              ).toBe(true);
+              expect(recordedIn(host.stateDir)).toHaveLength(1);
+              yield* host.scope.endLeaving!(unit);
+              yield* host.scope.endLeaving!(unit);
+              expect(kill.mock.calls).toEqual([
+                [agentPid, "SIGKILL"],
+                [mcpServer.pid, "SIGKILL"],
+              ]);
+              inScope(host, ownedAgentSlice(host.stateDir), unit, [train]);
+              yield* host.scope.stop(unit);
+              expect(stopsOf(host.calls)).toEqual([]);
+
+              const next = yield* host.restart;
+              expect(yield* next.goesOn!(unit)).toBe(true);
+              yield* next.endLeft!({ threadId: "a" });
+              expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+              expect(kill.mock.calls).toHaveLength(2);
+            } finally {
+              kill.mockRestore();
+            }
+          }),
+        { shared: true },
+      ),
+    );
+
+    for (const closed of [false, true])
+      onLinux(
+        `keeps enough to finish a job interrupted before the monitor journal write (closed: ${closed})`,
+        () =>
+          withFakeSystemd(
+            (host) =>
+              Effect.gen(function* () {
+                const train = command(host);
+                const { unit } = yield* launch(host, [train]);
+                const programs = yield* host.scope.ownOutput!(unit);
+                const adopting = [
+                  {
+                    pid: train.pid,
+                    startTime: train.started!,
+                    cwd: "/work",
+                    output: train.output!,
+                    adoptedFrom: ["train"],
+                    startedAt: 1,
+                    description: "Train",
+                  },
+                ];
+                expect(
+                  yield* host.scope.leave!({
+                    unit,
+                    threadId: "a",
+                    instanceId: "work",
+                    programs,
+                    adopting,
+                  }),
+                ).toBe(true);
+                const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+                try {
+                  // A clean shutdown can also have lost the second write.
+                  if (closed) {
+                    yield* host.scope.endLeaving!(unit);
+                    inScope(host, ownedAgentSlice(host.stateDir), unit, [train]);
+                  }
+                  const next = yield* host.restart;
+                  expect(yield* next.left!).toMatchObject([{ threadId: "a", adopting }]);
+                  inScope(host, ownedAgentSlice(host.stateDir), unit, [train]);
+                  const again = yield* host.restart;
+                  expect(yield* again.left!).toMatchObject([{ threadId: "a", adopting }]);
+                  expect(kill.mock.calls).toEqual([[agentPid, "SIGKILL"]]);
+                } finally {
+                  kill.mockRestore();
+                }
+              }),
+            { shared: true },
+          ),
+      );
+
+    onLinux("a failed adoption never ends a previous update's jobs of the same chat", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const previous = yield* launch(host, [devServer]);
+            yield* previous.handOver();
+            const { unit } = yield* launch(host, [command(host)]);
+            const programs = yield* host.scope.ownOutput!(unit);
+            expect(
+              yield* host.scope.leave!({ unit, threadId: "a", instanceId: "work", programs }),
+            ).toBe(true);
+            yield* host.scope.endLeft!({ threadId: "a", unit });
+            expect(stopsOf(host.calls)).toEqual([["--user", "stop", "--no-block", unit]]);
+            expect(yield* host.scope.goesOn!(previous.unit)).toBe(true);
+          }),
+        { shared: true },
+      ),
+    );
+
+    onLinux("when the second save fails, keeps just the command already journaled", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const train = command(host);
+            const dropped = { ...train, pid: mcpServer.pid };
+            const { unit } = yield* launch(host, [train, dropped]);
+            const programs = yield* host.scope.ownOutput!(unit);
+            const owner = { unit, threadId: "a", instanceId: "work" };
+            expect(yield* host.scope.leave!({ ...owner, programs })).toBe(true);
+            // The first scope file was saved. A full disk prevents replacing it.
+            const file = NodePath.join(host.stateDir, "left-programs.json");
+            NodeFS.renameSync(file, file + ".original");
+            NodeFS.mkdirSync(file);
+            const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+            try {
+              yield* host.scope.endLeaving!(
+                unit,
+                programs.filter(({ pid }) => pid === train.pid),
+              );
+              expect(kill.mock.calls).toEqual([
+                [agentPid, "SIGKILL"],
+                [dropped.pid, "SIGKILL"],
+              ]);
+            } finally {
+              kill.mockRestore();
+            }
+          }),
+        { shared: true },
+      ),
+    );
+
+    onLinux("keeps nothing once the command has ended or its pid means something else", () =>
+      withFakeSystemd(
+        (host) =>
+          Effect.gen(function* () {
+            const train = command(host);
+            const { unit } = yield* launch(host, [train]);
+            const programs = yield* host.scope.ownOutput!(unit);
+            const leave = host.scope.leave!({ unit, threadId: "a", instanceId: "work", programs });
+            const group = ownedAgentSlice(host.stateDir);
+            inScope(host, group, unit, [theAgent, { ...train, started: 789 }]);
+            expect(yield* leave).toBe(false);
+            inScope(host, group, unit, [theAgent]);
+            expect(yield* leave).toBe(false);
+            expect(recordedIn(host.stateDir)).toEqual([]);
+          }),
+        { shared: true },
+      ),
+    );
+  });
 
   it.effect("cannot stop a later invocation of the same unit name", () =>
     withFakeSystemd(

@@ -1,6 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - a plain stat is the cache fingerprint, as in the Antigravity reader.
 import * as NodeFS from "node:fs";
 
+import type { ProviderInstanceId } from "@t3tools/contracts";
 import type { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
 import type {
   ProviderUsageReader,
@@ -85,6 +86,9 @@ const statSidecar = (
       if (!stat.isFile() || !ownedByCurrentUser(stat, currentUid, platform)) {
         return { kind: "unsafe" };
       }
+      // Our own read can create a zero-length WAL. It has no frames and
+      // must pass the same file and owner checks as a populated one.
+      if (file.endsWith("-wal") && stat.size === 0n) return { kind: "missing" };
       const identity = `${stat.dev}:${stat.ino}`;
       return {
         kind: "ok",
@@ -132,7 +136,9 @@ const fingerprintOf = (
     }
     return {
       identity: main.identity,
-      stamp: `${main.stamp}/${wal.kind === "ok" ? wal.stamp : "-"}/${shm.kind === "ok" ? shm.stamp : "-"}/${journal.kind === "ok" ? journal.stamp : "-"}`,
+      // Rows only ever change in these files. The `-shm` index is checked above but left out:
+      // opening the database to read it writes there, so every scan would look like a change.
+      stamp: `${main.stamp}/${wal.kind === "ok" ? wal.stamp : "-"}/${journal.kind === "ok" ? journal.stamp : "-"}`,
     };
   });
 
@@ -201,8 +207,9 @@ export function registryDatabaseUsage<Cursor>(source: {
               fingerprint: fingerprint.stamp,
               minTimestampMs: minTimestampOf(read.success.records),
             };
-            // A commit between the SELECT and stat must not mark earlier rows current.
-            if (after?.stamp === fingerprint.stamp) remember(database, entry);
+            // Kept under the stamp from before the read. After a commit during it the next scan
+            // sees another one, and goes on from the cursor instead of from the first row.
+            if (after?.identity === fingerprint.identity) remember(database, entry);
             return Result.succeed(entry);
           }
           return Result.fail(read.failure);
@@ -229,35 +236,50 @@ export function registryDatabaseUsage<Cursor>(source: {
       settings,
     }) {
       const scans: ProviderUsageScan[] = [];
-      const seen = new Set<string>();
+      const stores = new Map<
+        string,
+        {
+          target: DatabaseTarget;
+          instance: (typeof instances)[number];
+          ids: ProviderInstanceId[];
+        }
+      >();
       const currentUid = resolveUid();
       const platform = yield* HostProcess.Platform;
       for (const instance of instances) {
         if (instance.config?.agentId !== source.provider) continue;
         const target = yield* source.database(instance.environment);
         if (target === null) continue;
+        const shared = stores.get(target.database);
+        if (shared) shared.ids.push(instance.instanceId);
+        else stores.set(target.database, { target, instance, ids: [instance.instanceId] });
+      }
+      for (const { target, instance, ids } of stores.values()) {
+        if (filterInstanceIds && !ids.some((id) => filterInstanceIds.has(id))) continue;
         const { dir, database } = target;
         // The account column shows this; without it the page falls back to the instance id.
         const displayName =
           instance.displayName?.trim() ||
           settings.providerInstances?.[instance.instanceId]?.displayName?.trim() ||
           source.name;
-        if (seen.has(database)) continue;
-        seen.add(database);
-        if (filterInstanceIds && !filterInstanceIds.has(instance.instanceId)) continue;
+        const identity = {
+          dir,
+          instanceId: instance.instanceId,
+          displayName,
+          ...(ids.length > 1 ? { instanceIds: ids } : {}),
+        };
         const fingerprint = yield* fingerprintOf(target, currentUid, platform);
         if (fingerprint === null) {
           cache.delete(database);
-          scans.push({ dir, instanceId: instance.instanceId, displayName, files: null });
+          if (!filterInstanceIds || filterInstanceIds.has(instance.instanceId))
+            scans.push({ dir, instanceId: instance.instanceId, displayName, files: null });
           continue;
         }
         const previous = cache.get(database);
         const cached = previous?.identity === fingerprint.identity ? previous : undefined;
         if (cached !== undefined && cached.fingerprint === fingerprint.stamp) {
           scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
+            ...identity,
             files: [
               {
                 path: database,
@@ -273,9 +295,7 @@ export function registryDatabaseUsage<Cursor>(source: {
             Effect.forkDetach,
           );
           scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
+            ...identity,
             refreshing: true as const,
             files:
               cached === undefined
@@ -292,9 +312,7 @@ export function registryDatabaseUsage<Cursor>(source: {
         const read = yield* refreshDatabase(target, fingerprint, currentUid, platform);
         if (Result.isFailure(read)) {
           scans.push({
-            dir,
-            instanceId: instance.instanceId,
-            displayName,
+            ...identity,
             status: "partial",
             message: `${source.name}'s usage history could not be read.`,
             files:
@@ -310,9 +328,7 @@ export function registryDatabaseUsage<Cursor>(source: {
           continue;
         }
         scans.push({
-          dir,
-          instanceId: instance.instanceId,
-          displayName,
+          ...identity,
           files: [
             {
               path: database,

@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { useState } from "react";
 
 import { getLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
 
@@ -16,6 +17,26 @@ export function readWorkspaceHtmlScripts(environmentId: string, absolutePath: st
 
 export function useWorkspaceHtmlScripts(environmentId: string, absolutePath: string) {
   return useLocalStorage(storageKey(environmentId, absolutePath), false, Schema.Boolean);
+}
+
+/**
+ * The same choice for an attachment, whose bytes never change. A draft's file has no id until it
+ * is uploaded, so its answer lasts as long as the file is open.
+ */
+export function useAttachmentHtmlScripts(
+  asset: { readonly environmentId: string; readonly attachmentId: string } | undefined,
+  file: Blob | null,
+) {
+  const [remembered, setRemembered] = useWorkspaceHtmlScripts(
+    asset?.environmentId ?? "",
+    `attachment:${asset?.attachmentId ?? ""}`,
+  );
+  const [allowedFile, setAllowedFile] = useState<Blob | null>(null);
+  if (asset !== undefined) return [remembered, setRemembered] as const;
+  return [
+    file !== null && allowedFile === file,
+    (allowed: boolean) => setAllowedFile(allowed ? file : null),
+  ] as const;
 }
 
 export function WorkspaceHtmlScriptsBar(props: {

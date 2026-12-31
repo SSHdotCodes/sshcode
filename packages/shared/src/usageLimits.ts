@@ -5,7 +5,9 @@
  *
  * @module usageLimits
  */
+import { localDateTimeFormatter } from "./dayTime.ts";
 import {
+  type AnnouncedReset,
   type EnvironmentId,
   type UsageLimitsReport,
   type ProviderInstanceId,
@@ -511,17 +513,17 @@ function awayReadingAt(limits: ServerProviderUsageLimits, now: number): number |
   return now - at > AWAY_READING_LIVE_MS ? at : null;
 }
 
-const asOfClock = new Intl.DateTimeFormat(undefined, {
+const asOfClock = localDateTimeFormatter(undefined, {
   hour: "numeric",
   minute: "2-digit",
   hour12: true,
 });
-const asOfDay = new Intl.DateTimeFormat(undefined, {
+const asOfDay = localDateTimeFormatter(undefined, {
   year: "numeric",
   month: "numeric",
   day: "numeric",
 });
-const asOfDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const asOfDate = localDateTimeFormatter(undefined, { month: "short", day: "numeric" });
 
 /**
  * `5:23 PM`, or `Nov 19, 5:23 PM` from another day, in the device's time zone and on a 12-hour
@@ -1368,6 +1370,74 @@ function effectiveWindowStart(
   return Number.isFinite(restarted) && restarted > openedAt && restarted < resetsAt
     ? restarted
     : openedAt;
+}
+
+/** A reset that is this late may still come: these posts name a time of day at best. */
+const RESET_GRACE_MS = 3 * 60 * MINUTE;
+
+/**
+ * When the early reset a provider announced should reach this limit, or null: none was, it has
+ * come, it never came, or the limit's own reset is sooner. A late one is due any minute.
+ */
+export function announcedResetMillis(
+  window: ServerProviderUsageWindow,
+  now: number,
+): number | null {
+  if (window.announcedResetAt === undefined) return null;
+  const by = Date.parse(window.announcedResetAt);
+  if (!Number.isFinite(by) || now >= by + RESET_GRACE_MS) return null;
+  const at = Math.max(by, now + 15 * MINUTE);
+  const own = resetMillis(window);
+  return own !== null && own <= at ? null : at;
+}
+
+/** Puts a driver's announced early reset on the weekly and monthly limits it is still to reach. */
+export function withAnnouncedReset<T extends Pick<ServerProviderUsageLimits, "windows">>(
+  limits: T,
+  announced: AnnouncedReset | undefined,
+  now: number,
+): T {
+  if (announced === undefined && !limits.windows.some((window) => window.announcedResetAt))
+    return limits;
+  const saidAt = Date.parse(announced?.saidAt ?? "");
+  return {
+    ...limits,
+    windows: limits.windows.map(({ announcedResetAt: _before, ...window }) => {
+      if (
+        announced === undefined ||
+        !(Date.parse(announced.by) > saidAt) ||
+        (window.kind !== "weekly" && window.kind !== "monthly") ||
+        window.informational === true ||
+        // The counter has started again since.
+        (window.restartedAt !== undefined && Date.parse(window.restartedAt) > saidAt)
+      )
+        return window;
+      const reset = { ...window, announcedResetAt: announced.by };
+      return announcedResetMillis(reset, now) === null ? window : reset;
+    }),
+  };
+}
+
+/**
+ * Use the earlier deadline for forecasts without changing the provider's reported reset.
+ */
+export function untilAnnouncedReset(
+  window: ServerProviderUsageWindow,
+  now: number,
+): ServerProviderUsageWindow {
+  const at = announcedResetMillis(window, now);
+  if (at === null) return window;
+  const { announcedResetAt: _said, resetsAt: _own, windowDurationMins: _whole, ...rest } = window;
+  const own = resetMillis(window);
+  const minutes = window.windowDurationMins ?? (window.kind === "weekly" ? 7 * 24 * 60 : 0);
+  const start = own === null || minutes <= 0 ? null : own - minutes * MINUTE;
+  return {
+    ...rest,
+    resetsAt: DateTime.formatIso(DateTime.makeUnsafe(at)),
+    ...(start === null || start >= at
+      ? {}
+      : { windowDurationMins: Math.max(1, Math.round((at - start) / MINUTE)) }),
+  };
 }
 
 /** When a weekly counter last started from zero: its reset, or a restart since. */

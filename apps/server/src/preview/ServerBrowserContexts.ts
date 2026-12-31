@@ -50,6 +50,27 @@ const wasmTrapArgs = async (chromium: Launcher) => {
   return disabled ? { disabled, args: [`${disabled},WebAssemblyTrapHandler`] } : undefined;
 };
 
+// Full Chrome blocks unsolicited popups itself. Its headless shell only has
+// --block-new-web-contents, which also breaks windows opened by real clicks.
+// Keep named targets available for navigation and reusing existing windows.
+const withPopupBlocking = async (context: BrowserContext, executablePath: string) => {
+  if (!/(?:^|[/\\])chrome-headless-shell(?:\.exe)?$/i.test(executablePath)) return context;
+  try {
+    await context.addInitScript(`(() => {
+      const open = window.open.bind(window);
+      window.open = function (...args) {
+        const target = args[1];
+        if ((!target || String(target).toLowerCase() === "_blank") && !navigator.userActivation.isActive) return null;
+        return open(...args);
+      };
+    })();`);
+    return context;
+  } catch (cause) {
+    await context.close().catch(constVoid);
+    throw cause;
+  }
+};
+
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_COOKIE_DEBOUNCE_MS = 1_000;
 const MAX_LEGACY_TOTAL_ORIGINS = 64;
@@ -238,7 +259,7 @@ export class ServerBrowserContexts {
   private readonly contextIdleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly sharedContexts = new Set<BrowserContext>();
   private pendingSharedContexts = 0;
-  private browser: Promise<Browser> | undefined;
+  private browser: Promise<{ browser: Browser; executablePath: string }> | undefined;
   private browserIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private closing: Promise<void> | undefined;
 
@@ -328,7 +349,7 @@ export class ServerBrowserContexts {
       )
         return;
       this.browser = undefined;
-      void launched.then((browser) => browser.close()).catch(constVoid);
+      void launched.then(({ browser }) => browser.close()).catch(constVoid);
     }, this.idleTimeoutMs);
     if (typeof timer === "object" && timer !== null && "unref" in timer) timer.unref();
     this.browserIdleTimer = timer;
@@ -395,7 +416,7 @@ export class ServerBrowserContexts {
             this.browser = undefined;
           }
         });
-        return browser;
+        return { browser, executablePath: options.executablePath };
       });
       this.browser = launched;
       void launched.catch(() => {
@@ -747,8 +768,11 @@ export class ServerBrowserContexts {
       this.cancelBrowserIdle();
       this.pendingSharedContexts += 1;
       try {
-        const browser = await this.sharedBrowser();
-        const context = await browser.newContext(contextOptions);
+        const { browser, executablePath } = await this.sharedBrowser();
+        const context = await withPopupBlocking(
+          await browser.newContext(contextOptions),
+          executablePath,
+        );
         this.trackSharedContext(context);
         return context;
       } finally {
@@ -808,7 +832,10 @@ export class ServerBrowserContexts {
               },
             }
           : contextOptions;
-        context = await dedicatedBrowser.newContext(newContextOptions);
+        context = await withPopupBlocking(
+          await dedicatedBrowser.newContext(newContextOptions),
+          options.executablePath,
+        );
       } catch (cause) {
         this.liveOwnerBrowsers.delete(dedicatedBrowser);
         await dedicatedBrowser.close().catch(constVoid);
@@ -886,9 +913,10 @@ export class ServerBrowserContexts {
     const options = await this.launchOptions();
     const { chromium } = loadPlaywright();
     await NodeFSP.mkdir(directory, { recursive: true });
-    return await this.launch(options, () =>
+    const context = await this.launch(options, () =>
       chromium.launchPersistentContext(directory, { ...options, ...contextOptions }),
     );
+    return withPopupBlocking(context, options.executablePath);
   }
 
   private trackBinding(context: BrowserContext, profileId: string, binding: BrowserProfileBinding) {
@@ -911,7 +939,8 @@ export class ServerBrowserContexts {
     this.cancelBrowserIdle();
     this.pendingSharedContexts += 1;
     try {
-      const context = await (await this.sharedBrowser()).newContext();
+      const { browser, executablePath } = await this.sharedBrowser();
+      const context = await withPopupBlocking(await browser.newContext(), executablePath);
       this.trackSharedContext(context);
       try {
         const page = await context.newPage();
@@ -1020,7 +1049,7 @@ export class ServerBrowserContexts {
     );
     await Promise.allSettled(this.clearing.values());
     const shared = await this.browser?.catch(() => undefined);
-    await shared?.close().catch(constVoid);
+    await shared?.browser.close().catch(constVoid);
     await Promise.allSettled([...this.liveOwnerBrowsers].map((owner) => owner.close()));
     this.liveOwnerBrowsers.clear();
     this.options.sealedProfiles?.dispose();

@@ -1167,9 +1167,7 @@ const ASLEEP_TICK_OVERRUN_MS = 15_000;
  * plain sleep ends the moment the Mac wakes. A tick that ran far over was spent
  * asleep and counts for nothing, which also leaves time to read what piled up.
  */
-export const sleepWhileAwake = Effect.fn("ProviderFailure.sleepWhileAwake")(function* (
-  millis: number,
-) {
+export const sleepWhileAwake = Effect.fnUntraced(function* (millis: number) {
   let awake = 0;
   while (awake < millis) {
     const tick = Math.min(AWAKE_TICK_MS, millis - awake);

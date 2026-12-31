@@ -256,6 +256,7 @@ function makeLocalCommandHarness(input: {
   readonly worktreePath?: string;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly previousNativeSession?: boolean;
+  readonly hasRestartPrompt?: () => Effect.Effect<boolean>;
   readonly background?: {
     entries: BackgroundCompactionService.BackgroundCompactions["Service"];
     enabled: boolean;
@@ -582,6 +583,7 @@ function makeLocalCommandHarness(input: {
                         lastError: null,
                       },
                       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+                      hasRestartPrompt: input.hasRestartPrompt,
                       resumeThread: ({
                         providerThread: current,
                       }: {
@@ -1931,6 +1933,37 @@ effectIt.effect(
     }),
 );
 
+effectIt.effect.each([true, false])(
+  "tells the agent whether the conversation to load ever took a prompt: %s",
+  (hasTurns) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Continue" });
+      const providerThread = harness.projection().providerThreads[0]!;
+      const nativeThreadRef = {
+        driver: providerThread.driver,
+        nativeId: "the-loaded-one",
+        strength: "strong" as const,
+      };
+      harness.setProjection({
+        ...harness.projection(),
+        providerThreads: [{ ...providerThread, nativeThreadRef }],
+        attempts: harness.projection().attempts.map((attempt) => ({
+          ...attempt,
+          providerThreadId: providerThread.id,
+          nativeThreadId: hasTurns ? nativeThreadRef.nativeId : "an-earlier-one",
+        })),
+      });
+      const resumeThread = vi.fn((_input: { readonly hasTurns?: boolean }) =>
+        Effect.die("only the question matters here"),
+      );
+      harness.open.mockImplementation(() =>
+        Effect.succeed({ driver: providerThread.driver, resumeThread } as never),
+      );
+      yield* harness.start.pipe(Effect.exit);
+      expect(resumeThread.mock.calls[0]?.[0].hasTurns).toBe(hasTurns);
+    }),
+);
+
 effectIt.effect.each([
   ["whose messages are only in it is not answered by a new one", undefined, false],
   ["whose messages are here goes on in a new one", "v1_import", true],
@@ -2418,6 +2451,45 @@ effectIt.effect("preserves the quota inside an ACP session setup refusal", () =>
   }),
 );
 
+effectIt.effect("a remote subagent refused at setup still checks its limit after a restart", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      ensureThreadFailure: new AcpRequestError({
+        code: 429,
+        errorMessage: "Usage limit reached. Resets at 2026-12-01T00:00Z.",
+      }),
+    });
+    const projection = harness.projection();
+    const parentThreadId = ThreadId.make("lead");
+    harness.setProjection({
+      ...projection,
+      thread: {
+        ...projection.thread,
+        lineage: {
+          rootThreadId: parentThreadId,
+          parentThreadId,
+          parentEnvironmentId: EnvironmentId.make("other"),
+          relationshipToParent: "subagent",
+        },
+      },
+    });
+    yield* harness.startWithRetry;
+    const run = harness.projection().runs.at(-1)!;
+    expect(run.status).toBe("failed");
+    expect(harness.writeIfRunCurrent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: run.id,
+        effects: [
+          expect.objectContaining({
+            request: { type: "provider-continuation.await", sourceRunId: run.id },
+          }),
+        ],
+      }),
+    );
+  }),
+);
+
 effectIt.effect("settles the run even if decoding its optional reset time throws", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
@@ -2887,6 +2959,123 @@ effectIt.effect.each(["/compact", "/review the last commit"])(
       expect(input?.message.text).toBe(text);
       expect(input?.run.carriedTaskIds).toBeUndefined();
       expect(chatControls.consumeSubagentNotice(threadId, true)).toBe(true);
+    }),
+);
+
+effectIt.effect.each(["lost", "saved", "answered", "second restart"] as const)(
+  "a restart checks whether a turn that looked running reached its provider (%s)",
+  (state) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue the task",
+        driver: ProviderDriverKind.make("grok"),
+        failReadsAfterRunning: true,
+        hasRestartPrompt: () => Effect.succeed(state === "saved"),
+      });
+      const projection = harness.projection();
+      const run = projection.runs[0]!;
+      const thread = projection.providerThreads[0]!;
+      const original = {
+        ...run,
+        id: RunId.make("interrupted"),
+        ordinal: 1,
+        status: "cancelled" as const,
+        activeAttemptId: RunAttemptId.make("interrupted-attempt"),
+        userMessageId: MessageId.make("interrupted-message"),
+        startedAt: run.requestedAt,
+        completedAt: run.requestedAt,
+      };
+      const interrupted = {
+        ...original,
+        id: RunId.make("cut-again"),
+        activeAttemptId: null,
+        userMessageId: MessageId.make("cut-again-message"),
+        ordinal: 2,
+        restartContinuationOfRunId: original.id,
+      };
+      const earlier = state === "second restart" ? [original, interrupted] : [original];
+      const request = {
+        ...projection.messages[0]!,
+        id: original.userMessageId,
+        runId: original.id,
+        text: "Check this map",
+        attachments: [
+          {
+            type: "image" as const,
+            id: "map",
+            name: "map.png",
+            mimeType: "image/png",
+            sizeBytes: 35,
+          },
+        ],
+      };
+      const turnId = ProviderTurnId.make("turn:interrupted");
+      harness.setProjection({
+        ...projection,
+        providerThreads: [
+          {
+            ...thread,
+            status: "idle",
+            nativeThreadRef: { driver: thread.driver, nativeId: "saved", strength: "strong" },
+          },
+        ],
+        runs: [...earlier, { ...run, ordinal: 3, restartContinuationOfRunId: earlier.at(-1)!.id }],
+        messages: [request, ...projection.messages],
+        attempts: [
+          {
+            ...projection.attempts[0]!,
+            id: original.activeAttemptId,
+            runId: original.id,
+            status: "cancelled",
+            nativeThreadId: "saved",
+          },
+          ...projection.attempts,
+        ],
+        providerTurns: [
+          {
+            id: turnId,
+            providerThreadId: thread.id,
+            runAttemptId: original.activeAttemptId,
+            nodeId: run.rootNodeId!,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "cancelled",
+            startedAt: run.requestedAt,
+            completedAt: run.requestedAt,
+          },
+        ],
+        turnItems:
+          state === "answered"
+            ? [
+                {
+                  id: TurnItemId.make("reply"),
+                  threadId: run.threadId,
+                  runId: original.id,
+                  nodeId: original.rootNodeId,
+                  providerThreadId: thread.id,
+                  providerTurnId: turnId,
+                  type: "assistant_message",
+                  messageId: MessageId.make("answer"),
+                  text: "On it",
+                  status: "completed",
+                  streaming: false,
+                  title: null,
+                  parentItemId: null,
+                  nativeItemRef: null,
+                  ordinal: 1,
+                  startedAt: run.requestedAt,
+                  completedAt: run.requestedAt,
+                  updatedAt: run.requestedAt,
+                },
+              ]
+            : [],
+      });
+      yield* harness.start;
+      const sent = harness.startRootRun.mock.calls[0]![0].message;
+      const lost = state === "lost" || state === "second restart";
+      expect(sent.text.match(/Check this map/g) ?? []).toHaveLength(lost ? 1 : 0);
+      expect(sent.attachments).toEqual(lost ? request.attachments : []);
+      expect(sent.text).toContain("Continue the task");
     }),
 );
 

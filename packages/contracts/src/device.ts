@@ -430,6 +430,8 @@ export class DeviceOperationError extends Schema.TaggedError<DeviceOperationErro
   },
 ) {
   override get message(): string {
+    if (this.operation === "shutdown.lookupSession")
+      return "No device was turned off. Open the device in this chat first.";
     const explanation = {
       command_failed: `The device did not do this${this.exitCode === undefined ? "" : ` (error ${this.exitCode})`}. Try again.`,
       request_failed: "The devices did not answer. Refresh the list, then try again.",
@@ -469,12 +471,38 @@ export type DeviceError = typeof DeviceError.Type;
 // MCP tool shapes. Kept next to the RPC shapes so the tool surface and the
 // panel describe devices the same way.
 
+/** A device as an agent reads it. `platform` is omitted when `version` already names it; what else is left out is the usual case. */
+export const DeviceToolDevice = Schema.Struct({
+  id: DeviceId,
+  platform: Schema.optionalKey(DeviceSummary.fields.platform),
+  name: DeviceSummary.fields.name,
+  version: DeviceSummary.fields.version,
+  /** Omitted for this computer. */
+  hostId: Schema.optionalKey(DeviceHostId),
+  booted: Schema.optionalKey(Schema.Literal(true)),
+  physical: Schema.optionalKey(Schema.Literal(true)),
+});
+export type DeviceToolDevice = typeof DeviceToolDevice.Type;
+
+export const DeviceToolHost = Schema.Struct({
+  id: DeviceHostId,
+  label: DeviceHostSummary.fields.label,
+  platforms: DeviceHostSummary.fields.platforms,
+  toolInspectionError: DeviceHostSummary.fields.toolInspectionError,
+  /** Present (false) while the first use still has to install it. */
+  hubInstalled: Schema.optionalKey(Schema.Literal(false)),
+  agentDeviceInstalled: Schema.optionalKey(Schema.Literal(false)),
+});
+export type DeviceToolHost = typeof DeviceToolHost.Type;
+
 export const DeviceToolListResult = Schema.Struct({
   hostStatuses: DeviceServiceState.fields.hostStatuses,
-  hosts: Schema.Array(DeviceHostSummary),
-  devices: Schema.Array(DeviceSummary),
+  hosts: Schema.Array(DeviceToolHost),
+  devices: Schema.Array(DeviceToolDevice),
   /** Devices already open in this thread's Device panel. */
-  open: Schema.Array(Schema.Struct({ hostId: DeviceHostId, deviceId: DeviceId })),
+  open: Schema.Array(
+    Schema.Struct({ hostId: Schema.optionalKey(DeviceHostId), deviceId: DeviceId }),
+  ),
 });
 export type DeviceToolListResult = typeof DeviceToolListResult.Type;
 
@@ -500,7 +528,7 @@ export const DeviceToolOpenInput = Schema.Struct({
 export type DeviceToolOpenInput = typeof DeviceToolOpenInput.Type;
 
 export const DeviceToolOpenResult = Schema.Struct({
-  device: DeviceSummary,
+  device: DeviceToolDevice,
   /** Ready-to-run agent-device invocation pinned to this device. */
   agentDevice: Schema.Struct({
     command: Schema.String,
@@ -523,7 +551,7 @@ export const DeviceToolTargetInput = Schema.Struct({
 export type DeviceToolTargetInput = typeof DeviceToolTargetInput.Type;
 
 export const DeviceToolScreenshotResult = Schema.Struct({
-  device: DeviceSummary,
+  device: DeviceToolDevice,
   screenshot: Schema.Struct({
     mimeType: Schema.Literal("image/png"),
     data: Schema.String,

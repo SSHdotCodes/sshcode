@@ -59,6 +59,8 @@ it("pauses out of view and catches up at the original second boundaries even wit
     expect(host.textContent).toBe("Thinking· 6s");
     const mark = host.querySelector("svg");
     expect(mark).not.toBeNull();
+    // A transform directly on the SVG wakes the main thread at every refresh.
+    expect(mark?.closest(".live-status-mark")).toBeInstanceOf(HTMLElement);
     await act(() => {
       motion.matches = true;
       motion.dispatchEvent(new Event("change"));

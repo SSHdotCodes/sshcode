@@ -89,7 +89,7 @@ const ANCHOR_QUERY = `SELECT session_id, node_id, created_at,
   (SELECT COUNT(*) FROM message_nodes WHERE row_id >= ?) AS preceding
   FROM message_nodes WHERE row_id = ?`;
 
-/** Reads replies since `sinceMs` (replaying the last row on an append). */
+/** Reads replies since `sinceMs`, or on an append only from the page before the last one read. */
 export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
   database: string,
   sinceMs: number,
@@ -122,7 +122,11 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
     let precedingRows = 0;
     let after = -1;
     let records: UsageRecord[] = [];
-    let cursor: DevinCursor | null = null;
+    // The first usable row of this page and of the one before it. Resuming a page back reads the
+    // latest replies again: with several chats at work, the counts of one can land after a newer
+    // row of another.
+    let pageStart: DevinCursor | null = null;
+    let previousPageStart: DevinCursor | null = null;
     if (resumeFrom !== undefined && sinceSeconds <= 0 && through > resumeFrom.cursor.rowId) {
       const anchor = yield* sql
         .unsafe<{
@@ -140,8 +144,7 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
         String(row.node_id) === resumeFrom.cursor.nodeId &&
         row.created_at === resumeFrom.cursor.createdAt
       ) {
-        // A deleted chat can leave the last row intact. Check the prefix length
-        // too, and read the last reply again in case its metrics just landed.
+        // A deleted chat can leave the anchor row intact, so the prefix length is checked too.
         precedingRows = row.preceding;
         after = resumeFrom.cursor.rowId - 1;
         records = resumeFrom.records.slice(0, resumeFrom.cursor.precedingRecords);
@@ -151,13 +154,17 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
       const rows = yield* sql
         .unsafe<DevinUsageRow>(PAGE_QUERY, [after, through, sinceSeconds, PAGE_ROWS])
         .pipe(Effect.withTracerEnabled(false));
+      let started = false;
       for (const row of rows) {
         if (
+          !started &&
           typeof row.session_id === "string" &&
           typeof row.created_at === "number" &&
           Number.isFinite(row.created_at)
         ) {
-          cursor = {
+          started = true;
+          previousPageStart = pageStart;
+          pageStart = {
             rowId: row.row_id,
             sessionId: row.session_id,
             nodeId: String(row.node_id),
@@ -174,7 +181,7 @@ export const readDevinUsage = Effect.fn("readDevinUsage")(function* (
       after = rows[rows.length - 1]!.row_id;
       yield* Effect.yieldNow;
     }
-    return { records, cursor };
+    return { records, cursor: previousPageStart ?? pageStart };
   });
   return yield* read.pipe(
     NodeSqliteClient.readOnly,

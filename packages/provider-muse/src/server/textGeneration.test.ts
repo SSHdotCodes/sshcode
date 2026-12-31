@@ -269,6 +269,25 @@ it.layer(NodeServices.layer)("Muse text generation", (it) => {
     }),
   );
 
+  it.effect.each(["length", "content_filter"])(
+    "rejects a usable prefix when Muse reports %s on the turn",
+    (finishReason) =>
+      Effect.gen(function* () {
+        const test = fixture((emit) => {
+          emit("item/completed", {
+            item: { itemId: "answer", kind: "agentMessage", text: '{"title":"Partial"}' },
+          });
+          emit("turn/completed", { terminal: "completed", finishReason });
+        });
+        const service = yield* test.make;
+        const failure = yield* service.generateThreadTitle(titleInput).pipe(Effect.flip);
+        expect(failure.detail).toContain(
+          finishReason === "length" ? "reply length limit" : "content filter",
+        );
+        expect(test.host.close).toHaveBeenCalledOnce();
+      }),
+  );
+
   it.effect("settles a completed turn even when its start acknowledgement never arrives", () =>
     Effect.gen(function* () {
       const test = fixture(finish('{"title":"Fix login form"}'), false);

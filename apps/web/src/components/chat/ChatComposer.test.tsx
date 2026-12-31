@@ -171,7 +171,8 @@ import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { toastManager } from "../ui/toast";
 import { THREAD_CONTEXT_DROP_EVENT } from "./threadContextDrag";
 import { pendingDraftWork } from "./pendingDraftWork";
-import { runtimeModeConfig } from "./runtimeModeConfig";
+import { makeUnsentAttachments } from "../../unsentAttachments";
+import { commonRuntimeModeNotice, runtimeModeConfig } from "./runtimeModeConfig";
 import { KeptChatPane } from "./KeptChatPane";
 
 const environmentId = EnvironmentId.make("local");
@@ -295,6 +296,7 @@ const props: ChatComposerProps = {
   onSend: noop,
   onScheduleMessage: async () => {},
   onManageScheduledMessages: noop,
+  onRepeatMessage: noop,
   canScheduleMessage: false,
   scheduleUnavailableReason: null,
   onResume: noop,
@@ -610,6 +612,13 @@ it("reveals controls that Tab leaves partly under Add or Send on a narrow compos
   expect(mode.getBoundingClientRect().right).toBeLessThanOrEqual(707);
 });
 
+it("only groups the sandbox warning when every mode gives the same warning", () => {
+  expect(commonRuntimeModeNotice("claudeAgent")).toBe("SSHCode adds no OS sandbox.");
+  for (const driver of ["codex", "cursor", "muse"]) {
+    expect(commonRuntimeModeNotice(driver)).toBeNull();
+  }
+});
+
 it("names the permission mode only when the chat is not in the default mode", async () => {
   const modes = (["approval-required", "auto", "full-access"] as const).map((mode) => ({
     mode,
@@ -832,6 +841,45 @@ it("removes a kept draft's slash menu from the document while its pane is hidden
   expect(menu()).not.toBeNull();
 });
 
+it("only measures a desktop draft's line breaks when scrolling can collapse it", async () => {
+  vi.useFakeTimers();
+  const thread = threadProps(ThreadId.make("wrapping"));
+  const router = emptyRouter();
+  const render = (composerCollapseOnScroll: boolean) =>
+    act(async () =>
+      root.render(
+        <RouterContextProvider router={router}>
+          <ChatComposer
+            {...props}
+            {...thread}
+            settings={{ ...props.settings, composerCollapseOnScroll }}
+            timelineOverflows
+          />
+        </RouterContextProvider>,
+      ),
+    );
+  await render(false);
+  const editor = host.querySelector<HTMLElement>('[data-testid="composer-editor"]')!;
+  Object.defineProperty(editor, "clientWidth", { value: 500 });
+  using measure = vi.spyOn(Range.prototype, "selectNodeContents");
+  const type = async (text: string) => {
+    measure.mockClear();
+    await act(async () =>
+      useComposerDraftStore.getState().setPrompt(thread.composerDraftTarget, text),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(32));
+    expect(editor.textContent).toBe(text);
+  };
+  await type("a");
+  expect(measure).not.toHaveBeenCalledWith(editor);
+  await render(true);
+  await type("ab");
+  expect(measure).toHaveBeenCalledWith(editor);
+  await render(false);
+  await type("abc");
+  expect(measure).not.toHaveBeenCalledWith(editor);
+});
+
 it("commits a plain draft keystroke without a render-phase retry", async () => {
   const router = createRouter({
     routeTree: createRootRoute(),
@@ -1006,6 +1054,72 @@ it("keeps live dictation in the draft when Send is clicked before the last words
   }
 });
 
+it.each(["missing", "signed out"])(
+  "keeps the first message when the selected agent is %s",
+  async (problem) => {
+    const missingCodex: ServerProvider = {
+      ...readyProvider,
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      installed: false,
+      auth: { status: "unknown" },
+      status: "error",
+      models: [],
+    };
+    const promptRef = { current: "Plant the seeds" };
+    const sent: string[] = [];
+    const render = (provider: ServerProvider, model: string, others: ServerProvider[] = []) =>
+      act(async () =>
+        root.render(
+          <ChatComposer
+            {...props}
+            isServerThread
+            hasThreadShell
+            activeThreadModelSelection={{ instanceId: provider.instanceId, model }}
+            providerStatuses={[provider, ...others]}
+            onSend={() => {
+              sent.push(promptRef.current);
+            }}
+            promptRef={promptRef}
+          />,
+        ),
+      );
+    const submit = () =>
+      act(async () => {
+        host
+          .querySelector("form")!
+          .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+    const notice = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    useComposerDraftStore.getState().setPrompt(draftId, promptRef.current);
+    try {
+      if (problem === "missing") {
+        await render(missingCodex, "gpt-6-astra", [readyProvider]);
+      } else {
+        await render(
+          { ...readyProvider, status: "error", auth: { status: "unauthenticated" } },
+          "opus",
+        );
+      }
+      await submit();
+      expect(sent).toEqual([]);
+      expect(notice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          description: expect.stringMatching(
+            problem === "missing" ? /choose another model.*Codex/i : /sign in to Claude Code/i,
+          ),
+        }),
+      );
+      await render(readyProvider, "opus", [missingCodex]);
+      await submit();
+      expect(sent).toEqual(["Plant the seeds"]);
+    } finally {
+      notice.mockRestore();
+      useComposerDraftStore.getState().setPrompt(draftId, "");
+    }
+  },
+);
+
 it("says why Enter did not send while agents are still loading right after a start", async () => {
   const promptRef = { current: "hello right after start" };
   const onSend = vi.fn();
@@ -1179,6 +1293,63 @@ it("removes a picture at once, and asks only when the text mentions it more than
   expect(confirm).toHaveBeenCalledOnce();
   expect(images()).toHaveLength(1);
   useComposerDraftStore.getState().removeImage(target, "twice");
+});
+
+it("hides the draft picture on screen while keeping the original name for its preview", async () => {
+  const threadId = ThreadId.make("draft-picture");
+  const target = { environmentId, threadId };
+  const file = new File(["marble"], "marble.png", { type: "image/png" });
+  useComposerDraftStore.getState().addImage(target, {
+    type: "image",
+    id: "picture",
+    name: file.name,
+    mimeType: file.type,
+    sizeBytes: file.size,
+    previewUrl: "blob:draft",
+    file,
+    source: {
+      kind: "snap-shot",
+      appName: "Browser",
+      windowTitle: "Marble payroll",
+      capturedAt: "2026-08-27T00:00:00.000Z",
+    },
+  });
+  const onExpandImage = vi.fn();
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  try {
+    await act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          routeKind="server"
+          activeThreadId={threadId}
+          routeThreadRef={target}
+          composerDraftTarget={target}
+          isServerThread
+          isLocalDraftThread={false}
+          onExpandImage={onExpandImage}
+        />,
+      ),
+    );
+    const visible = [
+      host.textContent,
+      ...Array.from(
+        host.querySelectorAll<HTMLElement>("[alt],[aria-label],[title]"),
+        (el) => el.getAttribute("aria-label") ?? el.getAttribute("alt") ?? el.title,
+      ),
+    ].join(" ");
+    expect(visible).not.toContain("Marble payroll");
+    expect(visible).not.toContain(file.name);
+    const button = host.querySelector<HTMLElement>('[aria-label^="Preview File "]')!;
+    await act(async () => button.click());
+    expect(onExpandImage.mock.calls[0]![0].images[0].name).toBe(file.name);
+    expect(draftOf(target)?.images[0]?.name).toBe(file.name);
+  } finally {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    await act(async () => {
+      useComposerDraftStore.getState().removeImage(target, "picture");
+    });
+  }
 });
 
 it("leaves the keyboard in the message box when a click opens a picture in it", async () => {
@@ -1544,6 +1715,68 @@ function QuestionComposer({
 const editorText = () =>
   host.querySelector('[role="textbox"][aria-label="Message"]')?.textContent ?? null;
 
+async function chooseFile(input: HTMLInputElement, name: string) {
+  Object.defineProperty(input, "files", { configurable: true, value: [new File(["x"], name)] });
+  await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })));
+}
+
+it("attaches a file to a narrow question even if the editor folds while picking", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: /max-width/.test(query),
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const chat = threadProps(ThreadId.make("narrow-answer"));
+  const render = (expanded: boolean) =>
+    act(async () =>
+      root.render(
+        <QuestionComposer
+          {...chat}
+          forceExpandedOnMobile={expanded}
+          supportsQuestionAttachments
+          maxFileAttachmentBytes={1024 * 1024}
+        />,
+      ),
+    );
+  await render(true);
+  const picked: HTMLInputElement[] = [];
+  host.querySelector<HTMLInputElement>('input[type="file"]')!.addEventListener("click", (event) => {
+    picked.push(event.currentTarget as HTMLInputElement);
+  });
+  await act(async () => host.querySelector<HTMLElement>('[aria-label="Attach files"]')?.click());
+  expect(picked).toHaveLength(1);
+  await render(false);
+  await chooseFile(picked[0]!, "delivery.csv");
+  await render(true);
+  expect(host.textContent).toContain("delivery.csv");
+  expect(draftOf(chat.composerDraftTarget)?.files ?? []).toHaveLength(0);
+});
+
+it("keeps a late file choice out of the draft after another window answers the question", async () => {
+  const chat = threadProps(ThreadId.make("late-question-file"));
+  const render = (answered: boolean) =>
+    act(async () =>
+      root.render(
+        <QuestionComposer
+          {...chat}
+          supportsQuestionAttachments
+          maxFileAttachmentBytes={1024 * 1024}
+          answered={answered}
+        />,
+      ),
+    );
+  const picker = () => host.querySelector<HTMLInputElement>('input[type="file"]')!;
+  await render(false);
+  const answerPicker = picker();
+  await render(true);
+  await chooseFile(answerPicker, "for-the-question.csv");
+  expect(draftOf(chat.composerDraftTarget)?.files ?? []).toHaveLength(0);
+  await chooseFile(picker(), "for-the-chat.csv");
+  expect(draftOf(chat.composerDraftTarget)?.files.map((file) => file.name)).toEqual([
+    "for-the-chat.csv",
+  ]);
+});
+
 it("identifies the question from both a focused option and the custom answer field", async () => {
   const chat = threadProps(ThreadId.make("question-context"));
   await act(async () => root.render(<QuestionComposer {...chat} />));
@@ -1812,6 +2045,76 @@ it("leaves a prompt in the stash when a question opens while its file is checked
   expect(draftOf(chat.composerDraftTarget)?.prompt ?? "").toBe("");
   usePromptStashStore.getState().takeEntry("with-file");
 });
+
+it("explains why a queued edit cannot be scheduled once but can start a repeating task", async () => {
+  const edit = DraftId.make("repeat-queue-edit");
+  useComposerDraftStore.getState().setPrompt(edit, "Check the stock");
+  const schedule = vi.fn(async () => {});
+  const repeat = vi.fn();
+  await act(async () =>
+    root.render(
+      <ChatComposer
+        {...props}
+        {...threadProps(ThreadId.make("repeat-queue"))}
+        providerStatuses={[readyProvider]}
+        canScheduleMessage
+        composerDraftTarget={edit}
+        editingQueuedAttachments={[]}
+        onScheduleMessage={schedule}
+        onRepeatMessage={repeat}
+      />,
+    ),
+  );
+  const find = (selector: string, text: string) =>
+    [...document.querySelectorAll<HTMLElement>(selector)].find((item) =>
+      item.textContent?.includes(text),
+    )!;
+  await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
+  await act(async () => find('[role="menuitem"]', "Schedule message").click());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("already queued");
+  await act(async () => dialog.querySelector("form")!.requestSubmit());
+  expect(schedule).not.toHaveBeenCalled();
+  await act(async () => find("button", "Repeat this message").click());
+  expect(repeat).toHaveBeenCalledOnce();
+  expect(draftOf(edit)?.prompt).toBe("Check the stock");
+});
+
+it.each(["Schedule message", "Earlier prompts"])(
+  "does not let %s act on the chat draft when the message being edited leaves the queue",
+  async (action) => {
+    const chat = threadProps(ThreadId.make("queue-dialog"));
+    const edit = DraftId.make("queue-edit");
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(edit, "Check expiry dates");
+    store.setPrompt(chat.composerDraftTarget, "Save this for later");
+    const render = (editing: boolean) =>
+      act(async () =>
+        root.render(
+          <ChatComposer
+            {...props}
+            {...chat}
+            providerStatuses={[readyProvider]}
+            canScheduleMessage
+            hasEarlierPrompts
+            readPromptHistoryMessages={() => [{ id: "sent", role: "user", text: "Run again" }]}
+            composerDraftTarget={editing ? edit : chat.composerDraftTarget}
+            editingQueuedAttachments={editing ? [] : null}
+          />,
+        ),
+      );
+    await render(true);
+    await act(async () => host.querySelector<HTMLElement>('[aria-label="Add menu"]')!.click());
+    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((element) =>
+      element.textContent?.includes(action),
+    );
+    await act(async () => item!.click());
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    await render(false);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(editorText()).toBe("Save this for later");
+  },
+);
 
 it("adds an earlier prompt to the answer shown while a question is open", async () => {
   const chat = threadProps(ThreadId.make("earlier-question"));
@@ -2825,6 +3128,23 @@ describe("a paste of words and files", () => {
     expect(error()).not.toBeNull();
   });
 
+  it("names every file of one drop that was left out, and counts those over the limit", async () => {
+    pictures.prepare = async () => ({ ok: false, reason: "unreadable" }) as never;
+    const { composer, draft, error } = await fileComposer("drop-left-out", "");
+    const texts = Array.from(
+      { length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS + 1 },
+      (_, index) => new File([`${index}`], `${index}.txt`),
+    );
+    await act(async () =>
+      composer.current!.addDroppedFiles([new File([], "empty.txt"), png("torn.png"), ...texts]),
+    );
+    await act(async () => ready.resolve());
+    expect(draft().files).toHaveLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1);
+    expect(error()).toContain("'empty.txt' is empty or could not be read.");
+    expect(error()).toContain("2 files were left out");
+    expect(error()).toContain("'torn.png' could not be read as an image.");
+  });
+
   it("keeps both chips when the same picture is pasted twice with words", async () => {
     ready.resolve();
     const { box, draft } = await fileComposer("caption-twice", "");
@@ -3108,6 +3428,34 @@ it("does not undo back to the answer of another chat's question", async () => {
   expect(editorText()).toBe("only for the first");
 });
 
+it.each(["before typing", "midway", "while away"])(
+  "keeps another device's words that arrived %s while answering a question here",
+  async (when) => {
+    const chat = threadProps(ThreadId.make("two-answers"));
+    const store = useComposerDraftStore.getState();
+    const requestId = `ask-${chat.activeThreadId}`;
+    usePendingUserInputDraftStore.getState().setAnswersByRequestKey({ [requestId]: {} });
+    const show = () => act(async () => root.render(<QuestionComposer {...chat} />));
+    const write = (words: string) =>
+      act(async () => {
+        const editor = host.querySelector<HTMLElement & { editor: Editor }>(
+          '[role="textbox"][aria-label="Message"]',
+        )!.editor;
+        editor.commands.insertContent(words);
+      });
+    await show();
+    if (when !== "before typing") await write("Purple");
+    if (when === "while away") await act(async () => root.render(null));
+    await act(async () => store.setPrompt(chat.composerDraftTarget, "Orange mountain"));
+    if (when === "while away") await show();
+    await write(when === "before typing" ? "Purple river" : " river");
+    expect(editorText()).toBe("Purple river");
+    // Successful submission clears only a prompt that holds the submitted answer.
+    await act(async () => root.render(<QuestionComposer {...chat} answered />));
+    expect(editorText()).toBe("Orange mountain");
+  },
+);
+
 it("leaves a chat's inline comment in place when a question takes over its words", async () => {
   const chat = threadProps(ThreadId.make("question-inline-comment"));
   const store = useComposerDraftStore.getState();
@@ -3282,5 +3630,68 @@ it("keeps a slow mixed file and picture drop ahead of the next file", async () =
     pictures.prepare = null;
     pictures.read = null;
     urls.mockRestore();
+  }
+});
+
+it("does not send just the words while a saved picture is still loading", async () => {
+  const target = DraftId.make("picture-loading");
+  const store = useComposerDraftStore.getState();
+  const picture = { id: "picture", name: "one.png", mimeType: "image/png", sizeBytes: 5 };
+  store.setPrompt(target, "See the picture");
+  await store.syncPersistedAttachments(target, [{ ...picture, dataUrl: "" }]);
+  let finish!: () => void;
+  const reading = new Promise<void>((resolve) => (finish = resolve));
+  const files = makeUnsentAttachments({
+    storage: {
+      list: async () => {
+        await reading;
+        return [];
+      },
+      read: async () => undefined,
+      put: async () => {},
+      remove: async () => {},
+    },
+    marks: localStorage,
+  });
+  const opening = files.start();
+  const send = vi.fn();
+  const notice = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    await act(async () =>
+      root.render(
+        <ChatComposer
+          {...props}
+          composerDraftTarget={target}
+          providerStatuses={[readyProvider]}
+          onSend={send}
+        />,
+      ),
+    );
+    const submit = () => {
+      const form = host.querySelector<HTMLButtonElement>('button[type="submit"]')!.form!;
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    };
+    await act(async () => submit());
+    expect(send).not.toHaveBeenCalled();
+    expect(store.getComposerDraft(target)?.prompt).toBe("See the picture");
+    await act(async () => {
+      store.addImage(target, {
+        ...picture,
+        type: "image",
+        file: new File(["bytes"], picture.name, { type: picture.mimeType }),
+        previewUrl: "blob:one",
+      });
+    });
+    await act(async () => {
+      finish();
+      await opening;
+      await files.isPictureKept(picture.id);
+    });
+    await act(async () => submit());
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    finish();
+    notice.mockRestore();
+    await act(async () => store.clearComposerContent(target));
   }
 });

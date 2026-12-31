@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { StorageMaintenanceError, type StorageDatabaseReport } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Schema from "effect/Schema";
@@ -61,6 +62,50 @@ export const databaseStoragePreview = Effect.gen(function* () {
   });
 });
 
+// Queued and waiting runs write nothing, and some stay so for weeks. The first
+// condition repeats the index's own, so SQLite finds the open runs through it.
+const activeRun = `SELECT 1 FROM orchestration_v2_projection_runs
+  WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+    AND status NOT IN ('queued', 'waiting') LIMIT 1`;
+
+// Leave some pages for the next writes. Do not add to a WAL pinned by a long reader.
+const KEEP_FREE_BYTES = 8 * 1024 ** 2;
+const MAX_WAL_BYTES = 64 * 1024 ** 2;
+
+/** One small transaction. The regular checkpoint worker returns the space to the disk. */
+export const reclaimIdleDatabasePages = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const clock = yield* Clock.Clock;
+  const { report } = yield* databaseStoragePreview;
+  if (
+    report.mode !== "incremental" ||
+    report.freelistBytes <= KEEP_FREE_BYTES ||
+    !report.canReclaim ||
+    report.walBytes > MAX_WAL_BYTES
+  )
+    return false;
+
+  // BEGIN IMMEDIATE keeps a run from starting between the idle check and the
+  // last page move, even when a second process writes to the same database.
+  return yield* sql.withTransaction(
+    Effect.gen(function* () {
+      if ((yield* sql.unsafe(activeRun)).length > 0) return false;
+      const [row] = yield* sql<{ remaining: number }>`
+        SELECT freelist_count - ${KEEP_FREE_BYTES} / page_size AS remaining
+        FROM pragma_freelist_count, pragma_page_size
+      `;
+      const count = Math.min(32, row?.remaining ?? 0);
+      const start = clock.monotonicTimeNanosUnsafe();
+      for (let i = 0; i < count; i++) {
+        // This pragma yields once per page. StatementSync.run stops at the first yield.
+        yield* sql`PRAGMA incremental_vacuum(1)`;
+        if (clock.monotonicTimeNanosUnsafe() - start >= 3_000_000n) break;
+      }
+      return count > 0;
+    }),
+  );
+});
+
 const workerSource = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
@@ -69,6 +114,9 @@ const path = require('node:path');
 const db = new DatabaseSync(workerData.filename);
 try {
   db.exec('PRAGMA busy_timeout = 5000');
+  const chats = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='orchestration_v2_projection_runs'").get();
+  if (chats && db.prepare(${JSON.stringify(activeRun)}).get())
+    throw new Error('Wait for the chats on this computer to finish, then try again.');
   const before = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
   if (before.busy) throw new Error('The database is in use right now. Try again in a moment.');
   const mode = db.prepare('PRAGMA auto_vacuum').get().auto_vacuum;
@@ -81,6 +129,8 @@ try {
   // VACUUM writes a full copy as a temporary file. Keep it on the disk checked above: the system's
   // temp folder can be a smaller disk, or memory. SQLite has one such folder for the whole process.
   const folder = path.dirname(workerData.filename).replaceAll("'", "''");
+  // Reuse the one rebuild the user requested. Never rebuild at startup.
+  if (chats && mode === 0) db.exec('PRAGMA auto_vacuum = INCREMENTAL');
   db.exec("PRAGMA temp_store_directory = '" + folder + "'");
   // VACUUM owns SQLite's write lock for its transaction. Other processes wait or get SQLITE_BUSY.
   try { db.exec(mode === 2 ? 'PRAGMA incremental_vacuum' : 'VACUUM'); }

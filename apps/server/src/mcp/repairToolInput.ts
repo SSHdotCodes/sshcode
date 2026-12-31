@@ -448,6 +448,14 @@ const repairFields = (
   const properties = schema.properties;
   const required = requiredOf(schema);
   const { fields, left } = nameFields(schema, input, path);
+  // The advertised schema combines all triggers. One-shot tasks always catch up.
+  if (
+    path === "schedule_task.schedule" &&
+    fields.get("type") === "once" &&
+    left.get("runMissed") === true
+  ) {
+    left.delete("runMissed");
+  }
   const nameless = [...left.keys()].filter((sent) => !sent.startsWith("_"));
   if (nameless.length > 0) {
     // Entries of one list share a path, so each name is told once.

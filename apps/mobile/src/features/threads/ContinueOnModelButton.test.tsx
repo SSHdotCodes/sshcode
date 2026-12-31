@@ -11,7 +11,16 @@ const h = vi.hoisted(() => ({
   start: vi.fn(),
   detail: {
     projection: {
-      runs: [{ id: "failed", status: "failed", completedAt: null }],
+      runs: [
+        {
+          id: "failed",
+          ordinal: 1,
+          status: "failed",
+          startedAt: null,
+          completedAt: null,
+          automaticProviderRetry: undefined as { readonly status: string } | undefined,
+        },
+      ] as Array<Record<string, unknown>>,
       thread: {
         projectId: null,
         runtimeMode: "full-access",
@@ -75,14 +84,80 @@ vi.mock("./continueOnModelCandidates", () => ({
 
 import { ContinueOnModelButton } from "./ContinueOnModelButton";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  h.start.mockClear();
+  h.detail.projection.runs = [
+    {
+      id: "failed",
+      ordinal: 1,
+      status: "failed",
+      startedAt: null,
+      completedAt: null,
+      automaticProviderRetry: undefined,
+    },
+  ];
+});
 
-it("pressed again after a lost answer it is the same message", async () => {
+it.each([true, false])(
+  "is the same message after a lost answer (try again: %s)",
+  async (sameModel) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    h.start.mockResolvedValue({
+      _tag: "Failure",
+      cause: Cause.fail(new ConnectionTransientError({ reason: "timeout", detail: "No answer." })),
+    });
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    act(() =>
+      root.render(
+        <ContinueOnModelButton
+          environmentId={EnvironmentId.make("mac")}
+          threadId={ThreadId.make("chat")}
+          runId={RunId.make("failed")}
+          sameModel={sameModel}
+          otherModels={!sameModel}
+        />,
+      ),
+    );
+    const press = () => act(async () => host.querySelector("button")!.click());
+    await press();
+    await press();
+    expect(host.textContent).toBe(sameModel ? "Try again" : "Continue on Claude");
+    // Without a model the chat stays on its own.
+    expect(h.start.mock.lastCall![0].input.modelSelection).toEqual(
+      sameModel ? undefined : { instanceId: "claudeAgent", model: "claude" },
+    );
+    const sent = h.start.mock.calls.map(([{ input }]) => [
+      input.commandId,
+      input.message.messageId,
+    ]);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    act(() => root.unmount());
+  },
+);
+
+it("keeps Try again visible when a held queued message waits behind the failed run, hides it during an automatic retry, and ignores same-tick double taps", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  h.start.mockResolvedValue({
-    _tag: "Failure",
-    cause: Cause.fail(new ConnectionTransientError({ reason: "timeout", detail: "No answer." })),
-  });
+  let settle!: () => void;
+  h.start.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        settle = () => resolve({ _tag: "Success", value: undefined });
+      }),
+  );
+  h.detail.projection.runs = [
+    { id: "failed", ordinal: 1, status: "failed", startedAt: null, completedAt: null },
+    {
+      id: "queued",
+      ordinal: 2,
+      status: "queued",
+      queueHeld: true,
+      startedAt: null,
+      completedAt: null,
+    },
+  ];
   const host = document.createElement("div");
   const root = createRoot(host);
   act(() =>
@@ -91,14 +166,44 @@ it("pressed again after a lost answer it is the same message", async () => {
         environmentId={EnvironmentId.make("mac")}
         threadId={ThreadId.make("chat")}
         runId={RunId.make("failed")}
+        sameModel
+        otherModels
       />,
     ),
   );
-  const press = () => act(async () => host.querySelector("button")!.click());
-  await press();
-  await press();
-  const sent = h.start.mock.calls.map(([{ input }]) => [input.commandId, input.message.messageId]);
-  expect(sent).toHaveLength(2);
-  expect(sent[1]).toEqual(sent[0]);
+  expect(host.textContent).toContain("Try again");
+  const [tryAgain, continueOn] = [...host.querySelectorAll("button")];
+  act(() => {
+    tryAgain!.click();
+    tryAgain!.click();
+    continueOn!.click();
+  });
+  expect(h.start).toHaveBeenCalledTimes(1);
+  await act(async () => settle());
+
+  // While an automatic retry is scheduled, Try again stays hidden.
+  h.detail.projection.runs = [
+    {
+      id: "failed",
+      ordinal: 1,
+      status: "failed",
+      startedAt: null,
+      completedAt: null,
+      automaticProviderRetry: { status: "scheduled" },
+    },
+  ];
+  act(() =>
+    root.render(
+      <ContinueOnModelButton
+        environmentId={EnvironmentId.make("mac")}
+        threadId={ThreadId.make("chat")}
+        runId={RunId.make("failed")}
+        sameModel
+        otherModels
+      />,
+    ),
+  );
+  expect(host.textContent).not.toContain("Try again");
+  expect(host.textContent).toContain("Continue on Claude");
   act(() => root.unmount());
 });

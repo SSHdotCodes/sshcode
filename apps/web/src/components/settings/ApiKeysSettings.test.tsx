@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const state = vi.hoisted(() => ({
   rows: [] as ApiKeyMetadata[],
   mac: [] as ApiKeyMetadata[],
-  refused: false,
+  refusal: null as string | null,
   remoteFailed: false,
   allowed: true,
   allowedByEnv: {} as Record<string, boolean>,
@@ -71,7 +71,7 @@ vi.mock("../../state/server", () => {
   };
 });
 vi.mock("../../confirmDialog", () => ({ requestConfirmDialog: confirm }));
-vi.mock("../../state/session", () => ({ useOwnerActionsRefused: () => state.refused }));
+vi.mock("../../state/session", () => ({ useOwnerActionsRefusal: () => state.refusal }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => state.command }));
 vi.mock("./SettingsScopeContext", () => ({
   useSettingsScope: () => ({ connectedEnvironments: [] }),
@@ -133,6 +133,7 @@ beforeEach(() => {
   state.rows = [];
   state.mac = [];
   state.allowed = true;
+  state.remoteFailed = false;
   state.hideNames = false;
   host = document.createElement("div");
   root = createRoot(host);
@@ -181,19 +182,48 @@ describe("apiKeyRecipient", () => {
 });
 
 describe("ApiKeysSettings", () => {
-  it("offers Retry for keys it could not read, and names the app where the computer refuses", () => {
-    Object.assign(state, { remoteFailed: true, refused: false });
+  it("offers Retry for keys it could not read, and says why where the computer refuses", () => {
+    Object.assign(state, { remoteFailed: true, refusal: null });
     try {
       render();
       expect(host.textContent).toContain("Could not read these keys. Try again.");
       expect(named("Try again")).toBeDefined();
-      state.refused = true;
+      state.refusal = "This needs a direct connection.";
       render();
-      expect(host.textContent).toContain("Only the SSHCode desktop app can manage these keys");
+      expect(host.textContent).toContain("This needs a direct connection.");
       expect(named("Try again")).toBeUndefined();
     } finally {
-      Object.assign(state, { remoteFailed: false, refused: false });
+      Object.assign(state, { remoteFailed: false, refusal: null });
     }
+  });
+
+  it("names no computer on the rows of a computer that has no second one", () => {
+    const program = route({
+      device: "Mac",
+      kind: "service",
+      tool: "probe",
+      variable: "OPENAI_API_KEY",
+      target: "/opt/example/bin/probe",
+      argsDigest: "0".repeat(64),
+    });
+    const asked = route({ device: "Mac", providerProxy: true });
+    state.rows = [
+      key({ alone: true, connections: [program], proposals: [{ connection: asked, args: [] }] }),
+    ];
+    render();
+    expect(host.textContent).toContain("A chat wants to send this key to proxy.example.test");
+    expect(host.textContent).toContain("probe · OPENAI_API_KEY · environment");
+    act(() => named("Manage")!.click());
+    expect(host.textContent).toContain(
+      "/opt/example/bin/probe runs as you and gets OPENAI_API_KEY in its environment.",
+    );
+    expect(named("Disconnect probe")).toBeDefined();
+    act(() => named("Review")!.click());
+    expect(host.textContent).toContain(
+      "Requests with OPENAI_API_KEY go to https://proxy.example.test instead of the default https://api.openai.com.",
+    );
+    // "Remote" stays as the label of the test's computer; no row adds a computer's name.
+    expect(host.textContent).not.toMatch(/\bMac\b|on Remote|from Remote|· Remote ·/);
   });
 
   it("shows the owner exactly where a proposed proxy sends the key before connecting", async () => {
@@ -201,16 +231,72 @@ describe("ApiKeysSettings", () => {
     state.rows = [key({ proposals: [{ connection: proxy, args: [] }] })];
     render();
     act(() => named("Manage")!.click());
+    expect(host.textContent).toContain("until you revoke the key with its provider");
+    act(() => named("Review")!.click());
     expect(host.textContent).toContain(
       "Requests from Remote send OPENAI_API_KEY to https://proxy.example.test instead of the default https://api.openai.com.",
     );
-    expect(host.textContent).toContain("until you revoke the key with its provider");
     state.command.mockResolvedValue({ _tag: "Success" });
-    await act(async () => named("Connect api on Remote")!.click());
+    await act(async () => named("Allow")!.click());
     expect(state.command.mock.calls[0]?.[0].input).toEqual({
       action: "connect",
       id: "example",
       connection: proxy,
+    });
+  });
+
+  it("puts what waits first, on the key's own row, and asks the computer it waits on", async () => {
+    const program = (tool: string) =>
+      route({
+        kind: "command",
+        tool,
+        variable: "PARALLEL_API_KEY",
+        target: "/work/.venv/bin/python",
+      });
+    const proposal = (script: string) => ({
+      connection: program(script),
+      args: [`/work/${script}`, "--rate", "5"],
+    });
+    const shared = key({ id: "parallel", label: "Parallel", name: "PARALLEL_API_KEY" });
+    state.rows = [
+      key({ id: "alpha", label: "Alpha", name: "ALPHA_TOKEN" }),
+      { ...shared, proposals: [proposal("run_probe.py"), proposal("report.py")] },
+    ];
+    state.mac = [{ ...shared, proposals: [proposal("on_mac.py")] }];
+    render();
+    const text = () => host.textContent!;
+    // Read without opening anything, and above every key that waits for nothing.
+    for (const line of [
+      "run_probe.py on Remote wants this key",
+      "report.py on Remote wants this key",
+      "on_mac.py on Remote wants this key",
+    ])
+      expect(text().indexOf(line)).toBeGreaterThan(-1);
+    expect(text().indexOf("run_probe.py on")).toBeLessThan(text().indexOf("Default keys"));
+    expect(text().indexOf("run_probe.py on")).toBeLessThan(text().indexOf("ALPHA_TOKEN"));
+    expect(text()).toContain("Other keys 1");
+    expect(text()).not.toContain("--rate");
+
+    act(() => named("Review")!.click());
+    expect(text()).toContain("/work/.venv/bin/python /work/run_probe.py --rate 5");
+    expect(text()).toContain("/work/.venv/bin/python /work/report.py --rate 5");
+    expect(text()).not.toContain("/work/on_mac.py");
+    state.command.mockResolvedValue({ _tag: "Success" });
+    const press = (label: string, at: number) =>
+      act(async () => {
+        const buttons = [...host.querySelectorAll("button")];
+        buttons.filter((button) => button.textContent === label)[at]!.click();
+      });
+    await press("Not now", 1);
+    expect(state.command.mock.calls[0]?.[0]).toMatchObject({
+      environmentId: "remote",
+      input: { action: "dismiss", id: "parallel", connection: { tool: "report.py" } },
+    });
+    act(() => named("Review")!.click());
+    await press("Allow", 2);
+    expect(state.command.mock.calls[1]?.[0]).toMatchObject({
+      environmentId: "mac",
+      input: { action: "connect", id: "parallel", connection: { tool: "on_mac.py" } },
     });
   });
 
@@ -489,4 +575,144 @@ it("does not name the computers of the keys while names are hidden", () => {
   state.hideNames = true;
   render();
   expect(host.textContent).toMatch(/Keys on Computer \w+ are unavailable/);
+});
+
+it("uses the same private key name in the saved list, its delete button and replacement dialog", async () => {
+  state.rows = [
+    key({
+      name: "FROST_SERVICE",
+      label: "Frost",
+      projectUsage: [
+        {
+          projectId: "p1",
+          name: "Frost project",
+          requests: 2,
+          charged: 1,
+          failed: 0,
+          costUsd: 0.35,
+          lastAt: 9,
+        },
+      ],
+    }),
+  ];
+  render();
+  expect(host.textContent).toContain("Frost FROST_SERVICE");
+  state.hideNames = true;
+  render();
+  expect(host.innerHTML).not.toMatch(/frost/i);
+  const name = host.textContent?.match(/Key [a-z0-9]{7}/)?.[0];
+  expect(name).toBeDefined();
+  expect(named(`Delete ${name} key`)).toBeDefined();
+  act(() => named("Manage")!.click());
+  await act(async () => named("Replace key")!.click());
+  expect(document.body.textContent).toContain(`Replace ${name}`);
+  expect(document.body.textContent).not.toMatch(/frost/i);
+});
+
+it("keeps a proposal and running tool private while Allow uses the original connection", async () => {
+  const command = route({
+    kind: "command",
+    tool: "zuqtool",
+    target: "/apps/zuqprogram",
+    resolved: "/src/zuqresolved",
+    variable: "ZUQ_VAR",
+    baseVariable: "ZUQ_BASE",
+    fileTemplate: "zuqtemplate {{KEY}}",
+  });
+  const proxy = route({ providerProxy: true, target: "https://zuqproxy.invalid/v1" });
+  state.rows = [
+    key({
+      connections: [command, proxy],
+      proposals: [
+        {
+          connection: command,
+          args: ["/opt/zuqarg"],
+          publicOptions: [{ name: "zuqoption", value: "zuqvalue" }],
+        },
+      ],
+    }),
+  ];
+  render();
+  act(() => named("Manage")!.click());
+  act(() => named("Review")!.click());
+  for (const word of [
+    "zuqprogram",
+    "zuqtool",
+    "zuqresolved",
+    "ZUQ_VAR",
+    "ZUQ_BASE",
+    "zuqtemplate",
+    "zuqarg",
+    "zuqoption",
+    "zuqvalue",
+    "zuqproxy",
+  ])
+    expect(host.textContent).toContain(word);
+  state.hideNames = true;
+  render();
+  expect(host.innerHTML).not.toMatch(/zuq/i);
+  expect(host.textContent).toContain("OPENAI_API_KEY");
+  expect(host.textContent).toContain("https://api.openai.com");
+  expect(host.querySelector('[aria-label^="Disconnect "]')?.ariaLabel).toMatch(/ on Computer \w+/);
+  // Nobody can allow what they cannot read.
+  expect(named("Allow")!.disabled).toBe(true);
+  expect(host.textContent).toContain("Turn off screen recording privacy");
+  state.hideNames = false;
+  render();
+  state.command.mockResolvedValue({ _tag: "Success" });
+  await act(async () => named("Allow")!.click());
+  expect(state.command.mock.lastCall?.[0].input).toEqual({
+    action: "connect",
+    id: "example",
+    connection: command,
+  });
+});
+
+it("masks custom default and proxy details and submits the real prefilled name in Paste mode", async () => {
+  const projectKey = {
+    provider: "ZUQ_CUSTOM_API_KEY",
+    custom: { title: "Zuqservice", origin: "https://zuqservice.invalid" },
+  };
+  state.rows = [
+    key({
+      name: "ZUQ_SAVED",
+      projectKey,
+      connections: [route({ providerProxy: true, target: "https://zuqproxy.invalid/v1" })],
+    }),
+  ];
+  render();
+  act(() => named("Change Zuqservice")!.click());
+  const dialog = () => document.querySelector('[role="dialog"]')!;
+  const press = (label: string) =>
+    [...dialog().querySelectorAll("button")].find((b) => b.textContent === label)!.click();
+  expect(dialog().textContent).toContain("Zuqservice default");
+  expect(dialog().textContent).toContain("https://zuqproxy.invalid/v1");
+  state.hideNames = true;
+  render();
+  expect(dialog().textContent).not.toMatch(/zuq/i);
+  act(() => press("Paste new key"));
+  const name = dialog().querySelector<HTMLInputElement>("label input")!;
+  expect(name.value).toMatch(/^Key \w+$/);
+  expect(name.readOnly).toBe(true);
+  state.hideNames = false;
+  render();
+  expect(name.value).toBe("ZUQ_CUSTOM_API_KEY");
+  expect(name.readOnly).toBe(false);
+  state.hideNames = true;
+  render();
+  const field = dialog().querySelector<HTMLInputElement>("input[type=password]")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      field,
+      "fixture-only",
+    );
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  state.command.mockResolvedValue({ _tag: "Success" });
+  await act(async () => press("Save default"));
+  expect(state.command.mock.lastCall?.[0].input).toMatchObject({
+    action: "add-project",
+    name: "ZUQ_CUSTOM_API_KEY",
+    projectKey,
+  });
 });

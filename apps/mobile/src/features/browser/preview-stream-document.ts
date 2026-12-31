@@ -93,6 +93,7 @@ function isPreviewDialog(value: unknown): value is PreviewStreamControl["dialog"
   if (value === null) return true;
   return (
     isRecord(value) &&
+    (value.dialogId === undefined || typeof value.dialogId === "string") &&
     typeof value.type === "string" &&
     typeof value.message === "string" &&
     typeof value.defaultValue === "string"

@@ -10,6 +10,7 @@ import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as XPostReader from "./XPostReader.ts";
 import * as XSearch from "./XSearch.ts";
+import { layerXSearch } from "./XSearch.testkit.ts";
 
 // Spends X API credits (up to 10 posts). Run through `sshcode secret run` so the key stays out of sight:
 //   T3_X_API_LIVE=1 pnpm exec vp test run src/xPost/XSearch.live.test.ts
@@ -25,7 +26,7 @@ describe.runIf(process.env.T3_X_API_LIVE === "1")("X API search (live)", () => {
       expect(posts).toMatch(/https:\/\/x\.com\/testingcatalog\/status\/\d+/u);
     }).pipe(
       Effect.provide(
-        XSearch.layer.pipe(
+        layerXSearch.pipe(
           Layer.provide(
             Layer.mock(ApiKeyStore.ApiKeyStore)({
               shared: () => Effect.succeed(Redacted.make(process.env.X_API_BEARER_TOKEN ?? "")),

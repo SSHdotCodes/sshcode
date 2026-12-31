@@ -28,7 +28,7 @@ import {
   observeReads,
   type HotReadSample,
 } from "../persistence/testkit/HotReads.ts";
-import { readSearchBackfillBatch } from "./ThreadSearch.ts";
+import { readSearchBackfillBatch, readThreadsWithMessages } from "./ThreadSearch.ts";
 import { encodeThreadHistoryCursor } from "./threadHistoryPaging.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -135,12 +135,25 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     capture: ({ store, busyThreadId }) =>
       store.searchThread({ threadId: busyThreadId, query: "test" }),
     selectStatement: (q) =>
-      q.includes("SELECT turn_item_id FROM orchestration_v2_projection_turn_items") &&
+      q.includes("turn_item_id AS sourceItemId") &&
+      q.includes("FROM orchestration_v2_projection_turn_items") &&
+      q.includes("WHERE thread_id =") &&
       q.includes("ORDER BY ordinal, turn_item_id"),
     requiredPlans: [
       /SEARCH orchestration_v2_projection_turn_items USING INDEX orchestration_v2_projection_turn_items_thread_ordinal_idx \(thread_id=\?/,
     ],
     forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+  },
+  {
+    name: "Find checks the latest event of each source chat without walking newer chats",
+    capture: ({ store, busyThreadId }) =>
+      store.searchThread({ threadId: busyThreadId, query: "test" }),
+    selectStatement: (q) => q.includes("source_threads") && q.includes("FROM orchestration_events"),
+    requiredPlans: [
+      // An IN list can use the same index but still read every event in every source.
+      /CORRELATED SCALAR SUBQUERY/,
+      /SEARCH orchestration_events USING (?:COVERING )?INDEX idx_orchestration_events_agent_stream_sequence \(stream_id=\?\)/,
+    ],
   },
   // --- Thread open / snapshot window ---
   {
@@ -236,6 +249,16 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     selectStatement: (q) => q.includes("orchestration_v2_projection_provider_threads_usage_idx"),
     requiredPlans: [/orchestration_v2_projection_provider_threads_usage_idx/],
     forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+  },
+  {
+    name: "phone alerts look up the latest run and recent user messages without scanning history",
+    capture: ({ store, now }) => store.getPhoneAlertBaseline(now),
+    selectStatement: (q) => q.includes("END AS phase"),
+    requiredPlans: [
+      /SEARCH latest USING (?:COVERING )?INDEX orchestration_v2_projection_runs_thread_ordinal_idx/,
+      /SEARCH message USING (?:COVERING )?INDEX orchestration_v2_projection_messages_latest_user_authored_idx/,
+      /orchestration_v2_pending_secret_requests_thread_idx/,
+    ],
   },
   {
     name: "chat list: getShellSnapshot active preselect",
@@ -543,6 +566,12 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
+    name: "recovery: finds queued question notices among the live runs",
+    capture: ({ store }) => store.getRecoveryThreadIds("question-notices"),
+    selectStatement: (q) => q.includes("GLOB"),
+    requiredPlans: [/orchestration_v2_projection_runs_recovery_idx/],
+  },
+  {
     name: "recovery: inspect only pending user messages when finding unsent input",
     allowedCandidateScan: "SCAN pending",
     capture: ({ store }) => store.getRecoveryThreadIds("unread-steers"),
@@ -764,6 +793,56 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
 
+  {
+    name: "seek a fork jump without rebuilding the list of source runs for each lookup",
+    capture: ({ store, busyThreadId, sampleRunId, targetItemId, now }) =>
+      Effect.gen(function* () {
+        const child = ThreadId.make("thread:query-plan-fork");
+        const source = yield* store.getThread(busyThreadId);
+        yield* store.apply({
+          id: EventId.make("event:create-fork"),
+          type: "thread.created",
+          threadId: child,
+          occurredAt: now,
+          payload: {
+            ...source,
+            id: child,
+            activeProviderThreadId: null,
+            forkedFrom: { type: "run", threadId: busyThreadId, runId: sampleRunId },
+          },
+        });
+        return yield* store.getThreadHistoryPage(
+          child,
+          encodeThreadHistoryCursor({
+            snapshotSequence: 0,
+            sourceThreadId: busyThreadId,
+            sourceItemId: targetItemId,
+            position: 980,
+          }),
+          "msg:busy:1:user",
+          "around",
+        );
+      }),
+    selectStatement: (q) =>
+      q.includes("AS bytes") ||
+      q.includes("AND run_id IS ?") ||
+      q.includes("WITH page AS MATERIALIZED"),
+    requiredPlans: [
+      /turn_items_(?:thread_run_idx \(thread_id=\? AND run_id|run_ordinal_idx \(run_id)=\?/,
+      /turn_items_thread_ordinal_idx \(thread_id=\? AND \(ordinal,turn_item_id\)>/,
+      /turn_items_thread_ordinal_idx \(thread_id=\? AND \(ordinal,turn_item_id\)</,
+    ],
+    forbiddenPlans: [/runs_thread_ordinal_idx/],
+  },
+  {
+    name: "search restart checks for messages by thread without loading their contents",
+    capture: ({ sql, busyThreadId, archiveThreadId }) =>
+      readThreadsWithMessages(sql, [busyThreadId, archiveThreadId]),
+    selectStatement: (q) => q.includes("FROM orchestration_v2_projection_messages m"),
+    requiredPlans: [
+      /SEARCH m(?: EXISTS)? USING COVERING INDEX orchestration_v2_projection_messages_\S+ \(thread_id=\?\)/,
+    ],
+  },
   // --- Search backfill query ---
   {
     name: "search backfill: CROSS JOIN walks messages in rowid order without temp B-tree sort",
@@ -2100,6 +2179,63 @@ it.effect(
       const authoredChild = snapshot.threads.find((t) => t.id === authoredChildId);
       assert.isDefined(authoredChild);
       assert.isNotNull(authoredChild!.latestUserAuthoredMessageAt);
+    }).pipe(Effect.provide(layerTest)),
+  { timeout: 30_000 },
+);
+
+it.effect(
+  "seeks message jump targets by run index even when ANALYZE sees thousands of small chats",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const fixture = yield* seedLargeFixture;
+      const nowIso = DateTime.formatIso(fixture.now);
+      // With many small chats alongside one long chat, average rows per thread
+      // drop below average rows per run. Without an explicit index, SQLite picks
+      // thread_ordinal_idx to avoid sorting and walks the whole long chat.
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          for (let i = 0; i < 1500; i++) {
+            const tid = `thread:small-skew:${i}`;
+            const rid = `run:small-skew:${i}`;
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_turn_items
+                (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+              VALUES
+                (${`item:small-skew:${i}:0`}, ${tid}, ${rid}, 0, 'user_message', 'completed', ${nowIso}, '{}'),
+                (${`item:small-skew:${i}:1`}, ${tid}, ${rid}, 1, 'assistant_message', 'completed', ${nowIso}, '{}')
+            `;
+          }
+        }),
+      );
+      yield* sql`ANALYZE`;
+
+      const captured: Array<{ query: string; params: ReadonlyArray<unknown> }> = [];
+      yield* observeReads(
+        store.getThreadHistoryPage(
+          fixture.busyThreadId,
+          encodeThreadHistoryCursor({
+            snapshotSequence: 0,
+            sourceThreadId: fixture.busyThreadId,
+            sourceItemId: fixture.targetItemId,
+            position: 980,
+          }),
+          "msg:busy:1:user",
+          "around",
+        ),
+        (query, params) => {
+          if (query.includes("AND run_id IS ?")) captured.push({ query, params });
+        },
+      );
+      assert.isAbove(captured.length, 0);
+      for (const { query, params } of captured) {
+        const plan = (yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params))
+          .map((row) => row.detail)
+          .join("\n");
+        assert.match(plan, /turn_items_thread_run_idx \(thread_id=\? AND run_id=\?\)/);
+        assert.notMatch(plan, /turn_items_thread_ordinal_idx \(thread_id=\?\)/);
+      }
     }).pipe(Effect.provide(layerTest)),
   { timeout: 30_000 },
 );

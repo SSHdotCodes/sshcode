@@ -68,7 +68,7 @@ mode for app-owned shell monitors. Claude Code can use its native Monitor tool.
 
 App-owned monitors time out after one hour by default. An agent can choose up to
 24 hours, or make a monitor persistent until stopped. Stop the thread, or archive
-or delete it, to end its monitors. After a server restart, a long job the agent
+or delete it, to end its monitors. Plan mode leaves them running. After a server restart, a long job the agent
 marked as durable is still running and a check it marked as restartable starts
 again. Any other monitor ends, and the agent is told.
 
@@ -155,8 +155,9 @@ If the connection drops during an upload, the mobile app continues it after
 reconnecting. If an upload fails, recover the message and retry or remove the failed
 attachment.
 Question answers and messages redirecting a pending approval wait for uploads
-before sending. On web and desktop, reloading before an upload finishes requires
-you to attach that file again.
+before sending. On web and desktop, pictures, pasted text, and files up to 50 MiB in
+an unsent message survive a reload or restart, even during an upload.
+Attach a larger file again if you reload before its upload finishes.
 
 You can drag or paste images into the web or desktop composer. HEIC and HEIF
 photos are converted to JPEG there and when selected from the mobile photo
@@ -243,6 +244,10 @@ the list, shows where the selected model runs; pick another to switch, and the
 reasoning levels follow it. SSHCode remembers the harness you last used for that model on this device. Search and Favorites list every harness separately. On the phone,
 **Runs in** is in the Options card.
 
+Picked the wrong model or account in a chat you already started? On web and desktop,
+**Undo** above the message box brings back the model, account and reasoning level the
+chat had, and the model new chats start on. It stays there until you send a message.
+
 If a run fails because the provider says the model is deprecated, retired or does
 not exist, SSHCode files that model with the older models on that provider for a
 week, or until a run on it succeeds. Agents stop delegating to it too.
@@ -326,6 +331,14 @@ external actions or separate provider memory. The action is available only when 
 Some agents can only rewind by starting a new session, which gets the earlier
 messages as text; their confirmation says so and is never skipped.
 
+## Change an answer
+
+Picked the wrong answer to an agent's question? On web and desktop, select **Change**
+on the answered question, choose another answer and send it. The agent gets it as a
+message that names the old and the new answer: right away while it is working,
+otherwise as its next turn. Work it already did with the old answer stays until it
+changes it.
+
 ## Prompt stash
 
 On web and desktop, press `Cmd+S` on macOS or `Ctrl+S` on Windows and Linux to save
@@ -371,11 +384,13 @@ Queued messages appear above the composer. Rows show a thumbnail of any attached
 the text. Drag a row by its handle or use the handle's arrow keys to reorder it.
 On desktop and web, click the handle or right-click the row to **Move to front**
 or **Move to back**. You can also promote the message to a steer or remove it.
+Choose **Copy queued text** to reuse the words in another chat. Attachments stay
+with the original message, which keeps its place in the queue.
 
 **Stop reply** lets the next queued message start when the reply ends. **Stop**
-and **Stop everything** hold queued messages, as can a server restart. Choose
+and **Stop everything** pause the queue, as can a server restart. Choose
 **Send queued messages** in the queue to send them in order. You can edit,
-reorder, or remove held messages without starting them.
+reorder, or remove queued messages without starting them.
 
 Choose the pencil on a queued message to edit its text or attachments. The original stays in
 the queue until you save. The checkmark updates the message in place. **Cancel** leaves it
@@ -474,6 +489,13 @@ them back.
 On mobile, tap a chip to inspect its content. File references open the current file; attached
 files show the copy that was attached to the message.
 
+## Links in a chat
+
+On web and desktop, **Links** in the chat's info panel lists the web addresses you and
+the agent wrote in it, newest first. Filter them, copy one, or select **Show in chat** to
+go to its message. **Look in older messages** reads further back in a long chat. The
+command palette has the same list as **Links in current chat**.
+
 ## Attached files
 
 Select a file chip in your draft or a sent message to preview it. Code and JSON use syntax
@@ -534,6 +556,18 @@ computer. When a name is taken, **Keep both** numbers the new copy, **Replace** 
 existing file, and **Skip** leaves it alone.
 
 This requires an up-to-date server and owner access to upload and edit files.
+
+## Create, rename and delete project files
+
+On web and desktop, right-click a file or folder in **Files** to rename, move,
+duplicate or delete it. To move it, change the folder in its path. If a name
+is taken, SSHCode asks for another. To create a file or folder at the top of
+the project, right-click below the last row.
+
+Choose **Undo** right after a deletion, or **Undo delete** in the same menu
+later. SSHCode keeps deleted items on the chat’s computer for seven days.
+
+This requires an up-to-date server and owner access.
 
 ## Save a linked file
 

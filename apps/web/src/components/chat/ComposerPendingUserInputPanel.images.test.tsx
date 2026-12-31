@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
   ChatAttachmentId,
   EnvironmentId,
@@ -90,6 +92,31 @@ afterEach(() => {
   container.remove();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("redraws the reference and tile labels while preserving original filenames for downloads", async () => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  render(pictures, {});
+  const labels = () =>
+    Array.from(container.querySelectorAll("[aria-label]"), (node) =>
+      node.getAttribute("aria-label"),
+    ).join(" ");
+  expect(labels()).toContain("Enlarge current.png");
+  try {
+    await act(async () =>
+      persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+    );
+    expect(labels()).not.toMatch(/current\.png|a\.png|b\.png/);
+    expect(labels().match(/Enlarge File /g)).toHaveLength(3);
+    act(() =>
+      tiles()[1]!.querySelector<HTMLButtonElement>("[data-question-image-expand]")!.click(),
+    );
+    expect(onExpandImage.mock.calls[0]![0].images[2].actionsSource.name).toBe("b.png");
+  } finally {
+    await act(async () =>
+      persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+    );
+  }
 });
 
 it("shows options with pictures as tiles under the question's own picture", () => {

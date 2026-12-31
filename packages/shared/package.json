@@ -91,6 +91,10 @@
       "types": "./src/delimitedPreview.ts",
       "import": "./src/delimitedPreview.ts"
     },
+    "./notebookPreview": {
+      "types": "./src/notebookPreview.ts",
+      "import": "./src/notebookPreview.ts"
+    },
     "./composerPullRequestMatches": {
       "types": "./src/composerPullRequestMatches.ts",
       "import": "./src/composerPullRequestMatches.ts"
@@ -294,6 +298,10 @@
     "./htmlRender": {
       "types": "./src/htmlRender.ts",
       "import": "./src/htmlRender.ts"
+    },
+    "./answerChange": {
+      "types": "./src/answerChange.ts",
+      "import": "./src/answerChange.ts"
     },
     "./cards": {
       "types": "./src/cards.ts",
@@ -514,6 +522,10 @@
     "./previewViewport": {
       "types": "./src/previewViewport.ts",
       "import": "./src/previewViewport.ts"
+    },
+    "./fileText": {
+      "types": "./src/fileText.ts",
+      "import": "./src/fileText.ts"
     },
     "./filePreview": {
       "types": "./src/filePreview.ts",

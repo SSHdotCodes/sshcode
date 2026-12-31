@@ -1,4 +1,5 @@
 import {
+  SCHEDULED_TASK_HELD,
   type RuntimeRequestId,
   ThreadId,
   OrchestratorMcpFailure,
@@ -277,7 +278,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       return {
         taskId: task.id,
         threadId: task.threadId,
-        lastRunStatus: task.lastRunStatus,
+        lastRunStatus: task.lastRunHeldByBot ? SCHEDULED_TASK_HELD : task.lastRunStatus,
         lastRunError: task.lastRunError,
         runCount: task.runCount,
         nextRunAt: task.nextRunAt,

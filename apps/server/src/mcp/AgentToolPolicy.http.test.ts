@@ -1004,7 +1004,7 @@ it.effect(
           expect(botCard).toBeDefined();
           expect(botCard?._meta?.["anthropic/alwaysLoad"]).toBe(true);
 
-          for (const agentId of ["devin", "hermes", "kimi", "other"]) {
+          for (const agentId of ["devin", "hermes", "kimi", "minimax-code", "other"]) {
             yield* settings.updateProviderInstance({
               operation: "upsert",
               instanceId: ProviderInstanceId.make(`registry_${agentId}`),
@@ -1014,6 +1014,22 @@ it.effect(
               },
             });
           }
+          // MiniMax Code sends every tool with every request: shorter texts, and nothing left out.
+          const { tools: long } = yield* openAndList("thread-long", "registry_other", 7);
+          const { tools: short } = yield* openAndList("thread-short", "registry_minimax-code", 7);
+          const fields = (tools: typeof long) =>
+            tools.map(({ name, inputSchema }) => [
+              name,
+              Object.keys((inputSchema as { readonly properties?: object }).properties ?? {}),
+            ]);
+          expect(fields(short)).toEqual(fields(long));
+          expect(short.map(({ name }) => name)).toEqual(
+            expect.arrayContaining(["show_card", "merge_task"]),
+          );
+          const words = (tools: typeof long) =>
+            JSON.stringify(tools.map(({ outputSchema: _output, ...tool }) => tool)).length;
+          // Every trim of the ordinary texts brings the two closer.
+          expect(words(short)).toBeLessThan(words(long) * 0.75);
           const highCatalogs = new Map<string, string[]>();
           for (const tokens of AGENT_TOKEN_LEVELS.toReversed()) {
             yield* settings.updateSettings({ agentBehavior: { tokens } });

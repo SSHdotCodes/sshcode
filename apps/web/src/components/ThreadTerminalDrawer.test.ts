@@ -267,6 +267,18 @@ describe("resolveDrawerHeightBounds and clampDrawerHeight", () => {
     expect(zoomedBounds.maxHeight).toBeLessThanOrEqual(140);
     expect(clampDrawerHeight(280, zoomedBounds)).toBe(zoomedBounds.maxHeight);
 
+    // 1512x945 at 200% zoom: header (52px) and composer (126px) leave room for lines of the chat.
+    const doubled = resolveDrawerHeightBounds(472);
+    expect(472 - clampDrawerHeight(280, doubled) - 52 - 126).toBeGreaterThan(120);
+    expect(472 - clampDrawerHeight(0, doubled) - 52 - 126).toBeGreaterThan(180);
+    // A pane that grows never makes the terminal smaller.
+    const heights = Array.from({ length: 800 }, (_, index) =>
+      resolveDrawerHeightBounds(index + 200),
+    );
+    expect(heights.every((next, i) => i === 0 || next.maxHeight >= heights[i - 1]!.maxHeight)).toBe(
+      true,
+    );
+
     // Normal 800px window preserves the full comfortable drag range.
     const normalBounds = resolveDrawerHeightBounds(800);
     expect(normalBounds.minHeight).toBe(180);

@@ -248,7 +248,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     function* (input) {
       const runtime = input.runtime;
       // Persisted client surfaces must not bind to a different tab after a server restart.
-      const tabId = `${newPreviewTabId()}${runtime === "server" ? `_${serverEpoch}` : ""}`;
+      // Agents repeat this id in every browser call, so it carries only the epoch's start.
+      const tabId = `${newPreviewTabId()}${runtime === "server" ? `_${serverEpoch.slice(0, 8)}` : ""}`;
       const updatedAt = yield* currentIsoTimestamp;
       const snapshot: PreviewSessionSnapshot = {
         threadId: input.threadId,

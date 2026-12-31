@@ -117,6 +117,17 @@ describe("projectThreadAwarenessV2", () => {
     ["only a dev server", "completed", [{ taskId: "dev", kind: "command" }]],
     ["a monitor", "running", [{ taskId: "watch", kind: "monitor" }]],
     [
+      "a subagent that a usage limit paused",
+      "running",
+      [
+        {
+          taskId: "review",
+          kind: "subagent",
+          usageLimitPause: { resetAt: "2026-12-29T10:00:00.000Z", planName: "Codex" },
+        },
+      ],
+    ],
+    [
       "a dev server and a subagent",
       "running",
       [

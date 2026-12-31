@@ -1,3 +1,4 @@
+import { answerChangeMessage } from "@t3tools/shared/answerChange";
 import { providerErrorPresentation } from "@t3tools/client-runtime/state/provider-error-presentation";
 import {
   CommandId,
@@ -1394,6 +1395,47 @@ describe("native provider presentation in the v2 timeline", () => {
     it("matches by request id, not position", () => {
       const entries = derive([answeredQuestion, answerMessage("another-card")]);
       expect(entries.map((entry) => entry.kind)).toEqual(["work", "message"]);
+    });
+
+    it("folds a changed answer into its own row and keeps it the same between updates", () => {
+      const change = answerChangeMessage({
+        requestId,
+        questions: [
+          {
+            id: "color",
+            header: "Color",
+            question: "Which color?",
+            options: ["Blue", "Red"].map((label) => ({ label, description: label })),
+          },
+        ],
+        answers: { color: "Blue" },
+        choices: { color: { options: ["Red"], words: "" } },
+      })!;
+      const { context: _context, ...reply } = answerMessage("x") as Extract<
+        OrchestrationV2TurnItem,
+        { type: "user_message" }
+      >;
+      const changed = { ...reply, messageId: MessageId.make("changed"), ...change };
+      const items = [answeredQuestion, answerMessage(requestId), changed];
+      const [, first] = derive(items);
+      expect(first).toMatchObject({
+        kind: "message",
+        message: { answerChanged: true, questionAnswer: { requestId, answers: { color: "Red" } } },
+      });
+      const [, again] = derive(items);
+      expect(again?.kind === "message" && again.message.questionAnswer).toBe(
+        first?.kind === "message" && first.message.questionAnswer,
+      );
+      // Reworded while it waited in the queue: an ordinary message, words and all.
+      const [, reworded] = derive([...items.slice(0, 2), { ...changed, text: "Never mind" }]);
+      expect(reworded).toMatchObject({ kind: "message", message: { text: "Never mind" } });
+      expect(reworded?.kind === "message" && reworded.message.questionAnswer).toBeUndefined();
+      // An agent or linked-peer message carrying the same metadata must not fold as an owner change.
+      const [, fromAgent] = derive([
+        ...items.slice(0, 2),
+        { ...changed, createdBy: "agent" as const },
+      ]);
+      expect(fromAgent?.kind === "message" && fromAgent.message.questionAnswer).toBeUndefined();
     });
 
     it("keeps a pending request's row", () => {

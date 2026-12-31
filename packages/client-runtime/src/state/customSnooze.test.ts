@@ -41,6 +41,28 @@ describe("custom snooze", () => {
     expect(resolveCustomSnooze({ mode: "duration", amount, unit: "hours" }, now)).toBeNull();
   });
 
+  it("keeps the suggested hour when the clocks go back before confirmation", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    // The dialog opens at the first 1:45 and offers the time an hour ahead.
+    const initial = new Date(Date.parse("2027-11-07T05:45:00Z") + 3_600_000);
+    const input = {
+      mode: "date",
+      date: localSnoozeDate(initial),
+      time: localSnoozeTime(initial),
+    } as const;
+    expect(input.time).toBe("01:45");
+    expect(resolveCustomSnooze(input, new Date("2027-11-07T05:30:00Z"))).toBe(
+      "2027-11-07T05:45:00.000Z",
+    );
+    expect(resolveCustomSnooze(input, new Date("2027-11-07T05:46:00Z"))).toBe(
+      initial.toISOString(),
+    );
+    expect(resolveCustomSnooze(input, new Date("2027-11-07T06:01:00Z"))).toBe(
+      initial.toISOString(),
+    );
+    expect(resolveCustomSnooze(input, initial)).toBeNull();
+  });
+
   it("rejects nonexistent local times at the spring DST transition", () => {
     vi.stubEnv("TZ", "America/Los_Angeles");
     expect(

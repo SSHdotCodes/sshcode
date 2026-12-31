@@ -305,6 +305,23 @@ export const ChatAttachment = Schema.Union([
 ]);
 export type ChatAttachment = typeof ChatAttachment.Type;
 
+/** What a person reads when some files of one drop, paste or pick were not attached. */
+export function attachmentsLeftOutMessage(
+  reasons: Iterable<string>,
+  overLimit: number,
+): string | null {
+  const [first, second, third, ...more] = new Set(reasons);
+  const parts = [first, second, third].filter((reason) => reason !== undefined);
+  if (more.length > 0) parts.push(`${more.length} more could not be attached.`);
+  if (overLimit > 0) {
+    const left = overLimit === 1 ? "1 file was" : `${overLimit} files were`;
+    parts.push(
+      `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message, so ${left} left out.`,
+    );
+  }
+  return parts.length > 0 ? parts.join(" ") : null;
+}
+
 export function getProviderAttachmentLimitError(
   attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "mimeType" | "sizeBytes">>,
 ): string | undefined {

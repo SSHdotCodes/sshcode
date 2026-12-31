@@ -1,5 +1,7 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
+import * as Equal from "effect/Equal";
 import {
   countProviderAgentToolOverrides,
   filterAgentToolDescriptors,
@@ -30,7 +32,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { agentToolsEnvironment, serverEnvironment } from "../../state/server";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { Button } from "../ui/button";
+import { Button, InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Input } from "../ui/input";
 import { ListState } from "../ui/list-state";
@@ -39,7 +41,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
-import { McpServersSettings, SkillDefaultsSettings } from "./McpServersSettings";
+import { McpServersSettings } from "./McpServersSettings";
 import { SharedSkillsSettings } from "./SharedSkillsSettings";
 
 /** Every tool at once clears single choices too, so it takes a named button, not a switch. */
@@ -106,7 +108,10 @@ function ToolGroup({
   if (!searching && foldedSearch) setFoldedSearch(false);
   const open = searching ? !foldedSearch : opened;
   const providerId = provider?.instanceId;
-  const providerName = provider ? (provider.displayName ?? provider.driver) : "All providers";
+  const accountName = useAccountName();
+  const providerName = provider
+    ? accountName(provider.instanceId, provider.displayName ?? provider.driver, provider.driver)
+    : "All providers";
   const title = group.slice(0, 1).toUpperCase() + group.slice(1);
   const enabledCount = tools.filter(
     (tool) => resolveAgentToolSetting(policy, tool.name, providerId).enabled,
@@ -218,6 +223,8 @@ export function ToolsSettingsPanel() {
         environment ? privateLabel("Computer", environment.environmentId, environment.label) : null
       }
       showMachineNote={connectedEnvironments.length > 1}
+      providers={environment?.serverConfig?.providers}
+      defaults={environment?.serverConfig?.mcpServerSettings === true}
     />
   );
   if (!environment?.serverConfig) {
@@ -248,16 +255,10 @@ export function ToolsSettingsPanel() {
         <>
           {skills}
           {environment.serverConfig.mcpServerSettings && (
-            <>
-              <SkillDefaultsSettings
-                key={`skills:${environment.environmentId}`}
-                environmentId={environment.environmentId}
-              />
-              <McpServersSettings
-                key={environment.environmentId}
-                environmentId={environment.environmentId}
-              />
-            </>
+            <McpServersSettings
+              key={environment.environmentId}
+              environmentId={environment.environmentId}
+            />
           )}
         </>
       }
@@ -293,6 +294,8 @@ function ToolsEnvironmentSettings({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [optimistic, setOptimistic] = useState<AgentToolPolicy | null>(null);
+  // One press on "all" can replace many single choices, so the page can bring them back.
+  const [bulk, setBulk] = useState<Record<"before" | "after", AgentToolPolicy> | null>(null);
   const writeInFlight = useRef(false);
   const state = query.data;
   const policy = optimistic ?? state?.policy;
@@ -308,7 +311,10 @@ function ToolsEnvironmentSettings({
   const groups = useMemo(() => groupAgentToolDescriptors(state?.tools ?? []), [state?.tools]);
   const disabled = saving || !canWrite || policy === undefined;
   const searching = search.trim() !== "";
-  const selectedName = selectedProvider?.displayName ?? selectedProvider?.driver;
+  const accountName = useAccountName();
+  const nameFor = (provider: ServerProvider) =>
+    accountName(provider.instanceId, provider.displayName ?? provider.driver, provider.driver);
+  const selectedName = selectedProvider && nameFor(selectedProvider);
   const refreshTools = useAtomCommand(agentToolsEnvironment.refresh, {
     label: "refresh agent tools",
     reportFailure: false,
@@ -327,8 +333,8 @@ function ToolsEnvironmentSettings({
   }, [environmentId, refreshTools]);
 
   const save = useCallback(
-    async (nextPolicy: AgentToolPolicy) => {
-      if (!state || writeInFlight.current || !canWrite) return;
+    async (nextPolicy: AgentToolPolicy, remember = false) => {
+      if (!state || writeInFlight.current || !canWrite || Equal.equals(policy, nextPolicy)) return;
       writeInFlight.current = true;
       setSaving(true);
       setSaveError(null);
@@ -349,6 +355,9 @@ function ToolsEnvironmentSettings({
           }
         } else {
           setOptimistic(result.value.agentToolPolicy);
+          setBulk(
+            remember ? { before: previousPolicy, after: result.value.agentToolPolicy } : null,
+          );
         }
         const refreshed = await refreshTools({ environmentId, input: {} });
         if (refreshed._tag === "Success") setOptimistic(null);
@@ -362,6 +371,12 @@ function ToolsEnvironmentSettings({
     },
     [canWrite, environmentId, policy, refreshTools, state, updateSettings],
   );
+
+  const saveAll = (after: AgentToolPolicy) => {
+    void save(after, true);
+  };
+  const undoable =
+    bulk !== null && Equal.equals(policy, bulk.after) && !Equal.equals(bulk.before, bulk.after);
 
   if (!supported) {
     return (
@@ -394,9 +409,7 @@ function ToolsEnvironmentSettings({
               size="xs"
               variant="ghost"
               disabled={disabled || isProjectScope}
-              onClick={() =>
-                void save(resetProviderAgentTools(policy, selectedProvider.instanceId))
-              }
+              onClick={() => saveAll(resetProviderAgentTools(policy, selectedProvider.instanceId))}
             >
               Use the choices for all providers
             </Button>
@@ -420,7 +433,7 @@ function ToolsEnvironmentSettings({
                 <SelectItem value="">All providers</SelectItem>
                 {providers.map((provider) => (
                   <SelectItem key={provider.instanceId} value={provider.instanceId}>
-                    {provider.displayName ?? provider.driver}
+                    {nameFor(provider)}
                   </SelectItem>
                 ))}
               </SelectPopup>
@@ -474,12 +487,19 @@ function ToolsEnvironmentSettings({
                 ? "Turns every tool on or off for this provider only."
                 : "Turns every tool on or off for all providers, and clears what you chose for a single provider."
             }
+            status={
+              undoable ? (
+                <InlineButton disabled={disabled} onClick={() => void save(bulk.before)}>
+                  Undo and bring back your choices
+                </InlineButton>
+              ) : undefined
+            }
             control={
               <BulkToolActions
                 label={selectedProvider ? `tools for ${selectedName}` : "SSHCode tools globally"}
                 disabled={disabled}
                 onChange={(enabled) =>
-                  void save(
+                  saveAll(
                     selectedProvider
                       ? setAllProviderAgentToolsEnabled(
                           policy,

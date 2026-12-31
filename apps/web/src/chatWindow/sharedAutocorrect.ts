@@ -30,6 +30,8 @@ export function mainWindowCorrector(): RemoteCorrector {
         });
         postToOtherWindows({ type: "autocorrect-ask", id, request });
       }),
+    // The word itself wakes the main window's model.
+    typing: () => {},
     learnWord: (word) => learnWords([word]),
     // The main window has the words saved on this device, and the owner's own ones.
     learnWords: () => {},

@@ -20,6 +20,7 @@ import { AsyncResult } from "effect/reactivity";
 import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { canCopyFile, copyKeptFile } from "../../lib/copyFile";
 import { readLocalApi } from "../../localApi";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -70,6 +71,12 @@ export function mediaFileName(source: MediaActionSource): string {
   return (
     (source.reference && mediaReferenceFileName(source.reference)) || source.name || source.kind
   );
+}
+
+/** The file's path or address, or its stand-in while recording. */
+function useMediaLabel({ reference, name }: MediaActionSource) {
+  const path = reference?.kind === "file" ? reference.path : (reference?.url ?? name);
+  return usePrivacyLabel()("File", path, path);
 }
 
 /** An explicit action may ask the server while its grant is still unresolved. */
@@ -247,7 +254,7 @@ export function MediaActions({
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const menuOpen = useRef(false);
   const reference = source.reference;
-  const tooltip = reference?.kind === "file" ? reference.path : (reference?.url ?? source.name);
+  const tooltip = useMediaLabel(source);
 
   const showMenu = async (position: { x: number; y: number }) => {
     const api = readLocalApi();

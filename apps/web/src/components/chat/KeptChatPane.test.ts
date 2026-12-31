@@ -6,11 +6,11 @@ import { createPaneRegistry } from "./KeptChatPane";
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-function fixture() {
+function fixture(options?: { preparing: boolean }) {
   const registry = AtomRegistry.make();
   const source = Atom.make(1).pipe(Atom.keepAlive);
   const derived = Atom.make((get) => ({ value: get(source) })).pipe(Atom.setIdleTTL(0));
-  const pane = createPaneRegistry(registry);
+  const pane = createPaneRegistry(registry, options?.preparing);
   const seen: number[] = [];
   const subscribe = () => pane.registry.subscribe(derived, (next) => seen.push(next.value));
   const mounted = () => registry.getNodes().has(derived);
@@ -18,6 +18,50 @@ function fixture() {
 }
 
 describe("kept chat pane registry", () => {
+  it("keeps a stream read by a prepared chat through the first real subscription", async () => {
+    const { registry, derived, pane, subscribe, mounted } = fixture({ preparing: true });
+    pane.setHidden(true);
+    const first = pane.registry.get(derived);
+    await settle();
+    expect(pane.registry.get(derived)).toBe(first);
+
+    pane.setHidden(false);
+    const release = subscribe();
+    pane.releaseHeld();
+    expect(pane.registry.get(derived)).toBe(first);
+    release();
+    await settle();
+    expect(mounted()).toBe(false);
+
+    // A chat that was already shown holds its actual subscriptions instead.
+    pane.setHidden(true);
+    pane.registry.get(derived);
+    await settle();
+    expect(mounted()).toBe(false);
+    registry.dispose();
+  });
+
+  it("drops a prepared stream when the pointer leaves before the chat opens", async () => {
+    const { registry, derived, pane, mounted } = fixture({ preparing: true });
+    pane.setHidden(true);
+    pane.registry.get(derived);
+    await settle();
+    expect(mounted()).toBe(true);
+    pane.releaseHeld();
+    await settle();
+    expect(mounted()).toBe(false);
+    registry.dispose();
+  });
+
+  it("does not keep reads alive in other panes that start hidden", async () => {
+    const { registry, derived, pane, mounted } = fixture();
+    pane.setHidden(true);
+    pane.registry.get(derived);
+    await settle();
+    expect(mounted()).toBe(false);
+    registry.dispose();
+  });
+
   it("can read a dropped snapshot during render without notifying the returning chat", async () => {
     const { registry, source, derived, pane, mounted, subscribe, seen } = fixture();
     pane.registry.get(derived);

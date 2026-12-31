@@ -109,6 +109,14 @@ const ClaudeScanState = Schema.Struct({
 });
 type ClaudeScanState = typeof ClaudeScanState.Type;
 
+/** A chat taken up again goes on from its last lines, and its new prompt starts a new count. */
+const SETTLED_TIMING_LINKS = 4;
+function settledState(state: ClaudeScanState): ClaudeScanState {
+  if (state.order.length <= SETTLED_TIMING_LINKS) return state;
+  const order = state.order.slice(-SETTLED_TIMING_LINKS);
+  return { links: Object.fromEntries(order.map((key) => [key, state.links[key]!])), order };
+}
+
 function remember(state: ClaudeScanState, key: string, value: ClaudeScanState["links"][string]) {
   if (state.links[key] === undefined) state.order.push(key);
   state.links[key] = value;
@@ -173,7 +181,11 @@ export const claudeUsageFormat: TranscriptUsageFormat<ClaudeScanState> = {
     }
   },
   parseProjected: parseTimedClaudeRecord,
-  state: { initial: () => ({ links: {}, order: [] }), schema: ClaudeScanState },
+  state: {
+    initial: () => ({ links: {}, order: [] }),
+    schema: ClaudeScanState,
+    settled: settledState,
+  },
 };
 
 export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> = {

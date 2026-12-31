@@ -10,6 +10,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -20,6 +21,8 @@ import {
   agentThreadWait,
   PROVIDER_DISABLED,
   agentThreadRead,
+  agentScheduledTask,
+  agentTask,
   agentThreadSend,
   agentUsageLimits,
 } from "./agentAnswers.ts";
@@ -94,15 +97,41 @@ it("describes a chat once, without defaults", () => {
       model: "claude-opus-5-6",
       worktreePath: "/work/lead",
       itemCount: 340,
-      updatedAt: at,
+      updatedAt: "2026-03-04T05:06Z",
     },
-    items: [{ position: 1, type: "command_execution", text: "$ git status", updatedAt: at }],
+    items: [
+      {
+        position: 1,
+        type: "command_execution",
+        text: "$ git status",
+        updatedAt: "2026-03-04T05:06Z",
+      },
+    ],
     nextPosition: 9,
     hasMore: true,
     prevPosition: 1,
   });
   for (const input of [{ beforePosition: 9 }, { afterPosition: 9 }])
-    assert.deepEqual(read(page([]), input).thread, { threadId, title: "Lead", status: "running" });
+    assert.deepEqual(read(page([]), input).thread, { status: "running" });
+  // One named by another id says which chat that is.
+  const byHandle = { afterPosition: 9, threadId: ThreadId.make("tHandle") };
+  assert.deepEqual(read(page([]), byHandle).thread, { threadId, status: "running" });
+});
+
+it("gives an item's minute once for all that share it", () => {
+  const times = ["05:06:07.890", "05:06:59.000", "05:07:00.001", "05:06:01.000"];
+  const answer = read(
+    page(times.map((time, index) => item(index, { updatedAt: `2026-03-04T${time}Z` }))),
+  );
+  assert.deepEqual(
+    answer.items.map((row) => row.updatedAt),
+    ["2026-03-04T05:06Z", undefined, "2026-03-04T05:07Z", "2026-03-04T05:06Z"],
+  );
+  for (const [prevPosition, expected] of [
+    [null, undefined],
+    [0, 0],
+  ] as const)
+    assert.equal(read({ ...page([]), prevPosition }).prevPosition, expected);
 });
 
 it("leaves out what a lead shares with its own subagent", () => {
@@ -117,7 +146,7 @@ it("leaves out what a lead shares with its own subagent", () => {
     model: "claude-opus-5-6",
     worktreePath: "/work/lead",
     itemCount: 340,
-    updatedAt: at,
+    updatedAt: "2026-03-04T05:06Z",
   });
   const fork = { ...child, relationshipToParent: "fork" } as const;
   assert.include(read({ ...rest, thread: { ...thread, ...fork } }).thread, fork);
@@ -212,6 +241,93 @@ it("leaves task ids out of a report and keeps a later turn's different outcome",
   );
 });
 
+it("lists schedules without the usual, and names the chat a schedule runs in", () => {
+  const task = {
+    scheduledTaskId: ScheduledTaskId.make("scheduled-task:1"),
+    title: "Nightly",
+    enabled: true,
+    projectId: ProjectId.make("project"),
+    boundThreadId: lead,
+    schedule: { type: "fixed_time", timeOfDay: "03:00" },
+    nextRunAt: "2026-03-05T08:00:00.000Z",
+    lastRunStatus: "never",
+  } as const;
+  const { scheduledTaskId, title, schedule } = task;
+  const usual = { scheduledTaskId, title, schedule };
+  assert.deepEqual(agentScheduledTask(task, lead), {
+    ...usual,
+    thisChat: true,
+    nextRunAt: "2026-03-05T08:00Z",
+  });
+  // Off, over, failed, or in another chat: said each time.
+  const other = { enabled: false, boundThreadId: threadId, lastRunStatus: "failed" } as const;
+  assert.deepEqual(agentScheduledTask({ ...task, ...other, nextRunAt: null }, lead), {
+    ...usual,
+    ...other,
+  });
+  assert.deepEqual(agentScheduledTask({ ...task, boundThreadId: null, prompt: "Hi" }, lead), {
+    ...usual,
+    prompt: "Hi",
+    nextRunAt: "2026-03-05T08:00Z",
+  });
+  const held = agentScheduledTask({ ...task, lastRunStatus: "held until the bot resumes" }, lead);
+  assert.deepEqual(held, {
+    ...usual,
+    thisChat: true,
+    nextRunAt: "2026-03-05T08:00Z",
+    lastRunStatus: "held until the bot resumes",
+  });
+  // A scheduled message can be sent successfully even if the agent then fails.
+  for (const [lastRunStatus, delivery] of [
+    ["running", "sending"],
+    ["succeeded", "sent"],
+  ] as const) {
+    assert.equal(agentScheduledTask({ ...task, lastRunStatus }, lead).lastRunStatus, delivery);
+  }
+});
+
+it("keeps the exact next run even when it falls between whole minutes", () => {
+  for (const runAt of ["2027-01-01T10:01:56Z", "2027-01-01T10:01:00.345Z"]) {
+    const answer = agentScheduledTask(
+      {
+        scheduledTaskId: ScheduledTaskId.make("scheduled-task:once"),
+        title: "Send later",
+        enabled: true,
+        projectId: ProjectId.make("project"),
+        boundThreadId: lead,
+        schedule: { type: "once", runAt },
+        nextRunAt: runAt,
+        lastRunStatus: "never",
+      },
+      lead,
+    );
+    assert.equal(answer.nextRunAt, runAt);
+  }
+});
+
+it("says what a subagent does once", () => {
+  const task = { taskId: NodeId.make("t1"), providerInstanceId: claude };
+  for (const [status, workState] of [
+    ["queued", "working"],
+    ["held", "working"],
+    ["starting", "working"],
+    ["running", "working"],
+    ["waiting", "working"],
+    ["paused", "paused"],
+    ["completed", "result_available"],
+    ["failed", "result_available"],
+    ["cancelled", "result_available"],
+    ["interrupted", "result_available"],
+  ] as const)
+    assert.deepEqual(agentTask({ ...task, status, workState }), { ...task, status });
+  for (const other of [
+    { status: "running", workState: "waiting_for_children" },
+    { status: "running", workState: "result_available" },
+    { status: "completed", workState: "waiting_for_children" },
+  ] as const)
+    assert.deepEqual(agentTask({ ...task, ...other }), { ...task, ...other });
+});
+
 type Provider = UsageLimitsResult["providers"][number];
 const account = (extra: Partial<Provider>): Provider => ({
   providerInstanceId: claude,
@@ -232,6 +348,7 @@ it("reports limits in the figures an agent compares", () => {
     modelIds: ["gemini-4-neon", "gemini-4-carbon"],
     usedPercent: 61.223649978637695,
     recentPercentPerHour: 2.6127829281607124,
+    recentPace: "+2.6/h, runs out 03-05 22:12Z",
     limited: false,
     resetsAt: "2026-03-06T22:10:01.000Z",
     windowDurationMins: 10_080,
@@ -241,22 +358,12 @@ it("reports limits in the figures an agent compares", () => {
       windows: [window],
       resetCredits: { availableCount: 0 },
       externalUsage: { label: "Usage", url: "https://example.com" },
-      pace: {
-        note: "Gemini · Weekly: 2.613 percentage points/h, runs out before its reset.",
-        label: "Gemini · Weekly",
-        pointsPerHour: 2.6127829281607124,
-        runsOutAt: "2026-03-05T22:12:39.810Z",
-      },
+      pace: { note: "Gemini · Weekly: 2.613 percentage points/h.", label: "Gemini · Weekly" },
     }),
   ).providers;
   assert.deepEqual(provider, {
     providerInstanceId: claude,
-    displayName: "Claude",
-    windows: [{ label: "Gemini · Weekly", usedPercent: 61.2, resetsAt: "2026-03-06T22:10Z" }],
-    pace: {
-      note: "Gemini · Weekly: 2.613 percentage points/h, runs out before its reset.",
-      runsOutAt: "2026-03-05T22:12Z",
-    },
+    windows: ["Gemini · Weekly 61.2% used, +2.6/h, runs out 03-05 22:12Z, resets 03-06 22:10Z"],
   });
 });
 
@@ -266,24 +373,25 @@ it("never hides a limit, a stale reading or a problem", () => {
     account({ windows: [{ ...weekly, usedPercent: 99.97, limited: false }] }),
     account({ windows: [{ ...weekly, usedPercent: 40, limited: true, modelIds: [] }] }),
     account({
+      displayName: "Work account",
       stale: true,
       resetCredits: { availableCount: 2, nextExpiresAt: at },
-      windows: [{ ...weekly, usedPercent: 100, recentPercentPerHour: 1.234 }],
+      windows: [{ ...weekly, usedPercent: 100, recentPercentPerHour: 1.234, restartedAt: at }],
       pace: { note: "Stale reading; pace is not current." },
     }),
     account({ unavailable: { reason: "unsupported" }, incident: "minor incident" }),
   ).providers;
   // Rounded, 99.97 would read as used up; the provider says it is not.
-  assert.deepEqual(edge!.windows, [{ label: "Weekly", usedPercent: 99.9, limited: false }]);
-  assert.deepEqual(limited!.windows, [
-    { label: "Weekly", usedPercent: 40, limited: true, modelIds: [] },
-  ]);
-  assert.include(stale!, { stale: true, checkedAt: at });
+  assert.deepEqual(edge!.windows, ["Weekly 99.9% used, not limited"]);
+  assert.deepEqual(limited!.windows, ["Weekly 40% used, limited, covers no models"]);
+  assert.include(stale!, {
+    stale: true,
+    checkedAt: at,
+    displayName: "Work account",
+    resetCredits: "2, next expires 03-04 05:06Z",
+  });
   assert.notProperty(stale!, "pace");
-  assert.deepEqual(stale!.windows, [
-    { label: "Weekly", usedPercent: 100, recentPercentPerHour: 1.2 },
-  ]);
-  assert.deepEqual(stale!.resetCredits, { availableCount: 2, nextExpiresAt: "2026-03-04T05:06Z" });
+  assert.deepEqual(stale!.windows, ["Weekly 100% used, +1.2/h, counted since 03-04 05:06Z"]);
   assert.equal(unavailable!.incident, "minor incident");
 });
 
@@ -312,12 +420,15 @@ it("names a model once, and says what its id does not", () => {
           models: [
             { id: "claude-opus-5-6", label: "Claude Opus 5.6", family: "claude:opus" },
             { id: "gpt-oss", label: "Open GPT", family: "openai:oss" },
+            { id: "neon", family: "instance:claudeAgent_2" },
           ],
+          displayName: "Claude 2",
           runtimeModes: ["approval-required", "full-access"],
         },
         {
           providerInstanceId: ProviderInstanceId.make("work"),
           driverKind: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
           models: [],
           runtimeModes: ["approval-required"],
         },
@@ -332,11 +443,13 @@ it("names a model once, and says what its id does not", () => {
       models: [
         { id: "claude-opus-5-6" },
         { id: "gpt-oss", label: "Open GPT", family: "openai:oss" },
+        { id: "neon" },
       ],
     },
     {
       providerInstanceId: ProviderInstanceId.make("work"),
       driverKind: ProviderDriverKind.make("codex"),
+      displayName: "Codex",
       models: [],
       runtimeModes: ["approval-required"],
     },

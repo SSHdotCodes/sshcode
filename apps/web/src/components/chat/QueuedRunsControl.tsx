@@ -44,6 +44,7 @@ import { cn } from "~/lib/utils";
 import { ComposerBanner } from "./ComposerBanner";
 import { promptWithVisibleLabels } from "./composerPromptHistory";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { MessageCopyButton } from "./MessageCopyButton";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -70,6 +71,7 @@ export function QueuedRunsControl({
   readonly editShortcutLabel?: string | null;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly cwd?: string | undefined;
   readonly optimisticMessages: ReadonlyArray<
     Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments" | "context"> & {
       readonly acknowledged?: boolean;
@@ -96,11 +98,11 @@ export function QueuedRunsControl({
   const [resuming, setResuming] = useState(false);
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-  // Live drag-reorder state: the dragged run and the queue index the row
-  // would be inserted at (0..queued.length) as of the latest dragover.
+  // A run can leave the queue between dragover and drop. Follow the marked row.
   const [dragState, setDragState] = useState<{
     readonly runId: RunId;
-    readonly insertIndex: number | null;
+    readonly over: RunId | null;
+    readonly after: boolean;
   } | null>(null);
   // Drags must start from the grip, not from an accidental text-drag on the
   // row. The grip arms its run id on pointerdown; dragstart verifies it.
@@ -110,6 +112,8 @@ export function QueuedRunsControl({
     [projection],
   );
   const queued = workflow?.queuedRuns ?? [];
+  const overIndex = dragState?.over ? queued.findIndex(({ run }) => run.id === dragState.over) : -1;
+  const insertIndex = overIndex < 0 ? null : overIndex + (dragState?.after ? 1 : 0);
   const queuedRef = useCommittedRef(queued);
   // A message that started or left on its own needs no notice: the click has nothing left to do.
   const reportRefusal = (
@@ -124,7 +128,7 @@ export function QueuedRunsControl({
   const canReorder = workflow?.canReorder === true;
   const isHeld = workflow?.isHeld === true;
   const holdExplanation = workflow ? queueHoldExplanation(workflow) : null;
-  const queueLabel = isHeld ? "Queue held" : "Queued";
+  const queueLabel = isHeld ? "Queue paused" : "Queued";
   const deliveryAction = workflow?.canSendNow
     ? "sendNow"
     : workflow?.canPromoteToSteer
@@ -259,10 +263,11 @@ export function QueuedRunsControl({
     if (action === "back" && current.at(-1)?.run.id !== runId) await move(runId, null);
   });
 
-  const completeDrag = (runId: RunId, insertIndex: number | null) => {
+  const completeDrag = (runId: RunId, target: RunId | null) => {
     setDragState(null);
     dragArmedRunIdRef.current = null;
-    if (insertIndex === null || busyRunId !== null) return;
+    if (target !== dragState?.over || insertIndex === null || busyRunId !== null || !canReorder)
+      return;
     const draggedIndex = queued.findIndex(({ run }) => run.id === runId);
     if (draggedIndex === -1) return;
     // Inserting immediately before or after itself is a no-op.
@@ -416,13 +421,14 @@ export function QueuedRunsControl({
             onClickCapture={ignoreSecondClick}
           >
             {items.map((item) => {
-              const previewText =
-                promptWithVisibleLabels(
-                  item.text,
-                  item.records,
-                  privacy,
-                  item.thumbnails.length > 0,
-                ).trim() || "Attachments";
+              const visibleText = promptWithVisibleLabels(
+                item.text,
+                item.records,
+                privacy,
+                item.thumbnails.length > 0,
+                props.cwd,
+              );
+              const previewText = visibleText.trim();
               const rowRunId = item.runId;
               const rowServerIndex = item.serverIndex;
               const isEditing = rowRunId !== null && rowRunId === props.editingRunId;
@@ -454,7 +460,7 @@ export function QueuedRunsControl({
                     }
                     event.dataTransfer.setData(QUEUED_RUN_DRAG_TYPE, item.runId);
                     event.dataTransfer.effectAllowed = "move";
-                    setDragState({ runId: item.runId, insertIndex: null });
+                    setDragState({ runId: item.runId, over: null, after: false });
                   }}
                   onDragEnd={() => {
                     dragArmedRunIdRef.current = null;
@@ -465,28 +471,24 @@ export function QueuedRunsControl({
                     event.preventDefault();
                     event.dataTransfer.dropEffect = "move";
                     const rect = event.currentTarget.getBoundingClientRect();
-                    const insertIndex =
-                      event.clientY < rect.top + rect.height / 2
-                        ? item.serverIndex
-                        : item.serverIndex + 1;
-                    if (dragState.insertIndex !== insertIndex) {
-                      setDragState({ runId: dragState.runId, insertIndex });
+                    const after = event.clientY >= rect.top + rect.height / 2;
+                    if (dragState.over !== item.runId || dragState.after !== after) {
+                      setDragState({ runId: dragState.runId, over: item.runId, after });
                     }
                   }}
                   onDrop={(event) => {
                     if (dragState === null) return;
                     event.preventDefault();
-                    completeDrag(dragState.runId, dragState.insertIndex);
+                    completeDrag(dragState.runId, item.runId);
                   }}
                 >
-                  {item.serverIndex !== null && dragState?.insertIndex === item.serverIndex ? (
+                  {item.serverIndex !== null && insertIndex === item.serverIndex ? (
                     <span
                       aria-hidden
                       className="pointer-events-none absolute inset-x-0 top-0 h-0.5 rounded bg-primary/70"
                     />
                   ) : null}
-                  {item.serverIndex === queued.length - 1 &&
-                  dragState?.insertIndex === queued.length ? (
+                  {item.serverIndex === queued.length - 1 && insertIndex === queued.length ? (
                     <span
                       aria-hidden
                       className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 rounded bg-primary/70"
@@ -591,14 +593,28 @@ export function QueuedRunsControl({
                     ) : null}
                     <Tooltip>
                       <TooltipTrigger render={<span className="min-w-0 flex-1 truncate" />}>
-                        {previewText}
+                        {previewText || "Attachments"}
                       </TooltipTrigger>
                       <TooltipPopup side="top" className="max-w-96 break-words">
-                        {previewText}
+                        {previewText || "Attachments"}
                       </TooltipPopup>
                     </Tooltip>
                   </ComposerBanner.Content>
                   <ComposerBanner.Actions>
+                    {previewText ? (
+                      <span
+                        className="flex shrink-0"
+                        onPointerDown={(event) => event.preventDefault()}
+                      >
+                        <MessageCopyButton
+                          key={visibleText}
+                          text={visibleText}
+                          label="Copy queued text"
+                          size="icon-xs"
+                          variant="ghost"
+                        />
+                      </span>
+                    ) : null}
                     {isEditing ? (
                       <Button
                         size="xs"

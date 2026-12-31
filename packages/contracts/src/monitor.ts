@@ -49,6 +49,8 @@ export const MonitorInfo = Schema.Struct({
   durable: Schema.optional(Schema.Boolean),
   logPath: Schema.optional(Schema.String),
   restartable: Schema.optional(Schema.Boolean),
+  /** A command the agent ran itself, kept through a restart: its turn item and provider task ids. */
+  adoptedFrom: Schema.optional(Schema.Array(Schema.String)),
   silenceMs: Schema.optional(Schema.NullOr(Schema.Number)),
   lastEventAt: Schema.optional(IsoDateTime),
   lastEventSummary: Schema.optional(TrimmedNonEmptyString),
@@ -73,13 +75,15 @@ export const MonitorStopAnswer = Schema.Struct({
 /** The caller's own monitors, without the options left at their defaults. */
 export const MonitorListResult = Schema.Struct({
   monitors: Schema.Array(
-    MonitorInfo.mapFields(({ threadId: _threadId, startedAt: _startedAt, ...fields }) => ({
-      ...fields,
-      /** Time since it started, such as "45s", "12m" or "3h". */
-      age: Schema.String,
-      timeoutMs: Schema.optionalKey(Schema.Number),
-      persistent: Schema.optionalKey(Schema.Boolean),
-    })),
+    MonitorInfo.mapFields(
+      ({ threadId: _threadId, startedAt: _startedAt, adoptedFrom: _adoptedFrom, ...fields }) => ({
+        ...fields,
+        /** Time since it started, such as "45s", "12m" or "3h". */
+        age: Schema.String,
+        timeoutMs: Schema.optionalKey(Schema.Number),
+        persistent: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
   ),
   /** Set when the list is unchanged since the caller's last check. */
   notice: Schema.optional(Schema.String),
@@ -99,12 +103,16 @@ export class MonitorError extends Schema.TaggedError<MonitorError>()("MonitorErr
     "invalid-options",
     "unsupported",
   ]),
+  /** With "limit": the one for durable jobs, not the one for watchers. */
+  durable: Schema.optional(Schema.Boolean),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
     switch (this.reason) {
       case "limit":
-        return "A thread can run at most 8 monitors at once.";
+        return this.durable
+          ? "This chat already runs 64 durable jobs. End one with monitor_stop, or run several commands in one job."
+          : "This chat already has 8 monitors. End one with monitor_stop, or watch several things in one. Long commands of your own don't count with durable:true.";
       case "not-found":
         return "This monitor does not belong to the calling thread.";
       case "spawn":

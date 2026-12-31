@@ -5,7 +5,6 @@ import {
   EnvironmentId,
   IsoDateTime,
   MessageId,
-  OrchestratorMcpDelegateTaskResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -24,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
+import { DelegateTaskAnswer } from "./agentAnswers.ts";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -133,7 +133,7 @@ const catalog: ReadonlyArray<ServerProvider> = [
   },
 ];
 
-const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeDelegateResult = Schema.decodeUnknownEffect(DelegateTaskAnswer);
 
 const makeHarness = Effect.fnUntraced(function* (options?: { readonly holdTurns?: boolean }) {
   const cwd = yield* checkpointWorkspace("link-trees");

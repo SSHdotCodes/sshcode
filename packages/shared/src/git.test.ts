@@ -296,6 +296,12 @@ describe("parseGitHubRepositoryNameWithOwnerFromRemoteUrl", () => {
 });
 
 describe("isTemporaryWorktreeBranch", () => {
+  it("keeps Unicode spaces that belong to a user-named Git branch", () => {
+    expect(isTemporaryWorktreeBranch(`${WORKTREE_BRANCH_PREFIX}/deadbeef\u00a0`)).toBe(false);
+    expect(isTemporaryWorktreeBranch("\u2003t3code-deadbeef")).toBe(false);
+    expect(isTemporaryWorktreeBranch("\tt3code-deadbeef\r\n")).toBe(true);
+  });
+
   it("matches the generated temporary worktree refName format", () => {
     expect(
       isTemporaryWorktreeBranch(
@@ -384,6 +390,7 @@ describe("applyGitStatusStreamEvent", () => {
 
   it("preserves local-only fields when applying a remote update", () => {
     const current: VcsStatusResult = {
+      unfinishedWork: { kind: "merge" },
       workingFolderSyncsToICloud: true,
       isRepo: true,
       sourceControlProvider: {

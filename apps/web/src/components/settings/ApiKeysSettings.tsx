@@ -5,10 +5,16 @@ import {
   apiKeySaveInput,
   apiKeyDescription,
   apiKeyConnectionLabel,
+  connectionNames,
+  keyNameLabel,
   projectKeyRows,
   projectPickerSource,
   mergeKeyUsage,
   apiKeyRecipient,
+  keyOfOneComputer,
+  connectDetails,
+  proposalChatNote,
+  proposalLine,
 } from "@t3tools/client-runtime/secret-request";
 import { Trash2Icon } from "lucide-react";
 import * as Redacted from "effect/Redacted";
@@ -19,12 +25,13 @@ import * as Option from "effect/Option";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { serverEnvironment } from "../../state/server";
-import { useOwnerActionsRefused } from "../../state/session";
+import { useOwnerActionsRefusal } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ApiKeyExpiryPicker } from "../chat/ApiKeyExpiryPicker";
+import { ConnectDetails } from "../chat/ConnectDetails";
 import { Button } from "../ui/button";
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
-import { usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { DefaultKeys, ProjectActivity } from "./DefaultKeys";
 import {
   Dialog,
@@ -57,6 +64,7 @@ function ApiKeyEditor({
   onSaved,
   onClose,
 }: KeyTarget & { readonly onSaved: () => void; readonly onClose: () => void }) {
+  const privateLabel = usePrivacyLabel();
   const [name, setName] = useState(item?.name ?? "");
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -106,9 +114,10 @@ function ApiKeyEditor({
     void submit();
   };
   const title = item ? "Replace API key" : "Add API key";
+  const hidden = usePrivacyMode();
   const description = item
-    ? `Replace ${item.name} and keep its expiry and tool connections. Tools already running may keep the old key, which works until you revoke it with its provider.`
-    : "Use this key in all private chats until you delete it. A paired setup keeps copies on Mac and Remote only.";
+    ? `Replace ${keyNameLabel(hidden, item.name, item.id)} and keep its expiry and tool connections. Tools already running may keep the old key, which works until you revoke it with its provider.`
+    : "Use this key in all private chats until you delete it.";
   const action = busy ? "Saving…" : item ? "Replace key" : "Save key";
   const id = useId();
   return (
@@ -123,7 +132,7 @@ function ApiKeyEditor({
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>
-              {label} · {description}
+              {privateLabel("Computer", environmentId, label)} · {description}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -250,18 +259,31 @@ export function ApiKeysSettings({
   const copies = hosts.flatMap((h) => h.data ?? []);
   const items = rows.map((row) => mergeKeyUsage(row.item, copies));
   const catalog = projectKeyRows(items, now);
-  const manage = (item: ApiKeyMetadata) => {
-    const row = grouped.get(item.id)!;
-    return (
-      <ApiKeyRow
-        key={item.id}
-        {...row}
-        item={item}
-        refresh={refresh}
-        replace={() => setEditor(row)}
-      />
-    );
-  };
+  const keyRow = (row: Required<KeyTarget>) => (
+    <ApiKeyRow
+      key={`${row.environmentId}:${row.item.id}`}
+      {...row}
+      refresh={refresh}
+      replace={() => setEditor(row)}
+    />
+  );
+  const manage = (item: ApiKeyMetadata) => keyRow({ ...grouped.get(item.id)!, item });
+  // Each computer decides what its own chats ask for, so a key can wait on both.
+  const waiting = hosts.flatMap((host) =>
+    (host.data ?? []).flatMap((item) =>
+      item.proposals?.length
+        ? [
+            {
+              ...grouped.get(item.id)!,
+              item: mergeKeyUsage(item, copies),
+              environmentId: host.environmentId,
+            },
+          ]
+        : [],
+    ),
+  );
+  const notWaiting = (item: ApiKeyMetadata) => !waiting.some((row) => row.item.id === item.id);
+  const others = catalog.other.filter(notWaiting);
   // Keep new secrets bound to the selected provider tab. Never silently
   // switch destinations just because the other computer answered first.
   const target = hosts.find((h) => h.environmentId === selectedEnvironmentId && h.data !== null);
@@ -308,6 +330,7 @@ export function ApiKeysSettings({
             retry={h.refresh}
           />
         ))}
+      {waiting.map(keyRow)}
       {target?.data && canAdd ? (
         <DefaultKeys
           key={JSON.stringify([selectedEnvironmentId, mac])}
@@ -331,20 +354,14 @@ export function ApiKeysSettings({
         />
       ) : null}
       {target?.data && canAdd ? (
-        <details
-          className="group"
-          open={catalog.other.some((item) => item.proposals?.length) || undefined}
-        >
+        <details className="group">
           <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
-            Other keys <span className="text-muted-foreground">{catalog.other.length}</span>
-            {catalog.other.some((k) => k.proposals?.length) ? (
-              <span className="ml-2 text-warning-foreground">Connection requested</span>
-            ) : null}
+            Other keys <span className="text-muted-foreground">{others.length}</span>
           </summary>
-          {catalog.other.map(manage)}
+          {others.map(manage)}
         </details>
       ) : (
-        items.map(manage)
+        items.filter(notWaiting).map(manage)
       )}
     </SettingsSection>
   );
@@ -352,17 +369,13 @@ export function ApiKeysSettings({
 
 /** Keys a computer did not hand over: refused to anything but the owner's app, or not read. */
 function UnreadKeysRow(props: { environmentId: EnvironmentId; label: string; retry: () => void }) {
-  const refused = useOwnerActionsRefused(props.environmentId);
+  const refusal = useOwnerActionsRefusal(props.environmentId, props.label);
   return (
     <SettingsRow
       title={`Keys on ${props.label} are unavailable`}
-      description={
-        refused
-          ? "Only the SSHCode desktop app can manage these keys, not a browser."
-          : "Could not read these keys. Try again."
-      }
+      description={refusal ?? "Could not read these keys. Try again."}
       control={
-        refused ? null : (
+        refusal !== null ? null : (
           <Button size="sm" variant="outline" onClick={props.retry}>
             Try again
           </Button>
@@ -380,8 +393,13 @@ function ApiKeyRow(props: {
   readonly refresh: () => void;
 }) {
   const { item, environmentId } = props;
+  const alone = keyOfOneComputer(item);
+  const hidden = usePrivacyMode();
+  const name = keyNameLabel(hidden, item.name, item.id);
+  const label = keyNameLabel(hidden, item.label, item.id);
   const [openedAt] = useState(Date.now);
   const [editing, setEditing] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [expiresAt, setExpiresAt] = useState(item.expiresAt);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -393,6 +411,8 @@ function ApiKeyRow(props: {
   const act = async (
     action: "update" | "delete" | "connect" | "disconnect" | "dismiss",
     connection?: ApiKeyConnection,
+    /** The request said that Allow also lets the asking chat's commands get the key. */
+    forChat?: true,
   ) => {
     if (busy || !allowed) return false;
     setBusy(true);
@@ -400,7 +420,15 @@ function ApiKeyRow(props: {
     try {
       const result = await (connection &&
       (action === "connect" || action === "disconnect" || action === "dismiss")
-        ? connectionCommand({ environmentId, input: { action, id: item.id, connection } })
+        ? connectionCommand({
+            environmentId,
+            input: {
+              action,
+              id: item.id,
+              connection,
+              ...(action === "connect" && forChat ? { forChat } : {}),
+            },
+          })
         : action === "delete"
           ? remove({ environmentId, input: { action: "delete", id: item.id } })
           : update({ environmentId, input: { action: "update", id: item.id, expiresAt } }));
@@ -413,7 +441,7 @@ function ApiKeyRow(props: {
   };
   /** Nothing brings a deleted key back. */
   const confirmDelete = async () => {
-    const message = `Delete ${item.label}?\n${apiKeyRemovalNote(item)}`;
+    const message = `Delete ${label}?\n${apiKeyRemovalNote(item)}`;
     const confirmed =
       (await requestConfirmDialog(message, { variant: "destructive" })) ?? window.confirm(message);
     if (confirmed) await act("delete");
@@ -422,19 +450,27 @@ function ApiKeyRow(props: {
     <SettingsRow
       title={
         <span className="wrap-anywhere">
-          {item.name === item.label ? null : item.label + " "}
-          <span className="font-mono text-xs font-normal text-muted-foreground">{item.name}</span>
+          {name === label ? null : label + " "}
+          <span className="font-mono text-xs font-normal text-muted-foreground">{name}</span>
         </span>
       }
       description={
         <>
-          {apiKeyDescription(item, props.label)}
+          {apiKeyDescription({ ...item, proposals: undefined }, props.label)}
+          {item.proposals?.map((proposal) => (
+            <span
+              key={JSON.stringify(proposal.connection)}
+              className="mt-1 block wrap-anywhere text-warning-foreground"
+            >
+              {proposalLine(proposal, alone, hidden)}
+            </span>
+          ))}
           {item.connections?.map((c) => (
             <span
               key={apiKeyConnectionLabel(c)}
               className="block wrap-anywhere mt-1 text-foreground"
             >
-              {apiKeyConnectionLabel(c)}
+              {apiKeyConnectionLabel(c, alone, hidden)}
             </span>
           ))}
         </>
@@ -450,6 +486,17 @@ function ApiKeyRow(props: {
         // Management stays hidden, not just disabled, outside a direct owner session.
         item.originalMacCopy || !allowed ? null : (
           <div className="flex items-center gap-1.5">
+            {item.proposals?.length ? (
+              <Button
+                size="sm"
+                variant={reviewing ? "outline" : "default"}
+                disabled={busy}
+                aria-expanded={reviewing}
+                onClick={() => setReviewing(!reviewing)}
+              >
+                {reviewing ? "Close" : "Review"}
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="outline"
@@ -465,7 +512,7 @@ function ApiKeyRow(props: {
             <Button
               size="icon-sm"
               variant="ghost-destructive"
-              aria-label={`Delete ${item.label} key`}
+              aria-label={`Delete ${label} key`}
               disabled={busy}
               onClick={() => void confirmDelete()}
             >
@@ -476,6 +523,45 @@ function ApiKeyRow(props: {
       }
     >
       <ProjectActivity item={item} />
+      {reviewing && allowed
+        ? item.proposals?.map((proposal) => {
+            const recipient = apiKeyRecipient(proposal.connection, item.name, alone, name, hidden);
+            return (
+              <div
+                key={JSON.stringify(proposal.connection)}
+                className="mt-1 mb-3 flex flex-col gap-3 rounded-lg border p-3 text-sm"
+              >
+                <p className="wrap-anywhere">
+                  {recipient}
+                  {proposalChatNote(proposal)} Only allow programs and addresses you trust.
+                  {hidden &&
+                    " Turn off screen recording privacy to check the details and allow it."}
+                </p>
+                <ConnectDetails
+                  open
+                  rows={connectDetails(proposal, item.name, recipient, hidden).slice(1)}
+                />
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy || hidden}
+                    onClick={() => void act("connect", proposal.connection, proposal.forChat)}
+                  >
+                    Allow
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void act("dismiss", proposal.connection)}
+                  >
+                    Not now
+                  </Button>
+                </div>
+              </div>
+            );
+          })
+        : null}
       {editing && allowed && !item.originalMacCopy ? (
         <div className="flex flex-col gap-3 pt-1 pb-3">
           {item.scope === "all" ? (
@@ -490,91 +576,44 @@ function ApiKeyRow(props: {
               </Button>
             </div>
           ) : null}
-          {item.proposals?.map(({ connection: c, args, publicOptions }) => (
-            <div
-              key={"proposal-" + apiKeyConnectionLabel(c)}
-              className="flex flex-col gap-2 rounded-lg border p-3 text-sm"
-            >
-              <div className="font-medium">
-                Connect {c.tool} on {c.device}?
-              </div>
-              <div className="wrap-anywhere text-muted-foreground">
-                {apiKeyConnectionLabel(c)}
-                {c.baseVariable ? " · " + c.baseVariable : ""}
-              </div>
-              <p className="wrap-anywhere font-medium text-foreground">
-                {apiKeyRecipient(c, item.name)} Only connect programs and services you trust.
-              </p>
-              {c.fileTemplate ? (
-                <code className="whitespace-pre-wrap wrap-anywhere text-xs">{c.fileTemplate}</code>
-              ) : null}
-              {publicOptions?.length ? (
-                <code className="whitespace-pre-wrap wrap-anywhere text-xs">
-                  {publicOptions
-                    .map(({ name, value }) => name + " = " + JSON.stringify(value))
-                    .join("\n")}
-                </code>
-              ) : null}
-              {args.length ? (
-                <code className="whitespace-pre-wrap wrap-anywhere text-xs">
-                  {JSON.stringify(args)}
-                </code>
-              ) : null}
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  aria-label={`Connect ${c.tool} on ${c.device}`}
-                  disabled={busy}
-                  onClick={() => void act("connect", c)}
-                >
-                  Connect
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void act("dismiss", c)}
-                >
-                  Dismiss
-                </Button>
-              </div>
-            </div>
-          ))}
-          {item.connections?.map((c) => (
-            <div className="flex flex-wrap gap-2 items-center" key={apiKeyConnectionLabel(c)}>
-              <div className="flex-1 basis-48 text-sm wrap-anywhere">
-                <div className="font-medium">
-                  {c.tool} · {c.device}
+          {item.connections?.map((c) => {
+            const { tool, device } = connectionNames(c, hidden);
+            return (
+              <div className="flex flex-wrap gap-2 items-center" key={apiKeyConnectionLabel(c)}>
+                <div className="flex-1 basis-48 text-sm wrap-anywhere">
+                  <div className="font-medium">{alone ? tool : `${tool} · ${device}`}</div>
+                  <div className="text-muted-foreground">
+                    {apiKeyRecipient(c, item.name, alone, name, hidden)}
+                  </div>
                 </div>
-                <div className="text-muted-foreground">{apiKeyRecipient(c, item.name)}</div>
-              </div>
-              {c.kind !== "api" &&
-              !c.fileTemplate &&
-              c.kind !== "harness" &&
-              c.kind !== "mcp" &&
-              (c.delivery === "env" || c.delivery === "file") ? (
+                {c.kind !== "api" &&
+                !c.fileTemplate &&
+                c.kind !== "harness" &&
+                c.kind !== "mcp" &&
+                (c.delivery === "env" || c.delivery === "file") ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() =>
+                      void act("connect", { ...c, delivery: c.delivery === "env" ? "file" : "env" })
+                    }
+                  >
+                    {c.delivery === "env" ? "Use private file during run" : "Use environment"}
+                  </Button>
+                ) : null}
                 <Button
                   size="sm"
-                  variant="outline"
+                  variant="ghost-destructive"
+                  aria-label={`Disconnect ${tool}${alone ? "" : ` on ${device}`}`}
                   disabled={busy}
-                  onClick={() =>
-                    void act("connect", { ...c, delivery: c.delivery === "env" ? "file" : "env" })
-                  }
+                  onClick={() => void act("disconnect", c)}
                 >
-                  {c.delivery === "env" ? "Use private file during run" : "Use environment"}
+                  Disconnect
                 </Button>
-              ) : null}
-              <Button
-                size="sm"
-                variant="ghost-destructive"
-                aria-label={`Disconnect ${c.tool} on ${c.device}`}
-                disabled={busy}
-                onClick={() => void act("disconnect", c)}
-              >
-                Disconnect
-              </Button>
-            </div>
-          ))}
+              </div>
+            );
+          })}
           <p className="text-sm text-muted-foreground">{apiKeyRemovalNote(item)}</p>
           <ApiKeyExpiryPicker value={expiresAt} onChange={setExpiresAt} disabled={busy} />
           <div className="flex gap-2">

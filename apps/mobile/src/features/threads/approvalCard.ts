@@ -1,9 +1,9 @@
 import type { ProviderApprovalOption, ProviderRequestKind } from "@t3tools/contracts";
 
 const DEFAULT_APPROVAL_OPTIONS = [
-  { decision: "accept", label: "Allow" },
+  { decision: "accept", label: "Approve" },
   { decision: "acceptForSession", label: "Allow until the agent restarts" },
-  { decision: "decline", label: "Deny" },
+  { decision: "decline", label: "Decline" },
 ] as const satisfies ReadonlyArray<ProviderApprovalOption>;
 
 export interface ApprovalCardPresentation {
@@ -43,7 +43,7 @@ function distinctLine(value: string | undefined, taken: ReadonlyArray<string>): 
 
 /**
  * What the approval card shows. Codex command approvals arrive with no options
- * and a raw request kind; the card still reads as one title plus Allow and Deny.
+ * and a raw request kind; the card still reads as one title plus Approve and Decline.
  */
 export function presentApprovalCard(approval: {
   readonly requestKind: ProviderRequestKind;

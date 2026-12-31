@@ -16,7 +16,11 @@ export const lazyChunk = <T extends ComponentType<any>>(load: () => Promise<{ de
 
 interface PendingView<Props> {
   dismiss?: (props: Props) => void;
-  placeholder?: ReactNode;
+  placeholder?: ReactNode | ((props: Props) => ReactNode);
+}
+
+function placeholderFor<Props>(view: PendingView<Props> | undefined, props: Props) {
+  return typeof view?.placeholder === "function" ? view.placeholder(props) : view?.placeholder;
 }
 
 /** Replaces the placeholder as soon as the code arrives. */
@@ -59,7 +63,7 @@ function arriving<Props extends object>(
         window.removeEventListener("keydown", escape, true);
       };
     }, [arrived, props]);
-    if (arrived === null) return pending?.placeholder ?? null;
+    if (arrived === null) return placeholderFor(pending, props) ?? null;
     if ("error" in arrived) throw arrived.error;
     return <arrived.Component {...props} />;
   };
@@ -88,7 +92,7 @@ export function lazyWithPreload<Props extends object>(
     // Chosen once per mount: a preload that finishes later must not remount what is showing.
     const [Component] = useState(() => loaded ?? Waiting);
     return (
-      <Suspense fallback={whileLoading?.(props) ?? view?.placeholder}>
+      <Suspense fallback={whileLoading?.(props) ?? placeholderFor(view, props)}>
         <Component {...props} />
       </Suspense>
     );

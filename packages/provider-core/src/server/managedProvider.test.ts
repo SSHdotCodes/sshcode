@@ -613,6 +613,7 @@ describe("makeManagedServerProvider", () => {
   const outageFixture = Effect.fnUntraced(function* (input: {
     readonly answers: ReadonlyArray<ServerProvider>;
     readonly online: Ref.Ref<boolean>;
+    readonly isVersionTooOld?: (version: string) => boolean;
     readonly refreshInterval?: "1 minute" | 0;
   }) {
     const calls = yield* Ref.make(0);
@@ -626,6 +627,7 @@ describe("makeManagedServerProvider", () => {
         Effect.map((count) => input.answers[Math.min(count, input.answers.length - 1)]!),
       ),
       refreshInterval: input.refreshInterval ?? 0,
+      ...(input.isVersionTooOld ? { isVersionTooOld: input.isVersionTooOld } : {}),
     }).pipe(
       Effect.provide(
         layerProviderHost({
@@ -644,6 +646,45 @@ describe("makeManagedServerProvider", () => {
     checkedAt: "2026-04-10T00:10:00.000Z",
     message: "Codex is signed out.",
   };
+
+  it.effect("ends the first check while offline and retries when the connection returns", () =>
+    Effect.gen(function* () {
+      const online = yield* Ref.make(false);
+      const { provider, calls } = yield* outageFixture({
+        online,
+        answers: [
+          { ...initialSnapshot, version: "2.0.0", refreshing: true, message: "Could not start." },
+          enrichedSnapshot,
+        ],
+      });
+      yield* TestClock.adjust("30 seconds");
+      const checked = yield* provider.getSnapshot;
+      assert.strictEqual(checked.message, NO_INTERNET_MESSAGE);
+      assert.isNotTrue(checked.refreshing);
+      assert.strictEqual(yield* Ref.get(calls), 1);
+      yield* Ref.set(online, true);
+      yield* TestClock.adjust(INTERNET_RECHECK_MS);
+      assert.deepStrictEqual(yield* provider.getSnapshot, enrichedSnapshot);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps the update instructions when the program is too old and offline", () =>
+    Effect.gen(function* () {
+      const outdated = {
+        ...initialSnapshot,
+        status: "error" as const,
+        version: "1.0.0",
+        message: "Update the program in Settings.",
+      };
+      const { provider } = yield* outageFixture({
+        online: yield* Ref.make(false),
+        answers: [outdated],
+        isVersionTooOld: (version) => version === "1.0.0",
+      });
+      yield* TestClock.adjust("1 second");
+      assert.deepStrictEqual(yield* provider.getSnapshot, outdated);
+    }).pipe(Effect.scoped),
+  );
 
   it.effect("keeps the account and models through an outage, then checks again", () =>
     Effect.gen(function* () {

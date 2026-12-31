@@ -1,7 +1,8 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { PermissionChecklist, PermissionContinueButton } from "../permissions/PermissionChecklist";
 import { usePermissionStatus } from "../permissions/usePermissionStatus";
 import type { BrowserImportSource } from "@t3tools/contracts";
-import { BROWSER_IMPORT_FAILURE_COPY } from "@t3tools/contracts";
+import { BROWSER_IMPORT_FAILURE_COPY, isBuiltInBrowserProfileId } from "@t3tools/contracts";
 import { ArrowDownIcon, ArrowRightIcon, CheckIcon, HardDriveIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -352,6 +353,7 @@ function ConfigureStep({
   onCancel,
   onImport,
 }: ConfigureStepProps) {
+  const label = usePrivacyLabel();
   const targetMissing =
     target.kind === "existing" &&
     !targetProfiles.some((profile) => profile.id === target.profileId);
@@ -385,7 +387,7 @@ function ConfigureStep({
               <SelectableTile
                 key={profile.directory}
                 selected={sourceProfileDirectory === profile.directory}
-                title={profile.name}
+                title={label("Account", profile.directory, profile.name)}
                 subtitle={cookieCountLabel(profile.cookieCount)}
                 onSelect={() => onSourceProfileChange(profile.directory)}
               />
@@ -411,7 +413,11 @@ function ConfigureStep({
               <SelectableTile
                 key={profile.id}
                 selected={target.kind === "existing" && target.profileId === profile.id}
-                title={profile.name}
+                title={
+                  isBuiltInBrowserProfileId(profile.id)
+                    ? profile.name
+                    : label("Account", profile.id, profile.name)
+                }
                 subtitle="Existing profile"
                 onSelect={() => onTargetChange({ kind: "existing", profileId: profile.id })}
               />
@@ -546,6 +552,7 @@ function DoneStep({
   readonly destinationEnvironmentName: string;
   readonly onClose: () => void;
 }) {
+  const label = usePrivacyLabel();
   return (
     <>
       <DialogHeader>
@@ -558,7 +565,7 @@ function DoneStep({
         </DialogTitle>
         <DialogDescription>
           {imported > 0
-            ? `Added to ${targetName} for ${destinationEnvironmentName}.${skipped > 0 ? ` ${cookieResultCount(skipped)} skipped.` : ""}`
+            ? `Added to ${label("Account", targetName, targetName)} for ${destinationEnvironmentName}.${skipped > 0 ? ` ${cookieResultCount(skipped)} skipped.` : ""}`
             : skipped > 0
               ? `No cookies were imported for ${destinationEnvironmentName}.`
               : `There were no cookies to import for ${destinationEnvironmentName}.`}
@@ -578,7 +585,9 @@ function DoneStep({
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
             Skipped
           </p>
-          <p className="mt-1 text-sm text-foreground">{formatSkippedDomains(skippedDomains)}</p>
+          <p className="mt-1 text-sm text-foreground">
+            {formatSkippedDomains(skippedDomains.map((domain) => label("Site", domain, domain)))}
+          </p>
         </DialogPanel>
       ) : null}
       <DialogFooter>

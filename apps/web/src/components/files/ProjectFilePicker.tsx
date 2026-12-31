@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useAtomValue } from "@effect/atom-react";
 import { useMemo, useState, type ReactNode } from "react";
 
@@ -85,6 +86,8 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
     () => getProjectFilePickerMatches(result.entries, result.matchedQuery),
     [result.entries, result.matchedQuery],
   );
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
   const hasMatchedQuery = /\S/.test(result.matchedQuery);
   const items = useMemo<CommandPaletteActionItem[]>(
     () =>
@@ -92,14 +95,16 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
         kind: "action",
         value: `file:${match.path}`,
         searchTerms: [match.name, match.path],
-        title: (
+        title: hidden ? (
+          label("File", match.path, match.name)
+        ) : (
           <HighlightedFuzzyText
             active={hasMatchedQuery}
             value={match.name}
             indices={match.nameMatchIndices}
           />
         ),
-        description: (
+        description: hidden ? null : (
           <HighlightedFuzzyText
             active={hasMatchedQuery}
             value={match.path}
@@ -111,7 +116,7 @@ function OpenProjectFilePicker(props: ProjectFilePickerProps & { target: ActiveP
           useRightPanelStore.getState().openFile(target.threadRef, match.path);
         },
       })),
-    [hasMatchedQuery, matches, resolvedTheme, target.threadRef],
+    [hasMatchedQuery, matches, resolvedTheme, target.threadRef, hidden, label],
   );
 
   // Rows kept from the last search raise no highlight event, so the first one is marked here.

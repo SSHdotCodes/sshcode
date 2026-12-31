@@ -1,5 +1,6 @@
 import { ThreadMediaHistory } from "@t3tools/client-runtime/state/threads";
 import { useAtomValue } from "@effect/atom-react";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { createBotThreadIdsAtom } from "@t3tools/client-runtime/state/bots";
 import {
   type EnvironmentCatalogState,
@@ -28,7 +29,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { environmentCatalog } from "../connection/catalog";
@@ -144,6 +145,71 @@ export function useOlderFinishedIds(
 }
 
 const NO_FINISHED_IDS: ReadonlyArray<ThreadId> = [];
+const EMPTY_DELETED_THREAD_IDS: ReadonlySet<ThreadId> = new Set();
+const EMPTY_DELETED_THREAD_IDS_ATOM = Atom.make(EMPTY_DELETED_THREAD_IDS);
+const EMPTY_DELETED_THREAD_KEYS: ReadonlySet<string> = new Set();
+
+export const environmentDeletedThreadIdsAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.map(environmentShell.stateValueAtom(environmentId), (shell) =>
+    shell.status === "live" && shell.deletedIds ? shell.deletedIds : EMPTY_DELETED_THREAD_IDS,
+  ).pipe(Atom.withLabel(`web-deleted-thread-ids:${environmentId}`)),
+);
+
+/** Whether a thread was deleted on its computer since that computer's snapshot arrived. */
+export function useThreadDeletedInShell(ref: ScopedThreadRef | null): boolean {
+  const deletedIds = useAtomValue(
+    ref ? environmentDeletedThreadIdsAtom(ref.environmentId) : EMPTY_DELETED_THREAD_IDS_ATOM,
+  );
+  return ref !== null && deletedIds instanceof Set && deletedIds.has(ref.threadId);
+}
+
+const deletedThreadKeysForEnvironmentsAtom = Atom.family((key: string) => {
+  if (key === "") return Atom.make(EMPTY_DELETED_THREAD_KEYS);
+  const environmentIds = key.split("\0") as Array<EnvironmentId>;
+  return Atom.make((get) => {
+    let deleted: Set<string> | null = null;
+    for (const environmentId of environmentIds) {
+      const ids = get(environmentDeletedThreadIdsAtom(environmentId));
+      if (ids.size === 0) continue;
+      deleted ??= new Set<string>();
+      for (const threadId of ids) {
+        deleted.add(scopedThreadKey(scopeThreadRef(environmentId, threadId)));
+      }
+    }
+    return deleted ?? EMPTY_DELETED_THREAD_KEYS;
+  }).pipe(Atom.withLabel(`web-deleted-thread-keys:${key}`));
+});
+
+/** Live deletions of threads on the given computers since their snapshots arrived. */
+export function useLiveDeletedThreadKeys(environmentIds: ReadonlyArray<EnvironmentId>) {
+  const key = useMemo(
+    () => (environmentIds.length === 0 ? "" : [...new Set(environmentIds)].sort().join("\0")),
+    [environmentIds],
+  );
+  return useAtomValue(deletedThreadKeysForEnvironmentsAtom(key));
+}
+
+/** The family names earlier deletions, the live list supplies any since it was read. */
+export function useDeletedFinishedIds(environmentId: EnvironmentId, threadId: ThreadId) {
+  const ids = useAtomValue(
+    threadFamilies.familyAtom(environmentId, threadId, "newest"),
+    (result) => {
+      const family: OrchestrationV2ThreadFamily | null = Option.getOrNull(
+        AsyncResult.value(result),
+      );
+      return family?.deletedFinishedIds ?? NO_FINISHED_IDS;
+    },
+  );
+  const live = useAtomValue(environmentShell.stateValueAtom(environmentId), (shell) =>
+    shell.status === "live" ? shell.deletedIds : undefined,
+  );
+  return useMemo(() => {
+    if (live && ids.length === 0) return live;
+    const deleted = new Set(ids);
+    if (live) for (const id of live) deleted.add(id);
+    return deleted;
+  }, [ids, live]);
+}
 
 /** Finished subagents of a chat that ran on another computer; only the chat's records list them. */
 export function useRemoteFinishedIds(

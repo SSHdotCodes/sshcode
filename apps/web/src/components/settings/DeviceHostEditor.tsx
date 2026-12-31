@@ -1,3 +1,5 @@
+import { copyHiddenField } from "~/lib/copyHiddenField";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useState } from "react";
 import * as Option from "effect/Option";
 import type { SshDeviceHostConfig } from "@t3tools/contracts";
@@ -37,6 +39,9 @@ export function DeviceHostEditor({
   onSave: (host: SshDeviceHostConfig) => void;
   onClose: () => void;
 }) {
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const mask = hidden && !isNew;
   const [draft, setDraft] = useState(host);
   const { checks, testConnection } = useHostConnectionChecks(targets);
   const results = checks[deviceHostConnectionKey(draft)];
@@ -78,7 +83,9 @@ export function DeviceHostEditor({
             <Input
               autoFocus
               required
-              value={draft.label}
+              readOnly={mask}
+              onCopy={copyHiddenField(mask, draft.label)}
+              value={mask ? label("Computer", host.id, draft.label) : draft.label}
               disabled={busy}
               onChange={(event) => setDraft({ ...draft, label: event.target.value })}
               placeholder="Mac mini"
@@ -88,7 +95,9 @@ export function DeviceHostEditor({
             <span>SSH target</span>
             <Input
               required
-              value={draft.target}
+              readOnly={mask}
+              onCopy={copyHiddenField(mask, draft.target)}
+              value={mask ? label("Site", draft.target, draft.target) : draft.target}
               disabled={busy}
               onChange={(event) => setDraft({ ...draft, target: event.target.value })}
               placeholder="user@host or SSH alias"
@@ -103,7 +112,13 @@ export function DeviceHostEditor({
               <label className="block space-y-1.5">
                 <span>Identity file</span>
                 <Input
-                  value={draft.identityFile ?? ""}
+                  readOnly={mask && !!host.identityFile}
+                  onCopy={copyHiddenField(mask && !!host.identityFile, draft.identityFile ?? "")}
+                  value={
+                    mask && host.identityFile && draft.identityFile
+                      ? label("File", draft.identityFile, draft.identityFile)
+                      : (draft.identityFile ?? "")
+                  }
                   disabled={busy}
                   onChange={(event) => {
                     const { identityFile: _, ...rest } = draft;
@@ -199,7 +214,7 @@ export function DeviceHostEditor({
                         <details className="mt-1.5 text-muted-foreground">
                           <summary className="cursor-pointer">Show error</summary>
                           <p className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words">
-                            {result.error}
+                            {hidden ? "Connection failed." : result.error}
                           </p>
                         </details>
                       ) : null}

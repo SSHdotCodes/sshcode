@@ -49,7 +49,7 @@ const makeAgent = (agentId, home) => ({
           toolCall: { ...toolCall, result: { status: "success", value } },
         });
       },
-      fail: async (kind) => result.reject(errors[kind]()),
+      fail: async (kind) => result.resolve(errors[kind]()),
       end: async () => {
         await tell({ type: "turn-ended", usage: { inputTokens: 10, outputTokens: 5 } });
         result.resolve(ended("finished"));
@@ -60,7 +60,12 @@ const makeAgent = (agentId, home) => ({
     return {
       id,
       agentId,
-      wait: () => result.promise,
+      // The program may fail before send returns the handle. Only wait rejects.
+      wait: async () => {
+        const outcome = await result.promise;
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      },
       cancel: async () => {
         result.resolve(ended("cancelled"));
         stop();

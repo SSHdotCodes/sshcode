@@ -21,7 +21,7 @@ import {
   resolveThreadLastVisitedAt,
 } from "@t3tools/client-runtime/state/chat-order";
 import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import { displayThreadTitle, privacyLabel } from "@t3tools/client-runtime/privacy";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { failureText } from "@t3tools/client-runtime/needsYou";
 import { formatProviderResetTime } from "@t3tools/client-runtime/providerHealth";
@@ -766,16 +766,17 @@ export function buildMultiSelectThreadContextMenuItems(input: {
   markUnreadCount?: number;
   markReadCount?: number;
   hasRunningThread: boolean;
-  monitorCount?: number;
+  threads?: Parameters<typeof archiveActionLabel>[1][];
 }): readonly ContextMenuItem<
-  "mark-read" | "mark-unread" | "copy-chat-ids" | "archive" | "delete"
+  "message" | "mark-read" | "mark-unread" | "copy-chat-ids" | "archive" | "delete"
 >[] {
   return [
+    { id: "message", label: `Message (${input.count})` },
     ...bulkReadMenuItems(input.markReadCount ?? 0, input.markUnreadCount ?? input.count),
     ...(input.copyCount ? [copyChatIdsMenuItem(input.copyCount)] : []),
     {
       id: "archive",
-      label: archiveActionLabel(`Archive (${input.count})`, input.monitorCount),
+      label: archiveActionLabel(`Archive (${input.count})`, ...(input.threads ?? [])),
       disabled: input.hasRunningThread,
     },
     { id: "delete", label: `Delete (${input.count})`, destructive: true },
@@ -1029,14 +1030,13 @@ export function sidebarThreadAttentionLabel(thread: SidebarThreadSummary): strin
   return status === "plan" ? "Plan ready" : null;
 }
 
-/** Label for an `input` status row, matching Overview's "API key" and "Secret" kinds. */
+/** Label for an `input` status row. A chat that asked for a key says so, as on Home and the Board. */
 export function resolveSidebarInputStatusLabel(thread: {
   readonly source?: Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest">;
 }): string {
-  const requestId = thread.source?.pendingRuntimeRequest?.id;
-  if (requestId?.startsWith(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}api-key:`)) return "API key";
-  if (requestId?.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)) return "Secret";
-  return "Needs you";
+  return thread.source?.pendingRuntimeRequest?.id.startsWith(SECRET_REQUEST_TURN_ITEM_ID_PREFIX)
+    ? "Needs a key"
+    : "Needs you";
 }
 
 /** True when a usage-limited chat has a known reset time that has already passed. */
@@ -1309,14 +1309,17 @@ export function shouldRecedeSidebarThread(input: {
   return false;
 }
 
-/** A cached active run cannot report progress while its environment is away. */
+/** A cached active run (or paused team) cannot report progress while its environment is away. */
 export function resolveSidebarDisplayStatus(
   status: SidebarThreadStatus,
   phase: EnvironmentConnectionPhase | undefined,
+  checking = false,
+  pausedTeam = false,
 ) {
-  return status === "working" || status === "waiting"
-    ? (connectionWorkStatus(phase) ?? status)
-    : status;
+  if (status !== "working" && status !== "waiting" && !(status === "ready" && pausedTeam)) {
+    return status;
+  }
+  return connectionWorkStatus(phase, checking) ?? status;
 }
 
 /**
@@ -1842,9 +1845,10 @@ export function rankSidebarSearchResults<
   readonly query: string;
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly known: ReadonlyArray<T>;
+  readonly privacy?: boolean;
   readonly heldKeys?: readonly string[] | null;
   readonly projectOf?: (thread: T) => Parameters<typeof threadSearchContextTerms>[1];
-  readonly projectNameOf?: (thread: T) => string | undefined;
+  readonly projectNamesOf?: (thread: T) => readonly string[] | undefined;
 }): Array<T | EnvironmentThreadSearchMatch> {
   const ranked = mergeThreadSearchResults({
     query: input.query,
@@ -1856,9 +1860,14 @@ export function rankSidebarSearchResults<
     activityAt: resolveThreadSearchActivityAt,
     contextTerms: (thread) => {
       const terms = threadSearchContextTerms(thread, input.projectOf?.(thread));
+      if (input.privacy) terms.push(privacyLabel(true, "Chat", thread.id, ""));
       // A named local folder can have no repository identity. Scratch chats have no label.
-      const name = input.projectNameOf?.(thread);
-      if (name && !terms.includes(name)) terms.push(name);
+      const names = input.projectNamesOf?.(thread);
+      if (names) {
+        for (const name of names) {
+          if (name && !terms.includes(name)) terms.push(name);
+        }
+      }
       return terms;
     },
     movesOf: (thread) => thread.source,

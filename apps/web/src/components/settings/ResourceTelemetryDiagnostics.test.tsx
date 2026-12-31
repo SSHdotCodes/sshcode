@@ -70,6 +70,7 @@ it("says nothing was recorded only after it has read it", async () => {
   for (const label of NOTHING_FOUND) expect(text()).not.toContain(label);
   expect(text()).not.toContain("Waiting for");
   expect(text()).toContain("could not be read.");
+  expect(document.querySelector("table")).toBeNull();
 });
 
 const group = {
@@ -145,6 +146,12 @@ it.each(["unavailable", "degraded"])("shows no zeros when the monitor is %s", as
   await show();
   expect(text()).not.toMatch(/0\.0%|0 B|0 starts/);
   expect(text()).toContain("–");
+  expect(text()).toContain(
+    status === "unavailable"
+      ? "The native process monitor is not running."
+      : "Waiting for the native process monitor.",
+  );
+  expect(document.querySelector("table")).toBeNull();
 });
 
 it("says that a process has ended already when a signal comes too late", async () => {

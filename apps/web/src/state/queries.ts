@@ -17,6 +17,7 @@ import type {
   ProjectContentMatch,
   ProjectEntry,
   ProjectEntryKind,
+  ProjectSearchContentsInput,
   ThreadId,
   TurnItemId,
   VcsListRefsResult,
@@ -39,9 +40,10 @@ import { vcsEnvironment } from "./vcs";
 
 const PROJECT_PATH_SEARCH_DEBOUNCE_MS = 120;
 const COMPOSER_PATH_SEARCH_LIMIT = 80;
-const PROJECT_CONTENT_SEARCH_DEBOUNCE_MS = 120;
 const PROJECT_CONTENT_SEARCH_LIMIT = 500;
-const THREAD_SEARCH_DEBOUNCE_MS = 75;
+// Coalesce fast typing and leave the rest of the first 100 ms for the round trip and paint.
+const SEARCH_DEBOUNCE_MS = 45;
+const THREAD_SEARCH_REST_MS = 75;
 const VCS_REF_LIST_LIMIT = 100;
 const EMPTY_REFS: ReadonlyArray<VcsRef> = [];
 const EMPTY_PROJECT_ENTRIES: ReadonlyArray<ProjectEntry> = [];
@@ -74,16 +76,21 @@ const threadSearchResultsAtom = createVisibleThreadSearchResultsAtomFamily({
 });
 
 /**
- * The value once it has rested for `delayMs`. With `leading`, a change after a rest counts at
+ * The value once it has rested for `delayMs`. With `leading`, a change after `restMs` counts at
  * once: a letter typed at a normal pace is searched right away, and only a burst waits for its end.
  */
-export function useDebouncedValue<A>(value: A, delayMs: number, leading = false): A {
+export function useDebouncedValue<A>(
+  value: A,
+  delayMs: number,
+  leading = false,
+  restMs = delayMs,
+): A {
   const [debounced, setDebounced] = useState(value);
   const changedAtRef = useRef(Infinity);
 
   useEffect(() => {
     const now = performance.now();
-    const rested = now - changedAtRef.current > delayMs;
+    const rested = now - changedAtRef.current > restMs;
     changedAtRef.current = now;
     if (leading && rested) {
       setDebounced(value);
@@ -95,7 +102,7 @@ export function useDebouncedValue<A>(value: A, delayMs: number, leading = false)
     return () => {
       window.clearTimeout(timer);
     };
-  }, [delayMs, leading, value]);
+  }, [delayMs, leading, restMs, value]);
 
   return debounced;
 }
@@ -120,7 +127,7 @@ export function useThreadSearchAhead(
   const typedAtRef = useRef(Infinity);
   useEffect(() => {
     const now = performance.now();
-    const rested = now - typedAtRef.current > THREAD_SEARCH_DEBOUNCE_MS;
+    const rested = now - typedAtRef.current > THREAD_SEARCH_REST_MS;
     typedAtRef.current = now;
     // Released by the next letter, as the list lets go of a search that is no longer wanted.
     if (rested && searchKey !== null)
@@ -141,7 +148,12 @@ export function useThreadSearch(
 } {
   useThreadSearchAhead(environmentIds, query);
   const normalizedQuery = query.trim();
-  const debouncedQuery = useDebouncedValue(normalizedQuery, THREAD_SEARCH_DEBOUNCE_MS, true);
+  const debouncedQuery = useDebouncedValue(
+    normalizedQuery,
+    SEARCH_DEBOUNCE_MS,
+    true,
+    THREAD_SEARCH_REST_MS,
+  );
   const canSearch = environmentIds.length > 0 && normalizedQuery.length >= 2;
   const settledQuery = canSearch && normalizedQuery === debouncedQuery ? debouncedQuery : null;
   const searchKey = useMemo(
@@ -445,6 +457,7 @@ interface ProjectContentSearchTarget {
   readonly caseSensitive: boolean;
   readonly wholeWord: boolean;
   readonly useRegex: boolean;
+  readonly fileFilters?: ProjectSearchContentsInput["fileFilters"];
 }
 
 export function useProjectContentSearch(target: ProjectContentSearchTarget) {
@@ -456,23 +469,28 @@ export function useProjectContentSearch(target: ProjectContentSearchTarget) {
   // decide whether the input is blank.
   const query = target.query;
   const hasQuery = query.trim().length > 0;
-  // One or two letters match nearly every line, so those searches still wait for a pause.
-  const debouncedQuery = useDebouncedValue(
-    query,
-    PROJECT_CONTENT_SEARCH_DEBOUNCE_MS,
-    query.trim().length > 2,
+  const include = target.fileFilters?.include.trim() ?? "";
+  const exclude = target.fileFilters?.exclude.trim() ?? "";
+  const request = useMemo(
+    () => ({
+      query,
+      ...(include || exclude ? { fileFilters: { include, exclude } } : {}),
+    }),
+    [query, include, exclude],
   );
+  // Send the words and patterns together. Short queries still wait for a pause.
+  const debounced = useDebouncedValue(request, SEARCH_DEBOUNCE_MS, query.trim().length > 2);
   const result = useEnvironmentQuery(
     canReadFiles &&
       target.environmentId !== null &&
       target.cwd !== null &&
       hasQuery &&
-      debouncedQuery.trim().length > 0
+      debounced.query.trim().length > 0
       ? projectContentSearch({
           environmentId: target.environmentId,
           input: {
             cwd: target.cwd,
-            query: debouncedQuery,
+            ...debounced,
             limit: PROJECT_CONTENT_SEARCH_LIMIT,
             caseSensitive: target.caseSensitive,
             wholeWord: target.wholeWord,
@@ -484,23 +502,32 @@ export function useProjectContentSearch(target: ProjectContentSearchTarget) {
 
   const shown = useShownAnswer(
     result,
-    [target.environmentId, target.cwd, target.caseSensitive, target.wholeWord, target.useRegex],
-    debouncedQuery,
+    [
+      target.environmentId,
+      target.cwd,
+      target.caseSensitive,
+      target.wholeWord,
+      target.useRegex,
+      debounced.fileFilters,
+    ],
+    debounced.query,
   );
+  const unsupported = debounced.fileFilters && shown && !shown.data.fileFiltersApplied;
 
   return {
     canReadFiles,
     isCheckingAccess,
-    matches: shown?.data.matches ?? EMPTY_CONTENT_MATCHES,
+    matches: unsupported ? EMPTY_CONTENT_MATCHES : (shown?.data.matches ?? EMPTY_CONTENT_MATCHES),
     error:
       !hasTarget || isCheckingAccess
         ? null
-        : canReadFiles
-          ? result.error
-          : (fileAccess.error ?? "This connection cannot search host files."),
+        : !canReadFiles
+          ? (fileAccess.error ?? "This connection cannot search host files.")
+          : unsupported
+            ? "Update SSHCode on the project’s computer to filter files."
+            : result.error,
     isPending:
-      isCheckingAccess ||
-      (canReadFiles && hasQuery && (query !== debouncedQuery || result.isPending)),
+      isCheckingAccess || (canReadFiles && hasQuery && (request !== debounced || result.isPending)),
     hasQuery,
     truncated: shown?.data.truncated ?? false,
     invalidRegex: target.useRegex && shown?.data.regexFallbackError !== undefined,

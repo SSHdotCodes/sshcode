@@ -1179,8 +1179,16 @@ const attempt = (statement) => {
     return { busy: 1, log: 0, checkpointed: 0 };
   }
 };
+const readFrames = () => {
+  const counts = attempt(frames);
+  if (counts.log !== -1) return counts;
+  // This connection can open before the writer enables WAL on a new database.
+  // Checkpoint pragmas alone never see the change. Read the database header first.
+  attempt(db.prepare("PRAGMA data_version"));
+  return attempt(frames);
+};
 const finish = () => {
-  const { log, checkpointed } = attempt(frames);
+  const { log, checkpointed } = readFrames();
   if (log >= workerData.frames && checkpointed < log) {
     attempt(checkpoint);
     lastCheckpointAt = Date.now();
@@ -1211,7 +1219,7 @@ const prepareRestart = () => {
 };
 let idle;
 parentPort.on("message", (request) => {
-  const { log, checkpointed } = attempt(frames);
+  const { log, checkpointed } = readFrames();
   if (request === "restart") {
     const { waitMs, retryMs } = log >= workerData.longestFrames ? workerData.forced : workerData.try;
     db.exec("PRAGMA busy_timeout = " + waitMs + ";");
@@ -1414,7 +1422,20 @@ const make = Effect.fn("makeWithDatabase")(function* (
           reason: classifyError(cause, "Failed to open database", "open"),
         }),
     });
+    // SQLite may roll back the whole transaction on a statement error. If the
+    // caller catches it, a later SAVEPOINT could start a new transaction and
+    // COMMIT could report success for writes already lost. Keep the original
+    // failure until the outer transaction gives up the writer.
+    let began = false;
+    let rolledBack: SqlError | undefined;
+    const statementFailure = (cause: unknown, operation: "prepare" | "execute" = "execute") => {
+      const error = failed(cause, readerFailureMessages[operation], operation);
+      if (began && db.isTransaction === false) rolledBack = error;
+      return error;
+    };
     rollBackLeftover = Effect.suspend(() => {
+      began = false;
+      rolledBack = undefined;
       if (db.isTransaction !== true) return Effect.void;
       return Effect.try({
         try: () => db.exec("ROLLBACK"),
@@ -1506,9 +1527,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
       alone: boolean,
     ): Effect.Effect<ReadonlyArray<any>, SqlError> =>
       Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
-        if (alone && db.isTransaction) {
+        if (alone && (db.isTransaction || rolledBack)) {
           return afterTransaction(runStatement(statement, params, raw, false));
         }
+        if (rolledBack) return Effect.fail(rolledBack);
         const startedAt = performance.now();
         try {
           statement.setReadBigInts(Boolean(Context.get(fiber.context, Client.SafeIntegers)));
@@ -1523,11 +1545,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
           if (!db.isTransaction) checkpoint?.();
           return Effect.succeed(raw ? (result as unknown as ReadonlyArray<any>) : []);
         } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifyError(cause, "Failed to execute statement", "execute"),
-            }),
-          );
+          return Effect.fail(statementFailure(cause));
         } finally {
           // Failures count too: a busy timeout blocks the loop before it throws.
           noteStatementTime(statement, performance.now() - startedAt);
@@ -1541,6 +1559,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       params: ReadonlyArray<NodeSqlite.SQLInputValue>,
       use: (statement: NodeSqlite.StatementSync) => A,
     ): A => {
+      if (rolledBack) throw rolledBack;
       let operation: "prepare" | "execute" = "prepare";
       let statement = directStatements.get(sql);
       const startedAt = performance.now();
@@ -1555,7 +1574,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         operation = "execute";
         return use(statement);
       } catch (cause) {
-        throw failed(cause, readerFailureMessages[operation], operation);
+        throw statementFailure(cause, operation);
       } finally {
         if (statement !== undefined) noteStatementTime(statement, performance.now() - startedAt);
       }
@@ -1581,9 +1600,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
       alone: boolean,
     ): Effect.Effect<ReadonlyArray<ReadonlyArray<unknown>>, SqlError> =>
       Effect.withFiber<ReadonlyArray<ReadonlyArray<unknown>>, SqlError>((fiber) => {
-        if (alone && db.isTransaction) {
+        if (alone && (db.isTransaction || rolledBack)) {
           return afterTransaction(runStatementValues(statement, params, false));
         }
+        if (rolledBack) return Effect.fail(rolledBack);
         const startedAt = performance.now();
         try {
           statement.setReadBigInts(Boolean(Context.get(fiber.context, Client.SafeIntegers)));
@@ -1605,11 +1625,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
             statement.setReturnArrays(false);
           }
         } catch (cause) {
-          return Effect.fail(
-            new SqlError({
-              reason: classifyError(cause, "Failed to execute statement", "execute"),
-            }),
-          );
+          return Effect.fail(statementFailure(cause));
         } finally {
           noteStatementTime(statement, performance.now() - startedAt);
         }
@@ -1646,6 +1662,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
             if (/^\s*ROLLBACK\b/i.test(sql) && db.isTransaction === false) {
               return Effect.succeed([]);
             }
+            if (!alone && /^\s*BEGIN\b/i.test(sql)) began = true;
             return prepare(sql).pipe(
               Effect.flatMap((statement) => runStatement(statement, params ?? [], false, alone)),
               Effect.catchTags({

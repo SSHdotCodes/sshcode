@@ -171,6 +171,10 @@
       "types": "./src/threadMedia.ts",
       "default": "./src/threadMedia.ts"
     },
+    "./thread-web-links": {
+      "types": "./src/threadWebLinks.ts",
+      "default": "./src/threadWebLinks.ts"
+    },
     "./media-source": {
       "types": "./src/mediaSource.ts",
       "default": "./src/mediaSource.ts"
@@ -355,6 +359,10 @@
       "types": "./src/wrapped/season.ts",
       "default": "./src/wrapped/season.ts"
     },
+    "./state/model-picks": {
+      "types": "./src/state/modelPicks.ts",
+      "default": "./src/state/modelPicks.ts"
+    },
     "./state/wrapped": {
       "types": "./src/state/wrapped.ts",
       "default": "./src/state/wrapped.ts"
@@ -447,6 +455,10 @@
       "types": "./src/state/subagentList.ts",
       "default": "./src/state/subagentList.ts"
     },
+    "./state/subagent-results": {
+      "types": "./src/state/subagentResults.ts",
+      "default": "./src/state/subagentResults.ts"
+    },
     "./state/subagent-display": {
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
@@ -498,6 +510,10 @@
     "./state/thread-relationships": {
       "types": "./src/state/threadRelationships.ts",
       "default": "./src/state/threadRelationships.ts"
+    },
+    "./state/checkpoint-review": {
+      "types": "./src/state/checkpointReview.ts",
+      "default": "./src/state/checkpointReview.ts"
     },
     "./state/thread-checkpoints": {
       "types": "./src/state/threadCheckpoints.ts",
@@ -742,6 +758,10 @@
     "./plan-tip": {
       "types": "./src/planTip.ts",
       "default": "./src/planTip.ts"
+    },
+    "./account-privacy": {
+      "types": "./src/accountPrivacy.ts",
+      "default": "./src/accountPrivacy.ts"
     },
     "./model-makers": {
       "types": "./src/modelMakers.ts",

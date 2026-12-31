@@ -179,6 +179,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
       environment: {
         capabilities: {
           repositoryIdentity: true,
+          checkedEdits: true,
           ...(input.advertiseServerResolvedCommandContext === false
             ? {}
             : { serverResolvedCommandContext: true }),
@@ -267,6 +268,24 @@ describe("V2 environment commands", () => {
           faviconPath: null,
           defaultThreadEnvMode: null,
         },
+      ]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("scopes deleting and restoring to the archive the reader saw", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const input = { threadId: v2ThreadId, expectedArchivedAt: DateTime.formatIso(v2Now) };
+      yield* deleteThread(input).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      yield* unarchiveThread(input).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(commands).toMatchObject([
+        { type: "thread.delete", threadId: v2ThreadId, expectedArchivedAt: v2Now },
+        { type: "thread.unarchive", threadId: v2ThreadId, expectedArchivedAt: v2Now },
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
   );
@@ -379,6 +398,45 @@ describe("V2 environment commands", () => {
           },
         ]);
       }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("does not rewind to a different checkpoint that took the same place", () =>
+    Effect.gen(function* () {
+      const shown = {
+        id: CheckpointId.make("shown"),
+        threadId: v2ThreadId,
+        scopeId: CheckpointScopeId.make("scope"),
+        runId: null,
+        nodeId: NodeId.make("node"),
+        parentCheckpointId: null,
+        ordinalWithinScope: 2,
+        appRunOrdinal: 2,
+        ref: CheckpointRef.make("refs/t3/before"),
+        status: "ready" as const,
+        files: [],
+        capturedAt: v2Now,
+      };
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        advertiseServerResolvedCommandContext: false,
+        projection: {
+          ...v2Projection,
+          checkpoints: [{ ...shown, id: CheckpointId.make("replacement") }],
+        },
+      });
+      const result = yield* revertThreadCheckpoint({
+        threadId: v2ThreadId,
+        turnCount: 2,
+        knownCheckpoints: [shown],
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.exit,
+      );
+      expect(commands).toEqual([]);
+      expect(Exit.isFailure(result)).toBe(true);
+    }).pipe(Effect.provide(layerTestCrypto)),
   );
 
   it.effect.each(["start", "auto"] as const)(
@@ -1696,6 +1754,70 @@ describe("V2 environment commands", () => {
           requestId: "request-1",
         },
       ]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect.each([
+    "message.dispatch",
+    "worktree",
+    "queued-run.edit",
+    "subagent.stop",
+    "checkpoint.rollback",
+  ] as const)("repeats the read before %s on the replacement connection and sends once", (kind) =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const launches: OrchestrationV2ThreadLaunchInput[] = [];
+      const threadId = v2ThreadId;
+      const runId = RunId.make("run");
+      const subagentId = NodeId.make("subagent");
+      const checkpointId = CheckpointId.make("target");
+      const scopeId = CheckpointScopeId.make("scope");
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        launches,
+        advertiseServerResolvedCommandContext: false,
+        projection: {
+          ...v2Projection,
+          subagents: [{ id: subagentId, runId }],
+          checkpoints: [{ id: checkpointId, scopeId, status: "ready" }],
+        } as unknown as OrchestrationV2ThreadProjection,
+      });
+      const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      let dropped = false;
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...healthy,
+          client: {
+            ...healthy.client,
+            [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: () =>
+              Effect.gen(function* () {
+                dropped = true;
+                yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
+                return yield* socketClosed();
+              }),
+          },
+        }),
+      );
+      yield* Effect.gen(function* () {
+        if (kind === "queued-run.edit")
+          yield* editQueuedRun({ threadId, runId, text: "/debug reports" });
+        else if (kind === "subagent.stop") yield* interruptThreadTurn({ threadId, subagentId });
+        else if (kind === "checkpoint.rollback")
+          yield* revertThreadCheckpoint({ threadId, checkpointId, scopeId });
+        else if (kind === "worktree")
+          yield* startThreadTurn({
+            ...helloTurn("worktree", true),
+            bootstrap: { prepareWorktree: { projectCwd: "/project", baseBranch: "main" } },
+          });
+        else yield* startThreadTurn(helloTurn("send", true));
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(dropped).toBe(true);
+      expect(commands.map((command) => command.type)).toEqual(kind === "worktree" ? [] : [kind]);
+      expect(launches.map((launch) => launch.threadId)).toEqual(
+        kind === "worktree" ? [threadId] : [],
+      );
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 

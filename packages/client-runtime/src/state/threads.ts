@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
+  type RunId,
   type ThreadId as ThreadIdType,
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
@@ -29,7 +30,11 @@ import { Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import { connectionProjectionPhase, type PreparedConnection } from "../connection/model.ts";
+import {
+  connectionProjectionPhase,
+  isSameLiveSession,
+  type PreparedConnection,
+} from "../connection/model.ts";
 import { addressAuthenticatesByTlsDnsName } from "../connection/routes.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { failureMessage } from "../errors/plainFailure.ts";
@@ -55,6 +60,8 @@ import {
   keepOlderHistory,
   mergeOlderHistoryIntoProjection,
   prependDisjointHistoryPages,
+  projectionForCache,
+  threadCacheWindow,
   type ThreadHistoryMeta,
 } from "./threadHistoryMerge.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
@@ -115,35 +122,42 @@ function historyMetaFromCachedSnapshot(
   };
 }
 
-function snapshotToPersist(
-  snapshotSequence: number,
-  projection: OrchestrationV2ThreadProjection,
-  history: ThreadHistoryMeta,
-  acceptsBoundedSnapshots: boolean,
-): OrchestrationV2ThreadDetailSnapshot {
+interface PendingThreadSave {
+  readonly snapshotSequence: number;
+  readonly projection: OrchestrationV2ThreadProjection;
+  readonly history: ThreadHistoryMeta;
+  readonly acceptsBoundedSnapshots: boolean;
+}
+
+// Reduce only the write that survived the queue. The on-screen projection and its
+// cursor still identify what was saved for deduplication and teardown.
+function snapshotToPersist({
+  snapshotSequence,
+  projection,
+  history,
+  acceptsBoundedSnapshots,
+}: PendingThreadSave): OrchestrationV2ThreadDetailSnapshot {
+  const window = history.cacheWindow;
   // A complete bounded snapshot still proves paging support. Retain that evidence
   // so a thread that grows while closed can resume with a bounded fallback.
-  if (acceptsBoundedSnapshots || history.hasMoreHistory || history.historyCursor !== null) {
+  if (
+    acceptsBoundedSnapshots ||
+    history.hasMoreHistory ||
+    history.historyCursor !== null ||
+    window
+  ) {
     return {
       snapshotSequence,
-      projection,
-      historyCursor: history.historyCursor,
-      hasMoreHistory: history.hasMoreHistory,
+      projection: window ? projectionForCache(projection, window) : projection,
+      historyCursor: window ? window.historyCursor : history.historyCursor,
+      hasMoreHistory: window ? window.historyCursor !== null : history.hasMoreHistory,
       latestLocalTurnOrdinal: history.latestLocalTurnOrdinal,
     };
   }
   return { snapshotSequence, projection };
 }
 
-function shouldPersistThread(
-  thread: OrchestrationV2ThreadProjection,
-  history: ThreadHistoryMeta,
-): boolean {
-  // After the user loads older pages the in-memory timeline can grow large.
-  // Keep those expanded projections out of the monolithic cache.
-  if (history.expanded) {
-    return false;
-  }
+function shouldPersistThread(thread: OrchestrationV2ThreadProjection): boolean {
   return !thread.runs.some(
     (run) => run.status === "preparing" || run.status === "starting" || run.status === "running",
   );
@@ -230,19 +244,37 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
   };
 }
 
-// Snapshots and completion markers release the first screen and the live
-// indicator. Flush through either one, keeping prior events in order.
-const threadEventBatch = Sink.reduceWhile(
-  (): OrchestrationV2ThreadStreamItem[] => [],
-  (items) => {
-    const last = items.at(-1);
-    return items.length < 64 && last?.kind !== "snapshot" && last?.kind !== "synchronized";
-  },
-  (items, item: OrchestrationV2ThreadStreamItem) => {
-    items.push(item);
-    return items;
-  },
-);
+// Publish through the first screen, the live marker and a turn's first visible
+// paragraph. Keep replay and later paragraphs batched, always in sequence order.
+function threadEventBatch(awaitingCompletion: Ref.Ref<boolean>) {
+  let shownRunId: RunId | null = null;
+  return Sink.reduceWhile(
+    (): OrchestrationV2ThreadStreamItem[] => [],
+    (items) => {
+      const last = items.at(-1);
+      if (last?.kind === "snapshot" || last?.kind === "synchronized") return false;
+      if (last?.kind === "event" && last.event.type === "turn-item.updated") {
+        const item = last.event.payload;
+        if (
+          item.type === "assistant_message" &&
+          item.streaming &&
+          (item.text.length > 0 || item.textOmitted) &&
+          item.runId !== null &&
+          item.runId !== shownRunId &&
+          !Ref.getUnsafe(awaitingCompletion)
+        ) {
+          shownRunId = item.runId;
+          return false;
+        }
+      }
+      return items.length < 64;
+    },
+    (items, item: OrchestrationV2ThreadStreamItem) => {
+      items.push(item);
+      return items;
+    },
+  );
+}
 
 let nextThreadLoadId = 0;
 
@@ -357,11 +389,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     };
     if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
   });
-  const persistence = yield* Queue.sliding<OrchestrationV2ThreadDetailSnapshot>(1);
+  const persistence = yield* Queue.sliding<PendingThreadSave>(1);
 
   const persist = Effect.fn("EnvironmentThreadState.persist")(function* (
-    snapshot: OrchestrationV2ThreadDetailSnapshot,
+    snapshot: PendingThreadSave,
   ) {
+    if (snapshot.history.expanded && !snapshot.history.cacheWindow) return;
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
     if (supervisor.isRemoved?.() === true) return;
     // A deletion can arrive while an older snapshot waits in the persistence queue.
@@ -372,16 +405,16 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         committed,
         snapshot.projection,
         snapshot.snapshotSequence,
-        historyMetaFromCachedSnapshot(snapshot),
+        snapshot.history,
       )
     )
       return;
-    yield* cache.saveThread(environmentId, snapshot).pipe(
+    yield* cache.saveThread(environmentId, snapshotToPersist(snapshot)).pipe(
       // A deletion that landed while this save ran wins: take the copy back out.
       Effect.andThen(
         Effect.suspend(() =>
           committed.state.status === "deleted"
-            ? cache.removeThread(environmentId, threadId)
+            ? cache.removeThread(environmentId, threadId, deletedByMiss ? "miss" : "event")
             : Effect.void,
         ),
       ),
@@ -392,7 +425,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               committed,
               snapshot.projection,
               snapshot.snapshotSequence,
-              historyMetaFromCachedSnapshot(snapshot),
+              snapshot.history,
             )
           )
             return;
@@ -418,16 +451,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       return Option.match(current.data, {
         onNone: () => Effect.void,
         onSome: (projection) =>
-          !current.history.expanded
-            ? persist(
-                snapshotToPersist(
-                  snapshotSequence,
-                  projection,
-                  current.history,
-                  committed.acceptsBoundedSnapshots === true,
-                ),
-              )
-            : Effect.void,
+          persist({
+            snapshotSequence,
+            projection,
+            history: current.history,
+            acceptsBoundedSnapshots: committed.acceptsBoundedSnapshots === true,
+          }),
       });
     }),
   );
@@ -520,16 +549,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     // Active projections can update many times per second and retain large tool
     // payloads. Persist once the run settles so cache encoding stays off the
     // streaming path. Progressive meta rides along when the window is incomplete.
-    if (shouldPersistThread(thread, next.history)) {
-      yield* Queue.offer(
-        persistence,
-        snapshotToPersist(
-          snapshotSequence,
-          thread,
-          next.history,
-          yield* Ref.get(acceptsBoundedSocketSnapshots),
-        ),
-      );
+    if (shouldPersistThread(thread)) {
+      yield* Queue.offer(persistence, {
+        snapshotSequence,
+        projection: thread,
+        history: next.history,
+        acceptsBoundedSnapshots: yield* Ref.get(acceptsBoundedSocketSnapshots),
+      });
     }
   });
 
@@ -552,7 +578,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     });
     yield* remember;
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
-    yield* cache.removeThread(environmentId, threadId).pipe(
+    yield* cache.removeThread(environmentId, threadId, deletedByMiss ? "miss" : "event").pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not remove the cached thread.").pipe(
           Effect.annotateLogs({
@@ -579,7 +605,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     history: ThreadHistoryMeta,
     page: OrchestrationV2ThreadHistoryPage,
   ) => {
-    const merged = mergeOlderHistoryIntoProjection(current, page.items, page.checkpoints);
+    const merged = mergeOlderHistoryIntoProjection(
+      current,
+      page.items,
+      page.checkpoints,
+      history.windows?.[0] ?? page.jump,
+    );
     if (missedByPage === undefined || missedByPage.size === 0) return merged;
     // A row that was here before the page has had its updates.
     const known = new Set<string>(current.turnItems.map((item) => item.id));
@@ -711,7 +742,33 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       }
 
       let history = current.history;
-      if (partial !== undefined && item.event.type === "turn-item.updated") {
+      // A page can finish the timeline while the saved window stays partial.
+      const window = history.cacheWindow;
+      if (
+        window &&
+        item.event.type === "turn-item.updated" &&
+        (next.turnItems.length > current.data.value.turnItems.length ||
+          (item.event.payload.type === "system_notice" && item.event.payload.movedSubagents))
+      ) {
+        history = {
+          ...history,
+          cacheWindow: { ...window, items: new Set(window.items).add(item.event.payload.id) },
+        };
+      }
+      if (
+        window &&
+        item.event.type === "checkpoint.captured" &&
+        next.checkpoints.length > current.data.value.checkpoints.length
+      ) {
+        history = {
+          ...history,
+          cacheWindow: {
+            ...window,
+            checkpoints: new Set(window.checkpoints).add(item.event.payload.id),
+          },
+        };
+      }
+      if ((partial !== undefined || window) && item.event.type === "turn-item.updated") {
         const ordinal = item.event.payload.ordinal;
         const watermark = history.latestLocalTurnOrdinal;
         if (watermark === null || ordinal > watermark) {
@@ -753,17 +810,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* setDeleted("event");
       return;
     }
-    if (result._tag === "applied" && shouldPersistThread(result.projection, result.history)) {
+    if (result._tag === "applied" && shouldPersistThread(result.projection)) {
       const snapshotSequence = yield* SubscriptionRef.get(lastSequence);
-      yield* Queue.offer(
-        persistence,
-        snapshotToPersist(
-          snapshotSequence,
-          result.projection,
-          result.history,
-          yield* Ref.get(acceptsBoundedSocketSnapshots),
-        ),
-      );
+      yield* Queue.offer(persistence, {
+        snapshotSequence,
+        projection: result.projection,
+        history: result.history,
+        acceptsBoundedSnapshots: yield* Ref.get(acceptsBoundedSocketSnapshots),
+      });
     }
   });
 
@@ -799,7 +853,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       const projection = boundedSnapshotProjection(item);
       const current = yield* SubscriptionRef.get(state);
       const kept =
-        hasProgressiveHistory && Option.isSome(current.data)
+        hasProgressiveHistory && item.hasMoreHistory !== false && Option.isSome(current.data)
           ? keepOlderHistory(projection, item.latestLocalTurnOrdinal ?? null, {
               projection: current.data.value,
               history: current.history,
@@ -808,7 +862,15 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* setThread(
         kept?.projection ?? projection,
         kept
-          ? { history: { ...kept.history, loading: false } }
+          ? {
+              history: {
+                ...kept.history,
+                loading: false,
+                ...(kept.history.expanded && {
+                  cacheWindow: threadCacheWindow(projection, item.historyCursor ?? null),
+                }),
+              },
+            }
           : hasProgressiveHistory
             ? {
                 history: {
@@ -867,6 +929,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 
   const loadEarlier = Effect.fn("EnvironmentThreadState.loadEarlier")(function* (
     throughEntryId?: string,
+    position?: ThreadHistoryController.ThreadHistoryPosition,
   ) {
     const current = yield* SubscriptionRef.get(state);
     if (
@@ -880,6 +943,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     if (current.history.loading) {
       return { _tag: "busy" } satisfies ThreadHistoryController.ThreadHistoryLoadEarlierResult;
     }
+    let pageCursor = typeof position === "object" ? position.cursor : current.history.historyCursor;
+    if (
+      pageCursor !== current.history.historyCursor &&
+      !current.history.windows?.some((window) => window.cursor === pageCursor)
+    )
+      return { _tag: "noop" } as const;
 
     // Capture the cursor that initiated this request. Completions/failures must
     // no-op if a socket or new bounded snapshot replaced progressive meta mid-flight,
@@ -932,16 +1001,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             let data = latest.data.value;
             let history = latest.history;
             const combined =
-              pages.length > 1 && !missedByPage?.size
+              pages.length > 1 &&
+              !missedByPage?.size &&
+              !history.windows &&
+              !pages.some((page) => page.jump)
                 ? prependDisjointHistoryPages(data, pages)
                 : null;
             if (combined) {
               data = combined;
               history = applyHistoryPageMeta(history, pages[pages.length - 1]!);
             } else {
+              let cursor = pageCursor;
               for (const page of pages) {
                 data = mergePage(data, history, page);
-                history = applyHistoryPageMeta(history, page);
+                history = applyHistoryPageMeta(history, page, cursor);
+                cursor = page.nextCursor ?? cursor;
               }
             }
             if (preview) {
@@ -950,8 +1024,17 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               // Only complete pages advanced the cursor. On failure or interruption
               // retry the part whose conversation we have just shown.
               requestCursor = history.historyCursor ?? requestCursor;
+              pageCursor = requestCursor;
             } else {
               missedByPage = undefined;
+            }
+            if (history.expanded) {
+              history = {
+                ...history,
+                cacheWindow:
+                  latest.history.cacheWindow ??
+                  threadCacheWindow(latest.data.value, latest.history.historyCursor),
+              };
             }
             if (failure) {
               history =
@@ -972,12 +1055,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         ),
       );
 
+    const isFork = current.data.value.thread.forkedFrom?.type === "run";
     const runLoad = Effect.gen(function* () {
       if (Option.isNone(httpClient))
         return yield* publish(undefined, { message: "Computer is not connected." });
 
       const startedAt = yield* Clock.currentTimeMillis;
-      let cursor = requestCursor;
+      let cursor = pageCursor;
       let preview = throughEntryId !== undefined;
       let previewShown = false;
       while (true) {
@@ -994,6 +1078,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           threadId,
           cursor,
           throughEntryId,
+          around: !previewShown && position === "around" && (isFork ? "fork" : true),
           view: preview ? "conversation" : undefined,
           signer: dpopSigner,
           remoteAuthorization,
@@ -1037,6 +1122,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         pages.push(page);
         if (
           reached ||
+          page.jump ||
           previewShown ||
           !page.hasMoreHistory ||
           !page.nextCursor ||
@@ -1078,13 +1164,17 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   if (Option.isSome(historyController)) {
     const scope = yield* Scope.Scope;
     const registration = yield* historyController.value.register(environmentId, threadId, {
-      loadEarlier: (throughEntryId) =>
-        loadEarlier(throughEntryId).pipe(Effect.forkIn(scope), Effect.flatMap(Fiber.join)),
+      loadEarlier: (throughEntryId, position) =>
+        loadEarlier(throughEntryId, position).pipe(
+          Effect.forkIn(scope),
+          Effect.flatMap(Fiber.join),
+        ),
     });
     yield* Effect.addFinalizer(() => historyController.value.unregister(registration));
   }
 
   yield* SubscriptionRef.changes(supervisor.state).pipe(
+    Stream.changesWith(isSameLiveSession),
     Stream.runForEach((connectionState) => {
       switch (connectionProjectionPhase(connectionState)) {
         case "synchronizing":
@@ -1239,6 +1329,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               : {}),
             acceptDedupedBodies: true as const,
             acceptTextAppends: true as const,
+            acceptTurnItemTextAppends: true as const,
           };
         }
 
@@ -1283,6 +1374,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               : {}),
             acceptDedupedBodies: true as const,
             acceptTextAppends: true as const,
+            acceptTurnItemTextAppends: true as const,
           };
         }
 
@@ -1521,6 +1613,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             : {}),
           acceptDedupedBodies: true as const,
           acceptTextAppends: true as const,
+          acceptTurnItemTextAppends: true as const,
         };
       }),
       (_session, stream) =>
@@ -1539,7 +1632,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         eventBatchMs === undefined
           ? Stream.runForEachArray(stream, applyItems)
           : stream.pipe(
-              Stream.aggregateWithin(threadEventBatch, Schedule.spaced(eventBatchMs)),
+              Stream.aggregateWithin(
+                threadEventBatch(awaitingCompletion),
+                Schedule.spaced(eventBatchMs),
+              ),
               Stream.runForEach(applyItems),
             ),
       Effect.catchCause((cause) =>

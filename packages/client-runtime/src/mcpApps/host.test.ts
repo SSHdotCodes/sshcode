@@ -488,6 +488,37 @@ describe("makeMcpAppHost", () => {
     expect(names).toEqual(["report.csv", "My report.csv", "..-..-notes.txt", "100%.csv"]);
   });
 
+  it("strips bidi override, control characters, and dot-only download names", async () => {
+    const names: Array<string> = [];
+    const { host } = setup({
+      downloadFile: async (files) => void names.push(...files.map((file) => file.name)),
+    });
+    initialize(host);
+    host.receive({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ui/download-file",
+      params: {
+        contents: [
+          {
+            type: "resource",
+            resource: { uri: "file:///a", name: "invoice_\u202efdp.sh", text: "a" },
+          },
+          {
+            type: "resource",
+            resource: { uri: "file:///b", name: "..", text: "b" },
+          },
+          {
+            type: "resource",
+            resource: { uri: "file:///c", name: "a\x7f\u0085\u2066b.txt", text: "c" },
+          },
+        ],
+      },
+    });
+    await flush();
+    expect(names).toEqual(["invoice_-fdp.sh", "download", "a---b.txt"]);
+  });
+
   it("takes a file larger than other messages may be, and still refuses those", async () => {
     const sizes: Array<number> = [];
     const messages: Array<string> = [];

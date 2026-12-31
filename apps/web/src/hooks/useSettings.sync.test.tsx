@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
@@ -142,6 +143,60 @@ afterEach(async () => {
 });
 
 describe("shared settings writes", () => {
+  it("does not claim Save not confirmed when the computer was unavailable before sending", async () => {
+    await mountEditor({
+      projectSettingsOverrideKeys: ["providerInstances"],
+      projectSettingsOverrides: { [ProjectId.make("sample")]: null },
+    });
+    // Disconnected client: nothing left this device.
+    state.persist.mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(
+          new EnvironmentRpcUnavailableError({
+            environmentId: "sample",
+            message: "Office is not connected.",
+            notSent: true,
+          }),
+        ),
+      ),
+    );
+    await act(async () => saveSharedSettings());
+    expect(state.toast.mock.calls[0]![0].title).toBe("Setting not saved");
+  });
+
+  it("asks to check a local setting when the save lost its reply", async () => {
+    await mountEditor({
+      projectSettingsOverrideKeys: ["providerInstances"],
+      projectSettingsOverrides: { [ProjectId.make("sample")]: null },
+    });
+    state.persist.mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(Object.assign(new Error("socket"), { _tag: "RpcClientError" })),
+      ),
+    );
+    await act(async () => saveSharedSettings());
+    expect(state.toast).toHaveBeenCalledOnce();
+    expect(state.toast.mock.calls[0]![0]).toMatchObject({
+      title: "Save not confirmed",
+      description: "Check the setting on primary before trying again.",
+    });
+  });
+
+  it("names confirmed and interrupted saves once, also with names hidden", async () => {
+    await mountEditor();
+    state.persist.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    await act(async () => saveSharedSettings());
+    expect(state.toast).toHaveBeenCalledOnce();
+    const toast = state.toast.mock.calls[0]![0];
+    expect(toast.title).toBe("Save not confirmed");
+    expect(toast.description).toBe(
+      "Check the setting on primary before trying again.\nSaved on remote.",
+    );
+    expect(toast.data.whenNamesHidden.description).toMatch(
+      /^Check the setting on Computer \w+ before trying again\.\nSaved on Computer \w+\.$/,
+    );
+  });
+
   it("sends the list of edited project fields with the provider change", async () => {
     const edit = {
       projectSettingsOverrideKeys: ["providerInstances"],
@@ -172,6 +227,7 @@ describe("shared settings writes", () => {
       type: "error",
       title: "Setting saved on some computers",
       description: "Could not save on primary: Permission denied\nSaved on remote.",
+      data: { whenNamesHidden: { description: expect.not.stringContaining("Permission") } },
     });
   });
 
@@ -191,8 +247,15 @@ describe("shared settings writes", () => {
       state.registry!.set(state.sessions.get(remoteId)!, AsyncResult.success(session([])));
       await act(async () => saveSharedSettings());
       expect(state.toast.mock.calls.length).toBeGreaterThan(1);
-      expect(JSON.stringify(state.toast.mock.calls)).toContain("Computer ");
-      expect(JSON.stringify(state.toast.mock.calls)).not.toContain("Real name");
+      const shown = JSON.stringify(
+        state.toast.mock.calls.map(([toast]) => ({
+          ...toast,
+          ...toast.data.whenNamesHidden,
+          data: 0,
+        })),
+      );
+      expect(shown).toContain("Computer ");
+      expect(shown).not.toMatch(/Real name|Permission denied/);
     } finally {
       __resetClientSettingsPersistenceForTests();
     }
@@ -209,6 +272,7 @@ describe("shared settings writes", () => {
       type: "error",
       title: "Setting not saved",
       description: "Could not save on primary: Permission denied",
+      data: { whenNamesHidden: { description: expect.not.stringContaining("Permission") } },
     });
   });
 
@@ -223,6 +287,7 @@ describe("shared settings writes", () => {
       type: "error",
       title: "Setting saved on some computers",
       description: "Could not save on remote: Permission denied\nSaved on primary.",
+      data: { whenNamesHidden: { description: expect.not.stringContaining("Permission") } },
     });
   });
 
@@ -298,6 +363,7 @@ describe("shared settings writes", () => {
           type: "warning",
           title: "Setting not saved",
           description: "This connection lacks permission to change settings on remote.",
+          data: { whenNamesHidden: { description: expect.not.stringContaining("remote") } },
         });
       }
     },

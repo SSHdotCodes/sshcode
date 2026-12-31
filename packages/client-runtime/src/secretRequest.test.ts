@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   apiKeySaveError,
   apiKeySaveInput,
+  apiKeySentTo,
   apiKeyCustomExpiry,
   API_KEY_EXPIRY_PRESETS,
   apiKeyExpiryFromDays,
@@ -187,6 +188,39 @@ it("keeps scope and expiry in the private answer, accepts never, and validates c
   expect(apiKeyCustomExpiry("2028-02-29")).toBeGreaterThan(0);
 });
 
+it("says on a marked card that commands of the chat get the key, and tells the server so", () => {
+  const apiKey = { name: "SIDE_KEY", provider: "OPENROUTER_API_KEY" };
+  // A card from before, and an app from before: the provider only, and no word to the server.
+  expect(apiKeySentTo(apiKey)).toBe("Sent only to OpenRouter · openrouter.ai");
+  expect(apiKeySentTo({ ...apiKey, itself: true })).toBe(
+    "Sent to OpenRouter · openrouter.ai. Commands in this chat can also get the key itself.",
+  );
+  const confirm = { label: "Key", reason: "Routing", apiKey: { ...apiKey, savedId: "side" } };
+  expect(secretRequestApproval(confirm, "chat")?.notice).toBe(
+    "You already saved this key. SSHCode will send it only to OpenRouter.",
+  );
+  expect(
+    secretRequestApproval({ ...confirm, apiKey: { ...confirm.apiKey, itself: true } }, "chat")
+      ?.notice,
+  ).toBe(
+    "You already saved this key. SSHCode sends it to OpenRouter. Commands in this chat can also get the key itself.",
+  );
+  const marked = { ...item, apiKey: { ...apiKey, itself: true as const } };
+  const answers = [
+    { type: "save", values: ["obviously-fake"], scope: "chat" },
+    { type: "use-saved", keyId: "side" },
+  ] as const;
+  for (const answer of answers) {
+    expect(secretRequestAnswerInput(marked, answer)?.answer).toMatchObject({ itself: true });
+    expect(secretRequestAnswerInput({ ...item, apiKey }, answer)?.answer).not.toHaveProperty(
+      "itself",
+    );
+  }
+  expect(secretRequestAnswerInput(marked, { type: "decline" })?.answer).toEqual({
+    type: "decline",
+  });
+});
+
 describe("secretRequestPrivacyNote", () => {
   it("does not promise to hide a value that the agent's commands can read", () => {
     expect(secretRequestPrivacyNote({ apiKey: { name: "PI_KEY" } })).toBe(
@@ -260,9 +294,14 @@ describe("saved keys on a card", () => {
     expect(secretRequestAnswerInput({ ...item, fields: [{ label: "ID" }] }, answer)).toBeNull();
 
     const apiKey = { name: "SIDE_KEY", provider: "OPENROUTER_API_KEY" };
-    expect(secretRequestApproval({ reason: "Routing", apiKey }, "chat")).toBeUndefined();
     expect(
-      secretRequestApproval({ reason: "Routing", apiKey: { ...apiKey, savedId: "side" } }, "chat"),
+      secretRequestApproval({ label: "Key", reason: "Routing", apiKey }, "chat"),
+    ).toBeUndefined();
+    expect(
+      secretRequestApproval(
+        { label: "Key", reason: "Routing", apiKey: { ...apiKey, savedId: "side" } },
+        "chat",
+      ),
     ).toMatchObject({
       heading: "Use SIDE_KEY with OpenRouter?",
       summary: "Routing",

@@ -5,6 +5,7 @@ export * from "./composerContext.ts";
 export * from "./composerContextClipboard.ts";
 export * from "./background.ts";
 export * from "./monitor.ts";
+export * from "./restartReview.ts";
 export * from "./acpRegistry.ts";
 export * from "./auth.ts";
 export * from "./e2eDevices.ts";

@@ -2,6 +2,8 @@ import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/con
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import type { EnvironmentThreadShell } from "./models.ts";
+
 import {
   type ChatOrderInput,
   CHAT_FINISHED_SETTLE_MS,
@@ -79,6 +81,21 @@ describe("where a chat belongs in the list", () => {
     });
     expect(resolveChatStatus(held)).toBe("waiting");
     expect(tier(held, NOW + CHAT_FINISHED_SETTLE_MS * 10)).toBe(1);
+  });
+
+  it("keeps a chat whose subagents a usage limit paused with the working ones", () => {
+    const pending = { taskId: "a", kind: "subagent" as const };
+    const usageLimitPause = { resetAt: at(60 * 60_000), planName: "Codex" };
+    const team = (pause: object) =>
+      ({
+        ...chat("team", { runtime: runtime("completed"), latestRun: finished(at(1_000)) }),
+        source: { pendingBackgroundTasks: [{ ...pending, ...pause }] },
+      }) as unknown as ChatOrderInput;
+    const later = NOW + CHAT_FINISHED_SETTLE_MS * 10;
+    // Unread or read: it goes on by itself, so it neither leads the list nor sinks to its end.
+    expect(tier(team({ usageLimitPause }), later)).toBe(1);
+    expect(tier({ ...team({ usageLimitPause }), lastVisitedAt: at(20_000) }, later)).toBe(1);
+    expect(tier({ ...team({}), lastVisitedAt: at(20_000) }, later)).toBe(2);
   });
 
   it("leads with a plan to review, also while work the chat started still runs", () => {

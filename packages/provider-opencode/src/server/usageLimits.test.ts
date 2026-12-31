@@ -508,4 +508,53 @@ describe("OpenCode Go usage credentials", () => {
       assert.deepEqual(seen, []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("treats a database removed between exists and open as missing, not unreadable", () =>
+    Effect.gen(function* () {
+      const { data, path, fileSystem, environment } = yield* withData;
+      const databasePath = path.join(data, "opencode.db");
+      yield* fileSystem.writeFileString(
+        path.join(data, "auth.json"),
+        JSON.stringify({ "opencode-go": { type: "api", key: INSTANCE_KEY } }),
+      );
+      const { http } = httpFor(INSTANCE_KEY);
+      const racyFs = FileSystem.makeNoop({
+        ...fileSystem,
+        exists: (target) =>
+          target === databasePath ? Effect.succeed(true) : fileSystem.exists(target),
+      });
+      const limits = yield* goUsage(
+        { enabled: true, serverUrl: "", environment, generation: "v2" },
+        http,
+      ).pipe(Effect.provideService(FileSystem.FileSystem, racyFs));
+      assert.isUndefined(limits.unavailable);
+      assert.equal(limits.credentialFingerprint, INSTANCE_FINGERPRINT);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("still refuses a symlink created between readLink and open", () =>
+    Effect.gen(function* () {
+      const { home, data, path, fileSystem, environment } = yield* withData;
+      const real = path.join(home, "real.db");
+      const databasePath = path.join(data, "opencode.db");
+      writeCredentials(real, [keyRow("z", INSTANCE_KEY, 1, 1, 1)]);
+      yield* fileSystem.symlink(real, databasePath);
+      const { http, seen } = httpFor(undefined);
+      // Simulate the symlink appearing only after any pre-open readLink check.
+      const racyFs = FileSystem.makeNoop({
+        ...fileSystem,
+        readLink: (target) =>
+          target === databasePath
+            ? fileSystem.readLink(path.join(data, "definitely-not-a-link"))
+            : fileSystem.readLink(target),
+      });
+      const limits = yield* goUsage(
+        { enabled: true, serverUrl: "", environment, generation: "v2" },
+        http,
+      ).pipe(Effect.provideService(FileSystem.FileSystem, racyFs));
+      assert.equal(limits.unavailable?.reason, "probeFailed");
+      assert.equal(limits.unavailable?.message, UNREADABLE);
+      assert.deepEqual(seen, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

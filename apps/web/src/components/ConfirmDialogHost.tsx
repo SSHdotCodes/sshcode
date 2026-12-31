@@ -27,7 +27,7 @@ type ConfirmationCopy = {
 // Name the action on the button when the question leads with it ("Delete chat?"
 // -> "Delete"). "Cancel …?" keeps "Confirm" so it can't read like the Cancel button.
 const CONFIRM_VERB =
-  /^(delete|remove|archive|restore|roll back|discard|stop|revoke|reset|clear|replace|overwrite|disconnect|sign out|unpair|forget|quit|restart|move|merge|rename|install|update|rotate|close|send|save|allow)\b/i;
+  /^(delete|remove|archive|restore|roll back|discard|stop|revoke|reset|clear|replace|overwrite|disconnect|sign out|unpair|forget|quit|restart|move|merge|rename|install|update|rotate|close|send|save|allow|switch|check out)\b/i;
 
 export function confirmButtonLabel(title: string): string {
   const verb = CONFIRM_VERB.exec(title.trim())?.[1];

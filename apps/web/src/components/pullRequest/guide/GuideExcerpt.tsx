@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import type {
   DiffLineAnnotation,
   FileDiffContentsLoader,
@@ -23,7 +24,7 @@ import {
 } from "~/reviewCommentContext";
 
 import { DiffCommentAnnotation } from "../../diffs/DiffCommentAnnotation";
-import { DIFF_VIEW_UNSAFE_CSS } from "../../diffs/StyledDiffCodeView";
+import { DIFF_VIEW_UNSAFE_CSS, HIDE_DIFF_NAMES_CSS } from "../../diffs/StyledDiffCodeView";
 import { Button } from "../../ui/button";
 import {
   getReviewPositionAnchor,
@@ -109,6 +110,8 @@ export function GuideExcerpt({
   loadDiffFiles: FileDiffContentsLoader;
   onOpenFile: (path: string) => void;
 }) {
+  const hidden = usePrivacyMode();
+  const pathLabel = usePrivacyLabel()("File", excerpt.path, excerpt.path);
   const [draft, setDraft] = useState<ExcerptDraft | null>(null);
   const resolvedTheme = useResolvedTheme();
   const slice = useMemo(() => {
@@ -236,7 +239,7 @@ export function GuideExcerpt({
       theme: resolveDiffThemeName(resolvedTheme),
       themeType: resolvedTheme,
       preferredHighlighter: PREFERRED_HIGHLIGHTER,
-      unsafeCSS: EXCERPT_UNSAFE_CSS,
+      unsafeCSS: hidden ? EXCERPT_UNSAFE_CSS + HIDE_DIFF_NAMES_CSS : EXCERPT_UNSAFE_CSS,
       // Hover a line for the gutter button, or drag across line numbers, as in the Code tab.
       enableGutterUtility: interactive,
       enableLineSelection: interactive,
@@ -247,7 +250,7 @@ export function GuideExcerpt({
         ? { hunkSeparators: "simple" as const }
         : { loadDiffFiles: loadExcerptFiles }),
     }),
-    [resolvedTheme, interactive, beginComment, loadExcerptFiles],
+    [resolvedTheme, interactive, beginComment, loadExcerptFiles, hidden],
   );
 
   return (
@@ -286,7 +289,7 @@ export function GuideExcerpt({
                 {annotation.metadata.draft && draft !== null && commenting !== null ? (
                   <DiffCommentAnnotation
                     kind="draft"
-                    rangeLabel={`${excerpt.path}:${getReviewPositionAnchor(draft.position).line}`}
+                    rangeLabel={`${pathLabel}:${getReviewPositionAnchor(draft.position).line}`}
                     text=""
                     placeholder={
                       commenting.canComment ? "Add a comment…" : "Ask the agent about these lines…"
@@ -318,6 +321,9 @@ export function GuideExcerpt({
                 ) : null}
               </div>
             )}
+            {...(hidden && {
+              renderHeaderFilenameSuffix: () => <span data-title="">{pathLabel}</span>,
+            })}
             renderHeaderMetadata={() => (
               <span className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span className="tabular-nums">
@@ -327,7 +333,7 @@ export function GuideExcerpt({
                 <Button
                   size="icon-xs"
                   variant="ghost-muted"
-                  aria-label={`Open ${excerpt.path} in Code`}
+                  aria-label={`Open ${pathLabel} in Code`}
                   onClick={() => onOpenFile(excerpt.path)}
                 >
                   <ArrowUpRightIcon aria-hidden />
@@ -338,12 +344,12 @@ export function GuideExcerpt({
         </div>
       ) : loading ? (
         <p className="rounded-lg border border-border/60 px-3 py-2 text-xs text-muted-foreground">
-          Loading {excerpt.path}…
+          Loading {pathLabel}…
         </p>
       ) : (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2 text-xs text-muted-foreground">
           <span className="min-w-0 truncate">
-            <span className="font-mono text-foreground">{excerpt.path}</span> lines {excerpt.start}-
+            <span className="font-mono text-foreground">{pathLabel}</span> lines {excerpt.start}-
             {excerpt.end} are not in the loaded diff.
           </span>
           <Button size="xs" variant="outline" onClick={() => onOpenFile(excerpt.path)}>

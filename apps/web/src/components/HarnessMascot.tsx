@@ -58,6 +58,7 @@ export function HarnessMascot({
   state = "idle",
   size = 24,
   still = false,
+  workingCard = false,
 }: {
   /** This pet, whatever harness it stands beside. */
   readonly id?: HarnessMascotId | undefined;
@@ -66,6 +67,8 @@ export function HarnessMascot({
   readonly state?: HarnessMascotState;
   readonly size?: number;
   readonly still?: boolean;
+  /** The badge and paint on the card are already moving at 30 Hz. */
+  readonly workingCard?: boolean;
 }) {
   const inherited = useContext(HarnessMascotDriver);
   const inheritedAgentId = useContext(HarnessMascotAgentId);
@@ -92,6 +95,7 @@ export function HarnessMascot({
           state={state}
           size={size}
           still={still}
+          workingCard={workingCard}
           pixelArt={mascot.pixelArt}
         />
       </Suspense>

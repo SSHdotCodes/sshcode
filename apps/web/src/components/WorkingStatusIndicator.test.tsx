@@ -5,8 +5,10 @@ import {
   WORKING_DASH_TRACKS,
   WORKING_VARIATIONS,
 } from "@t3tools/client-runtime/working-indicator-motion";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   WORKING_STRIP_FRAMES,
@@ -24,6 +26,49 @@ describe("the working spinner", () => {
     page.innerHTML = renderToStaticMarkup(<WorkingStatusIndicator />);
     expect(page.innerHTML.match(/@keyframes/g)).toHaveLength(1);
     expect(page.querySelectorAll("[data-working-indicator] > *")).toHaveLength(1);
+  });
+
+  it("has no animation at all while its row is out of sight", () => {
+    let report!: (spinner: Element, isIntersecting: boolean) => void;
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(told: (entries: object[], source: object) => void) {
+          report = (target, isIntersecting) => told([{ target, isIntersecting }], this);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const page = document.createElement("div");
+    const root = createRoot(page);
+    act(() => root.render(<WorkingStatusIndicator />));
+    try {
+      const spinner = page.querySelector("[data-working-indicator]")!;
+      const css = document.querySelector("style")!.textContent;
+      const animated = /([^{}]+)\{\s*animation:/.exec(css)![1]!.trim();
+      const moves = () => spinner.firstElementChild!.matches(animated);
+      // Paused isn't enough: it keeps a drawing layer that every frame has to go through.
+      expect(moves()).toBe(false);
+      report(spinner, true);
+      expect(moves()).toBe(true);
+      // Moving the SVG itself makes Chromium run a style pass at every display refresh.
+      const strip = spinner.querySelector(animated);
+      expect(strip).toBeInstanceOf(HTMLElement);
+      expect(strip?.querySelector("svg")).toBeTruthy();
+      report(spinner, false);
+      expect(moves()).toBe(false);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 
   it("shows every dash of every picture where the choreography has it", () => {

@@ -31,7 +31,9 @@ export function ChatColumn(props: {
         previous?.isConnected && !previous.closest("[inert]") && !previous.matches(":disabled")
           ? previous
           : columnRef.current;
-      target?.focus({ preventScroll: true });
+      // Opening the terminal can restore the column and focus the shell in the same render.
+      if (!columnRef.current?.contains(document.activeElement))
+        target?.focus({ preventScroll: true });
       restoreFocusRef.current = null;
     }
   }, [props.maximized, props.panelRef]);

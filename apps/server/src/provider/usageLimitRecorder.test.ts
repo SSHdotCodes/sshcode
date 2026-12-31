@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 
 import { makeUsageLimitRecorder, readUsageLimitRecordings } from "./usageLimitRecorder.ts";
@@ -95,6 +96,24 @@ it.layer(NodeServices.layer)("usage limit recorder", (it) => {
     }),
   );
 
+  it.effect("starts cleanly when the archive disappears between exists and open", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      yield* TestClock.setTime(0);
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const filePath = `${dir}/readings.ndjson`;
+      const racyFs = FileSystem.makeNoop({
+        ...fs,
+        exists: (target) => (target === filePath ? Effect.succeed(true) : fs.exists(target)),
+      });
+      const recorder = yield* makeUsageLimitRecorder({ filePath }).pipe(
+        Effect.provideService(FileSystem.FileSystem, racyFs),
+      );
+      yield* recorder.append(instanceId, driver, reading(0));
+      assert.strictEqual(readUsageLimitRecordings(yield* fs.readFileString(filePath)).length, 1);
+    }),
+  );
+
   it.effect(
     "ignores repeated snapshots and failed probes, but records unchanged fresh readings",
     () =>
@@ -176,6 +195,52 @@ it.layer(NodeServices.layer)("usage limit recorder", (it) => {
     }),
   );
 
+  it.effect("keeps the next reading after the disk fills halfway through an append", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      yield* TestClock.setTime(0);
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const filePath = `${dir}/readings.ndjson`;
+      let full = false;
+      const recorder = yield* makeUsageLimitRecorder({ filePath }).pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.FileSystem.of({
+            ...fs,
+            writeFileString: (target, text, options) =>
+              full && target === filePath && options?.flag === "a"
+                ? fs.writeFileString(target, text.slice(0, 25), options).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "Unknown",
+                          module: "FileSystem",
+                          method: "writeFileString",
+                          pathOrDescriptor: filePath,
+                          description: "disk full",
+                        }),
+                      ),
+                    ),
+                  )
+                : fs.writeFileString(target, text, options),
+          }),
+        ),
+      );
+      yield* recorder.append(instanceId, driver, reading(0));
+      full = true;
+      yield* recorder.append(instanceId, driver, reading(1));
+      full = false;
+      yield* recorder.append(instanceId, driver, reading(1));
+      yield* recorder.append(instanceId, driver, reading(2));
+      yield* makeUsageLimitRecorder({ filePath });
+      const saved = readUsageLimitRecordings(yield* fs.readFileString(filePath));
+      assert.deepStrictEqual(
+        saved.map((row) => row.usedPercent),
+        [0, 1, 2],
+      );
+    }),
+  );
+
   it.effect("keeps the newest complete readings when a restart reduces the cap", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(0);
@@ -192,6 +257,25 @@ it.layer(NodeServices.layer)("usage limit recorder", (it) => {
       assert.ok(rows.length > 0);
       assert.ok(rows[0]!.usedPercent > 0);
       assert.strictEqual(rows.at(-1)?.usedPercent, 11);
+    }),
+  );
+
+  it.effect("keeps a complete reading that starts exactly at the archive cutoff", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(0);
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const filePath = `${dir}/readings.ndjson`;
+      const recorder = yield* makeUsageLimitRecorder({ filePath });
+      for (const hour of [0, 1, 2]) yield* recorder.append(instanceId, driver, reading(hour));
+      const all = yield* fs.readFileString(filePath);
+      const newestTwo = all.slice(all.indexOf("\n") + 1);
+      yield* makeUsageLimitRecorder({ filePath, maxBytes: Buffer.byteLength(newestTwo) });
+      const kept = readUsageLimitRecordings(yield* fs.readFileString(filePath));
+      assert.deepStrictEqual(
+        kept.map((row) => row.usedPercent),
+        [1, 2],
+      );
     }),
   );
 

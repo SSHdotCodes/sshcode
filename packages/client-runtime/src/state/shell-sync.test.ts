@@ -1,5 +1,7 @@
 import { omittedShellDecorationSequence } from "./shellReducer.ts";
 import {
+  AuthOrchestrationReadScope,
+  EnvironmentAuthorizationError,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ShellSnapshot,
@@ -330,6 +332,77 @@ describe("environment shell synchronization", () => {
         ]);
         expect(yield* Ref.get(subscriptions)).toBe(1);
       }),
+  );
+
+  it.effect("keeps saying why the list is not live while its silent connection is checked", () =>
+    Effect.gen(function* () {
+      const client = {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+          Stream.fail(
+            new EnvironmentAuthorizationError({
+              message: "This sign-in may not read chats.",
+              requiredScope: AuthOrchestrationReadScope,
+            }),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const live = {
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase: "connected" as const,
+        generation: 1,
+      };
+      const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>(live);
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: supervisorState,
+        session: yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+          Option.some(session(client)),
+        ),
+        prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+      const cache = Persistence.EnvironmentCacheStore.of({
+        loadShell: () => Effect.succeed(Option.none()),
+        saveShell: () => Effect.void,
+        loadThread: () => Effect.succeed(Option.none()),
+        saveThread: () => Effect.void,
+        removeThread: () => Effect.void,
+        loadServerConfig: () => Effect.succeed(Option.none()),
+        saveServerConfig: () => Effect.void,
+        loadVcsRefs: () => Effect.succeed(Option.none()),
+        saveVcsRefs: () => Effect.void,
+        removeVcsRefs: () => Effect.void,
+        clearVcsRefs: () => Effect.void,
+        clear: () => Effect.void,
+      });
+      const shellState = yield* makeEnvironmentShellState().pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+        Effect.provideService(
+          ShellSnapshotLoader.ShellSnapshotLoader,
+          ShellSnapshotLoader.ShellSnapshotLoader.of({ load: () => Effect.succeedNone }),
+        ),
+      );
+      yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter((state) => Option.isSome(state.error)),
+        Stream.runHead,
+      );
+      const failed = yield* SubscriptionRef.get(shellState);
+      for (const checking of [true, false]) {
+        yield* SubscriptionRef.set(supervisorState, { ...live, checking });
+        yield* TestClock.adjust("1 second");
+        // Nothing asks again on this connection, so "syncing" would never end.
+        expect(yield* SubscriptionRef.get(shellState)).toMatchObject({
+          status: failed.status,
+          error: failed.error,
+        });
+      }
+      yield* SubscriptionRef.set(supervisorState, { ...live, generation: 2 });
+      yield* TestClock.adjust("1 second");
+      expect((yield* SubscriptionRef.get(shellState)).status).toBe("synchronizing");
+    }),
   );
 
   it.effect("keeps syncing row status after a shell stream defect", () =>
@@ -2248,7 +2321,13 @@ describe("environment shell synchronization", () => {
           { kind: "project.updated", sequence: 3, project: v2Project },
           // The duplicate cursor must not overwrite the first removal's sequence.
           { kind: "thread.removed", sequence: 3, location: "active", threadId: gone },
-          { kind: "thread.removed", sequence: 4, location: "active", threadId: otherGone },
+          {
+            kind: "thread.removed",
+            sequence: 4,
+            location: "active",
+            threadId: otherGone,
+            deleted: true,
+          },
           { kind: "synchronized" },
         ]);
         const removed = Option.getOrThrow(yield* stateWhere((state) => state.removedAt.size === 2));
@@ -2256,6 +2335,7 @@ describe("environment shell synchronization", () => {
         expect(removed.generation).toBe(loaded.generation);
         expect(removed.removedAt.get(gone)).toBe(2);
         expect(removed.removedAt.get(otherGone)).toBe(4);
+        expect(removed.deletedIds).toEqual(new Set([otherGone]));
         expect(Option.getOrThrow(removed.snapshot).snapshotSequence).toBe(4);
 
         yield* Queue.offerAll(events, [
@@ -2267,6 +2347,7 @@ describe("environment shell synchronization", () => {
           yield* stateWhere((state) => state.generation > loaded.generation),
         );
         expect(reset.removedAt.size).toBe(0);
+        expect(reset.deletedIds?.size ?? 0).toBe(0);
         expect(Option.getOrThrow(reset.snapshot).snapshotSequence).toBe(6);
       }),
   );

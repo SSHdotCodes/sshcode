@@ -6,6 +6,7 @@ import { CircleAlertIcon, XIcon } from "lucide-react";
 import { ExpandableText } from "../settings/ExpandableText";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
+import { threadErrorText } from "./threadErrorText";
 
 /** `source` names the failure the error came from, so a later one with the same text differs. */
 export function getThreadErrorBannerKey(
@@ -93,7 +94,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
               <p>Review your usage settings in ChatGPT to continue.</p>
             </div>
           ) : (
-            <ExpandableText text={error} className="select-text" />
+            <ExpandableText text={threadErrorText(error)} className="select-text" />
           )}
         </AlertDescription>
         {(chatGptUsageLimit || onDismiss) && (

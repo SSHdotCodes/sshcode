@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { threadErrorText } from "./threadErrorText";
 import {
   dismissThreadErrorBannerForSession,
   getThreadErrorBannerKey,
@@ -8,6 +9,21 @@ import {
 } from "./ThreadErrorBanner";
 
 describe("ThreadErrorBanner", () => {
+  it.each([
+    ["Claude was killed by signal SIGKILL.", "Claude stopped unexpectedly."],
+    [
+      "The agent's program stopped unexpectedly after signal SIGKILL. Try again to go on.",
+      "The agent stopped unexpectedly.",
+    ],
+    ["Codex stopped unexpectedly (out of memory).", "Codex ran out of memory."],
+  ])("says how to go on after an agent ended between turns: %s", (error, said) => {
+    expect(threadErrorText(error)).toBe(`${said} Your next message starts it again.`);
+  });
+
+  it("leaves every other error as it is", () => {
+    expect(threadErrorText("Turn failed")).toBe("Turn failed");
+  });
+
   it("stays hidden after its current error is dismissed", () => {
     const bannerKey = getThreadErrorBannerKey("env:thread-a", "Aborted");
     dismissThreadErrorBannerForSession(bannerKey);
@@ -84,4 +100,9 @@ describe("ThreadErrorBanner", () => {
   it("never shows a null error", () => {
     expect(shouldShowThreadErrorBanner("env:thread-e", null, false)).toBe(false);
   });
+});
+
+it("does not promise to restart a different process mentioned in an error", () => {
+  const message = "The build process exited unexpectedly with code 2.";
+  expect(threadErrorText(message)).toBe(message);
 });

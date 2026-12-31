@@ -14,6 +14,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { forkTitle } from "@t3tools/shared/String";
 import type { ComposerDraft } from "../../state/use-composer-drafts";
 import type { DraftComposerAttachment } from "../../lib/composerImages";
 import type { ThreadFeedMessage } from "../../lib/threadActivity";
@@ -81,7 +82,7 @@ export function forkMessageInput(
       sourceThreadId,
       targetThreadId,
       runId,
-      title: `${title} fork`,
+      title: forkTitle(title),
       creationSource: "mobile" as const,
     },
   };

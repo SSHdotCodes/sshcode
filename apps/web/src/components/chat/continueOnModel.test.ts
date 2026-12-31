@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   canContinueOnAnotherModel,
+  canTryAgain,
   continueOnModelCandidates,
   resolveContinueOnModelDispatch,
 } from "./continueOnModel";
@@ -519,6 +520,13 @@ describe("canContinueOnAnotherModel", () => {
     expect(canContinueOnAnotherModel("transport_error")).toBe(false);
     expect(canContinueOnAnotherModel(null)).toBe(false);
   });
+});
+
+it("offers the same model again unless it would only refuse again", () => {
+  for (const kind of ["provider_error", "transport_error", "authentication_error", "unknown"])
+    expect(canTryAgain(kind as never)).toBe(true);
+  for (const kind of ["usage_limit", "permission_error", "validation_error"])
+    expect(canTryAgain(kind as never)).toBe(false);
 });
 
 it("keeps unaffected models available after a scoped refusal", () => {

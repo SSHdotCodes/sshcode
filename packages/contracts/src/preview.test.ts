@@ -114,6 +114,19 @@ describe("preview recovery guidance", () => {
     expect(error.message).toContain("increase timeoutMs");
   });
 
+  it("points a wait at the displayed case when an unchanged retry would miss it again", () => {
+    const error = decodeAutomationError({
+      ...context,
+      _tag: "PreviewAutomationTimeoutError",
+      operation: "waitFor",
+      unmet: "no element matches the locator; text differs in upper/lower case",
+    });
+    expect(error.message).toContain("no element matches the locator");
+    expect(error.message).toContain("Retry unchanged: no");
+    expect(error.message).toContain("Match the displayed case");
+    expect(error.message).not.toContain("increase timeoutMs");
+  });
+
   it("says what a wait still missed, and how to run long work after a stopped script", () => {
     const failed = (fields: object) =>
       decodeAutomationError({ ...context, _tag: "PreviewAutomationTimeoutError", ...fields });
@@ -123,6 +136,7 @@ describe("preview recovery guidance", () => {
     const stopped = failed({ operation: "evaluate" }).message;
     expect(stopped).toContain("Retry unchanged: no");
     expect(stopped).toContain("keep the result on window");
+    expect(stopped).toContain("async work may still finish");
   });
 
   it("preserves fresh stale-ref observations and points at their refs", () => {
@@ -140,6 +154,22 @@ describe("preview recovery guidance", () => {
     expect(error.message).toContain("Use page refs");
     expect(error.message).toContain("retry unchanged: no");
     expect(encodeAutomationError(error)).toMatchObject({ page: input.page });
+  });
+
+  it("refers to preview_status rather than the removed preview_status tabs field", () => {
+    for (const reason of ["tabRequired", "tabLimit"] as const) {
+      const error = decodeAutomationError({
+        ...context,
+        _tag: "PreviewAutomationControlInterruptedError",
+        operation: "open",
+        remoteTag: "PreviewAutomationControlInterruptedError",
+        remoteMessageLength: 10,
+        cause: null,
+        reason,
+      });
+      expect(error.message).toContain("preview_status");
+      expect(error.message).not.toContain("preview_status tabs");
+    }
   });
 });
 

@@ -1,21 +1,18 @@
 import { BranchNamingMode, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { DraftTextarea } from "./DraftTextarea";
 import { SettingsRow, SettingResetButton } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { BRANCH_NAMING_MODE_LABELS } from "./settingValueLabels";
 import {
   useScopedSettings,
   useScopedSettingsMixed,
   useUpdateScopedSettings,
 } from "./useScopedSettings";
-
-const MODES = {
-  static: "Static prefix",
-  semantic: "Semantic prefix",
-  custom: "Custom instructions",
-} satisfies Record<BranchNamingMode, string>;
 
 export function BranchNamingSettings() {
   const settings = useScopedSettings();
@@ -23,6 +20,13 @@ export function BranchNamingSettings() {
   const modeMixed = useScopedSettingsMixed(["branchNamingMode"]);
   const prefixMixed = useScopedSettingsMixed(["branchNamePrefix"]);
   const instructionsMixed = useScopedSettingsMixed(["branchNameInstructions"]);
+  const label = usePrivacyLabel();
+  // The app's own prefix names nobody.
+  const hidePrefix =
+    usePrivacyMode() &&
+    !prefixMixed &&
+    !!settings.branchNamePrefix &&
+    settings.branchNamePrefix !== DEFAULT_SERVER_SETTINGS.branchNamePrefix;
 
   return (
     <>
@@ -57,13 +61,15 @@ export function BranchNamingSettings() {
           >
             <SelectTrigger size="sm" aria-label="Worktree branch naming">
               <SelectValue>
-                {(value: BranchNamingMode | null) => (value === null ? "Mixed" : MODES[value])}
+                {(value: BranchNamingMode | null) =>
+                  value === null ? "Mixed" : BRANCH_NAMING_MODE_LABELS[value]
+                }
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
               {BranchNamingMode.literals.map((mode) => (
                 <SelectItem key={mode} value={mode}>
-                  {MODES[mode]}
+                  {BRANCH_NAMING_MODE_LABELS[mode]}
                 </SelectItem>
               ))}
             </SelectPopup>
@@ -93,7 +99,15 @@ export function BranchNamingSettings() {
               autoCapitalize="none"
               spellCheck={false}
               placeholder={prefixMixed ? "Mixed" : "No prefix"}
-              value={prefixMixed ? "" : settings.branchNamePrefix}
+              readOnly={hidePrefix}
+              onCopy={copyHiddenField(hidePrefix, settings.branchNamePrefix)}
+              value={
+                hidePrefix
+                  ? label("Branch", settings.branchNamePrefix, settings.branchNamePrefix)
+                  : prefixMixed
+                    ? ""
+                    : settings.branchNamePrefix
+              }
               onCommit={(next) => updateSettings({ branchNamePrefix: next.trim() })}
             />
           }

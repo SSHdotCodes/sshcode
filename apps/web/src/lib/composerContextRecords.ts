@@ -38,7 +38,11 @@ import {
   type ComposerContextReference,
   producerIdFromComposerContextId,
 } from "./composerContextReferences";
-import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
+import type {
+  ComposerFileAttachment,
+  ComposerImageAttachment,
+  PersistedComposerDraftFileAttachment,
+} from "~/composerDraftStore";
 import type { AttachmentUploadState } from "./attachmentUploadState";
 import { clipPageText, normalizeElementContextSelection } from "./elementContext";
 import {
@@ -61,7 +65,10 @@ function basename(filePath: string): string {
   return filePath.split(/[\\/]/).at(-1) ?? filePath;
 }
 
-export function reviewCommentContextLabel(comment: ReviewCommentPresentation): string {
+export function reviewCommentContextLabel(
+  comment: ReviewCommentPresentation,
+  filePath = comment.filePath,
+): string {
   const pullRequestNumber = pullRequestContextNumber(comment);
   if (isPullRequestSummaryContext(comment) && pullRequestNumber !== null) {
     return `#${pullRequestNumber}`;
@@ -70,7 +77,7 @@ export function reviewCommentContextLabel(comment: ReviewCommentPresentation): s
   const rangeLabel = diffRange
     ? `L${diffRange[2]}${diffRange[3] ? ` to L${diffRange[3]}` : ""}${diffRange[1] === "-" ? " (before)" : ""}`
     : comment.rangeLabel;
-  return `${basename(comment.filePath)} ${rangeLabel}`;
+  return `${basename(filePath)} ${rangeLabel}`;
 }
 
 export function isPullRequestSummaryContext(comment: ReviewCommentPresentation): boolean {
@@ -311,7 +318,9 @@ export function imageContextReference(
   };
 }
 
-export function fileContextReference(file: ComposerFileAttachment): ComposerContextReference {
+export function fileContextReference(
+  file: ComposerFileAttachment | PersistedComposerDraftFileAttachment,
+): ComposerContextReference {
   return {
     kind: "file",
     contextId: toKindScopedComposerContextId("file", file.id),

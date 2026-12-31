@@ -1,6 +1,10 @@
-import { usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
+import { useAtomValue } from "@effect/atom-react";
+import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
+import { useAccountName } from "../../hooks/useAccountName";
+import { usePrivacyMode, usePrivacyLabel, usePrivateComputers } from "../../hooks/usePrivacyMode";
 import { Link } from "@tanstack/react-router";
 import { planActivityKey, planVerdict } from "@t3tools/client-runtime/state/usage-contributors";
+import { AnnouncedReset } from "./AnnouncedReset";
 import { PlanActivity } from "./PlanActivity";
 import {
   CHATGPT_USAGE_URL,
@@ -38,16 +42,21 @@ import {
   describeLimitForecast,
   type BankedResetTip,
 } from "@t3tools/shared/usageLimitForecast";
-import type { StorageUsageSnapshot } from "@t3tools/contracts";
+import type { EnvironmentId, StorageUsageSnapshot, UsageProviderKind } from "@t3tools/contracts";
 import {
   AlertTriangleIcon,
+  ArrowDownIcon,
+  ChevronRightIcon,
   CloudIcon,
   ExternalLinkIcon,
   TicketIcon,
   TimerResetIcon,
 } from "lucide-react";
-import { Fragment, type ReactNode, useEffect, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useId, useState } from "react";
 
+import { displayLabelsAtom } from "../../state/environmentLabels";
+import { environmentPresentations } from "../../state/presentation";
+import { isUsageProgramHidden } from "./usageProviders";
 import { ensureLocalApi } from "../../localApi";
 import { clearUsageLimitsFocus, usageLimitsPlanId, useUsageLimitsFocus } from "./usageLimitsFocus";
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -693,6 +702,116 @@ function poolSummary(pool: LimitPool, now: number) {
   };
 }
 
+/** The next reset of each account window, across the plans already visible on Limits. */
+function UpcomingResets({
+  plans,
+  now,
+}: {
+  readonly plans: ReadonlyArray<{ readonly pool: LimitPool }>;
+  readonly now: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const resets = plans
+    .flatMap(({ pool }) =>
+      displayLimitWindows(pool).flatMap((window) =>
+        window.resets.flatMap(({ member, at }) =>
+          at > now ? [{ plan: pool.key, ...member, at }] : [],
+        ),
+      ),
+    )
+    .sort((a, b) => a.at - b.at);
+  const next = resets[0];
+  if (!next) return null;
+  const when = (at: number) =>
+    formatUpcomingTimestamp(new Date(at).toISOString(), timestampFormat, now);
+  const limitName = ({ account, window }: LimitPoolMember) =>
+    (account.driver === "cursor" ? cursorUsageWindowDetails(window.id)?.label : null) ??
+    window.label;
+  const clock = (ms: number) => formatClockTime(ms, timestampFormat);
+  return (
+    <div className="mb-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label="Upcoming resets"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          onClick={() => setOpen(!open)}
+        >
+          <ChevronRightIcon aria-hidden className={cn("size-3.5", open && "rotate-90")} />
+          Upcoming resets
+          <span className="text-xs font-normal text-muted-foreground tabular-nums">
+            {resets.length}
+          </span>
+        </Button>
+        {!open ? (
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+            <AccountName account={next.account} className="truncate" />
+            <span className="truncate">{limitName(next)}</span>
+            <span className="tabular-nums">{when(next.at)}</span>
+            {next.account.asOf !== undefined ? (
+              <span>{formatAsOf(next.account.asOf, now, clock)}</span>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
+      {open ? (
+        <ol
+          id={listId}
+          aria-label="Upcoming resets"
+          className="mt-1 max-h-[40dvh] divide-y divide-border/60 overflow-y-auto"
+        >
+          {resets.map(({ at, window, account, plan }) => {
+            const driver = providerClients.get(account.driver)?.label ?? account.driver;
+            return (
+              <li key={JSON.stringify([plan, account.key, window.kind, window.id])}>
+                <button
+                  type="button"
+                  className="grid min-h-9 w-full cursor-pointer grid-cols-[minmax(0,1fr)_fit-content(40%)_auto] items-center gap-x-3 gap-y-0.5 rounded-md px-2 py-1.5 text-start text-xs wrap-anywhere hover:bg-accent/45 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring @2xl/plans:grid-cols-[12rem_minmax(0,1.2fr)_minmax(0,1fr)_7rem_auto]"
+                  onClick={() => {
+                    // The sidebar's plan shortcut clears filters. This plan is already in the list.
+                    const target = document.getElementById(usageLimitsPlanId(plan));
+                    target?.focus({ preventScroll: true });
+                    target?.scrollIntoView({ block: "start" });
+                  }}
+                >
+                  <time dateTime={window.resetsAt} className="font-medium tabular-nums">
+                    {when(at)}
+                  </time>
+                  <span className="col-start-1 row-start-2 flex min-w-0 items-center gap-1.5 @2xl/plans:col-auto @2xl/plans:row-auto">
+                    <AccountName account={account} className="truncate" />
+                    {(account.displayName || account.email) && account.displayName !== driver ? (
+                      <span className="truncate text-muted-foreground">{driver}</span>
+                    ) : null}
+                  </span>
+                  <span className="col-start-2 row-start-2 text-end text-muted-foreground @2xl/plans:col-auto @2xl/plans:row-auto @2xl/plans:text-start">
+                    {limitName({ account, window })}
+                  </span>
+                  <span className="col-start-2 row-start-1 text-end tabular-nums @2xl/plans:col-auto @2xl/plans:row-auto">
+                    {remainingPercentLabel(window)} left
+                    {account.asOf !== undefined ? (
+                      <span className="block text-muted-foreground">
+                        {formatAsOf(account.asOf, now, clock)}
+                      </span>
+                    ) : null}
+                  </span>
+                  <ArrowDownIcon
+                    aria-hidden
+                    className="row-span-2 size-3.5 text-muted-foreground @2xl/plans:row-span-1"
+                  />
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      ) : null}
+    </div>
+  );
+}
+
 function PoolSection({
   pool,
   now,
@@ -1022,11 +1141,74 @@ function sectionOfRing(
 }
 
 /**
+ * Subscription quota across every connected environment's providers and hubs,
+ * pooled per provider. The page advances `now` while visible; readings that
+ * arrive live advance it as well (see `limitsClock`).
+ */
+export function UsageLimitsSection({
+  selectedEnvironmentIds,
+  hiddenProviders,
+  now,
+  cursorPrompt,
+}: {
+  readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
+  readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
+  readonly now: number;
+  readonly cursorPrompt?: ReactNode;
+}) {
+  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+  const labels = useAtomValue(displayLabelsAtom);
+  // Hidden programs leave both native accounts and hub accounts, so their
+  // bars, notices, and external links all drop out together.
+  const selected = new Map(
+    [...presentations].flatMap(([id, presentation]) => {
+      if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(id)) return [];
+      const config = presentation.serverConfig;
+      const label = labels.get(id) ?? presentation.entry.target.label;
+      const named = { ...presentation, entry: { target: { label } } };
+      if (hiddenProviders.size === 0 || config === null) return [[id, named] as const];
+      return [
+        [
+          id,
+          {
+            ...named,
+            serverConfig: {
+              ...config,
+              providers: config.providers.filter(
+                ({ driver, instanceId }) =>
+                  !isUsageProgramHidden(
+                    hiddenProviders,
+                    driver,
+                    harnessMascotAgentId(
+                      driver,
+                      config.settings.providerInstances[instanceId]?.config,
+                    ),
+                  ),
+              ),
+              // A hub left with no visible accounts is dropped, not reported as empty.
+              usageLimitSources: config.usageLimitSources?.flatMap((source) => {
+                const accounts = source.accounts.filter(
+                  (account) => !isUsageProgramHidden(hiddenProviders, account.driver),
+                );
+                return accounts.length === 0 && source.accounts.length > 0
+                  ? []
+                  : [{ ...source, accounts }];
+              }),
+            },
+          },
+        ] as const,
+      ];
+    }),
+  );
+  return <UsageLimitsPooled presentations={selected} now={now} cursorPrompt={cursorPrompt} />;
+}
+
+/**
  * Accounts pooled per provider: what is open across all of them, who resets
  * next, and how much of the pool that hands back. Answers "can I keep going"
  * before "on which account".
  */
-export function UsageLimitsPooled({
+function UsageLimitsPooled({
   presentations,
   now,
   cursorPrompt,
@@ -1036,7 +1218,23 @@ export function UsageLimitsPooled({
   readonly cursorPrompt?: ReactNode;
 }) {
   // Plans that read nothing stay listed, each with its notice.
-  const accounts = collectLimitAccounts(presentations, { withNotices: true, now });
+  const hidden = usePrivacyMode();
+  const accountName = useAccountName();
+  const privateLabel = usePrivacyLabel();
+  // Merge subscriptions by their real identifiers before naming the rows and segments.
+  const readings = collectLimitAccounts(presentations, { withNotices: true, now });
+  const accounts = hidden
+    ? readings.map((account) => ({
+        ...account,
+        displayName:
+          account.displayName != null
+            ? accountName(account.key, account.displayName, account.driver)
+            : account.email
+              ? privateLabel("Account", account.key, account.email)
+              : null,
+        email: undefined,
+      }))
+    : readings;
   // The page moves `now` on open and refresh; live readings move it too.
   const clock = limitsClock(
     accounts.filter((account) => account.notice === undefined),
@@ -1047,13 +1245,32 @@ export function UsageLimitsPooled({
   const pools = limitPoolsByUse(collectLimitPools(accounts, clock, use), use).map((pool) =>
     poolSummary(pool, clock),
   );
-  const privateLabel = usePrivacyLabel();
-  // Notices name the computer in a sentence, so they are given the name this window may show.
+  // Notices combine computer, provider and hub names into one sentence.
   const notices = collectLimitNotices(
     new Map(
       Array.from(presentations, ([id, presentation]) => {
         const label = privateLabel("Computer", id, presentation.entry.target.label);
-        return [id, { ...presentation, entry: { target: { label } } }] as const;
+        const config = presentation.serverConfig;
+        if (!hidden || !config) return [id, presentation] as const;
+        const serverConfig = {
+          ...config,
+          providers: config.providers?.map((provider) => ({
+            ...provider,
+            displayName: accountName(
+              provider.instanceId,
+              provider.displayName ?? provider.driver,
+              provider.driver,
+            ),
+          })),
+          usageLimitSources: config.usageLimitSources?.map((source) => ({
+            ...source,
+            label:
+              source.label === "Proxy hub"
+                ? source.label
+                : privateLabel("Account", source.id, source.label),
+          })),
+        };
+        return [id, { ...presentation, serverConfig, entry: { target: { label } } }] as const;
       }),
     ),
     clock,
@@ -1090,6 +1307,12 @@ export function UsageLimitsPooled({
       ) : null}
       {pools.length > 0 ? (
         <div className="@container/plans">
+          <UpcomingResets plans={pools} now={clock} />
+          <AnnouncedReset
+            presentations={presentations}
+            accounts={pools.flatMap(({ pool }) => pool.accounts)}
+            now={clock}
+          />
           <div className="grid grid-cols-1 items-start gap-x-7 gap-y-4 @min-[57rem]/plans:grid-cols-2">
             {pools.map(({ pool, headline, attention }, index) => (
               <Fragment key={pool.key}>
@@ -1098,6 +1321,7 @@ export function UsageLimitsPooled({
                 ) : null}
                 <div
                   id={usageLimitsPlanId(pool.key)}
+                  tabIndex={-1}
                   className="scroll-mt-6 min-w-0 border-t border-border pt-2.5"
                 >
                   <PoolSection

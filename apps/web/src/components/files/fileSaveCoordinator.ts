@@ -4,6 +4,12 @@ export interface FileSaveCoordinatorOptions<A, E> {
   readonly debounceMs: number;
   readonly canPersist?: () => boolean;
   readonly persist: (contents: string) => Promise<AtomCommandResult<A, E>>;
+  /** Tries a failed save again by itself after this long, also once its editor has closed. */
+  readonly retryMs?: number;
+  /** Whether trying again can help, unlike with a question only the person can answer. */
+  readonly canRetry?: () => boolean;
+  /** While its computer is away, a try would only wait for it. */
+  readonly isConnected?: () => boolean;
   readonly onPendingChange: (pending: boolean) => void;
   /** Return false when another editor has newer unsaved contents. */
   readonly onConfirmed: (contents: string) => boolean | void;
@@ -75,6 +81,17 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     }, delay);
   }
 
+  private retryLater(): void {
+    const { retryMs, canRetry, isConnected } = this.options;
+    if (retryMs === undefined || canRetry?.() === false) return;
+    this.clearTimer();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (isConnected?.() === false) this.retryLater();
+      else void this.persistLatest();
+    }, retryMs);
+  }
+
   private clearTimer(): void {
     if (this.timer === null) return;
     clearTimeout(this.timer);
@@ -84,6 +101,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
   private async persistLatest(): Promise<void> {
     if (this.saving || this.latestRevision === this.confirmedRevision) return;
     if (this.options.canPersist?.() === false) {
+      this.retryLater();
       return;
     }
 
@@ -110,6 +128,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     if (wroteLatest) this.retryFailedWrite = false;
     if (wroteLatest && !retry) {
       if (confirmed) this.options.onPendingChange(false);
+      else if (!succeeded) this.retryLater();
       return;
     }
 

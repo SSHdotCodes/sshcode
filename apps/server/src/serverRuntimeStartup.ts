@@ -40,6 +40,7 @@ import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
+import { keepLongCommands } from "./orchestration-v2/KeptCommands.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
@@ -210,6 +211,8 @@ export const getAutoBootstrapThreadModelSelection = (): ModelSelection => ({
 interface AutoBootstrapWelcomeTargets {
   readonly bootstrapProjectId?: ProjectId;
   readonly bootstrapThreadId?: ThreadId;
+  readonly bootstrapProjectCreated?: boolean;
+  readonly bootstrapThreadCreated?: boolean;
 }
 
 export const autoPullProjects = Effect.fn("autoPullProjects")(function* (
@@ -313,58 +316,53 @@ export const resolveAutoBootstrapWelcomeTargets = Effect.gen(function* () {
   const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
   const path = yield* Path.Path;
 
-  let bootstrapProjectId: ProjectId | undefined;
-  let bootstrapThreadId: ThreadId | undefined;
+  if (!serverConfig.autoBootstrapProjectFromCwd) return {};
 
-  if (serverConfig.autoBootstrapProjectFromCwd) {
-    // Project creation has no user model choice; only the bootstrap thread
-    // gets an automatic selection, and an explicit project default wins.
-    const { project } = yield* projects.bootstrap({
-      commandId: CommandId.make(yield* randomUUID),
-      projectId: ProjectId.make(yield* randomUUID),
-      title: path.basename(serverConfig.cwd) || "project",
-      workspaceRoot: serverConfig.cwd,
-    });
-    const existingThreadId = yield* findBootstrapThreadId(project.id);
-    if (existingThreadId === undefined) {
-      const serverSettings = yield* ServerSettings.ServerSettingsService;
-      const settings = yield* serverSettings.getSettings;
-      const projectSettings = resolveProjectSettings(settings, project.id, project).settings;
-      const preferred =
-        projectSettings.defaultModelSelection ?? getAutoBootstrapThreadModelSelection();
-      const modelSelection = selectionMayBeHidden(settings, preferred)
-        ? yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry).pipe(
-            Effect.flatMap((registry) =>
-              Option.isSome(registry) ? registry.value.getProviders : Effect.succeed([]),
-            ),
-            Effect.map((providers) =>
-              replaceHiddenModel({ settings, providers }, project.id, preferred),
-            ),
-          )
-        : preferred;
-      if (modelSelection === null) return { bootstrapProjectId: project.id };
-      const launched = yield* threadLaunch.launch({
-        commandId: CommandId.make(yield* randomUUID),
-        projectId: project.id,
-        title: "New thread",
-        modelSelection,
-        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-        runtimeMode: projectSettings.defaultRuntimeMode,
-        workspaceStrategy: { type: "root" },
-        createdBy: "system",
-        creationSource: "server",
-      });
-      bootstrapProjectId = project.id;
-      bootstrapThreadId = launched.threadId;
-    } else {
-      bootstrapProjectId = project.id;
-      bootstrapThreadId = existingThreadId;
-    }
+  // Project creation has no user model choice; only the bootstrap thread
+  // gets an automatic selection, and an explicit project default wins.
+  const { project, created } = yield* projects.bootstrap({
+    commandId: CommandId.make(yield* randomUUID),
+    projectId: ProjectId.make(yield* randomUUID),
+    title: path.basename(serverConfig.cwd) || "project",
+    workspaceRoot: serverConfig.cwd,
+  });
+  // First-run setup must distinguish an empty starter chat from the user's existing work.
+  const projectTarget = { bootstrapProjectId: project.id, bootstrapProjectCreated: created };
+  const existingThreadId = yield* findBootstrapThreadId(project.id);
+  if (existingThreadId !== undefined) {
+    return { ...projectTarget, bootstrapThreadId: existingThreadId, bootstrapThreadCreated: false };
   }
 
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const settings = yield* serverSettings.getSettings;
+  const projectSettings = resolveProjectSettings(settings, project.id, project).settings;
+  const preferred = projectSettings.defaultModelSelection ?? getAutoBootstrapThreadModelSelection();
+  const modelSelection = selectionMayBeHidden(settings, preferred)
+    ? yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry).pipe(
+        Effect.flatMap((registry) =>
+          Option.isSome(registry) ? registry.value.getProviders : Effect.succeed([]),
+        ),
+        Effect.map((providers) =>
+          replaceHiddenModel({ settings, providers }, project.id, preferred),
+        ),
+      )
+    : preferred;
+  if (modelSelection === null) return projectTarget;
+  const launched = yield* threadLaunch.launch({
+    commandId: CommandId.make(yield* randomUUID),
+    projectId: project.id,
+    title: "New thread",
+    modelSelection,
+    interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+    runtimeMode: projectSettings.defaultRuntimeMode,
+    workspaceStrategy: { type: "root" },
+    createdBy: "system",
+    creationSource: "server",
+  });
   return {
-    ...(bootstrapProjectId ? { bootstrapProjectId } : {}),
-    ...(bootstrapThreadId ? { bootstrapThreadId } : {}),
+    ...projectTarget,
+    bootstrapThreadId: launched.threadId,
+    bootstrapThreadCreated: !launched.resumed,
   } satisfies AutoBootstrapWelcomeTargets;
 }).pipe(
   Effect.catch((cause) =>
@@ -491,6 +489,9 @@ const make = (options?: StartupOptions) =>
     const crypto = yield* Crypto.Crypto;
     const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
 
+    const keepCommands = keepLongCommands.pipe(
+      Effect.provideContext(yield* Effect.context<Effect.Services<typeof keepLongCommands>>()),
+    );
     const commandGate = yield* makeCommandGate;
     const httpListening = yield* Deferred.make<void>();
     const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
@@ -511,6 +512,7 @@ const make = (options?: StartupOptions) =>
           yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
         }
         yield* providerRuntimeRecovery.prepareForShutdown.pipe(
+          Effect.ensuring(keepCommands),
           Effect.ensuring(providerSessions.shutdown),
         );
         const reconciliation = yield* providerRuntimeRecovery.reconcile("shutdown");

@@ -256,6 +256,32 @@ describe("command permissions", () => {
       }),
     ),
   );
+  it.effect("only a provider manager can start a saved MCP server check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const check = createCommandPermissions(runtime, WS_METHODS.toolsCheckMcpServer);
+        const input = { name: "shop" };
+        for (const permissions of [
+          [AuthOrchestrationReadScope],
+          [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          [AuthSettingsWriteScope],
+        ]) {
+          registry.set(sessions(env), AsyncResult.success({ ...grant(false), permissions }));
+          expect(registry.get(check.permissionAtom(env))).toBe(false);
+          expect((yield* check.authorize(registry, env, input).pipe(Effect.exit))._tag).toBe(
+            "Failure",
+          );
+        }
+        registry.set(
+          sessions(env),
+          AsyncResult.success({ ...grant(false), permissions: [AuthProvidersManageScope] }),
+        );
+        expect(registry.get(check.permissionAtom(env))).toBe(true);
+        yield* check.authorize(registry, env, input);
+      }),
+    ),
+  );
   it.effect("model ranking edits require settings access to the destination environment", () =>
     Effect.scoped(
       Effect.gen(function* () {

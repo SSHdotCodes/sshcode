@@ -1,4 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import {
   decodeScanCache,
@@ -6,8 +8,10 @@ import {
   encodeScanCache,
   makeScanCacheWriter,
   pruneScanCache,
+  readScanCache,
   type CachedFile,
   type ScanCache,
+  type ScanCacheDocument,
 } from "./usageScanCache.ts";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 
@@ -130,6 +134,24 @@ describe("scan cache round trip", () => {
     },
   );
 
+  it("keeps deleted Codex history but re-reads live v8 rollouts for equal replies", () => {
+    const original = cacheWith([["/claude", 100, [record()]]]);
+    const saved = record({ provider: "codex", dedupeKey: null });
+    original.set("/codex", {
+      size: 90,
+      mtimeMs: 100,
+      provider: "codex",
+      records: [saved],
+      tailRecords: [],
+      position: position(),
+    });
+    const restored = decodeScanCache({ ...encodeScanCache(original), version: 8 }, TEST_FORMAT_MAP);
+    expect(restored.get("/claude")).toEqual(original.get("/claude"));
+    expect(restored.get("/codex")?.records).toEqual([saved]);
+    expect(restored.get("/codex")?.size).toBe(-1);
+    expect(restored.get("/codex")?.position.resumeOffset).toBe(0);
+  });
+
   it("keeps hour-long cache writes, and re-reads older Claude files once to find them", () => {
     const original = cacheWith([
       ["/a.jsonl", 100, [record({ hourCacheCreationTokens: 7 }), record({ dedupeKey: "msg_2:" })]],
@@ -200,6 +222,7 @@ describe("scan cache round trip", () => {
           speed: "ultrafast",
           sessionId: "session-c",
           lastUsageSignature: '{"input_tokens":1}',
+          lastTotalTokens: 1,
           sawSessionMeta: true,
           suppressingForkCopies: false,
           forkCopyAnchorMs: 0,
@@ -269,25 +292,96 @@ describe("scan cache round trip", () => {
     expect(decodeScanCache(JSON.parse(JSON.stringify(previous)), TEST_FORMAT_MAP).size).toBe(0);
   });
 
-  it("rewrites only changed entries and still restores the whole cache", () => {
-    const write = makeScanCacheWriter();
-    const cache = cacheWith([
-      ["/a.jsonl", 100, [record()]],
-      ["/b.jsonl", 200, [record({ sessionId: "session-b" })]],
-    ]);
-    const sources = { "claude\u0000/projects": { dir: "/projects", volumeId: "1:2" } };
-    expect(decodeScanCache(JSON.parse(write(cache, { sources })), TEST_FORMAT_MAP)).toEqual(cache);
+  it.effect("lets other work run during a large restore without publishing a truncated cache", () =>
+    Effect.gen(function* () {
+      const original = cacheWith(
+        Array.from({ length: 1000 }, (_, index) => [
+          `/chat,\n${index}`,
+          index,
+          [record({ dedupeKey: "x".repeat(1000) + index, sessionId: String(index) })],
+        ]),
+      );
+      const { bytes } = yield* makeScanCacheWriter()(original, { sources: {} });
+      const raw = Buffer.from(bytes).toString();
+      const restoring = yield* readScanCache(raw, TEST_FORMAT_MAP).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(restoring.pollUnsafe()).toBeUndefined();
+      const { cache } = yield* Fiber.join(restoring);
+      expect(cache).toEqual(original);
+      const delta = yield* readScanCache(raw, TEST_FORMAT_MAP, { mergingInto: cache });
+      expect(delta.cache.size).toBe(0);
+      const corruptLastFile = raw.replace("x999", 'x"999');
+      expect(yield* Effect.isFailure(readScanCache(corruptLastFile, TEST_FORMAT_MAP))).toBe(true);
+      expect(yield* Effect.isFailure(readScanCache(raw.slice(0, -8), TEST_FORMAT_MAP))).toBe(true);
+    }),
+  );
 
-    // The replacement adds intern entries; /a's memoised indexes must hold.
-    cache.set("/b.jsonl", {
-      ...cache.get("/b.jsonl")!,
-      size: 30,
-      records: [record({ sessionId: "session-c", model: "claude-opus-5-5", dedupeKey: "msg_3:" })],
-    });
-    const document = JSON.parse(write(cache, { sources }));
-    expect(decodeScanCache(document, TEST_FORMAT_MAP)).toEqual(cache);
-    expect(document.sources).toEqual(sources);
-  });
+  it.effect("rewrites only changed entries and still restores the whole cache", () =>
+    Effect.gen(function* () {
+      const write = makeScanCacheWriter();
+      const parse = ({ bytes }: ScanCacheDocument) => JSON.parse(Buffer.from(bytes).toString());
+      const cache = cacheWith([
+        ["/a.jsonl", 100, [record()]],
+        ["/b.jsonl", 200, [record({ sessionId: "session-b" })]],
+      ]);
+      const sources = { "claude\u0000/projects": { dir: "/projects", volumeId: "1:2" } };
+      const first = yield* write(cache, { sources });
+      expect(decodeScanCache(parse(first), TEST_FORMAT_MAP)).toEqual(cache);
+
+      // The replacement adds intern entries; /a's memoised indexes must hold.
+      cache.set("/b.jsonl", {
+        ...cache.get("/b.jsonl")!,
+        size: 30,
+        records: [
+          record({ sessionId: "session-c", model: "claude-opus-5-5", dedupeKey: "msg_3:" }),
+        ],
+      });
+      // Read only to encode it, so an unchanged entry is copied instead.
+      const { records } = cache.get("/a.jsonl")!;
+      let encoded = 0;
+      Object.defineProperty(cache.get("/a.jsonl")!, "records", {
+        get: () => {
+          encoded += 1;
+          return records;
+        },
+      });
+      const document = parse(yield* write(cache, { sources }, first));
+      expect(encoded).toBe(0);
+      expect(decodeScanCache(document, TEST_FORMAT_MAP)).toEqual(cache);
+      expect(document.sources).toEqual(sources);
+    }),
+  );
+
+  it.effect("copies entries through a hundred saves as if each had been encoded anew", () =>
+    Effect.gen(function* () {
+      let seed = 7;
+      const next = (limit: number) => (seed = (seed * 48_271) % 2_147_483_647) % limit;
+      const write = makeScanCacheWriter();
+      const cache: ScanCache = new Map();
+      const put = (path: string) =>
+        cache.set(path, {
+          ...cacheWith([[path, next(1000), []]]).get(path)!,
+          records: Array.from({ length: next(4) }, () =>
+            // Longer in bytes than in characters, and with a separator's own characters.
+            record({ sessionId: `sessión-${next(30)}`, dedupeKey: `"},\n"${next(9)}:工具` }),
+          ),
+        });
+      let saved: ScanCacheDocument | undefined;
+      for (let save = 0; save < 100; save += 1) {
+        for (let edit = next(6); edit > 0; edit -= 1) {
+          const path = `/é\n${next(20)}.jsonl`;
+          if (next(4) === 0) cache.delete(path);
+          else put(path);
+        }
+        saved = yield* write(cache, { sources: { save: "x".repeat(next(50)) } }, saved);
+        const text = Buffer.from(saved.bytes).toString();
+        expect(decodeScanCache(JSON.parse(text), TEST_FORMAT_MAP)).toEqual(cache);
+        const restored = yield* readScanCache(text, TEST_FORMAT_MAP);
+        expect([...restored.cache.keys()]).toEqual([...cache.keys()]);
+      }
+    }),
+  );
 
   it("interns repeated model and session strings", () => {
     const encoded = encodeScanCache(

@@ -107,7 +107,7 @@ it("keeps the chosen height when a key asks for more room than a small pane has"
       paneHeight = height;
       window.dispatchEvent(new Event("resize"));
     });
-  expect(drawer.style.height).toBe("157px");
+  expect(drawer.style.height).toBe("96px");
   await press("ArrowUp");
   await press("ArrowDown");
   expect(saved).toEqual([]);

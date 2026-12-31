@@ -295,8 +295,28 @@ export function makeStreamedRowStore() {
           return storeNode(db, event.payload);
         case "message.updated":
           return storeMessage(db, event.payload);
-        case "turn-item.updated":
-          return storeTurnItem(db, event.payload);
+        case "turn-item.updated": {
+          const item = event.payload;
+          storeTurnItem(db, item);
+          // Steered notifications are user-role messages too. The trigger maintains
+          // this lookup only for ordinary user_message rows. Keep unread notices in
+          // it in the same commit so startup need not search every old turn.
+          if (item.type === "notification") {
+            if (item.status === "pending")
+              db.run(
+                "INSERT OR REPLACE INTO orchestration_v2_pending_user_messages (turn_item_id, thread_id, run_id) VALUES (?, ?, ?)",
+                item.id,
+                item.threadId,
+                item.runId,
+              );
+            else
+              db.run(
+                "DELETE FROM orchestration_v2_pending_user_messages WHERE turn_item_id = ?",
+                item.id,
+              );
+          }
+          return;
+        }
       }
     },
     /** Moves each chat to the time of its last event here, once however many it had. */

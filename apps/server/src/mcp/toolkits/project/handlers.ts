@@ -16,6 +16,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
@@ -27,6 +28,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as AnswerSoon from "../../../utils/answerSoon.ts";
+import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   callerThreadAccess,
@@ -42,11 +44,29 @@ import {
 } from "../../threadAccess.ts";
 import { ProjectListToolkit, ProjectToolkit } from "./tools.ts";
 
+const isMissingFolder = Schema.is(WorkspacePaths.WorkspaceRootNotExistsError);
+const isNotFolder = Schema.is(WorkspacePaths.WorkspaceRootNotDirectoryError);
+
 function projectFailure(error: Project.ProjectServiceError) {
   if (error._tag === "ProjectOperationError") {
-    return isThreadLinkMutationDenied(error.cause)
-      ? new OrchestratorMcpFailure({ code: "capability_denied", message: LINK_PEER_WRITE_DENIED })
-      : unavailable();
+    if (isThreadLinkMutationDenied(error.cause))
+      return new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message: LINK_PEER_WRITE_DENIED,
+      });
+    if (error.operation === "normalize-workspace") {
+      if (isMissingFolder(error.cause))
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The project folder does not exist.",
+        });
+      if (isNotFolder(error.cause))
+        return new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The project path is not a folder.",
+        });
+    }
+    return unavailable();
   }
   const message =
     error._tag === "ProjectNotFoundError"

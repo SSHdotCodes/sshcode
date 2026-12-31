@@ -3,6 +3,89 @@ import { assert, describe, it } from "@effect/vitest";
 import { parseElicitationForm } from "./elicitationForm.ts";
 
 describe("parseElicitationForm", () => {
+  // Kimi Code 2.11.1, packages/acp-server/src/question.ts. The message has
+  // the questions, titles may be short headers and descriptions are extra context.
+  it("pairs Kimi's questions with their own context and keeps answer keys", () => {
+    const options = [
+      { const: "Yes", title: "Yes" },
+      { const: "No", title: "No" },
+    ];
+    const schema = {
+      type: "object",
+      properties: {
+        q0: { type: "string", title: "Tests", description: "They take an hour.", oneOf: options },
+        q1: {
+          type: "array",
+          title: "Targets",
+          minItems: 1,
+          items: {
+            anyOf: [
+              { const: "a", title: "A" },
+              { const: "b", title: "B" },
+            ],
+          },
+        },
+      },
+      required: ["q0", "q1"],
+    };
+    const form = parseElicitationForm(schema, "Run all tests?\nWhich targets?", {
+      questionsInMessage: true,
+    })!;
+    assert.deepStrictEqual(
+      form.questions.map((q) => [q.header, q.question]),
+      [
+        ["Tests", "Run all tests?\nThey take an hour."],
+        ["Targets", "Which targets?"],
+      ],
+    );
+    assert.deepStrictEqual(form.content({ q0: "No", q1: ["b", "a"] }), {
+      q0: "No",
+      q1: ["b", "a"],
+    });
+    const first = "The work is ready.\nRun all tests?";
+    const message = `${first}\nWhich targets?`;
+    const multiline = parseElicitationForm(schema, message, {
+      questionsInMessage: true,
+      toolInput: { questions: [{ question: first }, { question: "Which targets?" }] },
+    })!;
+    assert.deepStrictEqual(
+      multiline.questions.map((q) => q.question),
+      [`${first}\nThey take an hour.`, "Which targets?"],
+    );
+    const ambiguous = parseElicitationForm(schema, message, {
+      questionsInMessage: true,
+      toolInput: { questions: [{ question: "Earlier?" }, { question: "Different?" }] },
+    })!;
+    assert.deepStrictEqual(
+      ambiguous.questions.map((q) => q.question),
+      [`${message}\nThey take an hour.`, message],
+    );
+  });
+
+  it("shows a multiline Kimi question once when its title repeats it", () => {
+    const question = "The work is ready.\nRun all tests?";
+    const form = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: question,
+            description: "They take an hour.",
+            oneOf: [{ const: "Yes", title: "Yes" }],
+          },
+        },
+        required: ["q0"],
+      },
+      question,
+      { questionsInMessage: true },
+    )!;
+    assert.deepStrictEqual(
+      form.questions.map((q) => [q.header, q.question]),
+      [["Question 1", question + "\nThey take an hour."]],
+    );
+  });
+
   it("accepts Devin's typed single choice but gives a folded Other field priority", () => {
     const schema = {
       type: "object",

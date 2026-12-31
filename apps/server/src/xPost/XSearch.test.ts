@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -19,6 +20,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import type { Post } from "./schema.ts";
 import * as XPostReader from "./XPostReader.ts";
 import * as XSearch from "./XSearch.ts";
+import { layerXSearch } from "./XSearch.testkit.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const reply = encodeJson({
@@ -75,7 +77,7 @@ const search = (
     return yield* (yield* XSearch.XSearch).search(query, deep);
   }).pipe(
     Effect.provide(
-      XSearch.layer.pipe(
+      layerXSearch.pipe(
         Layer.provide(
           Layer.mergeAll(saved, searcher, reader, ServerSettings.layerTest({ balanceAccounts })),
         ),
@@ -335,7 +337,7 @@ it("sends history searches to the archive from X's first post unless since: says
 
 it("adds a Grok search ending six days back unless the bounds already settle the index", () => {
   expect(XSearch.grokXSearchQueries("from:a nemotron", NOW)).toEqual([
-    "from:a nemotron",
+    "from:a nemotron since:2026-11-19",
     "from:a nemotron until:2026-11-20",
   ]);
   expect(XSearch.grokXSearchQueries("x since:2026-11-01 until:2026-11-25", NOW)).toEqual([
@@ -373,7 +375,10 @@ it.effect("covers a deep Grok search with a last-week search and an archive sear
     });
     const empty = async () => new Response(encodeJson({ meta: { result_count: 0 } }));
     const posts = yield* search("from:a nemotron", key("k"), searcher, empty, true);
-    expect(queries.toSorted()).toEqual(["from:a nemotron", "from:a nemotron until:2026-11-20"]);
+    expect(queries.toSorted()).toEqual([
+      "from:a nemotron since:2026-11-19",
+      "from:a nemotron until:2026-11-20",
+    ]);
     expect(posts).toBe(
       ["Last 7 days:", "@a · Nov 25 post", "", "Before 2026-11-20:", "@a · Nov 18 post"].join("\n"),
     );
@@ -522,7 +527,7 @@ const twoGrokAccounts = (balanceAccounts: boolean) =>
       return [first, second];
     }).pipe(
       Effect.provide(
-        XSearch.layer.pipe(
+        layerXSearch.pipe(
           Layer.provide(
             Layer.mergeAll(
               key(undefined),
@@ -573,7 +578,7 @@ it.effect("tries every account and preserves each reason when none can serve a s
               enabled: true,
               displayName: name,
               xSearch: (query: string) =>
-                query === "served" && name === "Third"
+                query.startsWith("served") && name === "Third"
                   ? Effect.succeed("third account result")
                   : Effect.fail(
                       new ProviderDriverError({
@@ -635,7 +640,7 @@ it.effect("asks the next account when one is stuck, and starts with the one that
     const posts = yield* Effect.gen(function* () {
       const xSearch = yield* XSearch.XSearch;
       const stuck = yield* Effect.forkChild(xSearch.search("from:a"));
-      yield* TestClock.adjust("44 seconds");
+      yield* TestClock.adjust("17 seconds");
       expect(calls).toEqual(["first"]);
       yield* TestClock.adjust("2 seconds");
       const answer = yield* Fiber.join(stuck);
@@ -644,7 +649,7 @@ it.effect("asks the next account when one is stuck, and starts with the one that
       return answer;
     }).pipe(
       Effect.provide(
-        XSearch.layer.pipe(
+        layerXSearch.pipe(
           Layer.provide(
             Layer.mergeAll(
               key(undefined),
@@ -660,5 +665,229 @@ it.effect("asks the next account when one is stuck, and starts with the one that
     expect(posts).toContain("@a · post");
     expect(stopped).toEqual(["first"]);
     expect(calls).toEqual(["first", "second", "second", "second"]);
+  }),
+);
+
+const codex = (
+  id: string,
+  findLinks: (input: { readonly prompt: string }) => Effect.Effect<unknown, unknown>,
+) =>
+  ({
+    instanceId: ProviderInstanceId.make(id),
+    enabled: true,
+    textGeneration: { findLinks },
+  }) as unknown as ProviderInstance;
+const down = {
+  instanceId: ProviderInstanceId.make("grok"),
+  enabled: true,
+  xSearch: () =>
+    Effect.fail(
+      new ProviderDriverError({
+        driver: ProviderDriverKind.make("grok"),
+        instanceId: ProviderInstanceId.make("grok"),
+        detail: "Grok is down.",
+      }),
+    ),
+} as unknown as ProviderInstance;
+const accounts = (...instances: ReadonlyArray<ProviderInstance>) =>
+  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+    listInstances: Effect.succeed(instances),
+  });
+
+it.effect("finds posts on the web when neither Grok nor the X API answers", () =>
+  Effect.gen(function* () {
+    const older = "https://x.com/xai/status/2120186956642468232";
+    const newer = "https://x.com/i/web/status/2135097185549070631";
+    const prompts: Array<string> = [];
+    const limited = vi.fn(() => Effect.fail("out of its limit"));
+    const luna = codex("codex_work", ({ prompt }) => {
+      prompts.push(prompt);
+      return Effect.succeed({ links: [older, "https://example.com/other", newer] });
+    });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response("", { status: 402 }));
+    const found = yield* search(
+      'from:xai "grok 5" since:2026-11-01 -is:retweet',
+      key("k"),
+      accounts(down, codex("codex", limited), luna),
+      fetch,
+      false,
+      unreadable,
+      true,
+    );
+    expect(found).toBe(
+      `${newer}\n\n${older}\n\nFound by a web search, since X's own search is down: posts are missing, and some are older than asked.`,
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(limited).toHaveBeenCalledTimes(1);
+    expect(prompts).toHaveLength(1);
+    // As a plain question: X's own operators find nothing on the web.
+    expect(prompts[0]).toContain(
+      'has @xai posted on X (formerly Twitter) since 2026-11-01 about this: "grok 5"?',
+    );
+    expect(prompts[0]).toContain('starting with: site:x.com/xai/status "grok 5".');
+    expect(prompts[0]).not.toMatch(/from:|since:|is:retweet/u);
+
+    yield* search("grok 5", key(undefined), accounts(down, luna), undefined, true);
+    expect(prompts[1]).toContain("What have people posted on X (formerly Twitter) lately about");
+    expect(prompts[1]).toContain("starting with: site:x.com status grok 5.");
+  }),
+);
+
+it.effect("looks on the web while another Grok still tries, and stops waiting for a late one", () =>
+  Effect.gen(function* () {
+    const at: Array<string> = [];
+    const seconds = Effect.map(Clock.currentTimeMillis, (now) => now / 1000);
+    const note = (what: string) => Effect.map(seconds, (now) => void at.push(`${what} ${now}`));
+    const second = (answer: Effect.Effect<string, ProviderDriverError>) =>
+      ({
+        instanceId: ProviderInstanceId.make("grok_second"),
+        enabled: true,
+        xSearch: () => Effect.andThen(note("second"), answer),
+      }) as unknown as ProviderInstance;
+    const luna = codex("codex", () =>
+      note("web").pipe(
+        Effect.andThen(Effect.sleep("10 seconds")),
+        Effect.as({ links: ["https://x.com/i/web/status/2135097185549070631"] }),
+      ),
+    );
+    const timed = (answer: Effect.Effect<string, ProviderDriverError>) =>
+      Effect.gen(function* () {
+        at.length = 0;
+        const from = yield* seconds;
+        const running = yield* Effect.forkChild(
+          search(
+            "grok",
+            key(undefined),
+            accounts(down, second(answer), luna),
+            undefined,
+            false,
+            unreadable,
+            true,
+          ),
+        );
+        yield* TestClock.adjust("60 seconds");
+        const posts = yield* Fiber.join(running);
+        return { posts, started: at.map((line) => line.replace(/ .*/u, "")), from };
+      });
+    // The web's search is under way while the second account tries, and is not waited for in turn.
+    const failed = yield* timed(
+      Effect.andThen(Effect.sleep("9 seconds"), failedSearch("grok_second")),
+    );
+    expect(failed.started.toSorted()).toEqual(["second", "web"]);
+    expect(failed.posts).toContain("Found by a web search");
+    // A good answer from Grok still wins when it is not late.
+    expect(
+      (yield* timed(Effect.sleep("20 seconds").pipe(Effect.as("@a · from Grok")))).posts,
+    ).toContain("@a · from Grok");
+    expect((yield* timed(Effect.never)).posts).toContain("Found by a web search");
+  }),
+);
+
+it.effect("says why X's search failed when the web has nothing either", () =>
+  Effect.gen(function* () {
+    for (const findLinks of [
+      () => Effect.succeed({ links: [] }),
+      () => Effect.succeed({ links: ["https://example.com/a"] }),
+      () => Effect.fail("offline"),
+    ])
+      expect(
+        yield* Effect.flip(
+          search("grok", key(undefined), accounts(down, codex("codex", findLinks))),
+        ),
+      ).toMatchObject({ detail: "grok: Grok is down." });
+  }),
+);
+
+it.effect("does not try another Codex account for web search with balancing off", () =>
+  Effect.gen(function* () {
+    const first = vi.fn(() => Effect.fail("offline"));
+    const second = vi.fn(() => Effect.succeed({ links: [] }));
+    const searchers = accounts(down, codex("codex", first), codex("codex_work", second));
+    yield* Effect.flip(search("news", key(undefined), searchers));
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+  }),
+);
+
+it.effect(
+  "checks Grok dates on every recent search, including a cached post at the seven-day boundary",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.toEpochMillis(NOW));
+      const url = "https://x.com/example/status/2111111111111111111";
+      const missing = "https://x.com/example/status/2120186956642468232";
+      const read = vi.fn(({ url: link }: { url: string }) =>
+        link === missing
+          ? Effect.fail(new XPostReader.XPostReadError({ reason: "unavailable" }))
+          : Effect.succeed({
+              url: link,
+              author: { name: "Example", handle: "example" },
+              createdAt: "2026-11-19T19:00:00.000Z",
+              text: "At the boundary",
+              source: "syndication" as const,
+              limits: "",
+            }),
+      );
+      const reader = Layer.mock(XPostReader.XPostReader)({ read });
+      const paid = vi.fn<typeof globalThis.fetch>();
+      yield* Effect.gen(function* () {
+        const service = yield* XSearch.XSearch;
+        const first = yield* service.search("from:example");
+        expect(first).toContain("At the boundary");
+        expect(first).not.toContain(missing);
+        yield* TestClock.adjust(1);
+        const later = yield* service.search("from:example");
+        expect(later).not.toContain(url);
+        expect(later).toContain("No posts in the last 7 days.");
+        const archive = yield* service.search("from:example", true);
+        expect(archive).toContain(url);
+        expect(archive).toContain(missing);
+        expect(archive.slice(0, archive.indexOf("Before "))).not.toContain(url);
+        expect(read.mock.calls.filter(([input]) => input.url === url)).toHaveLength(1);
+        expect(paid).not.toHaveBeenCalled();
+      }).pipe(
+        Effect.provide(
+          layerXSearch.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                key("k"),
+                grok(Effect.succeed(url + "\n" + missing)),
+                reader,
+                ServerSettings.layerTest({}),
+              ),
+            ),
+          ),
+        ),
+        Effect.provideService(FetchHttpClient.Fetch, paid),
+      );
+    }),
+);
+
+it.effect("drops Grok hits outside since and until even inside the last week", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(DateTime.toEpochMillis(NOW));
+    const reader = Layer.mock(XPostReader.XPostReader)({
+      read: ({ url }) =>
+        Effect.succeed({
+          url,
+          author: { name: "Example", handle: "example" },
+          createdAt: `2026-11-${url.slice(-2)}T00:00:00Z`,
+          text: "post",
+          source: "syndication" as const,
+          limits: "",
+        }),
+    });
+    const links = [21, 22, 23].map((day) => "https://x.com/example/status/12345" + day);
+    const result = yield* search(
+      "topic since:2026-11-22 until:2026-11-23",
+      key(undefined),
+      grok(Effect.succeed(links.join("\n"))),
+      undefined,
+      false,
+      reader,
+    );
+    expect(result).toContain(links[1]);
+    expect(result).not.toContain(links[0]);
+    expect(result).not.toContain(links[2]);
   }),
 );

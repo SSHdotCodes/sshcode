@@ -1,5 +1,6 @@
 import {
   createFileHeaderElement,
+  DiffHunksRenderer,
   getFiletypeFromFileName,
   hydratePartialDiff,
 } from "@pierre/diffs";
@@ -59,6 +60,47 @@ describe("buildPatchCacheKey", () => {
 });
 
 describe("getRenderablePatch", () => {
+  it.each([
+    ["unified", false],
+    ["split", true],
+  ] as const)(
+    "renders a %s diff when the last line left in a file loses its newline",
+    async (diffStyle, oldMissingNewline) => {
+      // git diff -w after shortening a new project's README to just its heading.
+      const patch = [
+        "diff --git a/README.md b/README.md",
+        "--- a/README.md",
+        "+++ b/README.md",
+        "@@ -1,4 +1 @@",
+        "-logo",
+        " # Lantern",
+        "\\ No newline at end of file",
+        "-",
+        "-Created in SSHCode.",
+        ...(oldMissingNewline ? ["\\ No newline at end of file"] : []),
+        "",
+      ].join("\n");
+      const parsed = getRenderablePatch(patch);
+      if (parsed?.kind !== "files") throw new Error("Expected a parsed diff.");
+      const file = parsed.files[0]!;
+      const renderer = new DiffHunksRenderer({ diffStyle });
+      try {
+        await renderer.asyncRender(file);
+      } finally {
+        renderer.cleanUp();
+      }
+      const original = "logo\n# Lantern\n\nCreated in SSHCode." + (oldMissingNewline ? "" : "\n");
+      expect(file.deletionLines.join("")).toBe(original);
+      expect(file.deletionCharacterCount).toBe(original.length);
+      expect(file.additionLines).toEqual(["# Lantern"]);
+      expect(file.hunks[0]).toMatchObject({
+        noEOFCRAdditions: true,
+        noEOFCRDeletions: oldMissingNewline,
+      });
+      expect(getDiffLineStat(parsed.files)).toEqual({ additions: 0, deletions: 3 });
+    },
+  );
+
   it("hides indentation changes around inserted JSX without moving review lines", () => {
     const patch = [
       "diff --git a/item.tsx b/item.tsx",

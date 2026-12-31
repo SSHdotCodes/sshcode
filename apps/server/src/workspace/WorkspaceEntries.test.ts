@@ -961,6 +961,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         yield* writeTextFile(cwd, "src/index.ts");
         const destroy = vi.spyOn(FileFinder.prototype, "destroy");
         const scan = vi.spyOn(FileFinder.prototype, "scanFiles");
+        // The hours below pass before the library's own watcher is up.
+        vi.spyOn(FileFinder.prototype, "watch").mockReturnValue({ ok: true, value: () => {} });
         const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
         yield* TestClock.adjust("1 hour");
         yield* searchWorkspaceEntries({ cwd, query: "index", limit: 10 });
@@ -1010,6 +1012,32 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         yield* workspaceEntries.list({ cwd });
         expect(createSpy).toHaveBeenCalledTimes(2);
       }),
+    );
+
+    it.effect("finds a new file though the library's watcher hangs and its scans do nothing", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ prefix: "t3code-workspace-watcher-hangs-" });
+        yield* writeTextFile(cwd, "first.ts");
+        const create = FileFinder.create;
+        const createSpy = vi
+          .spyOn(FileFinder, "create")
+          .mockImplementation((options) =>
+            create.call(FileFinder, { ...options, disableWatch: true }),
+          );
+        vi.spyOn(FileFinder.prototype, "scanFiles").mockReturnValue({ ok: true, value: undefined });
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const names = Effect.map(workspaceEntries.list({ cwd }), ({ entries }) =>
+          entries.map(({ path }) => path),
+        );
+        expect(yield* names).toEqual(["first.ts"]);
+        yield* writeTextFile(cwd, "second.ts");
+        expect(yield* names).toEqual(["first.ts"]);
+
+        yield* TestClock.adjust("3 seconds");
+        yield* workspaceEntries.refresh(cwd);
+        expect(yield* names).toEqual(["first.ts", "second.ts"]);
+        expect(createSpy).toHaveBeenCalledTimes(2);
+      }).pipe(Effect.provide(TestClock.layer())),
     );
   });
 

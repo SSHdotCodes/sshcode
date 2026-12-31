@@ -9,6 +9,9 @@ import {
 import {
   ConnectionCatalogDocument as RuntimeConnectionCatalogDocument,
   type ConnectionCatalogDocument as RuntimeConnectionCatalogDocumentType,
+  decodeWholeConnectionCatalog,
+  salvageConnectionCatalog,
+  UNREADABLE_CONNECTION_CATALOG_NOTICE,
 } from "@t3tools/client-runtime/platform";
 import type { PersistedSavedEnvironmentRecord } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -49,6 +52,11 @@ const RuntimeConnectionCatalogDocumentJson = Schema.fromJsonString(
 const encodeRuntimeConnectionCatalogDocumentJson = Schema.encodeEffect(
   RuntimeConnectionCatalogDocumentJson,
 );
+
+const isWholeCatalog = (raw: string): boolean => Option.isSome(decodeWholeConnectionCatalog(raw));
+
+const isReadableCatalogPayload = (raw: string): boolean =>
+  isWholeCatalog(raw) || salvageConnectionCatalog(raw) !== null;
 
 const DesktopConnectionCatalogStoreWriteOperation = Schema.Literals([
   "create-temporary-file-name",
@@ -444,13 +452,18 @@ export const make = Effect.gen(function* () {
       ),
     )).replace(/-/g, "");
     const undo = yield* beforeWrite;
+    // The rename can already be on disk when the caller goes away. Finish the
+    // write under the lock so cancellation cannot undo the only remaining copy.
     yield* writeDocument({
       fileSystem,
       path,
       catalogPath,
       document: { version: 1, encryptedCatalog },
       suffix,
-    }).pipe(Effect.onError(() => undo));
+    }).pipe(
+      Effect.onError(() => undo),
+      Effect.uninterruptible,
+    );
   });
 
   const migrateLegacyCatalog = Effect.gen(function* () {
@@ -534,7 +547,7 @@ export const make = Effect.gen(function* () {
       toldUnreadable = true;
       yield* Ref.update(yield* SettingsRepairs, (repairs) => [
         ...repairs,
-        `Your other computers are missing, because the file with their list can't be read. It is kept: ${catalogPath}.`,
+        UNREADABLE_CONNECTION_CATALOG_NOTICE,
       ]);
     }
     return Option.none<string>();
@@ -549,6 +562,9 @@ export const make = Effect.gen(function* () {
     ) {
       return yield* treatAsEmpty(new Error("Secure storage is not available."));
     }
+    if (Option.isSome(catalog) && !isReadableCatalogPayload(catalog.value)) {
+      return yield* treatAsEmpty(new Error("The saved connection catalog is damaged."));
+    }
     return catalog;
   });
 
@@ -558,7 +574,12 @@ export const make = Effect.gen(function* () {
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.succeed("missing" as const),
-          onSome: (document) => Effect.as(decryptDocument(document), "readable" as const),
+          onSome: (document) =>
+            decryptDocument(document).pipe(
+              Effect.map((raw) =>
+                isWholeCatalog(raw) ? ("readable" as const) : ("unreadable" as const),
+              ),
+            ),
         }),
       ),
       Effect.orElseSucceed(() => "unreadable" as const),

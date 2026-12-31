@@ -29,6 +29,26 @@ function mount(
 }
 
 describe("createCodeViewScrollRestore", () => {
+  it("keeps the outgoing viewer's last scroll out of the next commit", () => {
+    const next = viewer(10_000);
+    mount("next-commit", next).onScroll(900, next.instance);
+    const old = viewer(10_000);
+    const restore = mount("old-commit", old);
+    restore.onScroll(2500, old.instance);
+    // The new scope renders before the previous viewer detaches.
+    restore.update("next-commit", true, null);
+    restore.onScroll(2600, old.instance);
+    restore.attach(null);
+    restore.onScroll(0, old.instance);
+    const returning = viewer(10_000);
+    restore.attach(returning);
+    expect(returning.scrolls).toEqual([{ type: "position", position: 932 }]);
+
+    const previous = viewer(10_000);
+    mount("old-commit", previous);
+    expect(previous.scrolls).toEqual([{ type: "position", position: 2632 }]);
+  });
+
   it("puts a remounted viewer back at its scope's position, not another scope's", () => {
     const first = viewer(10_000);
     mount("thread-a", first).onScroll(4000, first.instance);

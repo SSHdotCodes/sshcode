@@ -499,6 +499,21 @@ describe("account headlines", () => {
     expect(verdict(week, { ...fable, informational: true })).toEqual(verdict(week));
   });
 
+  it("counts on a reset the provider announced, and says when in the words of the post", () => {
+    const early = (announcedResetAt: string, more: Partial<ServerProviderUsageWindow> = {}) =>
+      verdict({ ...week, announcedResetAt, ...more }).text;
+    expect(early(iso(5))).toMatch(/^60% unused · early reset due by \d+(:\d\d)? [AP]M/);
+    // Runs out in 15 hours, long before the week ends but after the early reset.
+    const fast = { recentPercentPerHour: 4 };
+    expect(verdict({ ...week, ...fast }).attention).toBe(true);
+    expect(verdict({ ...week, ...fast, announcedResetAt: iso(5) }).attention).toBe(false);
+    expect(early(iso(5), { usedPercent: 100, limited: true })).toMatch(
+      /^Weekly limit reached until the early reset due by /,
+    );
+    expect(early(iso(-1))).toContain("early reset due any minute");
+    expect(early(iso(-4))).toBe(verdict(week).text);
+  });
+
   it("picks the earliest shortage, then expiring allowance, then ordinary accounts", () => {
     const normal = verdict(week);
     expect(normal.text).toContain("last until");

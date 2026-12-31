@@ -6,7 +6,10 @@ import {
   type DesktopBridge,
   type DesktopWslState,
 } from "@t3tools/contracts";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import {
+  CHECKING_CONNECTION,
+  type EnvironmentPresentation,
+} from "@t3tools/client-runtime/connection";
 
 /**
  * Operating terminals without being able to list them leaves a client
@@ -122,8 +125,9 @@ export function savedBackendStatus(
   if (!environment.entry.enabled) return { text: "Off", tone: "muted" };
   switch (connection.phase) {
     case "connected": {
-      const connected =
-        route === "Local network"
+      const connected = connection.checking
+        ? CHECKING_CONNECTION
+        : route === "Local network"
           ? "Connected on the local network"
           : route === "This device"
             ? "Connected on this device"
@@ -134,7 +138,10 @@ export function savedBackendStatus(
                 : "Connected";
       return connection.identityWarning === undefined
         ? { text: connected, tone: connection.encryption === "none-chosen" ? "error" : "muted" }
-        : { text: `${connected}: ${connection.identityWarning}`, tone: "error" };
+        : {
+            text: `${connected}${connection.checking ? " · " : ": "}${connection.identityWarning}`,
+            tone: "error",
+          };
     }
     case "connecting":
     case "reconnecting":

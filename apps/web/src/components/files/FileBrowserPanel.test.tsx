@@ -38,7 +38,6 @@ vi.mock("@pierre/trees/react", async () => {
   const { useState } = await import("react");
   return {
     FileTree: () => <div role="tree">README.md</div>,
-    useFileTree: () => ({ model: state.model }),
     useFileTreeSelector: () => false,
     useFileTreeSearch: () => {
       const [value, setValue] = useState("");
@@ -57,6 +56,7 @@ vi.mock("@pierre/trees/react", async () => {
     },
   };
 });
+vi.mock("~/hooks/useFileTreeModel", () => ({ useFileTreeModel: () => state.model }));
 vi.mock("./useDirectoryEntries", () => ({ useDirectoryEntries: () => state.directory }));
 vi.mock("./projectFileDrop", () => ({
   copyFilesIntoProject: state.copied,
@@ -77,7 +77,7 @@ vi.mock("~/state/query", () => ({
 }));
 vi.mock("~/state/orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("~/state/vcs", () => ({ vcsEnvironment: {} }));
-vi.mock("~/rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
+vi.mock("~/rpc/atomRegistry", () => ({ appAtomRegistry: { get: () => null } }));
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/composerHandleContext", () => ({ useComposerHandleContext: () => null }));
 vi.mock("~/fileContextMenu", () => ({ useFileContextMenu: () => ({}) }));

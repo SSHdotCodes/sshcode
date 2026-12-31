@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import {
   memo,
@@ -61,6 +62,7 @@ function ExpandedMediaFailure({ children }: { children: ReactNode }) {
 }
 
 function ExpandedVideo({ item }: { readonly item: ExpandedImageItem }) {
+  const label = usePrivacyLabel();
   const asset = item.actionsSource?.asset;
   const assetUrl = useAssetUrlState(asset?.environmentId ?? null, asset?.resource ?? null);
   const refreshAssetUrl = useAssetUrlRefresh(asset?.environmentId ?? null, asset?.resource ?? null);
@@ -80,7 +82,7 @@ function ExpandedVideo({ item }: { readonly item: ExpandedImageItem }) {
     <MediaVideoPlayer
       src={src}
       revision={revision}
-      label={item.name}
+      label={label("File", item.name, item.name)}
       sourceFailed={assetUrl._tag === "Failure"}
       originalUrl={item.originalUrl}
       preload="metadata"
@@ -99,6 +101,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   onRequestOlder,
   historyStatus,
 }: ExpandedImageDialogProps) {
+  const label = usePrivacyLabel();
   const [markup, setMarkup] = useState<{
     item: ExpandedImageItem;
     source: MediaActionSource;
@@ -401,14 +404,14 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                     ref={zoomableImageRef}
                     key={`${index}:${item.src}`}
                     src={displayImage.url}
-                    name={item.name}
+                    name={label("File", item.name, item.name)}
                     onError={() => setFailedImageSrc(item.src)}
                   />
                 </div>
               )}
               <div className="mt-2 flex max-w-[var(--media-width)] items-center justify-center gap-1.5 text-xs text-white/80 max-sm:px-10">
                 <span className="truncate" aria-live="polite" aria-atomic="true">
-                  {item.name}
+                  {label("File", item.name, item.name)}
                   {preview.images.length > 1 ? ` (${index + 1}/${preview.images.length})` : ""}
                 </span>
                 {accessibilityDetails && item.source ? (

@@ -31,19 +31,42 @@ export const createBroadcastRowsAtom = atoms.createRowsAtom;
 export const hasSubagentsToMessage = (lead: ScopedThreadRef): boolean =>
   atoms.hasSubagentsToMessage(<A>(atom: Atom.Atom<A>) => appAtomRegistry.get(atom), lead);
 
-export const useBroadcastRequest = create<{ readonly request: BroadcastRequest | null }>(() => ({
+export const useBroadcastRequest = create<{
+  readonly request: BroadcastRequest | null;
+  /** Bumped whenever a different dialog opens so BroadcastDialog remounts with fresh state. */
+  readonly sessionId: number;
+}>(() => ({
   request: null,
+  sessionId: 0,
 }));
+
+function continuesOpenBroadcast(
+  previous: BroadcastRequest | null,
+  next: BroadcastRequest | null,
+): boolean {
+  if (previous === null || next === null) return false;
+  if (previous.lead !== next.lead || previous.chats !== next.chats) return false;
+  if (previous.run === null) return next.run !== null && next.run.result === null;
+  return next.run !== null && previous.run.broadcast === next.run.broadcast;
+}
 
 export const {
   open: openBroadcast,
+  openForChats: openMessageToChats,
   close: closeBroadcast,
   draft: broadcastDraft,
   setDraft: setBroadcastDraft,
   run: runBroadcast,
 } = createBroadcastDesk({
   read: () => useBroadcastRequest.getState().request,
-  write: (request) => useBroadcastRequest.setState({ request }),
+  write: (request) =>
+    useBroadcastRequest.setState((current) => ({
+      request,
+      sessionId:
+        request === null || continuesOpenBroadcast(current.request, request)
+          ? current.sessionId
+          : current.sessionId + 1,
+    })),
   notify: ({ tone, title, detail, show }) => {
     if (show === null) {
       toastManager.add({

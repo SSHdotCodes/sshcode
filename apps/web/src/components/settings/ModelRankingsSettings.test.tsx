@@ -4,6 +4,8 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
+vi.mock("~/hooks/usePrivacyMode", () => import("~/test/namesShown"));
+
 const h = vi.hoisted(() => ({ atoms: {} as Record<string, unknown>, save: vi.fn(), ask: vi.fn() }));
 
 vi.mock("@effect/atom-react", () => ({ useAtomValue: (atom: string) => h.atoms[atom] }));

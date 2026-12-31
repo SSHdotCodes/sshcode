@@ -4,8 +4,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeUtil from "node:util";
 
 import { MonitorError } from "@t3tools/contracts";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope, JobMemory } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -14,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import { CHAT_ID_ENV, darwinAgentCommand } from "../process/agentScope.ts";
-import { linuxGroupStartTime } from "../process/processGroup.ts";
+import { linuxGroupStartTime, linuxGroupWorkers } from "../process/processGroup.ts";
 import * as ErrorLoop from "./ErrorLoop.ts";
 
 /** Bytes of `buffer[0, length)` up to the last complete UTF-8 character. */
@@ -44,6 +45,9 @@ export const DurableJob = Schema.Struct({
   gatePath: Schema.String,
   offset: Schema.Number,
   partial: Schema.String,
+  /** A command its agent started itself. Nobody saved its exit code. */
+  adopted: Schema.optional(Schema.Boolean),
+  memory: Schema.optionalKey(JobMemory),
 });
 export type DurableJob = typeof DurableJob.Type;
 
@@ -54,6 +58,13 @@ export class DurableJobProcess extends Context.Service<
       readonly directory: string;
       readonly command: string;
       readonly cwd: string;
+    }) => Effect.Effect<DurableJob, MonitorError>;
+    /** Takes on a command that already runs in its own group and writes to `output`. */
+    readonly adopt: (input: {
+      readonly directory: string;
+      readonly pid: number;
+      readonly startTime: number;
+      readonly output: string;
     }) => Effect.Effect<DurableJob, MonitorError>;
     readonly release: (job: DurableJob) => Effect.Effect<void, MonitorError>;
     readonly alive: (job: DurableJob) => Effect.Effect<boolean, MonitorError>;
@@ -151,12 +162,14 @@ const io = <A>(reason: "spawn" | "read" | "stop" | "adopt", run: () => Promise<A
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
+  // The login environment, without what configures this server: its data folder, port and tokens.
   const environment: NodeJS.ProcessEnv = {
-    ...(yield* HostProcess.Environment),
+    ...(yield* mergeProviderInstanceEnvironment(undefined, yield* HostProcess.Environment)),
     PYTHONUNBUFFERED: "1",
   };
   // A durable shell must never look like a leftover provider session.
   delete environment[CHAT_ID_ENV];
+  delete environment.T3CODE_RESTART_JOBS;
   const agentScope = yield* AgentScope;
   const probeIdentity = (
     pid: number,
@@ -190,6 +203,22 @@ const make = Effect.gen(function* () {
   const stop = (job: DurableJob) =>
     Effect.gen(function* () {
       if (!(yield* alive(job))) return;
+      const workers =
+        job.adopted && platform === "linux"
+          ? yield* io("stop", () => linuxGroupWorkers(job.pid))
+          : undefined;
+      if (workers && !(yield* alive(job))) return;
+      const groupAlive = Effect.gen(function* () {
+        if (yield* alive(job)) return true;
+        if (!workers?.size) return false;
+        return yield* io("stop", async () => {
+          for (const [pid, started] of workers) {
+            if ((await linuxGroupStartTime(pid, job.pid)) === started) return true;
+            workers.delete(pid);
+          }
+          return false;
+        });
+      });
       const signal = (signal: NodeJS.Signals) =>
         io("stop", async () => {
           try {
@@ -200,7 +229,7 @@ const make = Effect.gen(function* () {
         });
       yield* signal("SIGTERM");
       yield* Effect.gen(function* () {
-        while (yield* alive(job)) {
+        while (yield* groupAlive) {
           const exited = yield* io("stop", async () => {
             const receipt = await NodeFSP.readFile(job.exitPath, "utf8").catch((error: unknown) => {
               if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
@@ -212,10 +241,10 @@ const make = Effect.gen(function* () {
           yield* Effect.sleep("100 millis");
         }
       }).pipe(Effect.timeoutOption("10 seconds"));
-      // The supervisor stays alive through checkpoint flushing. Recheck its identity before reaping.
-      if (yield* alive(job)) yield* signal("SIGKILL");
+      // Recheck the supervisor or a surviving worker before reaping the group.
+      if (yield* groupAlive) yield* signal("SIGKILL");
       yield* Effect.gen(function* () {
-        while (yield* alive(job)) yield* Effect.sleep("20 millis");
+        while (yield* groupAlive) yield* Effect.sleep("20 millis");
       }).pipe(
         Effect.timeoutOrElse({
           duration: "1 second",
@@ -232,6 +261,8 @@ const make = Effect.gen(function* () {
         const exitPath = `${input.directory}/exit`;
         const gatePath = `${input.directory}/start`;
         const shell = environment.SHELL ?? "/bin/sh";
+        const write = 'printf "%s\\n" "$code" > "$receipt.partial"';
+        const publish = 'mv "$receipt.partial" "$receipt"';
         // The leader waits for the journal before starting work, and stays alive after exit
         // until adoption reaps the group. Its identity thus also protects descendant cleanup.
         const script = [
@@ -240,8 +271,16 @@ const make = Effect.gen(function* () {
           "gate=$1; receipt=$2; shift 2",
           'attempt=0; while [ ! -f "$gate" ] && [ "$stopping" -eq 0 ]; do attempt=$((attempt+1)); [ "$attempt" -ge 600 ] && exit 125; sleep 1; done',
           'if [ "$stopping" -eq 1 ]; then code=143; else "$@"; code=$?; fi',
-          'printf "%s\\n" "$code" > "$receipt.partial"',
-          'mv "$receipt.partial" "$receipt"',
+          // Only this shell knows the exit status when storage fails. Never repeat "$@".
+          // A deleted job folder comes back for it. Without the folder above, no server will look.
+          [
+            "folder=${receipt%/*}",
+            `until ${write} && ${publish}; do`,
+            '[ -d "$folder" ] || mkdir -m 700 "$folder"',
+            '[ -d "${folder%/*}" ] || exit "$code"',
+            "sleep 2",
+            "done 2>/dev/null",
+          ].join("\n"),
           "while :; do sleep 3600; done 2>/dev/null",
         ].join("\n");
         const args = [
@@ -292,7 +331,52 @@ const make = Effect.gen(function* () {
             signalProcessGroup(pid, "SIGKILL");
           }).pipe(Effect.ignoreCause),
         );
-        return { pid, startTime, logPath, exitPath, gatePath, offset: 0, partial: "" };
+        return {
+          pid,
+          startTime,
+          logPath,
+          exitPath,
+          gatePath,
+          offset: 0,
+          partial: "",
+          ...("jobMemory" in launch && launch.jobMemory ? { memory: launch.jobMemory } : {}),
+        };
+      }),
+    adopt: ({ directory, pid, startTime, output }) =>
+      Effect.gen(function* () {
+        const group = yield* probeIdentity(pid, "", "read");
+        // Linux group identities include the boot id and field 22 of /proc/<pid>/stat.
+        // A pid may already belong to a different group since the agent scope was read.
+        if (group.status !== "matched" || !group.startTime.endsWith(`:${startTime}`))
+          return yield* new MonitorError({ reason: "adopt" });
+        const own = `${directory}/output.log`;
+        return yield* io("adopt", async () => {
+          // Keep the existing log if its disk cannot share a link or ours is full.
+          const logPath = await NodeFSP.mkdir(directory, { recursive: true, mode: 0o700 })
+            .then(() => NodeFSP.link(output, own))
+            .then(
+              () => own,
+              () => output,
+            );
+          // The provider can unlink its file during a crash. Follow the verified group
+          // anyway, without ever reading a future task that reuses the old path.
+          const log = await NodeFSP.stat(logPath).catch((error: unknown) => {
+            if (error instanceof Error && "code" in error && error.code === "ENOENT")
+              return undefined;
+            throw error;
+          });
+          return {
+            pid,
+            startTime: group.startTime,
+            logPath: log ? logPath : own,
+            exitPath: `${directory}/exit`,
+            gatePath: `${directory}/start`,
+            // The agent has seen what is there already.
+            offset: log?.size ?? 0,
+            partial: "",
+            adopted: true,
+          };
+        });
       }),
     release: (job) => io("adopt", () => NodeFSP.writeFile(job.gatePath, "", { mode: 0o600 })),
     alive,

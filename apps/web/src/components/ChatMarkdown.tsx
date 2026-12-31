@@ -1,3 +1,6 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { OpeningImageSizes } from "./chat/OpeningImageSizes";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import * as Schema from "effect/Schema";
 import { isEmojiOnlyMessage } from "@t3tools/shared/emoji";
@@ -19,10 +22,17 @@ import {
   isWindowsDrivePathHref,
   normalizeMarkdownLinkDestination,
   extractInlineCodeSpans,
+  findFileLocations,
   extractMarkdownLinkHrefs,
   githubHeadingSlug,
   inlineCodeFilePathCandidate,
 } from "@t3tools/shared/markdownLinks";
+import {
+  normalizeTerminalOutput,
+  TERMINAL_PALETTES,
+  terminalOutputPlainText,
+  terminalOutputSpans,
+} from "@t3tools/shared/terminalOutput";
 import { settleStreamingMarkdown } from "@t3tools/shared/streamingMarkdown";
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
 import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
@@ -34,6 +44,7 @@ import {
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   CHAT_MARKDOWN_REHYPE_PLUGINS,
   remarkKeepListNumbers,
+  rehypeFileLocations,
 } from "@t3tools/shared/markdownPipeline";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -312,6 +323,9 @@ interface ChatMarkdownProps {
   /** Loads GitHub-hosted media through `cwd`'s GitHub credential, which a private repository's
       uploads need; without it those images and videos load unauthenticated and 404. */
   githubMedia?: boolean | undefined;
+  /** Renders untrusted external markdown (such as a pull request body): disables local disk
+      media loading, internal `t3-*` app chips/links, local URI links, and artifact-template cards. */
+  externalContent?: boolean | undefined;
   /** Levels added to each markdown heading in the accessibility tree so the
       text nests under the heading that introduces it, such as a chat message's
       author. Rendered tags and their styling are unchanged. */
@@ -442,6 +456,8 @@ function reportMarkdownActionFailure(context: MarkdownActionFailureContext, caus
   console.error("[chat-markdown] action failed", context, cause);
 }
 
+const privateFileError = { whenNamesHidden: { description: "Error details hidden." } };
+
 /**
  * Runs a file link's open or reveal action, then logs and toasts a failure. Outside the
  * component because the React Compiler cannot compile a `try` holding conditional expressions.
@@ -465,6 +481,7 @@ async function runMarkdownFileAction(
         type: "error",
         title: failure.title,
         description: error instanceof Error ? error.message : "An error occurred.",
+        data: privateFileError,
       }),
     );
   } catch (cause) {
@@ -474,6 +491,7 @@ async function runMarkdownFileAction(
         type: "error",
         title: failure.title,
         description: cause instanceof Error ? cause.message : "An error occurred.",
+        data: privateFileError,
       }),
     );
   }
@@ -1015,11 +1033,12 @@ function MarkdownCodeBlockTitleContent({
   language: string;
   theme: "light" | "dark";
 }) {
+  const privateLabel = usePrivacyLabel();
   if (fenceTitle) {
     return (
       <>
         <PierreEntryIcon pathValue={fenceTitle} kind="file" theme={theme} className="size-3.5" />
-        <span className="truncate">{fenceTitle}</span>
+        <span className="truncate">{privateLabel("File", fenceTitle, fenceTitle)}</span>
       </>
     );
   }
@@ -1081,7 +1100,7 @@ function MarkdownCodeBlock({
     // The fence's own closing newline is not part of the code.
     const copiedCode = code.endsWith("\n") ? code.slice(0, -1) : code;
     try {
-      await writeTextToClipboard(copiedCode, "code");
+      await writeTextToClipboard(terminalOutputPlainText(copiedCode), "code");
       if (copiedTimerRef.current != null) {
         clearTimeout(copiedTimerRef.current);
       }
@@ -1216,8 +1235,8 @@ function MarkdownCodeBlock({
 }
 
 /**
- * Mermaid fences render as a diagram once the response settles; streaming and
- * the code toggle keep the highlighted source.
+ * Render a diagram as soon as its fence closes so later paragraphs stay
+ * in place when the answer ends. An open fence still shows the source.
  */
 function MarkdownMermaidCodeBlock({
   code,
@@ -1293,6 +1312,35 @@ function MarkdownMermaidCodeBlock({
         children
       )}
     </MarkdownCodeBlock>
+  );
+}
+
+/** Apply terminal colors without letting cursor commands rewrite a code example. */
+function MarkdownTerminalOutput({ code, theme }: { code: string; theme: "light" | "dark" }) {
+  const plain = terminalOutputPlainText(code);
+  const output = plain.includes("\u001b") ? null : normalizeTerminalOutput(code, Infinity).text;
+  if (output === null || terminalOutputPlainText(output) !== plain)
+    return (
+      <pre tabIndex={0}>
+        <code>{plain}</code>
+      </pre>
+    );
+  const spans = terminalOutputSpans(output, TERMINAL_PALETTES[theme]);
+  return (
+    <pre tabIndex={0}>
+      <code>
+        {spans.map((span, index) =>
+          span.style ? (
+            // oxlint-disable-next-line react/no-array-index-key -- spans follow the order of the output
+            <span key={index} style={span.style}>
+              {span.text}
+            </span>
+          ) : (
+            span.text
+          ),
+        )}
+      </code>
+    </pre>
   );
 }
 
@@ -1481,6 +1529,7 @@ const MarkdownLinkFavicon = memo(function MarkdownLinkFavicon({ host }: { host: 
   return (
     <span
       className="ms-[0.25em] me-[0.2em] inline-flex size-[14px] [vertical-align:-0.125em]"
+      data-link-icon
       aria-hidden
     >
       {BrandIcon ? (
@@ -1923,7 +1972,13 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
   // The server reads the pixel size from the file header, so the slot can be
   // the image's final box instead of a 16:9 guess. An authored size wins; a
   // caller's height cap shrinks the box while keeping the ratio.
-  const knownSize = assetUrl._tag === "Success" ? assetUrl.imageDimensions : undefined;
+  const openingSize =
+    resource._tag === "media-file" && resource.scope && assetUrl._tag === "Loading"
+      ? use(OpeningImageSizes)?.find(
+          (image) => image.messageId === resource.scope && image.path === resource.path,
+        )
+      : undefined;
+  const knownSize = assetUrl._tag === "Success" ? assetUrl.imageDimensions : openingSize;
   const maxHeightRem = props.maxHeightRem ?? 30;
   const style =
     props.style ??
@@ -2021,19 +2076,15 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
   );
 });
 
+let linkGraphemes: Intl.Segmenter | undefined;
+
+// Keep the icon with a whole character. The chat's overflow-wrap handles long
+// addresses without a break opportunity inside every word and emoji.
 function leadingExternalLinkTextLength(text: string): number {
   const protocol = /^(?:https?:\/\/)/i.exec(text)?.[0];
   if (protocol) return protocol.length;
-  return Math.min(text.length, 1);
-}
-
-function breakableExternalLinkText(text: string): ReactNode[] {
-  return Array.from(text, (character, index) => (
-    <React.Fragment key={`${index}:${character}`}>
-      {character}
-      <wbr />
-    </React.Fragment>
-  ));
+  linkGraphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  return linkGraphemes.segment(text).containing(0)?.segment.length ?? 0;
 }
 
 function plainHastText(node: unknown): string | null {
@@ -2292,12 +2343,14 @@ const CHAT_MARKDOWN_RENDER_REHYPE_PLUGINS = [
   rehypeHeadingIds,
   rehypeTextDirection,
   rehypeKeepTrailingPunctuation,
+  rehypeFileLocations,
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
 const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
   rehypeHeadingIds,
   rehypeTextDirection,
   rehypeKeepTrailingPunctuation,
+  rehypeFileLocations,
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
 function MarkdownExternalLinkContent({
@@ -2317,7 +2370,7 @@ function MarkdownExternalLinkContent({
           <MarkdownLinkFavicon host={host} />
           {plainText.slice(0, leadingLength)}
         </span>
-        {breakableExternalLinkText(plainText.slice(leadingLength))}
+        {plainText.slice(leadingLength)}
       </>
     );
   }
@@ -2333,7 +2386,7 @@ function MarkdownExternalLinkContent({
           <MarkdownLinkFavicon host={host} />
           {firstChild.slice(0, leadingLength)}
         </span>
-        {breakableExternalLinkText(firstChild.slice(leadingLength))}
+        {firstChild.slice(leadingLength)}
         {childNodes.slice(1)}
       </>
     );
@@ -2358,7 +2411,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   displayPath,
   panelPath,
   place,
-  label,
+  label: originalLabel,
   copyMarkdown,
   theme,
   threadRef,
@@ -2370,6 +2423,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   onReveal,
   revealLabel,
 }: MarkdownFileLinkProps) {
+  const label = usePrivacyLabel()("File", iconPath, originalLabel);
   const handleOpenInEditor = useCallback(() => {
     if (!onOpen) {
       return;
@@ -2423,6 +2477,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
             type: "success",
             title: `${title} copied`,
             description: value,
+            data: { whenNamesHidden: { description: privacyLabel(true, "File", iconPath, value) } },
           });
         },
         (failure) => {
@@ -2436,12 +2491,13 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
               type: "error",
               title: `Could not copy ${title.toLowerCase()}`,
               description: error instanceof Error ? error.message : "An error occurred.",
+              data: privateFileError,
             }),
           );
         },
       );
     },
-    [targetPath],
+    [iconPath, targetPath],
   );
 
   const showFileContextMenu = useCallback(
@@ -2519,11 +2575,17 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   );
 
   const handleContextMenu = useCallback(
-    (event: ReactMouseEvent<HTMLElement>) => {
+    (event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLElement>) => {
+      if (
+        "key" in event &&
+        (event.defaultPrevented ||
+          !(event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")))
+      )
+        return;
       event.preventDefault();
       event.stopPropagation();
       const position =
-        event.clientX === 0 && event.clientY === 0
+        "key" in event || (event.clientX === 0 && event.clientY === 0)
           ? (() => {
               const bounds = event.currentTarget.getBoundingClientRect();
               return { x: bounds.left, y: bounds.bottom };
@@ -2596,6 +2658,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
                 handleOpenInFilePreview();
               }}
               onContextMenu={handleContextMenu}
+              onKeyDown={handleContextMenu}
             >
               <FileTagChipContent
                 path={iconPath}
@@ -2615,6 +2678,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
               data-markdown-copy={copyMarkdown}
               onClick={handleContextMenu}
               onContextMenu={handleContextMenu}
+              onKeyDown={handleContextMenu}
             >
               <FileTagChipContent
                 path={iconPath}
@@ -2687,6 +2751,7 @@ function resolveHrefInFile(
 
 function fileLinkSourcesKey(
   text: string,
+  prose: boolean,
   cwd: string | undefined,
   imageBaseDir: string | undefined,
 ): string {
@@ -2697,6 +2762,7 @@ function fileLinkSourcesKey(
   const spans = extractInlineCodeSpans(text).filter((span) =>
     resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd),
   );
+  if (prose && cwd) for (const { path } of findFileLocations(text)) spans.push(path);
   return JSON.stringify([[...new Set(hrefs)], [...new Set(spans)]]);
 }
 
@@ -2723,6 +2789,14 @@ function resolveFileLinkSources(
   return { markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText, fileLinkParentSuffixByPath };
 }
 
+function isExternalBlockedLocalHref(href: string | undefined): boolean {
+  if (!href) return false;
+  const trimmed = href.trim();
+  if (/^(?:file|sandbox):/i.test(trimmed)) return true;
+  if (isWindowsDrivePathHref(trimmed)) return true;
+  return trimmed.startsWith("/") && !trimmed.startsWith("//");
+}
+
 function useChatMarkdownState({
   text,
   cwd,
@@ -2743,6 +2817,7 @@ function useChatMarkdownState({
   renderContextReference,
   headingLevelOffset = 0,
   githubMedia = false,
+  externalContent = false,
 }: ChatMarkdownProps) {
   const resolvedTheme = useResolvedTheme();
   const [localMediaPreview, setLocalMediaPreview] = useState<ExpandedImagePreview | null>(null);
@@ -2861,8 +2936,8 @@ function useChatMarkdownState({
   );
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
   const fileLinksKey = useMemo(
-    () => fileLinkSourcesKey(text, cwd, imageBaseDir),
-    [text, cwd, imageBaseDir],
+    () => fileLinkSourcesKey(text, plainValues && !externalContent, cwd, imageBaseDir),
+    [text, plainValues, externalContent, cwd, imageBaseDir],
   );
   const { markdownFileLinkMetaByHref, inlineCodeFileLinkMetaByText, fileLinkParentSuffixByPath } =
     useMemo(
@@ -3147,6 +3222,7 @@ function useChatMarkdownState({
       expandMedia,
       fileLinkChip,
       githubMedia,
+      externalContent,
       renderContextReference,
       headingLevelOffset,
       imageBaseDir,
@@ -3182,6 +3258,7 @@ function useChatMarkdownState({
       expandMedia,
       fileLinkChip,
       githubMedia,
+      externalContent,
       renderContextReference,
       headingLevelOffset,
       imageBaseDir,
@@ -3235,6 +3312,7 @@ function MarkdownPullRequestAnchorPreview({
   readonly openChangeRequestLink: ReturnType<typeof useOpenChangeRequestLink>;
   readonly openDeferredMarkdownLink: ReturnType<typeof useOpenLink>;
 }) {
+  const privateLabel = usePrivacyLabel();
   const projects = useProjects();
   const pullRequestPreviewTarget = resolvePullRequestPreviewTarget({
     environmentId,
@@ -3269,7 +3347,7 @@ function MarkdownPullRequestAnchorPreview({
   return (
     <Tooltip>
       <TooltipTrigger render={presentedLink} />
-      <TooltipPopup side="top">{href}</TooltipPopup>
+      <TooltipPopup side="top">{privateLabel("Site", href, href)}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -3279,6 +3357,10 @@ const ChatMarkdownTextContext = React.createContext("");
 const ChatMarkdownRendererContext = React.createContext<
   ReturnType<typeof useChatMarkdownState>["componentState"]
 >(null!);
+
+// A streamed answer is split into independently cached blocks. Only the
+// last one can still grow at its end.
+const StreamingTailContext = React.createContext(false);
 
 // Native word selection stops at spaces, dots and hyphens, so a double-click takes the whole snippet.
 function selectInlineCode(event: ReactMouseEvent<HTMLElement>) {
@@ -3314,8 +3396,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
   h5: markdownHeadingRenderer(5),
   h6: markdownHeadingRenderer(6),
   div: function MarkdownDiv({ node, children, ...props }) {
-    const { onUseArtifactTemplate } = use(ChatMarkdownRendererContext);
-    const artifactTemplate = artifactTemplateFromHastProperties(node?.properties);
+    const { externalContent, onUseArtifactTemplate } = use(ChatMarkdownRendererContext);
+    const artifactTemplate = externalContent
+      ? null
+      : artifactTemplateFromHastProperties(node?.properties);
     if (artifactTemplate) {
       return (
         <CodexArtifactTemplateCard template={artifactTemplate} onUse={onUseArtifactTemplate} />
@@ -3324,8 +3408,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
     return <div {...props}>{children}</div>;
   },
   p: function MarkdownParagraph({ node: _node, children, ...props }) {
-    const { skills, environmentId } = use(ChatMarkdownRendererContext);
-    return <p {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</p>;
+    const state = use(ChatMarkdownRendererContext);
+    return (
+      <p {...props}>
+        {renderSkillInlineMarkdownChildren(children, state.skills, state.environmentId)}
+      </p>
+    );
   },
   blockquote: function MarkdownBlockquote({ node: _node, children, ...props }) {
     const alertKind = String((props as Record<string, unknown>)["data-alert"] ?? "");
@@ -3364,13 +3452,13 @@ const CHAT_MARKDOWN_COMPONENTS = {
   },
   li: function MarkdownListItem({ node, children, ...props }) {
     const text = use(ChatMarkdownTextContext);
-    const { skills, environmentId } = use(ChatMarkdownRendererContext);
+    const state = use(ChatMarkdownRendererContext);
     const listItemStart = node?.position?.start.offset;
     const markerOffset =
       typeof listItemStart === "number" ? findTaskListMarkerOffset(text, listItemStart) : null;
     return (
       <li {...props} data-task-marker-offset={markerOffset ?? undefined}>
-        {renderSkillInlineMarkdownChildren(children, skills, environmentId)}
+        {renderSkillInlineMarkdownChildren(children, state.skills, state.environmentId)}
       </li>
     );
   },
@@ -3403,6 +3491,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
   a: function MarkdownAnchor({ node, href, children, title: _title, ...props }) {
+    const privateLabel = usePrivacyLabel();
     const text = use(ChatMarkdownTextContext);
     const {
       canOperateHost,
@@ -3423,13 +3512,22 @@ const CHAT_MARKDOWN_COMPONENTS = {
       updateThreadPullRequestLink,
       fileLinkChip,
       renderContextReference,
+      externalContent,
     } = use(ChatMarkdownRendererContext);
     const citation = href ? parseAssistantCitationHref(href) : null;
-    if (citation) return <AssistantCitationChip citation={citation} />;
+    if (citation) {
+      return externalContent ? (
+        <span>{hastPlainTextDeep(node) || href}</span>
+      ) : (
+        <AssistantCitationChip citation={citation} cwd={cwd} />
+      );
+    }
     const linkedModel = href ? parseModelLinkHref(href) : null;
     if (linkedModel) {
       const label = hastPlainTextDeep(node) || linkedModel.model;
-      return (
+      return externalContent ? (
+        <span>{label}</span>
+      ) : (
         <ModelMentionChip
           environmentId={environmentId}
           {...linkedModel}
@@ -3441,7 +3539,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const linkedThreadId = href ? parseThreadLinkHref(href) : null;
     if (linkedThreadId) {
       const label = hastPlainTextDeep(node) || linkedThreadId;
-      return environmentId ? (
+      return !externalContent && environmentId ? (
         <MarkdownThreadLink environmentId={environmentId} threadId={linkedThreadId} label={label} />
       ) : (
         <span>{label}</span>
@@ -3450,11 +3548,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const contextReference = href ? parseComposerContextHref(href) : null;
     if (contextReference) {
       const label = hastPlainTextDeep(node) || contextReference.contextId;
-      return renderContextReference ? (
+      return !externalContent && renderContextReference ? (
         renderContextReference({ ...contextReference, label })
       ) : (
         <span>{label}</span>
       );
+    }
+    if (externalContent && isExternalBlockedLocalHref(href)) {
+      return <span>{children}</span>;
     }
     const normalizedHref = href
       ? resolveHrefInFile(normalizeMarkdownLinkHrefKey(href), cwd, imageBaseDir)
@@ -3476,7 +3577,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
             ? plainHastText(node)
             : undefined;
       const isPullRequestAutolink = pullRequestCopy !== undefined;
-      const githubLink = href && plainHastText(node) === href ? parseLinkChip(href) : null;
+      const site = href ? privateLabel("Site", href, href) : href;
+      const plainText = plainHastText(node);
+      const plainAddress = !!href && plainText === href;
+      const hideAddress = plainAddress && site !== href;
+      const githubLink = plainAddress ? parseLinkChip(href) : null;
       const confirmBeforeOpen = pullRequestAutolink === "reference";
       const pullRequestCandidateUrl =
         confirmBeforeOpen && href ? pullRequestCandidateUrlFromReferenceAutolink(href) : href;
@@ -3492,9 +3597,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
       const link = (
         <a
           {...props}
-          className={cn(props.className, pullRequestAutolink === "commit" && "font-mono")}
-          data-markdown-copy={githubLink ? href : pullRequestCopy}
-          aria-label={githubLink ? `Open ${href}` : props["aria-label"]}
+          className={cn(
+            props.className,
+            pullRequestAutolink === "commit" && "font-mono",
+            // Finding a word boundary on each line of a long URL is expensive.
+            plainAddress && !hideAddress && !githubLink && "break-all",
+          )}
+          data-markdown-copy={githubLink || hideAddress ? href : pullRequestCopy}
+          aria-label={githubLink ? `Open ${site}` : props["aria-label"]}
           data-markdown-image-link={!hasText || undefined}
           href={href}
           target={isSameDocumentLink ? undefined : "_blank"}
@@ -3633,10 +3743,13 @@ const CHAT_MARKDOWN_COMPONENTS = {
           {githubLink ? (
             <>
               {githubLink.site === "huggingface" ? <HuggingFaceIcon /> : <GitHubIcon />}
-              <ContextChipLabel>{githubLink.label}</ContextChipLabel>
+              <ContextChipLabel>{hideAddress ? site : githubLink.label}</ContextChipLabel>
             </>
           ) : faviconHost && hasText && !isPullRequestAutolink ? (
-            <MarkdownExternalLinkContent host={faviconHost} plainText={plainHastText(node)}>
+            <MarkdownExternalLinkContent
+              host={faviconHost}
+              plainText={hideAddress ? (site ?? null) : plainText}
+            >
               {linkChildren}
             </MarkdownExternalLinkContent>
           ) : (
@@ -3664,7 +3777,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       return (
         <Tooltip>
           <TooltipTrigger render={presentedLink} />
-          <TooltipPopup side="top">{href}</TooltipPopup>
+          <TooltipPopup side="top">{site}</TooltipPopup>
         </Tooltip>
       );
     }
@@ -3691,6 +3804,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const text = use(ChatMarkdownTextContext);
     const {
       cwd,
+      externalContent,
       imageBaseDir,
       inlineCodeFileLinkMetaByText,
       isStreaming,
@@ -3717,12 +3831,19 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     const start = node?.position?.start.offset;
     const end = node?.position?.end.offset;
+    const atTail = isStreaming && end === text.length && use(StreamingTailContext);
+    if (node?.properties?.dataFileLocation !== undefined) {
+      const path = nodeToPlainText(children);
+      if (!plainValues || externalContent || !cwd || atTail) return path;
+      const meta =
+        inlineCodeFileLinkMetaByText.get(path) ?? resolveInlineCodeFileLinkMeta(path, cwd);
+      return meta ? fileLinkChip(meta, path) : path;
+    }
     // The source starts with a backtick for inline Markdown, including inside links.
     const valueSource =
       plainValues && start !== undefined && end !== undefined && text[start] === "`";
     // A path at the end of streaming text may still grow; it becomes a link once text follows.
-    const fileLinkEligible =
-      node?.properties?.dataInlineCode != null && !(isStreaming && end === text.length);
+    const fileLinkEligible = node?.properties?.dataInlineCode != null && !atTail;
     if (valueSource || fileLinkEligible) {
       const codeText = nodeToPlainText(children);
       if (valueSource && isMarkdownPlainValue(codeText)) {
@@ -3732,7 +3853,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
           </span>
         );
       }
-      if (fileLinkEligible) {
+      if (fileLinkEligible && !(externalContent && isExternalBlockedLocalHref(codeText))) {
         const fileLinkMeta =
           inlineCodeFileLinkMetaByText.get(codeText.trim()) ??
           resolveInlineCodeFileLinkMeta(codeText, cwd, imageBaseDir ?? cwd);
@@ -3781,6 +3902,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       expandMedia,
       cwd,
       environmentId,
+      externalContent,
       githubMedia,
       imageBaseDir,
       threadRef,
@@ -3790,7 +3912,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const contextReference = typeof src === "string" ? parseComposerContextHref(src) : null;
     if (contextReference) {
       const label = alt || contextReference.contextId;
-      return renderContextReference ? (
+      return !externalContent && renderContextReference ? (
         renderContextReference({ ...contextReference, label })
       ) : (
         <span>{label}</span>
@@ -3901,7 +4023,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       );
     }
-    if (imageSource._tag === "WorkspaceFile" && threadRef) {
+    if (!externalContent && imageSource._tag === "WorkspaceFile" && threadRef) {
       return (
         <ChatMarkdownAssetImage
           environmentId={threadRef.environmentId}
@@ -3974,7 +4096,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
       return <MarkdownMath tex={codeBlock.code} source={source} display />;
     }
     const fenceTitle = extractFenceTitle(extractPreCodeMeta(node));
-    const highlightedCode = (
+    const fenceStreaming = isStreaming && !isClosedCodeFence(node, text);
+    const highlightedCode = codeBlock.code.includes("\u001b[") ? (
+      <MarkdownTerminalOutput code={codeBlock.code} theme={resolvedTheme} />
+    ) : (
       <RenderErrorBoundary
         resetKeys={[codeBlock.code, language, diffThemeName, isStreaming]}
         fallback={<pre {...props}>{children}</pre>}
@@ -3993,7 +4118,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
             className={codeBlock.className}
             code={codeBlock.code}
             themeName={diffThemeName}
-            isStreaming={isStreaming && !isClosedCodeFence(node, text)}
+            isStreaming={fenceStreaming}
           />
         </Suspense>
       </RenderErrorBoundary>
@@ -4004,7 +4129,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
           code={codeBlock.code}
           fenceTitle={fenceTitle}
           theme={resolvedTheme}
-          isStreaming={isStreaming}
+          isStreaming={fenceStreaming}
           onExpand={(src) => expandMedia({ images: [{ src, name: "Mermaid diagram" }], index: 0 })}
         >
           {highlightedCode}
@@ -4129,18 +4254,18 @@ function PreviewableMarkdownFence({
   );
 }
 
-type ShellDollarMarkdownNode = {
+type MathMarkdownNode = {
   type?: string;
   value?: string;
   position?: unknown;
-  children?: ShellDollarMarkdownNode[];
+  children?: MathMarkdownNode[];
 };
 
-function remarkShellDollarSpans() {
-  return (tree: ShellDollarMarkdownNode, file: { value?: unknown }) => {
+function remarkLiteralMathSpans() {
+  return (tree: MathMarkdownNode, file: { value?: unknown }) => {
     if (typeof file.value !== "string") return;
     const source = file.value;
-    const visit = (node: ShellDollarMarkdownNode) => {
+    const visit = (node: MathMarkdownNode, inLabel = false) => {
       if (!node.children) return;
       for (let index = 0; index < node.children.length; index++) {
         const child = node.children[index]!;
@@ -4152,16 +4277,21 @@ function remarkShellDollarSpans() {
           const end = position?.end?.offset;
           if (start !== undefined && end !== undefined) {
             const formulaSource = source.slice(start, end);
-            if (isNonFormulaShellDollarSpan(formulaSource, source[end])) {
+            // The math extension also reads escaped brackets in labels like [notes \[v2\]].
+            const bracketLabel =
+              inLabel &&
+              formulaSource.startsWith("\\[") &&
+              /^[\p{L}\p{N} ._-]+$/u.test(child.value ?? "");
+            if (bracketLabel || isNonFormulaShellDollarSpan(formulaSource, source[end])) {
               node.children[index] = {
                 type: "text",
-                value: formulaSource,
+                value: bracketLabel ? `[${child.value}]` : formulaSource,
                 position: child.position,
               };
             }
           }
         }
-        visit(child);
+        visit(child, inLabel || child.type === "link" || child.type === "linkReference");
       }
     };
     visit(tree);
@@ -4216,7 +4346,11 @@ const TableRows = memo(function TableRows({
   useEffect(() => {
     if (cache && rows) render.remember(text, rows, true);
   }, [cache, render, text, rows]);
-  return <ChatMarkdownTextContext value={text}>{rows}</ChatMarkdownTextContext>;
+  return (
+    <StreamingTailContext value={!cache}>
+      <ChatMarkdownTextContext value={text}>{rows}</ChatMarkdownTextContext>
+    </StreamingTailContext>
+  );
 });
 
 const MarkdownSource = memo(function MarkdownSource({
@@ -4248,7 +4382,11 @@ const MarkdownSource = memo(function MarkdownSource({
   useEffect(() => {
     if (shared && cache) render.remember(text, element);
   }, [render, text, element, shared, cache]);
-  return <ChatMarkdownTextContext value={text}>{element}</ChatMarkdownTextContext>;
+  return (
+    <StreamingTailContext value={!cache}>
+      <ChatMarkdownTextContext value={text}>{element}</ChatMarkdownTextContext>
+    </StreamingTailContext>
+  );
 });
 
 const MarkdownBlock = memo(function MarkdownBlock({
@@ -4347,7 +4485,7 @@ function ChatMarkdown({
                 typeof mathPlugin,
                 { singleDollarTextMath: boolean },
               ],
-              remarkShellDollarSpans,
+              remarkLiteralMathSpans,
             ]
           : []),
         ...(writtenListNumbers ? [remarkKeepListNumbers] : []),

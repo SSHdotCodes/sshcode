@@ -64,6 +64,15 @@ function optimisticProjectFileKey(target: OptimisticProjectFileTarget): string {
   return JSON.stringify([target.environmentId, target.cwd, target.relativePath]);
 }
 
+function changedEntryPaths(
+  input: EnvironmentRpcInput<typeof WS_METHODS.projectsChangeEntry>,
+  result: EnvironmentRpcSuccess<typeof WS_METHODS.projectsChangeEntry>,
+) {
+  return new Set(
+    [input.change.path, result.path].map((path) => resolveWorkspaceFilePath(path, input.cwd)),
+  );
+}
+
 function writtenFilePaths(
   input: EnvironmentRpcInput<typeof WS_METHODS.projectsWriteFile>,
   result: EnvironmentRpcSuccess<typeof WS_METHODS.projectsWriteFile>,
@@ -220,6 +229,27 @@ export function createProjectEnvironmentAtoms<R, E>(
       tag: WS_METHODS.projectsCreateNew,
       scheduler: projectScheduler,
       concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    // Creates, renames, copies or deletes one file or folder, one after another.
+    changeEntry: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:change-entry",
+      tag: WS_METHODS.projectsChangeEntry,
+      scheduler: fileScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.cwd]),
+      },
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.projectsChangeEntry>) =>
+        requestGuarded(WS_METHODS.projectsChangeEntry, input).pipe(
+          Effect.tap((result) =>
+            Effect.forEach(changedEntryPaths(input, result), fileMetadata.invalidate),
+          ),
+        ),
+      onSuccess: ({ environmentId, input }, registry, result) =>
+        Effect.sync(() => {
+          for (const path of changedEntryPaths(input, result))
+            fileMetadata.refreshPath(environmentId, path, registry);
+        }),
     }),
     writeFile: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:projects:write-file",

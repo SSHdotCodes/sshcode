@@ -9,6 +9,7 @@ import { useCallback, useMemo } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { environmentPresentations } from "../../state/presentation";
 import { environmentShell } from "../../state/shell";
 
 function archivedSnapshotAtom(environmentId: EnvironmentId) {
@@ -21,6 +22,7 @@ function archivedSnapshotAtom(environmentId: EnvironmentId) {
 const archivedSnapshotsAtom = createArchivedThreadSnapshotsAtomFamily({
   getSnapshotAtom: archivedSnapshotAtom,
   getShellStateAtom: environmentShell.stateValueAtom,
+  getPresentationAtom: environmentPresentations.presentationAtom,
   labelPrefix: "mobile:archived-thread-snapshots",
 });
 

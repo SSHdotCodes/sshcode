@@ -7,7 +7,13 @@ import * as DateTime from "effect/DateTime";
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import { TEST_FORMATS, TEST_FORMAT_MAP } from "./usageTestFormats.ts";
 import { readTranscriptRecords, type TranscriptParsePosition } from "./usageTranscriptReader.ts";
-import { decodeScanCache, dedupeWithinFile, encodeScanCache } from "./usageScanCache.ts";
+import {
+  decodeScanCache,
+  dedupeWithinFile,
+  encodeScanCache,
+  settleEntry,
+  SETTLED_AFTER_MS,
+} from "./usageScanCache.ts";
 import { UsageAggregator } from "./usageAggregation.ts";
 
 let dir: string;
@@ -298,6 +304,66 @@ describe("measured response timing", () => {
     expect(bucket.totals.outputTokens).toBe(100);
     expect(bucket.timing).toBeUndefined();
   });
+
+  it.each([
+    [
+      "the next prompt",
+      (last: string) => [
+        user("late", 9000, last),
+        assistant("x1", "late", "x", 9004),
+        assistant("x2", "x1", "x", 9006),
+      ],
+    ],
+    [
+      "a hook's note before the prompt",
+      (last: string) => [
+        { type: "attachment", uuid: "note", parentUuid: last, timestamp: stamp(8999) },
+        user("late", 9000, "note"),
+        assistant("x1", "late", "x", 9004),
+      ],
+    ],
+    [
+      "the rest of a reply cut in the middle",
+      (last: string) => [assistant("a40-c", last, "a40", 9000)],
+    ],
+    [
+      "an edit of an early prompt",
+      () => [user("late", 9000, "u3"), assistant("x1", "late", "x", 9004)],
+    ],
+  ] as const)(
+    "continues a Claude chat quiet for days as a full read would: %s",
+    async (_name, rows) => {
+      const history = Array.from({ length: 41 }, (_, turn) => [
+        user(`u${turn}`, turn * 10, turn === 0 ? null : `a${turn - 1}-b`),
+        assistant(`a${turn}-a`, `u${turn}`, `a${turn}`, turn * 10 + 2),
+        assistant(`a${turn}-b`, `a${turn}-a`, `a${turn}`, turn * 10 + 4),
+      ]).flat();
+      const first = await read("claude", lines(...history));
+      const path = NodePath.join(dir, "claude.jsonl");
+      const entry = {
+        provider: "claude" as const,
+        size: 10,
+        mtimeMs: 1,
+        records: first.records,
+        tailRecords: [],
+        position: first.position,
+      };
+      const settled = settleEntry(entry, TEST_FORMATS.claude, SETTLED_AFTER_MS + 1);
+      expect(JSON.stringify(settled.position.state).length).toBeLessThan(
+        JSON.stringify(first.position.state).length / 10,
+      );
+      // Nothing left to drop: the same entry, so a scan has nothing to save.
+      expect(settleEntry(settled, TEST_FORMATS.claude, SETTLED_AFTER_MS + 1)).toBe(settled);
+      expect(settleEntry(entry, TEST_FORMATS.claude, SETTLED_AFTER_MS)).toBe(entry);
+
+      const next = await read("claude", lines(...rows("a40-b")), settled.position);
+      expect(next.resumed).toBe(true);
+      const whole = await readTranscriptRecords(path, TEST_FORMATS.claude);
+      expect(dedupeWithinFile([...first.records, ...next.records])).toEqual(
+        dedupeWithinFile(whole!.records),
+      );
+    },
+  );
 
   it("does not treat an unidentified Claude assistant as a new request trigger", async () => {
     const first = assistant("a", "u", "unused", 2);

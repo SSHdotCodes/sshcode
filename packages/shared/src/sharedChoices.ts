@@ -4,7 +4,30 @@
  * Phone, Mac and every server each hold a copy. The merge gives the same result in any order and
  * any number of times, so copies that keep merging settle on one answer: the newest choice.
  */
-import type { SharedChoices } from "@t3tools/contracts/settings";
+import { SharedChoices } from "@t3tools/contracts/settings";
+import * as Schema from "effect/Schema";
+
+const isDoneTime = Schema.is(Schema.Int);
+
+/** Keep these only where they were read. Older clients cannot safely interpret or sync them. */
+export function unknownSharedChoices(raw: unknown) {
+  const entries: Array<{ entry: string; field?: string; raw: unknown }> = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return entries;
+  for (const [entry, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(SharedChoices.fields, entry)) entries.push({ entry, raw: value });
+    else if (
+      entry === "overviewDone" &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      for (const [field, time] of Object.entries(value)) {
+        if (!isDoneTime(time)) entries.push({ entry, field, raw: time });
+      }
+    }
+  }
+  return entries;
+}
 
 /** Overview offers remembered as done; older ones have long left the page. */
 export const OVERVIEW_DONE_LIMIT = 200;

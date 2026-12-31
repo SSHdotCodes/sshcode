@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { BrowserImportWizard } from "./BrowserImportWizard";
 import { type BrowserProfile, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -33,7 +34,7 @@ vi.mock("../preview/previewBridge", () => ({
 vi.mock("../../state/environments", () => ({
   useEnvironments: () => ({
     environments: [
-      { environmentId: "mac", label: "MacBook" },
+      { environmentId: "desk", label: "Desk" },
       { environmentId: "tower", label: "Tower" },
     ],
     isReady: true,
@@ -156,7 +157,7 @@ it("asks before it signs a profile out of its sites", async () => {
 
   await press("button", "Clear data");
   expect(h.clearCookies.mock.calls).toEqual([
-    ["mac", "profile-work"],
+    ["desk", "profile-work"],
     ["tower", "profile-work"],
   ]);
 });
@@ -170,7 +171,7 @@ it("says that open server browser tabs close", async () => {
 });
 
 it("names the computer whose copy could not be cleared, and why", async () => {
-  h.serverBrowsers = ["mac", "tower"];
+  h.serverBrowsers = ["desk", "tower"];
   h.clearServer.mockImplementation(async ({ environmentId }: { environmentId: string }) =>
     environmentId === "tower"
       ? AsyncResult.failure(Cause.fail(new Error("The browser did not answer.")))
@@ -181,6 +182,12 @@ it("names the computer whose copy could not be cleared, and why", async () => {
   expect(h.toast).toHaveBeenCalledWith({
     type: "error",
     title: "Could not clear Work's data",
+    data: {
+      whenNamesHidden: {
+        title: expect.stringMatching(/^Could not clear Account [a-z0-9]{7}.s data$/),
+        description: "Profile data could not be cleared.",
+      },
+    },
     description: "Tower: The browser did not answer.",
   });
 });
@@ -237,4 +244,76 @@ it("a default size over the limit becomes the nearest one allowed, not the old o
   expect(await type("width", "3840")).toBe("3456");
   expect(await type("height", "5")).toBe("240");
   expect(await type("width", "9000")).toBe("3840");
+});
+
+it("changes a profile name in an open confirmation, its closing animation and the rename field without committing an alias", async () => {
+  await choose("Clear cookies and cache");
+  const privacy = (hidden: boolean) =>
+    act(async () => {
+      h.settings = { ...h.settings, screenRecordingPrivacy: hidden };
+      for (const listener of h.settingsListeners) listener();
+    });
+  await privacy(true);
+  expect(dialog()).not.toContain("Work");
+  expect(document.querySelector('[aria-label="Work options"]')).toBeNull();
+  expect([...document.querySelectorAll("input")].map((input) => input.value)).not.toContain("Work");
+  await privacy(false);
+  expect(dialog()).toContain("Work");
+  Element.prototype.getAnimations = () => [
+    { finished: new Promise<Animation>(() => undefined) } as Animation,
+  ];
+  await press("button", "Clear data");
+  await privacy(true);
+  expect(dialog()).not.toContain("Work");
+  expect(h.clearCookies.mock.calls).toEqual([
+    ["desk", "profile-work"],
+    ["tower", "profile-work"],
+  ]);
+  expect(h.update).not.toHaveBeenCalled();
+});
+
+it("uses real browser profiles while concealing their names and skipped sites during import", async () => {
+  const target = { id: "profile-test", name: "Zuqtarget" };
+  const onImport = vi.fn().mockResolvedValue({
+    kind: "imported",
+    imported: 3,
+    skipped: 2,
+    skippedDomains: ["zuqsite.invalid"],
+    targetName: target.name,
+  });
+  await act(async () =>
+    root.render(
+      <BrowserImportWizard
+        source={{
+          id: "helium",
+          name: "Helium",
+          profiles: [
+            { directory: "qa", name: "Zuqsource" },
+            { directory: "qa2", name: "Zuqother" },
+          ],
+        }}
+        destinationEnvironmentName="Computer"
+        targetProfiles={[target]}
+        canCreateProfile={false}
+        onImport={onImport}
+        onRefreshSource={vi.fn()}
+        onOpenFullDiskAccessSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    ),
+  );
+  expect(document.body.textContent).toContain("Zuqsource");
+  await act(async () => {
+    h.settings = { ...h.settings, screenRecordingPrivacy: true };
+    for (const listener of h.settingsListeners) listener();
+  });
+  expect(document.body.textContent).not.toMatch(/zuq/i);
+  expect(document.body.textContent).toContain("Helium");
+  await press("button", "Import");
+  expect(onImport).toHaveBeenCalledWith({
+    sourceProfileDirectory: "qa",
+    target: { kind: "existing", profileId: target.id, name: target.name },
+  });
+  expect(document.body.textContent).toContain("Imported");
+  expect(document.body.textContent).not.toMatch(/zuq/i);
 });

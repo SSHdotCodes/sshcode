@@ -24,10 +24,16 @@ of the selected theme.
 ## Screen recording privacy
 
 Turn on **Screen recording privacy** in **Settings → Appearance** before recording or sharing
-SSHCode. It is off by default and saved on this device. Navigation uses aliases for chat titles,
-custom tabs, projects, and computers, and hides workspace paths and chat hover previews.
-Turn it off to show the original names again. This changes the display only; messages, file
-contents, browser previews, and terminal output remain visible.
+SSHCode. It is off by default and saved on this device. Navigation replaces chat, project,
+computer, tab, file and branch names with aliases and hides chat hover previews. On web and
+desktop, it also masks names in pull requests, accounts, bots, scheduled tasks, saved keys
+and custom themes. You can search for chats and projects by the names on screen.
+Turn it off to show the original names again.
+
+Copying a path, branch or link still puts its real value on the clipboard. Messages, file
+contents, browser previews, terminal output and requests you need to approve remain visible.
+To approve a key connection in Settings, turn off screen recording privacy and review the
+program or address that will receive the key.
 
 ## Composer context
 

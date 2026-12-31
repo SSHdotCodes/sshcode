@@ -99,14 +99,19 @@ export const make = Effect.gen(function* () {
       Effect.scoped(
         Effect.gen(function* () {
           const child = yield* spawner.spawn(
-            ChildProcess.make("git", args, {
-              cwd,
-              env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "0", ...env },
-              extendEnv: true,
-              stdin: stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(stdin)),
-              stdout: "pipe",
-              stderr: "ignore",
-            }),
+            ChildProcess.make(
+              "git",
+              ["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", ...args],
+              {
+                cwd,
+                env: { GIT_OPTIONAL_LOCKS: "0", GIT_LITERAL_PATHSPECS: "0", ...env },
+                extendEnv: true,
+                stdin:
+                  stdin === undefined ? "ignore" : Stream.make(new TextEncoder().encode(stdin)),
+                stdout: "pipe",
+                stderr: "ignore",
+              },
+            ),
           );
           const chunks: Array<Uint8Array> = [];
           let size = 0;

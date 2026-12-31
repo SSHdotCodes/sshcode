@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 import { observeResize } from "~/lib/observeResize";
@@ -61,6 +62,7 @@ export function rowWindow(input: {
  */
 export function WindowedRows<Row>(props: {
   readonly label: string;
+  readonly scroller?: RefObject<HTMLUListElement | null>;
   readonly rows: ReadonlyArray<Row>;
   readonly rowKey: (row: Row) => string;
   readonly rowHeight: number;
@@ -68,7 +70,8 @@ export function WindowedRows<Row>(props: {
   readonly children: (row: Row) => ReactNode;
 }) {
   const { rows, rowKey, rowHeight } = props;
-  const scrollRef = useRef<HTMLUListElement>(null);
+  const own = useRef<HTMLUListElement>(null);
+  const scrollRef = props.scroller ?? own;
   const [scroll, setScroll] = useState({ top: 0, viewport: rowHeight * 10 });
   const [heights, setHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
   const windowed = rows.length > WINDOW_FROM;
@@ -88,7 +91,7 @@ export function WindowedRows<Row>(props: {
   }, []);
   useLayoutEffect(() => {
     if (rows.length > 0 && scrollRef.current) updateFade(scrollRef.current);
-  }, [rows.length, updateFade]);
+  }, [rows.length, scrollRef, updateFade]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -103,7 +106,7 @@ export function WindowedRows<Row>(props: {
           : { ...current, viewport: element.clientHeight },
       ),
     );
-  }, [windowed]);
+  }, [scrollRef, windowed]);
 
   const { first, last } = shown;
   // A workflow row opens to its phases, so its height is its own; it carries `data-row-key`.
@@ -125,7 +128,7 @@ export function WindowedRows<Row>(props: {
       for (const stop of stops) stop();
     };
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- The rows drawn change with the keys and the window.
-  }, [windowed, keys, first, last]);
+  }, [scrollRef, windowed, keys, first, last]);
 
   return (
     <ul

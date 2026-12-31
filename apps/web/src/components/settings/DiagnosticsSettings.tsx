@@ -29,6 +29,7 @@ import { formatRelativeTimeLabel, getRelativeTimeState } from "../../timestampFo
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { Button, InlineButton } from "../ui/button";
 import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "../ui/scroll-area";
@@ -266,6 +267,16 @@ function formatProcessName(command: string): string {
   return segments.at(-1) ?? normalized;
 }
 
+/** What went wrong can quote a folder, an address or a name. */
+function FailureCause({ text }: { text: string }) {
+  return usePrivacyMode() ? "Error details hidden." : <ExpandableText text={text} />;
+}
+
+/** A command line can hold folders, addresses and names, so only its program shows while they hide. */
+function CommandText({ command }: { command: string }) {
+  return usePrivacyMode() ? formatProcessName(command) : command;
+}
+
 function formatProcessType(process: ServerProcessDiagnosticsEntry): string {
   if (process.depth > 0) return "Subprocess";
   if (/\b(codex|claude|opencode|cursor)\b/i.test(process.command)) return "Agent";
@@ -307,7 +318,7 @@ function ProcessNameCell({
           render={<span className="min-w-0 truncate font-medium text-foreground">{name}</span>}
         />
         <TooltipPopup side="top" variant="code">
-          {process.command}
+          <CommandText command={process.command} />
         </TooltipPopup>
       </Tooltip>
     </div>
@@ -325,7 +336,7 @@ function ProcessDiagnosticsTable({
   canMaintainEnvironment: boolean;
   signalingPid: number | null;
   onSignal: (pid: number, signal: ServerProcessSignal) => void;
-  emptyLabel?: string;
+  emptyLabel: string;
 }) {
   const [collapsedPids, setCollapsedPids] = useState<ReadonlySet<number>>(() => new Set());
   const visibleProcesses = useMemo(() => {
@@ -359,6 +370,7 @@ function ProcessDiagnosticsTable({
     });
   }, []);
 
+  if (visibleProcesses.length === 0) return <EmptyRows label={emptyLabel} />;
   return (
     <div className="border-t border-border/60">
       <ScrollArea
@@ -390,13 +402,6 @@ function ProcessDiagnosticsTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {visibleProcesses.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-4 py-4 text-xs text-muted-foreground sm:px-5">
-                  {emptyLabel ?? "No live descendant processes found."}
-                </td>
-              </tr>
-            ) : null}
             {visibleProcesses.map((process) => (
               <tr key={process.pid} className="hover:bg-muted/20">
                 <td className="px-4 py-2 align-middle sm:pl-5">
@@ -415,10 +420,14 @@ function ProcessDiagnosticsTable({
                 <td className="px-3 py-2 align-middle text-muted-foreground">
                   <Tooltip>
                     <TooltipTrigger
-                      render={<span className="block truncate">{process.command}</span>}
+                      render={
+                        <span className="block truncate">
+                          <CommandText command={process.command} />
+                        </span>
+                      }
                     />
                     <TooltipPopup side="top" variant="code">
-                      {process.command}
+                      <CommandText command={process.command} />
                     </TooltipPopup>
                   </Tooltip>
                 </td>
@@ -490,7 +499,7 @@ function ResourceHistoryProcessNameCell({
           render={<span className="min-w-0 truncate font-medium text-foreground">{name}</span>}
         />
         <TooltipPopup side="top" variant="code">
-          {process.command}
+          <CommandText command={process.command} />
         </TooltipPopup>
       </Tooltip>
     </div>
@@ -582,6 +591,7 @@ function ProcessResourceHistoryTable({
   processes: ReadonlyArray<ServerProcessResourceHistorySummary>;
   emptyLabel: string;
 }) {
+  if (processes.length === 0) return <EmptyRows label={emptyLabel} />;
   const shallowestChildDepth = processes.reduce<number | null>((minDepth, process) => {
     if (process.isServerRoot) return minDepth;
     return minDepth === null ? process.depth : Math.min(minDepth, process.depth);
@@ -619,13 +629,6 @@ function ProcessResourceHistoryTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {processes.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="px-4 py-4 text-xs text-muted-foreground sm:px-5">
-                  {emptyLabel}
-                </td>
-              </tr>
-            ) : null}
             {processes.map((process) => (
               <tr key={process.processKey} className="hover:bg-muted/20">
                 <td className="px-4 py-2 align-middle sm:pl-5">
@@ -656,10 +659,14 @@ function ProcessResourceHistoryTable({
                 <td className="px-3 py-2 align-middle text-muted-foreground">
                   <Tooltip>
                     <TooltipTrigger
-                      render={<span className="block truncate">{process.command}</span>}
+                      render={
+                        <span className="block truncate">
+                          <CommandText command={process.command} />
+                        </span>
+                      }
                     />
                     <TooltipPopup side="top" variant="code">
-                      {process.command}
+                      <CommandText command={process.command} />
                     </TooltipPopup>
                   </Tooltip>
                 </td>
@@ -1239,7 +1246,7 @@ export function DiagnosticsSettingsPanel() {
                   {failure.name}
                 </td>
                 <td className="max-w-[360px] px-4 py-3 align-top text-muted-foreground">
-                  <ExpandableText text={failure.cause} />
+                  <FailureCause text={failure.cause} />
                 </td>
                 <td className="px-4 py-3 align-top font-mono tabular-nums">
                   {formatDuration(failure.durationMs)}
@@ -1270,7 +1277,7 @@ export function DiagnosticsSettingsPanel() {
                   {formatCount(failure.count)}
                 </td>
                 <td className="max-w-[360px] px-4 py-3 align-top text-muted-foreground">
-                  <ExpandableText text={failure.cause} />
+                  <FailureCause text={failure.cause} />
                 </td>
                 <td className="w-px whitespace-nowrap px-4 py-3 align-top font-mono tabular-nums text-muted-foreground last:sm:pr-5">
                   {formatRelativeNoWrap(failure.lastSeenAt, nowMs)}

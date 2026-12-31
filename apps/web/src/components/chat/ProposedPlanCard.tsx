@@ -1,3 +1,6 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import {
   buildCollapsedProposedPlanPreviewMarkdown,
   proposedPlanFolds,
@@ -75,6 +78,8 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
   const [isSaveDialogOpen, setIsSaveDialogOpen] = useState(false);
   const [savePath, setSavePath] = useState("");
+  const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   /** The path at which another file was found: only a second press of the button replaces it. */
   const [takenPath, setTakenPath] = useState<string | null>(null);
   const [isSavingToWorkspace, setIsSavingToWorkspace] = useState(false);
@@ -91,6 +96,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
         stackedThreadToast({
           type: "error",
           title: "Could not copy plan",
+          data: { whenNamesHidden: { description: "Error details hidden." } },
           description: error instanceof Error ? error.message : "An error occurred while copying.",
         }),
       );
@@ -169,6 +175,16 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           type: "success",
           title: "Plan saved to workspace",
           description: result.value.relativePath,
+          data: {
+            whenNamesHidden: {
+              description: privacyLabel(
+                true,
+                "File",
+                result.value.relativePath,
+                result.value.relativePath,
+              ),
+            },
+          },
         });
         return;
       }
@@ -183,6 +199,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           stackedThreadToast({
             type: "error",
             title: "Could not save plan",
+            data: { whenNamesHidden: { description: "Error details hidden." } },
             description: error instanceof Error ? error.message : "An error occurred while saving.",
           }),
         );
@@ -284,7 +301,13 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           <DialogHeader>
             <DialogTitle>Save plan to workspace</DialogTitle>
             <DialogDescription>
-              Enter a path relative to <code>{workspaceRoot ?? "the workspace"}</code>.
+              Enter a path relative to{" "}
+              <code>
+                {workspaceRoot == null
+                  ? "the workspace"
+                  : privateLabel("Folder", workspaceRoot, workspaceRoot)}
+              </code>
+              .
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -293,7 +316,8 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
               <Input
                 id={savePathInputId}
                 ref={savePathRef}
-                value={savePath}
+                value={privateLabel("File", savePath, savePath)}
+                onCopy={copyHiddenField(hidden, savePath)}
                 onChange={(event) => setSavePath(event.target.value)}
                 onKeyDown={(event) => {
                   if (
@@ -307,14 +331,17 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
                   if (!event.repeat && !isSavingToWorkspace && !isPathTaken)
                     handleSaveToWorkspace();
                 }}
-                placeholder={downloadFilename}
+                placeholder={privateLabel("File", downloadFilename, downloadFilename)}
                 spellCheck={false}
-                readOnly={isSavingToWorkspace}
+                readOnly={hidden || isSavingToWorkspace}
               />
             </label>
             {isPathTaken ? (
               <p role="alert" className="mt-2 text-xs text-warning-foreground">
-                There's already a file here. Replace its contents?
+                There's already a file here.{" "}
+                {hidden
+                  ? "Turn off screen recording privacy to see which one before you replace it."
+                  : "Replace its contents?"}
               </p>
             ) : null}
           </DialogPanel>
@@ -330,7 +357,7 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
             <Button
               size="sm"
               onClick={() => void handleSaveToWorkspace()}
-              disabled={!canWriteFiles || isSavingToWorkspace}
+              disabled={!canWriteFiles || isSavingToWorkspace || (isPathTaken && hidden)}
             >
               {isSavingToWorkspace ? "Saving…" : isPathTaken ? "Replace" : "Save"}
             </Button>

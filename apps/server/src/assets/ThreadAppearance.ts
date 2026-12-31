@@ -17,10 +17,12 @@ import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import { BackgroundChoresDelay, forkParkedChore } from "../serverActivation.ts";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -190,6 +192,17 @@ export const layer = Layer.effect(
     const wake = yield* Queue.sliding<void>(1);
     const urgentIds: ThreadId[] = [];
     const backgroundIds: ThreadId[] = [];
+    // The first list can queue thousands of file and chat lookups. Give the
+    // list and resumed agents a head start, but let automatic pictures arrive
+    // before the other chores. Explicit requests still wake the worker at once.
+    const delay = Duration.min(yield* BackgroundChoresDelay, Duration.seconds(10));
+    let scanInBackground = false;
+    yield* forkParkedChore(
+      Effect.sync(() => {
+        scanInBackground = true;
+        if (backgroundIds.length > 0) Queue.offerUnsafe(wake, undefined);
+      }),
+    ).pipe(Effect.provideService(BackgroundChoresDelay, delay));
     const pending = new Map<ThreadId, Job>();
     const last = new Map<
       ThreadId,
@@ -277,7 +290,7 @@ export const layer = Layer.effect(
       if (!already) {
         if (urgent) urgentIds.push(shell.id);
         else backgroundIds.push(shell.id);
-        Queue.offerUnsafe(wake, undefined);
+        if (urgent || scanInBackground) Queue.offerUnsafe(wake, undefined);
       }
     };
     const scan = Effect.fn("ThreadAppearance.scan")(function* (id: ThreadId) {
@@ -357,6 +370,7 @@ export const layer = Layer.effect(
         const id = urgentIds.shift()!;
         if (pending.has(id)) return { id, urgent: true };
       }
+      if (!scanInBackground) return undefined;
       while (backgroundIds.length > 0) {
         const id = backgroundIds.shift()!;
         if (pending.has(id)) return { id, urgent: false };

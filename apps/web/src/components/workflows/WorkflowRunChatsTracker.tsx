@@ -9,7 +9,7 @@ import { workflowHiddenThreadIds } from "@t3tools/shared/workflows";
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 
-import { forgetMissingWorkflowProposals } from "./workflowProposals";
+import { forgetMissingWorkflowProposals, unsavedDrawings } from "./workflowProposals";
 import { isWorkflowIncomplete } from "./workflowGraph";
 import { useEnvironments } from "../../state/environments";
 import { useWorkflowsState } from "./useWorkflows";
@@ -147,7 +147,7 @@ export function withoutWorkflowRunChats<
 }
 
 function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: EnvironmentId }) {
-  const { state, loading, error } = useWorkflowsState(environmentId);
+  const { state, loading, error, canEdit } = useWorkflowsState(environmentId);
   // Until the first state arrives (or while it fails) the last known chats stay put.
   const ready = !loading && error === null;
   const chats = useMemo((): EnvironmentRunChats => {
@@ -165,8 +165,8 @@ function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: 
   }, [state.runs]);
   const update = useRunChatsStore((store) => store.update);
   useEffect(() => {
-    if (ready) forgetMissingWorkflowProposals(environmentId, state.workflows);
-  }, [environmentId, ready, state.workflows]);
+    if (ready) forgetMissingWorkflowProposals(environmentId, state.workflows, canEdit);
+  }, [canEdit, environmentId, ready, state.workflows]);
   useEffect(() => {
     if (ready) update({ environmentId, chats });
   }, [chats, environmentId, ready, update]);
@@ -188,6 +188,12 @@ export function WorkflowRunChatsTracker() {
   useEffect(() => {
     update({ keep: new Set(catalogKey === "" ? [] : catalogKey.split("\n")) });
   }, [catalogKey, update]);
+  useEffect(() => {
+    for (const { environmentId, connection } of environments) {
+      if (!enabled || connection.phase !== "connected")
+        for (const drawing of unsavedDrawings.values()) drawing.disconnect(environmentId);
+    }
+  }, [enabled, environments]);
   if (!enabled) return null;
   return environments
     .filter((environment) => environment.connection.phase === "connected")

@@ -7,6 +7,9 @@ import {
   getDesktopUpdateReleaseUrl,
 } from "./desktopUpdate.logic";
 import { toastManager } from "./ui/toast";
+import { usePrivacyLabel } from "../hooks/usePrivacyMode";
+import { useDesktopUpdateState } from "../state/desktopUpdate";
+import { usePendingWorkflows } from "./workflows/workflowProposals";
 
 type DesktopUpdateShell = Pick<DesktopBridge, "openExternal">;
 
@@ -64,17 +67,37 @@ export function showDesktopUpdateDownloadedToast(
   });
 }
 
-/** After an install chose to wait for working chats: says so, with the way out. */
+/** The same drawing can stay unsaved past the deadline for working chats. */
+export function useWorkflowUpdateWait(waiting: DesktopUpdateState["installWhenIdle"]) {
+  const pending = usePendingWorkflows(waiting !== undefined);
+  const label = usePrivacyLabel();
+  if (typeof pending === "string")
+    return `Waiting for the workflow "${label("Task", pending, pending)}" to save`;
+  if (pending !== null) return `Waiting for ${pending} workflows to save`;
+  // Another window can still be saving or slow to answer.
+  return waiting?.working === 0 ? "Waiting for SSHCode to finish saving" : null;
+}
+
+function WaitingDescription({
+  initial,
+}: {
+  initial: NonNullable<DesktopUpdateState["installWhenIdle"]>;
+}) {
+  const waiting = useDesktopUpdateState()?.installWhenIdle ?? initial;
+  const saving = useWorkflowUpdateWait(waiting);
+  return saving ?? `${formatWorkingChats(waiting.working)} working, at most 30 minutes.`;
+}
+
 export function showDesktopUpdateWaitingToast(
   bridge: Pick<DesktopBridge, "cancelUpdateWhenIdle">,
-  state: DesktopUpdateState,
+  state: Pick<DesktopUpdateState, "installWhenIdle">,
 ): void {
   const { installWhenIdle } = state;
   if (installWhenIdle === undefined) return;
   const id = toastManager.add({
     type: "info",
-    title: "Restarts when chats finish",
-    description: `${formatWorkingChats(installWhenIdle.working)} working, at most 30 minutes.`,
+    title: "Waiting to restart",
+    description: <WaitingDescription initial={installWhenIdle} />,
     ...(bridge.cancelUpdateWhenIdle
       ? {
           actionProps: {

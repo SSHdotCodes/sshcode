@@ -225,6 +225,7 @@ export type OrchestratorFixtureInputStep =
       readonly type: "cancel_queued_run";
       readonly targetRunIndex: number;
     }
+  | Omit<Extract<OrchestratorV2ScenarioStep, { type: "await_subagent_turn" }>, "threadId">
   | {
       readonly type: "await_run_status";
       readonly targetRunIndex: number;
@@ -685,6 +686,9 @@ export function materializeFixtureInput(input: {
             threadId: ids.threadId,
             runId: runIdFor(step.targetRunIndex),
           });
+          break;
+        case "await_subagent_turn":
+          steps.push({ ...step, threadId: ids.threadId });
           break;
         case "await_run_status":
           steps.push({

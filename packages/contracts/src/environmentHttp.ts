@@ -64,6 +64,7 @@ import {
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
 import { AssetResource } from "./assets.ts";
+import { ChatImageOriginal, ImageAttachmentDimensions } from "./chatAttachment.ts";
 import { Project, ProjectMutation, ProjectSnapshot } from "./project.ts";
 import {
   PullRequestDiffInput,
@@ -665,6 +666,8 @@ const EnvironmentOrchestrationThreadSnapshotParams = Schema.Struct({
 const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
   /** "1" is provider-native omission. "2" also opts in to app-owned omission. */
   omitIdleSubagents: Schema.optionalKey(Schema.String),
+  /** "1" lets the server stop at one local and one visible item per chat. Older servers return exact counts. */
+  itemCountLimit: Schema.optionalKey(Schema.String),
 });
 
 /**
@@ -672,6 +675,7 @@ const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
  * ignored, and older servers ignore the whole query.
  */
 const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
+  imageSizes: Schema.optionalKey(Schema.String),
   compactTurnItems: Schema.optionalKey(Schema.String),
   snapshotUserTurnLimit: Schema.optionalKey(Schema.String),
   dedupeBodies: Schema.optionalKey(Schema.String),
@@ -681,6 +685,8 @@ const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
 const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
   cursor: TrimmedNonEmptyString,
   throughEntryId: Schema.optional(TrimmedNonEmptyString),
+  /** 1 accepts jumps within a plain chat. 2 also understands fork order. Older servers ignore this. */
+  around: Schema.optionalKey(Schema.String),
   /** A preview without the requested message can return the full page instead. */
   includeActivityOnMiss: Schema.optionalKey(Schema.String),
   view: Schema.optional(Schema.Literals(["conversation", "activity"])),
@@ -693,6 +699,8 @@ export const ThreadMediaPageItem = Schema.Struct({
   kind: Schema.Literals(["image", "video"]),
   name: Schema.String.check(Schema.isMaxLength(255)),
   mimeType: Schema.String.check(Schema.isMaxLength(100)),
+  original: Schema.optionalKey(ChatImageOriginal),
+  sentSize: Schema.optionalKey(ImageAttachmentDimensions),
   sourceThreadId: ThreadId,
   sourceItemId: TurnItemId,
   messageId: Schema.optionalKey(MessageId),

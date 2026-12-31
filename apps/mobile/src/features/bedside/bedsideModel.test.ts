@@ -91,7 +91,7 @@ describe("buildBedsideSnapshot", () => {
       ["older-work", "working", "30m"],
       ["done", "finished", "Done 3m"],
     ]);
-    expect(result).toMatchObject({ more: 0, needsYou: 1, working: 2 });
+    expect(result).toMatchObject({ more: 0, needsYou: 2, working: 2 });
   });
 
   it("counts approvals as needing the user and caps the rows", () => {

@@ -145,7 +145,7 @@ const make = Effect.gen(function* () {
           const ignored = input.durable
             ? [restartable && "restartable", silenceMs !== undefined && "silenceMs"].filter(Boolean)
             : [];
-          const { ended, ...started } = yield* monitors
+          const { ended, untracked, ...started } = yield* monitors
             .start({
               ...(input.durable ? options : input),
               ...(typeof input.wakeOn === "string"
@@ -156,6 +156,13 @@ const make = Effect.gen(function* () {
               requestNamespace: scope.requestNamespace,
             })
             .pipe(Effect.mapError(monitorFailure));
+          if (untracked)
+            return {
+              ...started,
+              wakePolicy: "None",
+              warning:
+                "Nothing was started: this clientRequestId was used before. Check the earlier result or logPath. To run it again, use a new clientRequestId.",
+            };
           if (ended === true)
             return {
               ...started,
@@ -203,6 +210,7 @@ const make = Effect.gen(function* () {
           const listed = (yield* monitors.list(thread.id)).map(
             ({
               threadId: _threadId,
+              adoptedFrom: _adoptedFrom,
               output,
               startedAt,
               timeoutMs,

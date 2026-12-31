@@ -10,10 +10,14 @@ Open a group such as **Browser** to switch individual tools on or off. The group
 
 ## Add a skill
 
-On web and desktop, open **Skills & tools** and choose **Add folder** for a
-folder containing `SKILL.md`, or **Add Git URL** to clone it. SSHCode copies
-the folder into its library. Use **Skill defaults** to choose which skills
-Claude, Codex and OpenCode start with.
+On web and desktop, open **Skills & tools** and choose **Add skill**, then
+**Add folder** for a folder containing `SKILL.md`, or **Add Git URL** to clone
+it. SSHCode copies the folder into its library.
+
+Each skill has one choice. **On** gives it to every agent. **When a chat turns it on**
+lets Claude Code, Codex and OpenCode start without it until you switch it on in **Chat
+tools**. **Off** takes it out of SSHCode's agents; an agent that reads the library folder
+by itself, such as Cursor or Grok, still finds it.
 
 ## MCP servers
 
@@ -30,6 +34,8 @@ A command server takes `command`, `args` and `env`. An HTTP server takes `url`, 
 ```
 
 Name an environment variable with `${NAME}` or an all-chats SSHCode API key with `{{NAME}}`. The host resolves these when it prepares the agent session. Keep credentials out of URLs and command arguments. A missing reference leaves that server out of the session; the chat and the server's row in Settings say which one is missing. Use **Edit** to change or remove a server, or switch it off to keep its configuration.
+
+**Check servers** tests enabled servers saved for the whole computer. It starts each command, counts its tools and stops it. Saving a new or edited server also checks it. Stay on **Skills & tools** until the checks finish. For a web server, use its direct URL because the check skips redirects. Try project-only servers and servers with a connected saved key in a chat.
 
 SSHCode starts a command server when an agent first uses one of its tools. The agent sees all of the server's tools before that: SSHCode keeps the list from an earlier chat for four hours and reads it again each time the server starts. A server that sends messages by itself starts with every chat once SSHCode has seen it do so. Add `"eager": true` to one that must run from the start, for example because it watches files or opens a port. Servers with a connected saved key, servers in an agent's own configuration, agents without support for URL servers, and Claude or Codex under an administrator's MCP rules start their servers themselves, with the chat.
 
@@ -65,9 +71,11 @@ it, find the tool under **Skills & tools**.
 
 Every agent can read an X post from its link (`read_x_post`) and search X (`search_x`). Agents are told to search X on their own, the way they use web search, for news, launches, reactions and anything recent; you do not have to ask for it. Reading needs no account or key.
 
-**Grok Build searches first.** Switch on Grok and sign in under **Settings → Providers**. SSHCode alternates between enabled accounts and tries another account if one fails. Searches cover the last seven days by default. Use `deep: true` for older posts. A history search can return partial results if one time range fails.
+**Grok Build searches first.** Switch on Grok and sign in under **Settings → Providers**. With account balancing on, SSHCode alternates between enabled accounts and tries another account if one fails. Searches cover the last seven days by default. Use `deep: true` for older posts. A history search can return partial results if one time range fails.
 
 **The paid X API is optional.** To enable it as a backup, save an X API bearer token for **All chats** as `X_API_BEARER_TOKEN` in [API keys](api-keys.md). SSHCode uses it only when no Grok searcher is enabled or all attempts fail. An empty or partial Grok answer never triggers a paid search. The backup requests one page of up to ten posts. Reading linked posts still uses X's free embed endpoints.
+
+If neither Grok nor the X API can answer, SSHCode can send the query to an enabled Codex account to find posts on the web. The result says when it came from a web search. It may omit posts or include older ones.
 
 A Grok search runs in Grok's strict sandbox from an empty folder with web fetch off. It cannot read your files, and SSHCode refuses any command or file request it makes.
 

@@ -12,8 +12,12 @@ import {
 
 import { GENERIC_MIME_TYPES, imageMimeType } from "@t3tools/shared/image";
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";
-import { dataUrlToFile, isHeicImageFile } from "../../lib/imageCompression";
-import { isVideoAttachment } from "../../types";
+import {
+  dataUrlToFile,
+  isHeicImageFile,
+  MAX_COMPRESSIBLE_SOURCE_BYTES,
+} from "../../lib/imageCompression";
+import { isVideoAttachment, videoMimeType } from "../../types";
 
 type ComposerAttachmentFileKind = "image" | "file";
 
@@ -58,10 +62,14 @@ export function normalizeComposerImageFileMimeType(file: File): File {
   });
 }
 
-/** A picture no model takes (SVG, TIFF, AVIF) goes along as a plain file the agent can open. */
+/**
+ * A picture no model takes (SVG, TIFF, AVIF), or too big to be made smaller here, goes along as a
+ * plain file the agent can open.
+ */
 export function classifyComposerAttachmentFile(
-  file: Pick<File, "name" | "type">,
+  file: Pick<File, "name" | "type"> & { readonly size?: number },
 ): ComposerAttachmentFileKind {
+  if (file.size !== undefined && file.size > MAX_COMPRESSIBLE_SOURCE_BYTES) return "file";
   if (isHeicImageFile(file)) {
     return "image";
   }
@@ -90,6 +98,16 @@ export function composerOtherFilesForPresentation(
 ): ComposerFileAttachment[] {
   return files.filter(
     (file) => !isPreviewableComposerVideo(file, environmentId) && !inlineFileIds.has(file.id),
+  );
+}
+
+/** The type a plain file is sent with. Only pictures a model gets count as one for its limits. */
+export function composerFileMimeType(file: Pick<File, "name" | "type">): string {
+  return (
+    videoMimeType({ name: file.name, mimeType: file.type }) ??
+    (file.type && !isProviderSendTurnSupportedImageMimeType(file.type)
+      ? file.type
+      : "application/octet-stream")
   );
 }
 

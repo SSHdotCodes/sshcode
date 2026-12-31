@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
 import { EnvironmentId, type ProjectScript } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { act } from "react";
@@ -15,6 +17,18 @@ vi.mock("./projectScriptEditor", () => ({
   ScriptIcon: () => null,
 }));
 
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { ProjectActionsList } from "./settings/ProjectActionsList";
+vi.mock("./settings/settingsLayout", () => ({
+  SettingsRow: ({ title, description, control }: Record<string, import("react").ReactNode>) => (
+    <div>
+      {title}
+      {description}
+      {control}
+    </div>
+  ),
+}));
+
 import ProjectScriptsControl from "./ProjectScriptsControl";
 
 const noConfig = Atom.make(null);
@@ -29,6 +43,7 @@ let root: Root;
 let container: HTMLDivElement;
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -37,6 +52,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.unstubAllGlobals();
 });
 
@@ -46,7 +62,7 @@ it("runs a script once on a double click, and again on a later click", async () 
   await act(async () =>
     root.render(
       <ProjectScriptsControl
-        environmentId={EnvironmentId.make("mac")}
+        environmentId={EnvironmentId.make("desk")}
         displayMode="panel"
         scripts={[deploy]}
         onRunScript={onRunScript}
@@ -66,4 +82,47 @@ it("runs a script once on a double click, and again on a later click", async () 
   await click(1);
   await click(0);
   expect(onRunScript).toHaveBeenCalledTimes(3);
+});
+
+it("masks both ways to run and edit an action without changing its command", async () => {
+  const action = { ...deploy, name: "Marble", command: "/opt/marble/start" };
+  const run = vi.fn();
+  const edit = vi.fn();
+  const result = async () => ({ _tag: "Success" }) as never;
+  await act(async () =>
+    root.render(
+      <>
+        <ProjectScriptsControl
+          environmentId={EnvironmentId.make("desk")}
+          displayMode="panel"
+          scripts={[action]}
+          onRunScript={run}
+          onAddScript={result}
+          onUpdateScript={result}
+          onDeleteScript={result}
+        />
+        <ProjectActionsList
+          scripts={[action]}
+          keybindings={DEFAULT_RESOLVED_KEYBINDINGS}
+          disabled={false}
+          onEdit={edit}
+        />
+      </>,
+    ),
+  );
+  expect(container.textContent).toContain(action.command);
+  expect(container.querySelector('[aria-label="Run Marble"]')).toBeTruthy();
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(container.textContent).not.toMatch(/marble/i);
+  expect(container.querySelector('[aria-label*="Marble"]')).toBeNull();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label^="Run Tool "]')!.click(),
+  );
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[aria-label^="Edit Tool "]')!.click(),
+  );
+  expect(run).toHaveBeenCalledWith(action);
+  expect(edit).toHaveBeenCalledWith(action);
 });

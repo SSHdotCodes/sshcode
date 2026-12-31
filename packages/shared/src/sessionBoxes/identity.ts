@@ -56,10 +56,12 @@ export function sessionBoxFaces(
   }>,
   counts: Readonly<Record<SessionBoxTopic, number>> = SESSION_BOX_FACE_COUNTS,
 ): Map<string, SessionBoxIconId> {
-  const ordered = [...chats].sort(
-    (left, right) =>
-      left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id),
-  );
+  // UTC ISO timestamps already sort in time order. Locale comparison is expensive
+  // on Hermes and only needed to break ties between chat ids.
+  const ordered = [...chats].sort((left, right) => {
+    if (left.createdAt === right.createdAt) return left.id.localeCompare(right.id);
+    return left.createdAt < right.createdAt ? -1 : 1;
+  });
   const lastUse = new Map<SessionBoxTopic, number[]>();
   const faces = new Map<string, SessionBoxIconId>();
   ordered.forEach((chat, order) => {

@@ -23,7 +23,7 @@ export function returnOverviewQuestion(
   environmentId: EnvironmentId,
   text: string,
   context: OrchestrationMessageContext | undefined,
-): void {
+) {
   const store = useComposerDraftStore.getState();
   const target = overviewDraftTarget(environmentId);
   if (store.getComposerDraft(target)?.prompt) return;
@@ -31,6 +31,12 @@ export function returnOverviewQuestion(
   store.addThreadContexts(target, context?.records.filter(isThreadContextRecord) ?? [], {
     appendReference: false,
   });
+  const restored = store.getComposerDraft(target);
+  return () => {
+    const current = useComposerDraftStore.getState();
+    if (restored && current.getComposerDraft(target) === restored)
+      current.clearComposerContent(target);
+  };
 }
 
 export function insertOverviewChatMention(

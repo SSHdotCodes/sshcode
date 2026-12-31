@@ -5,6 +5,7 @@ import {
 import {
   isProviderSendTurnSupportedImageMimeType,
   IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES,
+  attachmentsLeftOutMessage,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -590,8 +591,8 @@ export async function pickComposerFiles(input: {
 
   const maxBytes = streamedFileUploadBytes(input.maxBytes ?? PROVIDER_SEND_TURN_MAX_FILE_BYTES);
   const attachments: DraftComposerAttachment[] = [];
-  let error: string | null = null;
-  let exceededAttachmentLimit = false;
+  const leftOut: string[] = [];
+  let overLimit = 0;
   for (const file of result.assets) {
     // A SAF/document picker can hand back a blank display name; the wire
     // contract rejects empty names at send time, so fall back before the name
@@ -601,7 +602,7 @@ export async function pickComposerFiles(input: {
     const video = videoMimeType({ name, mimeType });
     try {
       if (attachments.length >= remainingSlots) {
-        exceededAttachmentLimit = true;
+        overLimit += 1;
         continue;
       }
       const photo = await convertPickedPhoto({ uri: file.uri, name, mimeType });
@@ -620,15 +621,12 @@ export async function pickComposerFiles(input: {
         }),
       );
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : `Could not read '${name}'.`;
+      leftOut.push(cause instanceof Error ? cause.message : `Could not read '${name}'.`);
     } finally {
       if (video) await removeCachedVideo(file.uri, "DocumentPicker");
     }
   }
-  if (exceededAttachmentLimit) {
-    error = `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
-  }
-  return { files: attachments, error };
+  return { files: attachments, error: attachmentsLeftOutMessage(leftOut, overLimit) };
 }
 
 async function loadImagePicker() {

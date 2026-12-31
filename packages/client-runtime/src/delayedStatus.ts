@@ -29,6 +29,7 @@ export interface DelayedStatus<A> {
 export function createDelayedStatus<A>(
   onChange: (shown: ShownStatus<A> | null) => void,
   showDelayMs = STATUS_SHOW_DELAY_MS,
+  options?: { readonly delayEachValue: boolean },
 ): DelayedStatus<A> {
   let key = "";
   let latest: A | null = null;
@@ -61,6 +62,10 @@ export function createDelayedStatus<A>(
         key = nextKey;
         clearTimer();
         if (shown !== null) hide();
+      } else if (options?.delayEachValue && shown === null && value !== latest) {
+        // Separate phases get their own grace period. A change to a row that
+        // is already visible still updates its label immediately.
+        clearTimer();
       }
       latest = value;
 

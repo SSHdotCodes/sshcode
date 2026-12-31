@@ -4,9 +4,14 @@ import {
   type AssistantCitation,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { MessagesSquareIcon, QuoteIcon } from "lucide-react";
+import { useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { ListChecksIcon, MessagesSquareIcon, QuoteIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useAddNote, useNotesComputer } from "~/hooks/useNotes";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import {
   captureAssistantTextSelection,
   type AssistantCitationSourceAnchor,
@@ -17,7 +22,77 @@ import {
   resolveSelectionActionPosition,
   type SelectionActionPoint,
 } from "~/lib/selectionActions";
+import { useEnvironment } from "../../state/environments";
+import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
+
+function SaveSelectionToNotes({
+  citation,
+  dismiss,
+}: {
+  citation: AssistantCitation;
+  dismiss: () => void;
+}) {
+  const { environmentId } = citation;
+  const allowed = useAtomValue(serverEnvironment.mutateNotes.permissionAtom(environmentId));
+  const computer = useEnvironment(environmentId);
+  const privateLabel = usePrivacyLabel();
+  const add = useAddNote(environmentId);
+  const [, selectComputer] = useNotesComputer();
+  const navigate = useNavigate();
+  if (!allowed || !computer) return null;
+  const text = citation.text.trim();
+  const tooLong = text.length > 10_000;
+  const offline = computer.connection.phase !== "connected";
+  const destination = privateLabel("Computer", environmentId, computer.label);
+  const save = async () => {
+    // Leave the native selection intact. The save may fail, or a new selection may
+    // already have replaced it when the answer arrives.
+    dismiss();
+    const result = await add(text);
+    if (result._tag !== "Success") {
+      toastManager.add({
+        type: "error",
+        title: isUnanswered(result)
+          ? "Couldn’t confirm the save. Check Notes."
+          : "Couldn’t save to Notes",
+      });
+      return;
+    }
+    const toastId = toastManager.add({
+      type: "success",
+      title: "Saved to Notes",
+      actionProps: {
+        children: "Open Notes",
+        onClick: () => {
+          toastManager.close(toastId);
+          selectComputer(environmentId);
+          void navigate({ to: "/notes" });
+        },
+      },
+    });
+  };
+  const label = tooLong
+    ? "Shorten the selection to save it to Notes"
+    : offline
+      ? "Reconnect to save to Notes"
+      : "Save selection to Notes";
+  return (
+    <Button
+      type="button"
+      size="xs"
+      variant="glass"
+      disabled={tooLong || offline}
+      aria-label={label}
+      title={tooLong || offline ? label : `Save to Notes on ${destination}`}
+      onClick={() => void save()}
+    >
+      <ListChecksIcon aria-hidden className="size-3.5" />
+      Save to Notes
+    </Button>
+  );
+}
 
 export function AssistantSelectionToolbar({
   viewport,
@@ -154,7 +229,7 @@ export function AssistantSelectionToolbar({
       hidden={viewHidden}
       role="toolbar"
       aria-label="Selection actions"
-      className="fixed z-50 flex max-w-[calc(100vw-1rem)] items-center gap-1 [-webkit-app-region:no-drag]"
+      className="fixed z-50 flex w-max max-w-[calc(100vw-1rem)] flex-wrap items-center gap-1 [-webkit-app-region:no-drag]"
       style={{ left: selection.position.x, top: selection.position.y }}
       onPointerDown={(event) => event.preventDefault()}
       onKeyDown={(event) => {
@@ -188,6 +263,7 @@ export function AssistantSelectionToolbar({
           Ask about this
         </Button>
       ) : null}
+      <SaveSelectionToNotes citation={selection.citation} dismiss={dismiss} />
     </div>,
     document.body,
   );

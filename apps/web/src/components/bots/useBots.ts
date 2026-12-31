@@ -20,6 +20,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 
 import { environmentCatalog } from "../../connection/catalog";
+import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { readLocalApi } from "../../localApi";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useThreadShell } from "../../state/entities";
@@ -227,22 +228,22 @@ export function useBotActions() {
   );
   const remove = useCallback(
     async (environmentId: EnvironmentId, bot: Bot) => {
-      const confirmed = await readLocalApi()?.dialogs.confirm(deleteBotConfirm(bot.name), {
+      const name = privateNameNow("Bot", bot.id, bot.name);
+      const confirmed = await readLocalApi()?.dialogs.confirm(deleteBotConfirm(name), {
         variant: "destructive",
       });
       if (!confirmed) return;
-      const onBotChat =
-        router.state.location.pathname ===
-        router.buildLocation({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(scopeThreadRef(environmentId, bot.threadId)),
-        }).pathname;
+      const botPath = router.buildLocation({
+        to: "/$environmentId/$threadId",
+        params: buildThreadRouteParams(scopeThreadRef(environmentId, bot.threadId)),
+      }).pathname;
       const result = await runBotCommand(
         environmentId,
-        { type: "delete", botId: bot.id },
-        `Couldn't delete ${bot.name}`,
+        { type: "delete", botId: bot.id, expectedName: bot.name, expectedThreadId: bot.threadId },
+        `Couldn't delete ${name}`,
       );
-      if (result.ok && onBotChat) void router.navigate({ to: "/" });
+      if (result.ok && router.state.location.pathname === botPath)
+        void router.navigate({ to: "/" });
     },
     [router, runBotCommand],
   );

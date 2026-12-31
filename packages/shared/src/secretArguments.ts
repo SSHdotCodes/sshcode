@@ -12,6 +12,14 @@ interface SecretArgument {
   readonly after?: RegExp;
   /** Only when a word like this one stands anywhere in the command. */
   readonly with?: RegExp;
+  /** Only when `word` is the program's subcommand, not an argument to another subcommand. */
+  readonly subcommand?: true;
+  /**
+   * The secret is a positional argument after `word` (e.g. `cargo login TOKEN`), so options
+   * standing between them are skipped. Options matching `valueOptions` also skip their value word.
+   */
+  readonly positional?: true;
+  readonly valueOptions?: RegExp;
   /** How many other words stand before the secret: 1 for `add_user NAME SECRET`. */
   readonly skip?: number;
   /** The part of the next word that is secret, as its second group: `-u NAME:SECRET`. */
@@ -82,7 +90,13 @@ const PROGRAMS: Record<string, ReadonlyArray<SecretArgument>> = {
   sqlldr: oracle,
   expdp: oracle,
   impdp: oracle,
-  rabbitmqctl: [next(/^(?:add_user|change_password|authenticate_user)$/, { skip: 1 })],
+  rabbitmqctl: [
+    next(/^(?:add_user|change_password|authenticate_user)$/, {
+      subcommand: true,
+      skip: 1,
+      valueOptions: /^(?:-n|--node|-t|--timeout|-p|--vhost|--formatter)$/,
+    }),
+  ],
   rabbitmqadmin: [option("p")],
   mosquitto_pub: mosquitto,
   mosquitto_sub: mosquitto,
@@ -121,17 +135,52 @@ const PROGRAMS: Record<string, ReadonlyArray<SecretArgument>> = {
   gh: [next(/^(?:(--body=)(.+)|--body|-b)$/, { after: /^secret$/ })],
   pulumi: [next(/^--secret$/, { after: /^set$/, skip: 1 })],
   vault: [
-    next(/^login$/, { value: /^()([^=]+)$/ }),
+    next(/^login$/, {
+      subcommand: true,
+      positional: true,
+      value: /^()([^=]+={0,2})$/,
+      valueOptions:
+        /^--?(?:address|namespace|ns|method|path|format|field|ca-cert|ca-path|client-cert|client-key|tls-server-name|header|mfa)$/,
+    }),
     next(assignments, { after: /^(?:put|patch|write)$/ }),
   ],
   mc: [next(/^set$/, { after: /^alias$/, skip: 3 }), next(/^add$/, { after: /^host$/, skip: 3 })],
-  ngrok: [next(/^(?:add-)?authtoken$/)],
-  bw: [next(/^login$/, { skip: 1 }), next(/^unlock$/)],
+  ngrok: [
+    next(/^(?:add-)?authtoken$/, {
+      positional: true,
+      valueOptions: /^(?:-c|--config|--log|--log-format|--log-level)$/,
+    }),
+  ],
+  bw: [
+    next(/^login$/, {
+      subcommand: true,
+      positional: true,
+      skip: 1,
+      valueOptions: /^--?(?:method|code|session|response)$/,
+    }),
+    next(/^unlock$/, {
+      subcommand: true,
+      positional: true,
+      valueOptions: /^--?(?:session|passwordfile|passwordenv)$/,
+    }),
+  ],
 
   twine: [option("p")],
   poetry: [option("p", { after: /^publish$/ }), next(/^pypi-token\./)],
-  cargo: [next(/^login$/)],
-  wandb: [next(/^login$/)],
+  cargo: [
+    next(/^login$/, {
+      subcommand: true,
+      positional: true,
+      valueOptions: /^--?(?:registry|color|config|manifest-path|target-dir|C|Z)$/,
+    }),
+  ],
+  wandb: [
+    next(/^login$/, {
+      subcommand: true,
+      positional: true,
+      valueOptions: /^--?host$/,
+    }),
+  ],
 
   zip,
   zipcloak: zip,

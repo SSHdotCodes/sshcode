@@ -131,6 +131,59 @@ describe("diagnoseLaunchFailure", () => {
   );
 });
 
+describe("startFailure", () => {
+  const died = (output: string, exit: string) =>
+    new Error(`browserType.launch: Target page, context or browser has been closed
+Browser logs:
+
+<launching> /tools/chrome-headless-shell --headless --user-data-dir=/tmp/profile
+<launched> pid=71
+${output}Call log:
+  - <launched> pid=71
+  - [pid=71] <process did exit: ${exit}>`);
+
+  it.each([
+    [
+      "what Chrome printed",
+      died(
+        "[pid=71][err] [71:71:1227/101112.5:ERROR:base/memory.cc:12] Cannot create shared memory\n",
+        "exitCode=1, signal=null",
+      ),
+      'The browser could not start: Chrome said "Cannot create shared memory". Try again.',
+    ],
+    [
+      "a silent end",
+      died("", "exitCode=null, signal=SIGKILL"),
+      "The browser could not start: Chrome ended at once (SIGKILL). Try again.",
+    ],
+    [
+      "a full disk",
+      died(
+        "[pid=71][err] /tmp/profile/Default: No space left on device\n",
+        "exitCode=1, signal=null",
+      ),
+      "The browser could not start: The disk is full on the computer this chat runs on. Free some space there. Try again.",
+    ],
+    [
+      "a damaged program",
+      new Error("browserType.launch: Failed to launch: Error: spawn /tools/chrome EACCES"),
+      "The browser could not start: Its program file is missing or damaged. Try again.",
+    ],
+    [
+      "no answer",
+      new Error("browserType.launch: Timeout 30000ms exceeded.\nCall log:\n  - <launched> pid=71"),
+      "The browser could not start: Chrome gave no answer within 30 seconds. Try again.",
+    ],
+    [
+      "anything else",
+      new Error("mkdir failed"),
+      "The browser could not start: mkdir failed. Try again.",
+    ],
+  ])("names %s", (_name, cause, message) => {
+    expect(PreviewBrowserHost.startFailure(cause).message).toBe(message);
+  });
+});
+
 describe("setupAdvised", () => {
   // Ubuntu 23.10+ before setup: user namespaces restricted, no T3 profile.
   const restrictedHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>

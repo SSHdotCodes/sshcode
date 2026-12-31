@@ -6,6 +6,7 @@ import * as DateTime from "effect/DateTime";
 import {
   groupTeamRows,
   teamAsk,
+  teamCosts,
   teamPlaceholder,
   teamSummary,
   type TeamRowFacts,
@@ -21,6 +22,37 @@ const row = (name: string, facts: Partial<TeamRowFacts>) => ({
   startedAt: 0,
   finishedAt: 0,
   ...facts,
+});
+
+describe("teamCosts", () => {
+  const used = (threadId: string, costUsd: number, unpricedTokens = 0) => ({
+    threadId: ThreadId.make(threadId),
+    costUsd,
+    unpricedTokens,
+  });
+
+  it("says what each cost and what they came to, and nothing for what has no price", () => {
+    const costs = teamCosts([used("big", 12.3), used("tiny", 0.002), used("local", 0, 900)]);
+    expect([...costs.byChat]).toEqual([
+      ["big", "$12.30"],
+      ["tiny", "<$0.01"],
+    ]);
+    // The local model's tokens are not in the sum, which the "+" says.
+    expect(costs.total).toBe("$12.30 +");
+    expect(teamSummary([row("done", {})], 0, costs.total)).toBe(
+      "1 finished · $12.30 + at API prices",
+    );
+  });
+
+  it("says that the sum leaves out the ones on another computer", () => {
+    expect(teamCosts([used("here", 2)], true).total).toBe("$2.00 +");
+    expect(teamCosts([used("here", 2), used("local", 0, 9)], true).total).toBe("$2.00 +");
+  });
+
+  it("has no total while nothing with a price was used, or the computer does not say", () => {
+    expect(teamCosts(undefined, true).total).toBeNull();
+    expect(teamCosts([used("local", 0, 900)])).toEqual({ byChat: new Map(), total: null });
+  });
 });
 
 describe("groupTeamRows", () => {
@@ -89,7 +121,7 @@ describe("teamAsk", () => {
       ),
     ).toEqual({ kind: "Question", text: "Which account?" });
     expect(teamAsk([item({ kind: "secret", text: "Modal token" })], "child", null)).toEqual({
-      kind: "Secret",
+      kind: "Needs a key",
       text: "Modal token",
     });
     expect(

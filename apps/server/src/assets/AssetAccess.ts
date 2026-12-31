@@ -1,5 +1,10 @@
-import { threadMediaIndex, threadMediaOccurrenceId } from "@t3tools/client-runtime/thread-media";
-import type { AssetResource } from "@t3tools/contracts";
+import {
+  openingImageResources,
+  openingImageRows,
+  threadMediaIndex,
+  threadMediaOccurrenceId,
+} from "@t3tools/client-runtime/thread-media";
+import type { AssetResource, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   AssetAttachmentNotFoundError,
   AssetFileSaveError,
@@ -73,6 +78,7 @@ import {
   resolveAttachmentPathById,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -701,6 +707,55 @@ const inspectImage = (
       Effect.orElseSucceed(() => null),
     );
   });
+
+/**
+ * The URL is a separate request. Send just enough to size the last pictures before that
+ * round trip. Only inspect exact files in the project, never search for a missing one.
+ */
+export const openingImageSizes = Effect.fn("AssetAccess.openingImageSizes")(
+  function* (projection: OrchestrationV2ThreadProjection) {
+    const visibleTurnItems = openingImageRows(projection);
+    if (!visibleTurnItems.length) return [];
+    const { thread, messages } = projection;
+    const workspaceRoot =
+      thread.worktreePath ??
+      Option.getOrUndefined(yield* (yield* ProjectStore.ProjectStoreV2).getShell(thread.projectId))
+        ?.workspaceRoot;
+    if (!workspaceRoot) return [];
+    const path = yield* Path.Path;
+    // A reply the Markdown parser cannot handle must still reach the client.
+    const resources = yield* Effect.try(() =>
+      openingImageResources({ visibleTurnItems, messages }, thread.id, workspaceRoot),
+    );
+    const images = yield* Effect.forEach(
+      resources,
+      Effect.fnUntraced(function* (resource) {
+        if (
+          !path.isAbsolute(resource.path) ||
+          resource.path.length > 4096 ||
+          !HEADER_IMAGE_EXTENSIONS.has(path.extname(resource.path).toLowerCase())
+        )
+          return null;
+        const file = yield* resolveCanonicalWorkspaceFile({
+          workspaceRoot,
+          relativePath: path.relative(workspaceRoot, resource.path),
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (!file || !HEADER_IMAGE_EXTENSIONS.has(path.extname(file).toLowerCase())) return null;
+        const image = yield* inspectImage(file, true);
+        return image?.dimensions
+          ? { messageId: resource.scope, path: resource.path, ...image.dimensions }
+          : null;
+      }),
+      { concurrency: 4 },
+    );
+    return images.filter((image) => image !== null);
+  },
+  (effect) =>
+    effect.pipe(
+      Effect.timeout(30),
+      Effect.orElseSucceed(() => []),
+    ),
+);
 
 /**
  * A download cache, as Hugging Face's, keeps `photo.png` as a link to a file named by its checksum.

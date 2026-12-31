@@ -9,7 +9,11 @@ import { useEffect, useState } from "react";
  */
 export function useDelayedStatus<A>(key: string, value: A | null, showDelayMs?: number): A | null {
   const [shown, setShown] = useState<ShownStatus<A> | null>(null);
-  const [status] = useState(() => createDelayedStatus<A>(setShown, showDelayMs));
+  // Waiting for history and syncing newer messages are different phases.
+  // A short sync should not flash just because loading used most of the delay.
+  const [status] = useState(() =>
+    createDelayedStatus<A>(setShown, showDelayMs, { delayEachValue: true }),
+  );
   useEffect(() => () => status.dispose(), [status]);
   useEffect(() => {
     status.update(key, value);

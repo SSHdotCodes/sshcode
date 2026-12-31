@@ -11,6 +11,7 @@ import {
   installLocalUpdate,
   performDesktopUpdateAction,
 } from "../desktopUpdate.actions";
+import { useWorkflowUpdateWait } from "../desktopUpdate.toast";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   canCheckForUpdate,
@@ -28,7 +29,6 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   DesktopUpdateStatusIcon,
   type DesktopUpdateStatusIconState,
-  shouldContinueDesktopUpdateCheckAnimation,
   shouldShowDesktopUpdateCheckIcon,
 } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
@@ -183,11 +183,12 @@ function SidebarUpdateControl() {
     isDownloading,
     showCheckIcon,
   });
+  const workflowWait = useWorkflowUpdateWait(state?.installWhenIdle);
   const tooltip = runsEverything
     ? everything.summary
     : showUpdateDetails
       ? state
-        ? getDesktopUpdateButtonTooltip(state)
+        ? getDesktopUpdateButtonTooltip(state, workflowWait)
         : "Update available"
       : showCheckIcon
         ? "Checking for updates…"
@@ -266,14 +267,7 @@ function SidebarUpdateControl() {
     }
   }, [action, everything]);
 
-  const handleCheckAnimationIteration = useCallback(() => {
-    setIsCheckAnimationLatched(
-      shouldContinueDesktopUpdateCheckAnimation({
-        isChecking: state?.status === "checking",
-        prefersReducedMotion,
-      }),
-    );
-  }, [prefersReducedMotion, state?.status]);
+  const handleCheckTurned = useCallback(() => setIsCheckAnimationLatched(false), []);
 
   // Web has no local app to check, so it only shows the button for remote work.
   if (!isElectron && !runsEverything && !isRunningEverything) return null;
@@ -283,7 +277,8 @@ function SidebarUpdateControl() {
       key={showCheckIcon ? checkAnimationKey : iconStatus}
       downloadPercent={state?.downloadPercent ?? null}
       isCheckAnimating={showCheckIcon && !prefersReducedMotion}
-      onCheckAnimationIteration={handleCheckAnimationIteration}
+      isChecking={state?.status === "checking"}
+      onCheckTurned={handleCheckTurned}
       status={iconStatus}
     />
   );

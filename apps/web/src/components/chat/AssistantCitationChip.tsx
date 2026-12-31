@@ -1,4 +1,6 @@
 import type { AssistantCitation } from "@t3tools/contracts";
+import { usePrivacyMode } from "~/hooks/usePrivacyMode";
+import { privateQuoteText } from "~/lib/privateQuoteText";
 import {
   assistantCitationLabel,
   serializeAssistantCitation,
@@ -9,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -35,10 +38,12 @@ import { observeResize } from "~/lib/observeResize";
 
 export function AssistantCitationChip({
   citation,
+  cwd,
   composer = false,
   commentEditor,
 }: {
   citation: AssistantCitation;
+  cwd?: string | undefined;
   composer?: boolean;
   commentEditor?: {
     open: boolean;
@@ -104,7 +109,12 @@ export function AssistantCitationChip({
         },
       }
     : undefined;
-  const label = assistantCitationLabel(citation);
+  const hidden = usePrivacyMode();
+  const displayed = useMemo(
+    () => (hidden ? { ...citation, text: privateQuoteText(citation.text, cwd) } : citation),
+    [citation, cwd, hidden],
+  );
+  const label = assistantCitationLabel(displayed);
   const sourceLinkProps = {
     to: "/$environmentId/$threadId" as const,
     params: { environmentId: citation.environmentId, threadId: citation.threadId },
@@ -139,7 +149,7 @@ export function AssistantCitationChip({
         copyMarkdown={serializeAssistantCitation(citation)}
       >
         <div className="flex max-h-[calc(var(--available-height)_-_1rem_-_2px)] flex-col items-start gap-3 p-1 text-sm">
-          <AssistantCitationQuote citation={citation} />
+          <AssistantCitationQuote citation={displayed} />
           <PopoverClose
             render={<Button variant="outline" size="sm" render={<Link {...sourceLinkProps} />} />}
           >

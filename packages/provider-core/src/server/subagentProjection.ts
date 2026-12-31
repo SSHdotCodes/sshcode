@@ -402,13 +402,18 @@ function wakePrompt(run: OrchestrationV2Run, context: DelegatedTaskResultContext
   return context.messages.find((message) => message.id === source.userMessageId);
 }
 
+/** News for an agent asks for nothing: a wake or notice, or the answer to its own question. */
+const bringsNews = (message: DelegatedTaskResultContext["messages"][number]) =>
+  message.notification !== undefined ||
+  message.delegatedCompletion !== undefined ||
+  message.id.startsWith("async-answer:");
+
 function isRequestPrompt(
   message: DelegatedTaskResultContext["messages"][number] | undefined,
 ): boolean {
   return (
     message !== undefined &&
-    message.notification === undefined &&
-    message.delegatedCompletion === undefined &&
+    !bringsNews(message) &&
     message.role === "user" &&
     (message.createdBy === "agent" || message.createdBy === "user")
   );
@@ -416,8 +421,8 @@ function isRequestPrompt(
 
 /**
  * Earlier completed runs of the task whose reply may be the real report: a
- * completed result run that an automatic wake started (a watch or subagent
- * ending after the report) often answers in a line. Failed, cancelled,
+ * completed result run that news started (a watch or subagent ending after the
+ * report, the answer to a question) often answers in a line. Failed, cancelled,
  * interrupted and rolled-back runs never count: their text is a draft.
  */
 export function delegatedTaskEarlierRuns(
@@ -426,7 +431,7 @@ export function delegatedTaskEarlierRuns(
 ): ReadonlyArray<OrchestrationV2Run> {
   if (run.status !== "completed") return [];
   const message = wakePrompt(run, context);
-  if (message?.notification === undefined && message?.delegatedCompletion === undefined) return [];
+  if (message === undefined || !bringsNews(message)) return [];
   return context.runs.filter(
     (candidate) =>
       candidate.id !== run.id && candidate.status === "completed" && runRanAfter(run, candidate),
@@ -486,9 +491,7 @@ export function delegatedTaskResult(
     if (message.runId == null) continue;
     const record = records.get(message.runId);
     if (!record) continue;
-    if (message.notification !== undefined || message.delegatedCompletion !== undefined) {
-      if (message.id !== record.prompt) record.notices++;
-    }
+    if (bringsNews(message) && message.id !== record.prompt) record.notices++;
   }
   for (const message of projection.messages)
     if (message.runId !== null) records.get(message.runId)?.messages.push(message);

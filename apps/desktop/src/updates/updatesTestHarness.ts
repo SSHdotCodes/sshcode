@@ -12,6 +12,7 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as ElectronUpdater from "../electron/ElectronUpdater.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopState from "../app/DesktopState.ts";
@@ -36,9 +37,12 @@ export interface UpdatesHarnessOptions {
   readonly downloadUpdate?: Effect.Effect<void>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
   readonly flushMainWindowBounds?: Effect.Effect<void>;
+  readonly answer?: () => number;
   readonly mainWindow?: Electron.BrowserWindow;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
+  /** False on a computer without a local server. */
+  readonly backendRuns?: boolean;
   readonly env?: Record<string, string | undefined>;
   readonly platform?: NodeJS.Platform;
   /** Contents of the resources/package-type marker a Linux package ships. */
@@ -150,7 +154,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     stop: () => options.stopBackend ?? Effect.void,
     currentConfig: Effect.succeedNone,
     snapshot: Effect.succeed({
-      desiredRunning: false,
+      desiredRunning: options.backendRuns ?? true,
       ready: false,
       activePid: Option.none(),
       restartAttempt: 0,
@@ -270,6 +274,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   let activityQueries = 0;
   const layer = DesktopUpdates.layer.pipe(
     Layer.provide(layerFileSystem),
+    Layer.provide(
+      Layer.mock(ElectronDialog.ElectronDialog)({
+        showMessageBox: () =>
+          Effect.sync(() => ({ response: options.answer?.() ?? 0, checkboxChecked: false })),
+      }),
+    ),
     Layer.provide(Layer.succeed(HostProcess.ExecutablePath, "/srv/opt/App/t3code")),
     Layer.provide(
       Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
@@ -287,6 +297,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     ),
     Layer.provide(
       Layer.mock(DesktopWindow.DesktopWindow)({
+        activate: Effect.void,
         chatWindows: null as never,
         flushMainWindowBounds: options.flushMainWindowBounds ?? Effect.void,
       }),

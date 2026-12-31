@@ -104,6 +104,11 @@ function tool(
 }
 
 const T3_MCP_SERVER_ALIASES = new Set(["t3-code", "t3_code", "t3code"]);
+const scheduleTask = (detail: string) =>
+  tool(["Schedule", "Scheduling", "Scheduled", detail], "schedule-create");
+const oneTimeTask = scheduleTask("a one-time task");
+const recurringTask = scheduleTask("a recurring task");
+const teamStatus = tool(["Check on", "Checking on", "Checked on", "the team"], "task-status");
 
 // Cards, activity rows, summaries, and provider identity recovery share this inventory.
 const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
@@ -161,10 +166,8 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   task_status: tool(["Check on", "Checking on", "Checked on", "a subagent"], "task-status"),
   t3_tool: tool(["Look up", "Looking up", "Looked up", "a T3 tool"], "task-status"),
   task_cancel: tool(["Stop", "Stopping", "Asked to stop", "a subagent"], "task-cancel"),
-  schedule_task: tool(
-    ["Schedule", "Scheduling", "Scheduled", "a recurring task"],
-    "schedule-create",
-  ),
+  merge_task: tool(["Check", "Checking", "Checked", "a subagent merge"], "task-status"),
+  schedule_task: scheduleTask("a task"),
   overview_offer_action: tool(["Offer", "Offering", "Offered", "a chat action"], "thread-update"),
   list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
   scheduled_task_runs: tool(
@@ -591,8 +594,14 @@ export function resolveT3McpToolDefinition(
   const name = resolveT3McpToolId(toolName);
   if (name === null) return null;
   const fields = asSummaryInput(input);
-  if (name === "schedule_task" && fields?.scheduledTaskId !== undefined)
-    return T3_MCP_TOOLS.update_scheduled_task!;
+  if (name === "task_status" && fields && fields.taskId === undefined && fields.team !== false)
+    return teamStatus;
+  if (name === "schedule_task") {
+    if (fields?.scheduledTaskId !== undefined) return T3_MCP_TOOLS.update_scheduled_task!;
+    const type = asSummaryInput(fields?.schedule)?.type;
+    if (type === "once") return oneTimeTask;
+    if (type === "interval" || type === "fixed_time") return recurringTask;
+  }
   if (name === "t3_thread_configure" && fields && fields.modelSelection === undefined)
     return T3_MCP_TOOLS.t3_thread_configuration!;
   const action = fields?.action;

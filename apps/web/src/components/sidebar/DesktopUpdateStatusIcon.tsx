@@ -1,7 +1,9 @@
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { CheckIcon, CircleArrowUpIcon, DownloadIcon, RotateCwIcon } from "lucide-react";
-import type { AnimationEventHandler } from "react";
+import { useEffect, useState } from "react";
 
+/** One turn of `animate-spin`. */
+const CHECK_TURN_MS = 1_000;
 const DOWNLOAD_PROGRESS_RADIUS = 14;
 const DOWNLOAD_PROGRESS_CIRCUMFERENCE = 2 * Math.PI * DOWNLOAD_PROGRESS_RADIUS;
 
@@ -30,16 +32,6 @@ export function shouldShowDesktopUpdateCheckIcon({
   readonly prefersReducedMotion: boolean;
 }): boolean {
   return isChecking || (isAnimationLatched && !prefersReducedMotion);
-}
-
-export function shouldContinueDesktopUpdateCheckAnimation({
-  isChecking,
-  prefersReducedMotion,
-}: {
-  readonly isChecking: boolean;
-  readonly prefersReducedMotion: boolean;
-}): boolean {
-  return isChecking && !prefersReducedMotion;
 }
 
 function DesktopUpdateAvailableIcon() {
@@ -102,15 +94,38 @@ function DesktopUpdateDownloadedIcon() {
   );
 }
 
+/** The arrow turns from the moment it appears. After the check it finishes its turn. */
+function DesktopUpdateCheckIcon({
+  isAnimating,
+  isChecking,
+  onTurned,
+}: {
+  readonly isAnimating: boolean;
+  readonly isChecking: boolean;
+  readonly onTurned: () => void;
+}) {
+  const [startedAt] = useState(() => performance.now());
+  useEffect(() => {
+    if (!isAnimating || isChecking) return;
+    const turned = (performance.now() - startedAt) % CHECK_TURN_MS;
+    const timer = window.setTimeout(onTurned, CHECK_TURN_MS - turned);
+    return () => window.clearTimeout(timer);
+  }, [isAnimating, isChecking, onTurned, startedAt]);
+  return <RefreshIcon className="size-4" refreshing={isAnimating} />;
+}
+
 export function DesktopUpdateStatusIcon({
   downloadPercent,
   isCheckAnimating,
-  onCheckAnimationIteration,
+  isChecking,
+  onCheckTurned,
   status,
 }: {
   readonly downloadPercent?: number | null;
-  readonly isCheckAnimating?: boolean;
-  readonly onCheckAnimationIteration?: AnimationEventHandler<SVGSVGElement>;
+  readonly isCheckAnimating: boolean;
+  readonly isChecking: boolean;
+  /** The check is over and the arrow is upright again. */
+  readonly onCheckTurned: () => void;
   readonly status: DesktopUpdateStatusIconState;
 }) {
   if (status === "available") return <DesktopUpdateAvailableIcon />;
@@ -121,10 +136,10 @@ export function DesktopUpdateStatusIcon({
   if (status === "everything") return <CircleArrowUpIcon className="size-4" />;
 
   return (
-    <RefreshIcon
-      className="size-4"
-      refreshing={status === "checking" && isCheckAnimating === true}
-      onAnimationIteration={onCheckAnimationIteration}
+    <DesktopUpdateCheckIcon
+      isAnimating={status === "checking" && isCheckAnimating}
+      isChecking={isChecking}
+      onTurned={onCheckTurned}
     />
   );
 }

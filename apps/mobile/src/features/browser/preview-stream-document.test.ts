@@ -146,6 +146,7 @@ describe("preview stream bridge validation", () => {
     '{"type":"hostSetup","need":"evil","command":"echo hi"}',
     '{"type":"viewport","width":0,"height":100}',
     '{"type":"control","canOperate":true,"controller":"attacker","generation":1,"dialog":null}',
+    '{"type":"control","canOperate":true,"controller":"you","generation":1,"dialog":{"type":"prompt","dialogId":7,"message":"Next?","defaultValue":""}}',
     '{"type":"status","status":"streaming","detail":123}',
     '{"type":"pictureInPicture","supported":true,"active":"no"}',
   ])("rejects malformed bridge payload: %s", (payload) => {

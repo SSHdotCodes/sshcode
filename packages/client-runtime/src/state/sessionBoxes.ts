@@ -32,10 +32,15 @@ import {
   longRunningStatusForShell,
   quietTurnLabel,
   quietTurnSince,
+  turnWait,
+  turnWaitLabel,
 } from "@t3tools/shared/chatControls";
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 import { arrayElementsEqual } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
+import { providerRetryLabel, type ClockTimeFormatter } from "./providerErrorPresentation.ts";
+import { activeSubagentProgress, presentBackgroundWaitInThreadRow } from "./threadExecution.ts";
 
 /**
  * How a chat appears as a session box: a stable painted face (its topic) and color, a
@@ -45,7 +50,7 @@ import type { EnvironmentThreadShell } from "./models.ts";
 export type SessionBoxTone = "asking" | "working" | "failed" | "unread" | "quiet";
 
 export interface SessionBoxPresentation {
-  readonly connectionStatus?: "connecting" | "reconnecting" | "offline";
+  readonly connectionStatus?: "checking" | "connecting" | "reconnecting" | "offline";
   /** The title, or its strongest words when it doesn't fit; the topic's name for placeholders. */
   readonly label: string;
   /** The opening of the user's latest request, when the chat has moved on from its title. */
@@ -67,15 +72,20 @@ export interface SessionBoxPresentation {
   readonly since: string | null;
   /** Higher needs the user more. */
   readonly score: number;
+  /** While it works: its score once its computer is away, by when it was last heard of. */
+  readonly awayScore?: number;
   readonly mascot: "idle" | "working" | "waiting" | "done" | "failed";
+  /** Its work is done and only its pull request is still watched, often for days. */
+  readonly watchesPullRequestOnly?: boolean;
 }
 
 /** Hide stale progress and timers on cached active work while disconnected. */
 export function sessionBoxConnectionPresentation(
   box: SessionBoxPresentation,
   phase: EnvironmentConnectionPhase | undefined,
+  checking = false,
 ): SessionBoxPresentation {
-  const status = connectionWorkStatus(phase);
+  const status = connectionWorkStatus(phase, checking);
   if (
     status === null ||
     box.tone === "asking" ||
@@ -85,6 +95,8 @@ export function sessionBoxConnectionPresentation(
   const label = connectionWorkLabel(status);
   return {
     ...box,
+    // It leaves the working chats, where a turn that never finished counts as very old.
+    score: box.awayScore ?? box.score,
     connectionStatus: status,
     status: label,
     statusShort: label,
@@ -108,6 +120,8 @@ export interface SessionBoxContext {
   readonly hasUnsentDraft?: boolean;
   /** Small boxes: names cut to about two short lines (28 characters, not 36). */
   readonly compact?: boolean;
+  /** The client's clock format, when it has a setting beyond the device locale. */
+  readonly formatClockTime?: ClockTimeFormatter | undefined;
   /**
    * The chat's painting from `sessionBoxFacesFor` over the chats shown with it, so chats
    * on the same topic differ; without it the chat's id picks one.
@@ -217,6 +231,33 @@ export function reportedStepText(step: NonNullable<OrchestrationV2ThreadShell["c
   return sessionBoxStepText(sessionBoxActivity(step), step);
 }
 
+/** Shorter steps leave a row to the chat's last words, or it would flip with every test run. */
+const SILENT_STEP_MS = 5 * 60_000;
+
+/** The running step and its time once it has been silent for long since the chat's last words
+ * (epoch ms, 0 without any): those alone would then look stuck. Null while they say enough. */
+export function silentStep(
+  shell: Pick<OrchestrationV2ThreadShell, "currentStep">,
+  lastWordsAt: number,
+  now: number,
+): { readonly text: string; readonly forMs: number } | null {
+  const step = shell.currentStep;
+  if (!step?.running || !step.startedAt) return null;
+  const startedAt = DateTime.toEpochMillis(step.startedAt);
+  return now - startedAt >= SILENT_STEP_MS && lastWordsAt <= startedAt
+    ? { text: reportedStepText(step), forMs: now - startedAt }
+    : null;
+}
+
+/** What the chat's open question or approval waits for; null without one. */
+export function pendingRequestText(
+  shell: Pick<OrchestrationV2ThreadShell, "pendingRuntimeRequest">,
+): string | null {
+  const kind = shell.pendingRuntimeRequest?.kind;
+  if (kind === undefined || kind === "auth_refresh") return null;
+  return kind === "user_input" ? "Waiting for your answer" : "Waiting for approval";
+}
+
 /** Evidence behind the working timer. Use the same facts as the chat list,
  * without echoing command arguments, paths or any message body. */
 export function workStatusLines(shell: OrchestrationV2ThreadShell, now: number): string[] {
@@ -227,13 +268,8 @@ export function workStatusLines(shell: OrchestrationV2ThreadShell, now: number):
   const started = active ? DateTime.toEpochMillis(active) : null;
   const age = (time: number) =>
     now - time < 60_000 ? "just now" : formatElapsedLabel(now - time) + " ago";
-  if (shell.pendingRuntimeRequest && shell.pendingRuntimeRequest.kind !== "auth_refresh") {
-    return [
-      shell.pendingRuntimeRequest.kind === "user_input"
-        ? "Waiting for your answer"
-        : "Waiting for approval",
-    ];
-  }
+  const asks = pendingRequestText(shell);
+  if (asks !== null) return [asks];
   const lines: string[] = [];
   const step = shell.currentStep;
   if (live && step?.running) {
@@ -305,7 +341,15 @@ export function presentSessionBox(
   // A failed try that is followed by another one by itself is still work in progress.
   const triesAgain = runtimeStatus === "failed" && thread.runtime?.retryAt !== undefined;
   const working = triesAgain || (runtimeStatus !== null && ACTIVE_STATUSES.has(runtimeStatus));
-  const backgroundWaiting = runtimeStatus === "idle";
+  const tasks = thread.source.pendingBackgroundTasks ?? [];
+  const idle = runtimeStatus === "idle";
+  const watchesPullRequestOnly =
+    idle &&
+    tasks.length > 0 &&
+    tasks.every((task) => task.taskId.startsWith("pull-request-watch:"));
+  // Paused by a usage limit, its subagents go on by themselves: the chat is not done either.
+  const backgroundWaiting =
+    idle || (!working && runtimeStatus !== "failed" && hasPausedSubagents(tasks));
   const failed =
     runtimeStatus === "failed" && !triesAgain && thread.runtime?.lastErrorClass !== "usage_limit";
   const limited =
@@ -330,13 +374,35 @@ export function presentSessionBox(
   };
   const reason = needsYouReason(needsYouInput);
   const step = thread.source.currentStep ?? null;
-  const activity: SessionBoxActivity | null = working
-    ? step
-      ? sessionBoxActivity({ itemType: step.itemType, detail: step.detail })
-      : "thinking"
-    : backgroundWaiting
+  // A turn that is open but does nothing now says so, in the words the chat list uses.
+  const turnWaits = working ? turnWait(thread.source) : null;
+  const pauseText = !working
+    ? null
+    : triesAgain
+      ? providerRetryLabel(
+          thread.runtime?.retryAt ?? "",
+          context.now,
+          context.formatClockTime,
+          turnWaits,
+        )
+      : turnWaits !== null
+        ? turnWaitLabel(turnWaits)
+        : quietTurnLabel(quietTurnSince(thread.source, Date.parse(thread.updatedAt)), context.now);
+  // Its folder or its agent is still being made ready, which can take minutes: nobody thinks yet.
+  const startsWork =
+    working &&
+    !step?.running &&
+    (thread.source.activityRunStatus === "preparing" ||
+      thread.source.activityRunStatus === "starting");
+  const activity: SessionBoxActivity | null = !working
+    ? backgroundWaiting
       ? "waiting"
-      : null;
+      : null
+    : pauseText !== null
+      ? "waiting"
+      : step
+        ? sessionBoxActivity({ itemType: step.itemType, detail: step.detail })
+        : "thinking";
   const picked = thread.source.boxFace ?? null;
   const face =
     context.face ??
@@ -371,16 +437,36 @@ export function presentSessionBox(
   const age = relativeAge(completedAt ?? epoch(thread.updatedAt), context.now);
   // A chat that reports its own stages says more with the stage it is on ("Draw the phone
   // cards") than with its latest step ("Running a command").
-  const stage = working
-    ? (thread.source.liveProgress?.stages.find((item) => item.status === "active")?.title.trim() ??
-      "")
-    : "";
+  const stage =
+    working && pauseText === null
+      ? (thread.source.liveProgress?.stages
+          .find((item) => item.status === "active")
+          ?.title.trim() ?? "")
+      : "";
+  // "12 subagents running" says who the chat waits for; "Waiting" could be for the user.
+  const team = activeSubagentProgress(tasks, context.formatClockTime);
+  const teamRuns = (thread.source.longRunningWork?.runningSubagentCount ?? team.running) > 0;
+  const waitsFor = !backgroundWaiting
+    ? pauseText
+    : watchesPullRequestOnly
+      ? (tasks[0]?.description ?? null)
+      : ((teamRuns
+          ? null
+          : (team.pausedLine ?? team.heldLine ?? presentBackgroundWaitInThreadRow(tasks))) ??
+        longRunningStatusForShell({
+          runtimeStatus: null,
+          workingStartedAt: null,
+          pendingBackgroundTasks: tasks,
+          longRunningWork: thread.source.longRunningWork,
+          nowMs: context.now,
+        }));
   const status = asking
     ? REASON_TEXT[reason ?? "question"]
     : activity !== null
       ? stage !== ""
         ? stage
-        : sessionBoxStepText(activity, working ? step : null)
+        : (waitsFor ??
+          (startsWork ? "Starting work" : sessionBoxStepText(activity, working ? step : null)))
       : limited
         ? "Hit a usage limit"
         : failed
@@ -395,11 +481,16 @@ export function presentSessionBox(
         : failed
           ? REASON_TEXT.failed
           : age;
-  const since = working
-    ? step?.startedAt
-      ? DateTime.formatIso(step.startedAt)
-      : (thread.runtime?.activityStartedAt ?? null)
-    : null;
+  const waitingSince = turnWaits?.sinceMs ?? null;
+  const since = !working
+    ? null
+    : pauseText !== null
+      ? waitingSince !== null
+        ? DateTime.formatIso(DateTime.makeUnsafe(waitingSince))
+        : null
+      : step?.startedAt
+        ? DateTime.formatIso(step.startedAt)
+        : (thread.runtime?.activityStartedAt ?? null);
   return {
     label,
     now: thread.source.latestRequest ?? null,
@@ -414,6 +505,15 @@ export function presentSessionBox(
     tone,
     since,
     score: needsYouScore(needsYouInput),
+    ...(working
+      ? {
+          awayScore: needsYouScore({
+            ...needsYouInput,
+            working: false,
+            completedAt: epoch(thread.updatedAt),
+          }),
+        }
+      : {}),
     mascot:
       pendingRequest !== null || tone === "asking"
         ? "waiting"
@@ -424,7 +524,24 @@ export function presentSessionBox(
             : context.unseen
               ? "done"
               : "idle",
+    ...(watchesPullRequestOnly ? { watchesPullRequestOnly } : {}),
   };
+}
+
+export type SessionBoxGroup = "needsYou" | "working" | "recent";
+
+/**
+ * Where a box stands. A lead whose turn ended while its subagents or monitors still run is at
+ * work: it goes on by itself, as Overview's "In progress" says too, and has nothing to show yet.
+ * One that is done and only has its pull request watched would count as working for days.
+ */
+export function sessionBoxGroup(
+  box: Pick<SessionBoxPresentation, "tone" | "activity" | "watchesPullRequestOnly">,
+  needsYou: boolean,
+): SessionBoxGroup {
+  if (needsYou) return "needsYou";
+  if (box.tone === "working") return "working";
+  return box.activity === "waiting" && !box.watchesPullRequestOnly ? "working" : "recent";
 }
 
 /** Most-needed first; equal scores keep the most recently active first. */
@@ -473,8 +590,10 @@ export function sessionBoxSiblingShare(titles: ReadonlyArray<string>): ReadonlyM
 
 // Retain only the values that affect the paintings, without retaining shell rows.
 interface FaceInput {
+  readonly environmentId: string;
   readonly id: string;
   readonly title: string;
+  readonly topic: SessionBoxTopic;
   readonly createdAt: string;
   readonly preferred: string | null | undefined;
 }
@@ -516,12 +635,14 @@ export function sessionBoxFaceThreads<
 }
 
 /**
- * Paintings for the full chat set, keyed by thread id: chats on the same topic get
- * different ones (`sessionBoxFaces`). Activity and ordering leave their paintings
- * unchanged.
+ * Paintings for the full chat set, keyed by thread id: a computer's chats on the same topic
+ * get different ones (`sessionBoxFaces`). Activity and ordering leave their paintings
+ * unchanged, and so do the chats of a computer that answers later or not at all.
  */
 export function sessionBoxFacesFor(
-  threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "title" | "createdAt" | "source">>,
+  threads: ReadonlyArray<
+    Pick<EnvironmentThreadShell, "environmentId" | "id" | "title" | "createdAt" | "source">
+  >,
 ): ReadonlyMap<string, SessionBoxIconId> {
   const previous = lastFaces;
   if (previous && previous.inputs.length === threads.length) {
@@ -529,6 +650,7 @@ export function sessionBoxFacesFor(
       const row = previous.inputs[index]!;
       return (
         row.id === thread.id &&
+        row.environmentId === thread.environmentId &&
         row.title === thread.title &&
         row.createdAt === thread.createdAt &&
         row.preferred === thread.source.boxFace
@@ -549,6 +671,7 @@ export function sessionBoxFacesFor(
         const row = previous.byId.get(thread.id);
         if (
           row === undefined ||
+          row.environmentId !== thread.environmentId ||
           row.title !== thread.title ||
           row.createdAt !== thread.createdAt ||
           row.preferred !== thread.source.boxFace
@@ -563,6 +686,7 @@ export function sessionBoxFacesFor(
   }
   const previousSize = topicByTitle.size;
   const inputs = threads.map((thread) => ({
+    environmentId: thread.environmentId,
     id: thread.id,
     title: thread.title,
     topic: topicOf(thread.title),
@@ -570,8 +694,15 @@ export function sessionBoxFacesFor(
     preferred: thread.source.boxFace,
   }));
   const byId = new Map<string, FaceInput>();
-  for (const input of inputs) byId.set(input.id, input);
-  lastFaces = { inputs, byId, faces: sessionBoxFaces(inputs) };
+  const byComputer = new Map<string, FaceInput[]>();
+  for (const input of inputs) {
+    byId.set(input.id, input);
+    const chats = byComputer.get(input.environmentId);
+    if (chats) chats.push(input);
+    else byComputer.set(input.environmentId, [input]);
+  }
+  const faces = new Map([...byComputer.values()].flatMap((chats) => [...sessionBoxFaces(chats)]));
+  lastFaces = { inputs, byId, faces };
   // Prune after a miss. Clearing mid-list makes every reorder of a long
   // list rerun topic classification. Filtering alone can reuse the titles.
   if (topicByTitle.size > 4096 && topicByTitle.size > previousSize) {
@@ -616,7 +747,8 @@ export function presentSessionBoxCached(
     cached.context.siblingShare === context.siblingShare &&
     cached.context.compact === context.compact &&
     cached.context.face === context.face &&
-    cached.context.hasUnsentDraft === context.hasUnsentDraft
+    cached.context.hasUnsentDraft === context.hasUnsentDraft &&
+    cached.context.formatClockTime === context.formatClockTime
   ) {
     return cached.box;
   }

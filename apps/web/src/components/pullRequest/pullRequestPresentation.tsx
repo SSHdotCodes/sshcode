@@ -1,3 +1,5 @@
+import { usePullRequestPerson } from "./pullRequestNames";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { Spinner } from "~/components/ui/spinner";
 import type {
   PullRequestActor,
@@ -57,6 +59,7 @@ export function PullRequestLabelChip({
   className?: string;
   children?: ReactNode;
 }) {
+  const name = usePrivacyLabel()("Tag", label.name.toLowerCase(), label.name);
   const color = pullRequestLabelColor(label.color);
   return (
     <Badge
@@ -65,7 +68,7 @@ export function PullRequestLabelChip({
       className={cn("min-w-0 max-w-40 shrink justify-start", className)}
       {...(color ? { style: { "--label": color } as CSSProperties } : {})}
     >
-      <span className="truncate">{label.name}</span>
+      <span className="truncate">{name}</span>
       {children}
     </Badge>
   );
@@ -423,8 +426,7 @@ export function PullRequestActorAvatar({
   actor: PullRequestActor | null;
   className?: string;
 }) {
-  const login = actor?.login ?? "ghost";
-  const avatarUrl = actor?.avatarUrl ?? null;
+  const { login, avatarUrl } = usePullRequestPerson(actor);
   const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
   return avatarUrl === null || failedAvatarUrl === avatarUrl ? (
     // Not every host reports an avatar, and a private host may refuse the browser's request.
@@ -471,7 +473,7 @@ export function PullRequestActorLabel({
   threadRef?: ScopedThreadRef | null;
 }) {
   const openLink = useOpenLink(threadRef);
-  const login = actor?.login ?? "ghost";
+  const { login, tooltip: person } = usePullRequestPerson(actor);
   const label = (
     <span className={cn("flex min-w-0 items-center", variant === "label" && "gap-1.5")}>
       <PullRequestActorAvatar actor={actor} />
@@ -510,7 +512,7 @@ export function PullRequestActorLabel({
         {label}
       </TooltipTrigger>
       <TooltipPopup side="top">
-        {actor?.name && actor.name !== login ? `${actor.name} (@${login})` : login}
+        {person}
         {profileUrl ? " · Open profile" : ""}
       </TooltipPopup>
     </Tooltip>

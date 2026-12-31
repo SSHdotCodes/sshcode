@@ -31,6 +31,8 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import { threadMediaOriginalResource } from "@t3tools/client-runtime/thread-media";
+import { encodeThreadHistoryCursor } from "./threadHistoryPaging.ts";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
@@ -95,6 +97,21 @@ const PARENT = ThreadId.make("thread:compact-transport:parent");
 const FORK = ThreadId.make("thread:compact-transport:fork");
 const LONG = ThreadId.make("thread:compact-transport:long");
 const BODIES = ThreadId.make("thread:compact-transport:bodies");
+const photo = {
+  type: "image",
+  id: "photo",
+  name: "screen.jpg",
+  mimeType: "image/jpeg",
+  sizeBytes: 8000,
+  sentSize: { width: 600, height: 400 },
+  original: {
+    name: "screen.png",
+    mimeType: "image/png",
+    sizeBytes: 80000,
+    width: 2400,
+    height: 1600,
+  },
+} as const;
 const parentRun = RunId.make("run:compact-transport:parent");
 const longRun = RunId.make("run:compact-transport:long");
 const bodiesRun = RunId.make("run:compact-transport:bodies");
@@ -291,7 +308,7 @@ function bodiesEvents(at: DateTime.Utc): OrchestrationV2DomainEvent[] {
         nodeId: null,
         role,
         text,
-        attachments: [],
+        attachments: role === "user" ? [photo] : [],
         streaming: false,
         createdBy: role === "user" ? "user" : "agent",
         creationSource: role === "user" ? "web" : "provider",
@@ -309,7 +326,7 @@ function bodiesEvents(at: DateTime.Utc): OrchestrationV2DomainEvent[] {
       messageId: MessageId.make(`message:${bodiesRun}`),
       inputIntent: "turn_start",
       text: "Please fix the build.",
-      attachments: [],
+      attachments: [photo],
       createdBy: "user",
       creationSource: "web",
     }),
@@ -486,6 +503,95 @@ function itemIds(projection: OrchestrationV2ThreadProjection): string[] {
 }
 
 it.layer(TestLayer)("compact bounded snapshot transport", (it) => {
+  it.effect("only a reader asking for a jump can receive a gap before its cursor", () =>
+    withHttp(async (get) => {
+      const anchorId = `turn-item:${LONG}:tool-89`;
+      const cursor = encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: LONG,
+        sourceItemId: anchorId,
+        position: 90,
+      });
+      const target = `turn-item:${LONG}:tool-1`;
+      const path = `/api/orchestration/threads/${encodeURIComponent(LONG)}/history?cursor=${cursor}&throughEntryId=${encodeURIComponent(target)}&view=conversation&includeActivityOnMiss=1&compactIds=1`;
+      const legacy = decodeHistoryPage(await (await get(path)).text());
+      assert.notProperty(legacy, "jump");
+      const page = decodeHistoryPage(await (await get(`${path}&around=1`)).text());
+      assert.strictEqual(page.jump?.anchor.id, anchorId);
+      assert.isTrue(page.items.some((row) => row.sourceItemId === target));
+      assert.strictEqual(page.includesActivity, true);
+      assert.isBelow(page.items.at(-1)!.item.ordinal, 90);
+      assert.strictEqual(
+        page.jump?.next.id,
+        `turn-item:${LONG}:tool-${page.items.at(-1)!.item.ordinal - 1}`,
+      );
+    }),
+  );
+
+  it.effect("sends fork jumps only to clients that can order different chats", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const at = yield* DateTime.now;
+      const child = ThreadId.make("thread:jump-fork");
+      const created = threadCreated(child, at, longRun);
+      if (created.type !== "thread.created") return;
+      yield* projections.apply({
+        ...created,
+        payload: {
+          ...created.payload,
+          forkedFrom: { type: "run", threadId: LONG, runId: longRun },
+        },
+      });
+      yield* projections.apply(itemUpdated(child, null, "tail", 1, at));
+      yield* withHttp(async (get) => {
+        const cursor = encodeThreadHistoryCursor({
+          snapshotSequence: 0,
+          sourceThreadId: child,
+          sourceItemId: `turn-item:${child}:tail`,
+          position: 2,
+        });
+        const target = `turn-item:${LONG}:tool-1`;
+        const path = `/api/orchestration/threads/${encodeURIComponent(child)}/history?cursor=${cursor}&throughEntryId=${encodeURIComponent(target)}&compactIds=1`;
+        for (const suffix of ["", "&around=1"]) {
+          const legacy = decodeHistoryPage(await (await get(path + suffix)).text());
+          assert.notProperty(legacy, "jump");
+          assert.strictEqual(legacy.items.at(-1)?.item.type, "fork");
+        }
+        const page = decodeHistoryPage(await (await get(`${path}&around=2`)).text());
+        assert.deepEqual(page.jump?.forkOrder, [LONG, child]);
+        assert.equal(page.jump?.anchor.threadId, child);
+        assert.equal(page.jump?.next.threadId, LONG);
+        assert.isTrue(page.items.some((row) => row.sourceItemId === target));
+      });
+    }),
+  );
+
+  it.effect("older gallery pictures still offer the full-size original", () =>
+    withHttp(async (get) => {
+      const cursor = encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: BODIES,
+        sourceItemId: `turn-item:${BODIES}:task`,
+        position: 1,
+      });
+      const response = await get(
+        `/api/orchestration/threads/${encodeURIComponent(BODIES)}/media?cursor=${cursor}`,
+      );
+      assert.strictEqual(response.status, 200);
+      const { items } = decodeThreadMediaPage(await response.text());
+      assert.lengthOf(items, 1);
+      assert.deepEqual(items[0]!.original, photo.original);
+      assert.deepEqual(items[0]!.sentSize, photo.sentSize);
+      assert.deepEqual(threadMediaOriginalResource(items[0]!), {
+        _tag: "attachment",
+        attachmentId: photo.id,
+        fileName: photo.original.name,
+        mimeType: photo.original.mimeType,
+        original: true,
+      });
+    }),
+  );
+
   describe.each([
     ["fork", FORK],
     ["long run with a retained interrupt request", LONG],

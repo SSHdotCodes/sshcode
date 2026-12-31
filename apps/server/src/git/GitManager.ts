@@ -79,10 +79,12 @@ import {
 } from "../textGeneration/TextGenerationPresets.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { OTHER_REPOSITORY_SETTING } from "../project/ownSetupCommand.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef, parseConfiguredRemoteUrls } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
+import { switchLosesUnfinishedWork } from "./unfinishedGitWork.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type { GitManagerServiceError } from "@t3tools/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -282,6 +284,7 @@ interface BranchHeadContext {
   isCrossRepository: boolean;
   /** Its upstream is another branch of this repository, which says nothing about where it is pushed. */
   followsLocalBranch: boolean;
+  remoteReadFailed: boolean;
 }
 
 /** What Git calls the remote of a branch whose upstream is a local one. */
@@ -620,7 +623,10 @@ function sanitizeProgressText(value: string): string | null {
   return sliceTextPrefix(trimmed, MAX_PROGRESS_TEXT_LENGTH).trimEnd();
 }
 
+type CommitFiles = Pick<GitRunStackedActionInput, "filePaths" | "reviewedPaths">;
+
 interface CommitAndBranchSuggestion {
+  stagedBefore: string;
   tree: string;
   joins: string;
   subject: string;
@@ -957,6 +963,76 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     return undefined;
   });
 
+  /**
+   * A pull request from a repository the owner has no remote for, with the remotes there are.
+   * Null for every other one: the owner's fork, which they push from, is a remote of their own.
+   */
+  const strangersPullRequest = Effect.fn("strangersPullRequest")(function* (
+    cwd: string,
+    pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
+  ) {
+    if (pullRequest.isCrossRepository !== true) return null;
+    const head = resolveHeadRepositoryNameWithOwner(pullRequest)?.toLowerCase() ?? null;
+    const own = new Set<string>();
+    for (const name of yield* remoteNames(cwd)) {
+      if (
+        (yield* readConfigValueNullable(cwd, `remote.${name}.${OTHER_REPOSITORY_SETTING}`)) !== null
+      )
+        continue;
+      own.add(name);
+      const { repositoryNameWithOwner } = yield* resolveRemoteRepositoryContext(cwd, name);
+      if (head !== null && repositoryNameWithOwner?.toLowerCase() === head) return null;
+    }
+    return { head, own };
+  });
+  const remoteNames = (cwd: string) =>
+    gitCore
+      .execute({
+        operation: "GitManager.strangersPullRequest.remotes",
+        cwd,
+        args: ["remote"],
+        timeoutMs: 5_000,
+      })
+      .pipe(Effect.map((result) => result.stdout.split("\n").filter((name) => name !== "")));
+
+  /**
+   * Marks the branch a stranger's pull request was checked out on, and the remote added for the
+   * fork. A setup command waits there to be entered, whatever its words (ownSetupCommand.ts).
+   * Best effort: an unmarked checkout is treated as before.
+   */
+  const markStrangersPullRequest = (
+    cwd: string,
+    stranger: Effect.Success<ReturnType<typeof strangersPullRequest>>,
+    branch: string | null,
+  ) =>
+    stranger === null || branch === null
+      ? Effect.void
+      : Effect.gen(function* () {
+          const set = (key: string, value: string) =>
+            gitCore.execute({
+              operation: "GitManager.markStrangersPullRequest",
+              cwd,
+              args: ["config", key, value],
+              timeoutMs: 5_000,
+            });
+          yield* set(`branch.${branch}.${OTHER_REPOSITORY_SETTING}`, stranger.head ?? "true");
+          // The remote this checkout added for the fork: the one the branch follows, or by name.
+          const followed = yield* readConfigValueNullable(cwd, `branch.${branch}.remote`);
+          for (const name of yield* remoteNames(cwd)) {
+            if (stranger.own.has(name)) continue;
+            const { repositoryNameWithOwner } = yield* resolveRemoteRepositoryContext(cwd, name);
+            if (
+              name === followed ||
+              (stranger.head !== null && repositoryNameWithOwner?.toLowerCase() === stranger.head)
+            )
+              yield* set(`remote.${name}.${OTHER_REPOSITORY_SETTING}`, "true");
+          }
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("GitManager.markStrangersPullRequest failed", { cwd, branch, cause }),
+          ),
+        );
+
   const configurePullRequestHeadUpstreamBase = Effect.fn("configurePullRequestHeadUpstream")(
     function* (
       cwd: string,
@@ -1191,7 +1267,9 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       hasPrimaryRemote: details.primaryRemoteName !== null,
       isDefaultRef: details.isDefaultBranch,
       refName: details.branch,
+      ...(details.isRepo ? { headCommit: details.headCommit ?? null } : {}),
       hasWorkingTreeChanges: details.hasWorkingTreeChanges,
+      ...(details.unfinishedWork ? { unfinishedWork: details.unfinishedWork } : {}),
       workingTree: details.workingTree,
       ...(details.branchChanges ? { branchChanges: details.branchChanges } : {}),
     } satisfies VcsStatusLocalResult;
@@ -1292,15 +1370,6 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
           details,
         );
         if (!lookup) {
-          return { latest: null, headContext };
-        }
-        // Only skip when the branch is untracked as well: anything carrying a
-        // remote upstream keeps the old behaviour.
-        if (
-          details.localBranchExists &&
-          (details.upstreamRef === null || headContext.followsLocalBranch) &&
-          (yield* isUnpublishedBranch(cwd, headContext))
-        ) {
           return { latest: null, headContext };
         }
         const latest = yield* findLatestPrForHeadContext(cwd, headContext, onlyFromForks);
@@ -1589,9 +1658,11 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
   ) {
     const configuredRemoteName =
       details.remoteName ??
-      (yield* readConfigValueNullable(cwd, `branch.${details.branch}.remote`));
+      (yield* gitCore
+        .readConfigValue(cwd, `branch.${details.branch}.remote`)
+        .pipe(Effect.orElseSucceed(() => undefined)));
     const followsLocalBranch = configuredRemoteName === LOCAL_REMOTE;
-    const remoteName = followsLocalBranch ? null : configuredRemoteName;
+    const remoteName = followsLocalBranch ? null : (configuredRemoteName ?? null);
     const headBranchFromUpstream =
       details.upstreamRef && !followsLocalBranch
         ? extractBranchNameFromRemoteRef(details.upstreamRef, { remoteName })
@@ -1658,6 +1729,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       headRepositoryOwnerLogin: remoteRepository.ownerLogin,
       isCrossRepository,
       followsLocalBranch,
+      remoteReadFailed: configuredRemoteName === undefined,
     } satisfies BranchHeadContext;
   });
 
@@ -1749,6 +1821,9 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       const oid = oidByRef.get(`refs/remotes/${name}/${branch}`);
       return oid ? [{ name, oid }] : [];
     });
+    // Only a successful read with no matching tracking ref can rule out a push.
+    // An ambiguous fork or failed probe must still reach the host.
+    if (remoteRefs.length === 0) return { kind: "untracked" } as const;
     const exactRemotes = remoteRefs.filter((remote) => remote.oid === localOid);
     if (exactRemotes.length > 1) return null;
     let remoteName = exactRemotes[0]?.name;
@@ -1790,7 +1865,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     }
     if (remoteName === undefined) return null;
     const remoteUrl = yield* readConfigValueNullable(cwd, `remote.${remoteName}.url`);
-    return remoteUrl === null ? null : remoteName;
+    return remoteUrl === null ? null : ({ kind: "published", remoteName } as const);
   });
 
   /** Whether the branch and its upstream name the same commit, as after a push to it. */
@@ -1831,19 +1906,27 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       upstreamRef: string | null;
       defaultBranch: string | null;
       remoteName?: string;
+      localBranchExists?: boolean;
     },
   ) {
     const headContext = yield* resolveBranchHeadContext(cwd, details);
     if (details.upstreamRef === null || headContext.followsLocalBranch) {
-      const remoteName = yield* findPublishedBranchRemote(cwd, details.branch).pipe(
+      const published = yield* findPublishedBranchRemote(cwd, details.branch).pipe(
         Effect.orElseSucceed(() => null),
       );
-      if (remoteName !== null && remoteName !== headContext.remoteName) {
+      if (
+        published?.kind === "untracked" &&
+        details.localBranchExists === true &&
+        (yield* isUnpublishedBranch(cwd, headContext))
+      ) {
+        return { headContext, lookup: false };
+      }
+      if (published?.kind === "published" && published.remoteName !== headContext.remoteName) {
         return {
           headContext: yield* resolveBranchHeadContext(cwd, {
             branch: details.branch,
             upstreamRef: null,
-            remoteName,
+            remoteName: published.remoteName,
           }),
           lookup: true,
         };
@@ -1867,7 +1950,9 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     const remoteName = yield* (
       upstreamHeadIsBase && !isCrossRepository
         ? findRemoteTrackingRemote(cwd, details.branch, headContext.remoteName)
-        : findPublishedBranchRemote(cwd, details.branch)
+        : findPublishedBranchRemote(cwd, details.branch).pipe(
+            Effect.map((found) => (found?.kind === "published" ? found.remoteName : null)),
+          )
     ).pipe(Effect.orElseSucceed(() => null));
     if (remoteName === null) {
       return {
@@ -1885,54 +1970,26 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     return { headContext: ownNameContext, lookup: true };
   });
 
-  /**
-   * Whether git has no record of this branch on any remote, so a change request
-   * cannot exist for it and asking the provider is a guaranteed-empty API call.
-   *
-   * `git push` writes the remote-tracking ref even without `-u` (how most
-   * terminal and agent pushes land), and configured upstream metadata survives
-   * when a merged change request's remote branch is deleted. Together they
-   * distinguish branches known to have reached a host from genuinely local
-   * branches. The remote ref check includes names containing slashes. A
-   * repository that tracks no remotes at all cannot answer the question,
-   * because then every branch looks unpublished; it, and any failed probe,
-   * keeps the lookup.
-   */
+  // No tracking ref matches. Keep the lookup if a deleted branch left its upstream
+  // config behind, if the checkout tracks no remotes at all, or if a probe failed.
   const isUnpublishedBranch = Effect.fn("isUnpublishedBranch")(function* (
     cwd: string,
-    headContext: Pick<BranchHeadContext, "headBranch" | "localBranch">,
+    head: BranchHeadContext,
   ) {
-    if (headContext.headBranch.length === 0) {
-      return false;
-    }
-    const matchesRef = (pattern: string) =>
-      gitCore
-        .execute({
-          operation: "GitManager.isUnpublishedBranch",
-          cwd,
-          args: ["for-each-ref", "--count=1", "--format=%(refname)", pattern],
-          timeoutMs: 5_000,
-        })
-        .pipe(Effect.map((result) => result.stdout.trim().length > 0));
-
+    if (head.remoteReadFailed || !head.headBranch) return false;
     return yield* Effect.gen(function* () {
-      const [configuredRemote, configuredMerge] = yield* Effect.all(
-        [
-          gitCore.readConfigValue(cwd, `branch.${headContext.localBranch}.remote`),
-          gitCore.readConfigValue(cwd, `branch.${headContext.localBranch}.merge`),
-        ],
-        { concurrency: "unbounded" },
-      );
-      // "." is this repository: the branch tracks another local one.
-      if (configuredRemote !== null && configuredRemote !== "." && configuredMerge !== null) {
+      if (
+        head.remoteName !== null &&
+        (yield* gitCore.readConfigValue(cwd, `branch.${head.localBranch}.merge`)) !== null
+      )
         return false;
-      }
-
-      const [tracksAnyRemote, trackedRemote] = yield* Effect.all(
-        [matchesRef("refs/remotes"), findRemoteTrackingRemote(cwd, headContext.headBranch, null)],
-        { concurrency: "unbounded" },
-      );
-      return tracksAnyRemote && trackedRemote === null;
+      const first = yield* gitCore.execute({
+        operation: "GitManager.isUnpublishedBranch",
+        cwd,
+        args: ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"],
+        timeoutMs: 5_000,
+      });
+      return first.stdout.trim().length > 0;
     }).pipe(Effect.orElseSucceed(() => false));
   });
 
@@ -2030,7 +2087,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
 
     if (result.action !== "commit") {
       // Everything asked for is done by now, so a folder in use must not report it as failed.
-      const finalStatus = yield* gitCore.statusDetails(cwd).pipe(Effect.orElseSucceed(() => null));
+      const finalStatus = yield* gitCore.branchStatus(cwd).pipe(Effect.orElseSucceed(() => null));
       if (finalStatus?.branch) {
         finalBranchContext = {
           branch: finalStatus.branch,
@@ -2190,17 +2247,25 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       commitMessage?: string;
       /** When true, also produce a semantic feature branch name. */
       includeBranch?: boolean;
-      filePaths?: readonly string[];
+      files: CommitFiles;
       settings: SourceControlTextGenerationSettings;
     }) {
-      const context = yield* gitCore.prepareCommitContext(input.cwd, input.filePaths);
+      const context = yield* gitCore.prepareCommitContext(
+        input.cwd,
+        input.files.filePaths,
+        input.files.filePaths ?? input.files.reviewedPaths,
+      );
       if (!context) {
         return null;
       }
 
-      const customCommit = parseCustomCommitMessage(input.commitMessage ?? "");
+      // A message written from the diff would claim everything the other branch did.
+      const customCommit =
+        parseCustomCommitMessage(input.commitMessage ?? "") ??
+        parseCustomCommitMessage(context.mergeMessage ?? "");
       if (customCommit) {
         return {
+          stagedBefore: context.stagedBefore,
           tree: context.tree,
           joins: context.joins,
           subject: customCommit.subject,
@@ -2225,6 +2290,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
         .pipe(Effect.map((result) => sanitizeCommitMessage(result)));
 
       return {
+        stagedBefore: context.stagedBefore,
         tree: context.tree,
         joins: context.joins,
         subject: generated.subject,
@@ -2241,9 +2307,9 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     action: "commit" | "commit_push" | "commit_push_pr",
     branch: string | null,
     parent: string | null,
-    commitMessage?: string,
-    preResolvedSuggestion?: CommitAndBranchSuggestion,
-    filePaths?: readonly string[],
+    commitMessage: string | undefined,
+    preResolvedSuggestion: CommitAndBranchSuggestion | undefined,
+    files: CommitFiles,
     progressReporter?: GitActionProgressReporter,
     actionId?: string,
   ) {
@@ -2271,7 +2337,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
         cwd,
         branch,
         ...(commitMessage ? { commitMessage } : {}),
-        ...(filePaths ? { filePaths } : {}),
+        files,
         settings,
       });
     }
@@ -2333,8 +2399,13 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       timeoutMs: COMMIT_TIMEOUT_MS,
       // Another chat or a terminal can switch the checkout while the message is written.
       expectedBranch: branch,
-      expectedCommit: { parent, tree: suggestion.tree, joins: suggestion.joins },
-      stage: filePaths ? { filePaths } : {},
+      expectedCommit: {
+        parent,
+        tree: suggestion.tree,
+        joins: suggestion.joins,
+        stagedBefore: suggestion.stagedBefore,
+      },
+      stage: files.filePaths ? { filePaths: files.filePaths } : {},
       ...(commitProgress ? { progress: commitProgress } : {}),
     });
     if (currentHookName !== null) {
@@ -2416,7 +2487,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
   ) {
     const provider = yield* sourceControlProvider(cwd);
     const terms = getChangeRequestTerminologyForKind(provider.kind);
-    const details = yield* gitCore.statusDetails(cwd);
+    const details = yield* gitCore.branchStatus(cwd);
     const branch = details.branch ?? fallbackBranch;
     if (!branch) {
       return yield* new GitManagerError({
@@ -2654,6 +2725,22 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       prLookupGitStateByKey.set(entryKey, { readAtMs, result, missingCheckout });
       return yield* Effect.fromResult(result);
     });
+  const listPrRemotes = (cwd: string, fresh: boolean) =>
+    rememberPrLookupGitState(
+      cwd,
+      "remotes",
+      fresh,
+      gitCore
+        .execute({ operation: "GitManager.branchPullRequest.remotes", cwd, args: ["remote"] })
+        .pipe(Effect.map((result) => result.stdout)),
+    );
+  // A sweep starts many branches before the first listing can fill the checkout cache.
+  // Share that read and its original timestamp only while it is running.
+  const pendingRemoteListings = yield* Cache.make({
+    capacity: PR_LOOKUP_CACHE_CAPACITY,
+    timeToLive: Duration.zero,
+    lookup: (cwd: string) => listPrRemotes(cwd, false),
+  });
   const settledPrLookupByBranchKey = new Map<
     string,
     { readonly url: string; readonly fingerprint: string; readonly confirmedAtMs: number }
@@ -2673,6 +2760,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     for (const key of prLookupFailureStreakByKey.keys()) {
       if (key.startsWith(prefix)) prLookupFailureStreakByKey.delete(key);
     }
+    yield* Cache.invalidate(pendingRemoteListings, cacheCwd);
     for (const key of stale) yield* Cache.invalidate(prLookupCache, key);
   });
   const resolvePrLookupRepositoryIdentity = Effect.fn("resolvePrLookupRepositoryIdentity")(
@@ -2751,16 +2839,11 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
   ) {
     const remember = (key: string, read: Effect.Effect<string | null, GitCommandError>) =>
       rememberPrLookupGitState(cacheCwd, key, options.freshGitState, read);
-    const remotes = yield* remember(
-      "remotes",
-      gitCore
-        .execute({
-          operation: "GitManager.branchPullRequest.remotes",
-          cwd: cacheCwd,
-          args: ["remote"],
-        })
-        .pipe(Effect.map((result) => result.stdout)),
-    );
+    const remotes = options.freshGitState
+      ? yield* Cache.invalidate(pendingRemoteListings, cacheCwd).pipe(
+          Effect.andThen(listPrRemotes(cacheCwd, true)),
+        )
+      : yield* Cache.get(pendingRemoteListings, cacheCwd);
     const remoteNames = (remotes ?? "")
       .split("\n")
       .map((remoteName) => remoteName.trim())
@@ -2912,22 +2995,11 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       repositoryKey: pullRequestRepositoryKey(latest.url),
     };
   });
-  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
-    "branchPullRequest",
-  )(function* ({ cwd, branch }, options) {
-    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
-    // A failed checkout answers for all branches, even across sweep intervals
-    // and turn-end refreshes. Keep the error: "no PR" could unlink a chat.
-    const remotesKey = `${cacheCwd}\u0000remotes`;
-    const previous = prLookupGitStateByKey.get(remotesKey);
-    if (previous?.missingCheckout && Result.isFailure(previous.result)) {
-      const mayHaveReturned = yield* mayHaveCheckout(cacheCwd);
-      if (prLookupGitStateByKey.get(remotesKey) === previous) {
-        if (!mayHaveReturned) return yield* Effect.fail(previous.result.failure);
-        // A replacement repository must not inherit the old refs or PR answers.
-        yield* invalidateStatus(cacheCwd);
-      }
-    }
+  const findBranchPullRequest = Effect.fn("branchPullRequest")(function* (
+    cacheCwd: string,
+    branch: string,
+    options: Parameters<GitManager["Service"]["branchPullRequest"]>[1],
+  ) {
     const refresh = options?.refresh === true;
     const freshGitState = refresh || options?.freshGitState === true;
     const pullRequest = yield* lookupBranchPullRequest(cacheCwd, branch, {
@@ -2968,6 +3040,25 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     }
     return confirmed;
   });
+  // Untraced: the sweep asks every minute for each chat whose folder is gone.
+  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fnUntraced(
+    function* ({ cwd, branch }, options) {
+      const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+      // A failed checkout answers for all branches, even across sweep intervals
+      // and turn-end refreshes. Keep the error: "no PR" could unlink a chat.
+      const remotesKey = `${cacheCwd}\u0000remotes`;
+      const previous = prLookupGitStateByKey.get(remotesKey);
+      if (previous?.missingCheckout && Result.isFailure(previous.result)) {
+        const mayHaveReturned = yield* mayHaveCheckout(cacheCwd);
+        if (prLookupGitStateByKey.get(remotesKey) === previous) {
+          if (!mayHaveReturned) return yield* Effect.fail(previous.result.failure);
+          // A replacement repository must not inherit the old refs or PR answers.
+          yield* invalidateStatus(cacheCwd);
+        }
+      }
+      return yield* findBranchPullRequest(cacheCwd, branch, options);
+    },
+  );
   const invalidateLocalStatus: GitManager["Service"]["invalidateLocalStatus"] = Effect.fn(
     "invalidateLocalStatus",
   )(function* (cwd) {
@@ -3063,13 +3154,20 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       });
       const pullRequest = toResolvedPullRequest(pullRequestSummary);
 
+      const stranger = yield* strangersPullRequest(input.cwd, {
+        ...pullRequest,
+        ...toPullRequestHeadRemoteInfo(pullRequestSummary),
+      }).pipe(Effect.orElseSucceed(() => null));
+
       if (input.mode === "local") {
         yield* ensureNoTrackedChanges(input.cwd, pullRequest.number);
+        // Some hosts' own programs check it out, which ask Git for nothing more than that.
+        yield* gitCore.ensureMayLeaveCheckout(input.cwd);
         yield* (yield* sourceControlProvider(input.cwd)).checkoutChangeRequest({
           cwd: input.cwd,
           reference: normalizedReference,
         });
-        const details = yield* gitCore.statusDetails(input.cwd);
+        const details = yield* gitCore.branchStatus(input.cwd);
         const branch = details.branch ?? pullRequest.headBranch;
         yield* configurePullRequestHeadUpstream(
           input.cwd,
@@ -3079,6 +3177,8 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
           },
           branch,
         );
+        // Only the branch that is checked out: a name alone can be a branch of the owner's.
+        yield* markStrangersPullRequest(input.cwd, stranger, details.branch);
         return {
           pullRequest,
           branch,
@@ -3103,7 +3203,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       const ensureExistingWorktreeUpstream = Effect.fn("ensureExistingWorktreeUpstream")(function* (
         worktreePath: string,
       ) {
-        const details = yield* gitCore.statusDetails(worktreePath);
+        const details = yield* gitCore.branchStatus(worktreePath);
         yield* configurePullRequestHeadUpstream(
           worktreePath,
           {
@@ -3155,6 +3255,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
           );
 
         yield* ensureExistingWorktreeUpstream(worktreePath);
+        yield* markStrangersPullRequest(input.cwd, stranger, localPullRequestBranch);
 
         const refreshed = yield* gitCore
           // The pull request's own ref, because it is the only thing that certainly names its
@@ -3172,7 +3273,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
             // happened to be cut from.
             Effect.catch(() =>
               Effect.gen(function* () {
-                const details = yield* gitCore.statusDetails(worktreePath);
+                const details = yield* gitCore.branchStatus(worktreePath);
                 if (
                   details.upstreamRef === null ||
                   !details.upstreamRef.endsWith(`/${pullRequest.headBranch}`)
@@ -3341,6 +3442,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       if (keepsLocalBranch)
         return yield* reuseExistingWorktree(worktree.worktree.path, localPullRequestBranch, true);
       yield* ensureExistingWorktreeUpstream(worktree.worktree.path);
+      yield* markStrangersPullRequest(input.cwd, stranger, localPullRequestBranch);
       yield* maybeRunSetupScript(worktree.worktree.path);
 
       return {
@@ -3356,14 +3458,14 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     settings: SourceControlTextGenerationSettings,
     cwd: string,
     branch: string | null,
-    commitMessage?: string,
-    filePaths?: readonly string[],
+    commitMessage: string | undefined,
+    files: CommitFiles,
   ) {
     const suggestion = yield* resolveCommitAndBranchSuggestion({
       cwd,
       branch,
       ...(commitMessage ? { commitMessage } : {}),
-      ...(filePaths ? { filePaths } : {}),
+      files,
       includeBranch: true,
       settings,
     });
@@ -3380,7 +3482,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     const resolvedBranch = resolveAutoFeatureBranchName(existingBranchNames, preferredBranch);
 
     // The new branch starts at HEAD, so HEAD must not have moved while its name was written.
-    if ((yield* gitCore.statusDetails(cwd)).branch !== branch) {
+    if ((yield* gitCore.branchStatus(cwd)).branch !== branch) {
       return yield* new GitManagerError({
         operation: "runFeatureBranchStep",
         cwd,
@@ -3417,7 +3519,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
         GitRunStackedActionResult,
         GitManagerServiceError
       > {
-        const initialStatus = yield* gitCore.statusDetails(input.cwd);
+        const initialStatus = yield* gitCore.branchStatus(input.cwd);
         if (input.expectedBranch !== undefined && input.expectedBranch !== initialStatus.branch) {
           return yield* new GitManagerError({
             operation: "runStackedAction",
@@ -3435,6 +3537,15 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
             (!initialStatus.hasUpstream || initialStatus.aheadCount > 0));
         const wantsPr = input.action === "create_pr" || input.action === "commit_push_pr";
 
+        // Before a model writes the message and a branch is made that could not be switched to.
+        const unfinished = initialStatus.unfinishedWork?.kind;
+        if (input.featureBranch && unfinished !== undefined && unfinished !== "bisect") {
+          return yield* new GitManagerError({
+            operation: "runFeatureBranchStep",
+            cwd: input.cwd,
+            detail: switchLosesUnfinishedWork(unfinished),
+          });
+        }
         if (input.featureBranch && !wantsCommit) {
           return yield* new GitManagerError({
             operation: "runStackedAction",
@@ -3543,7 +3654,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
             input.cwd,
             initialStatus.branch,
             input.commitMessage,
-            input.filePaths,
+            input,
           );
           branchStep = result.branchStep;
           commitMessageForStep = result.resolvedCommitMessage;
@@ -3574,7 +3685,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
                   parent,
                   commitMessageForStep,
                   preResolvedCommitSuggestion,
-                  input.filePaths,
+                  input,
                   options?.progressReporter,
                   progress.actionId,
                 ),

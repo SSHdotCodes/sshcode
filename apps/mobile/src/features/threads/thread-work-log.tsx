@@ -58,7 +58,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { canContinueOnAnotherModel } from "@t3tools/shared/continueOnModel";
+import { canContinueOnAnotherModel, canTryAgain } from "@t3tools/shared/continueOnModel";
 import { ContinueOnModelButton } from "./ContinueOnModelButton";
 import { ReplaceProviderCredentialButton } from "./ReplaceProviderCredentialButton";
 import { toolActivityFaviconUrl, websiteLetterTile } from "@t3tools/shared/favicon";
@@ -73,6 +73,7 @@ import { XLogoIcon } from "../../components/XLogoIcon";
 import { cn } from "../../lib/cn";
 import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
 import {
+  agentExitLabel,
   type AgentSpawnSummary,
   formatItemFullDetail,
   type ThreadFeedActivity,
@@ -880,7 +881,10 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
     );
     const warning = failureItem.failure.class === "usage_limit";
     const message = automatic?.detail ?? summary ?? failureItem.failure.message;
-    const errorDetail = providerErrorDetails(failureItem.failure);
+    const exit = agentExitLabel(failureItem);
+    const errorDetail = exit
+      ? failureItem.failure.message
+      : providerErrorDetails(failureItem.failure);
     const verificationUrl = failureItem.failure.verificationUrl;
     const resetAt = failureItem.failure.resetAt;
     const resetTime = resetAt
@@ -893,10 +897,10 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
       : null;
     const label = warning
       ? `${summary ?? "Usage limit reached."}${resetTime ? ` Retry after ${resetTime}.` : ""}`
-      : (automatic?.label ?? row.summary);
+      : (exit ?? automatic?.label ?? row.summary);
     return (
       <WorkLogPressable
-        accessibilityLabel={warning ? label : `${row.summary}: ${message}`}
+        accessibilityLabel={warning || exit ? label : `${row.summary}: ${message}`}
         accessibilityHint="Long press to copy."
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
       >
@@ -934,7 +938,7 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
               </Text>
             </View>
           </View>
-          {!warning ? (
+          {!warning && !exit ? (
             <Text selectable className="ml-7.5 text-sm text-foreground">
               {message}
             </Text>
@@ -980,13 +984,17 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
                 threadId={failureItem.threadId}
                 runId={failureItem.runId}
               />
-              {canContinueOnAnotherModel(failureItem.failure.class) ? (
-                <ContinueOnModelButton
-                  environmentId={props.environmentId}
-                  threadId={failureItem.threadId}
-                  runId={failureItem.runId}
-                />
-              ) : null}
+              <ContinueOnModelButton
+                environmentId={props.environmentId}
+                threadId={failureItem.threadId}
+                runId={failureItem.runId}
+                sameModel={
+                  failureItem.failure.code !==
+                    ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE &&
+                  canTryAgain(failureItem.failure.class)
+                }
+                otherModels={canContinueOnAnotherModel(failureItem.failure.class)}
+              />
             </View>
           ) : null}
         </View>

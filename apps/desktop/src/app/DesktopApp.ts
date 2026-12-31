@@ -291,7 +291,7 @@ const startup = Effect.gen(function* () {
   yield* lifecycle.register;
   yield* clerk.configure;
 
-  yield* electronApp.whenReady.pipe(
+  yield* lifecycle.whenReady.pipe(
     Effect.withSpan("desktop.electron.whenReady"),
     Effect.catchCause((cause) => failStartup("whenReady", cause)),
   );

@@ -124,6 +124,8 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
         expect(descriptor.capabilities).toMatchObject({
           settledWorktreeCleanup: true,
           worktreeKeptPaths: true,
+          mcpServerCheck: true,
+          storageUse: true,
           storageCleanupRun: true,
           storageMaintenance: true,
           projectWorktreeCleanup: true,
@@ -224,6 +226,9 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       expect(first.environmentId).toBe(second.environmentId);
       expect(first.orchestrationProtocolVersion).toBe(ORCHESTRATION_PROTOCOL_VERSION);
       expect(second.capabilities.repositoryIdentity).toBe(true);
+      expect(second.capabilities.checkedEdits).toBe(true);
+      expect(second.capabilities.gitReviewedPaths).toBe(true);
+      expect(second.capabilities.gitEmptyMerge).toBe(true);
       expect(second.capabilities.connectionProbe).toBe(true);
       expect(second.capabilities.attachmentUploads).toBe(true);
       expect(second.capabilities.autoModelFeedback).toBeUndefined();

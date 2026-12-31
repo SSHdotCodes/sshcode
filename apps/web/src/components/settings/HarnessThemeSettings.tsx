@@ -1,3 +1,4 @@
+import { useThemeName } from "./ThemeName";
 import { isProviderDriverKind } from "@t3tools/contracts";
 import { HarnessMascot } from "../HarnessMascot";
 import { harnessMascotForDriver } from "@t3tools/shared/harnessMascots";
@@ -152,6 +153,7 @@ export function HarnessThemeSettings() {
         : { ...current, choices: { ...choices, [driver]: choice } };
     });
 
+  const themeName = useThemeName();
   const describeChoice = (choice: HarnessThemeChoice) => {
     const parsed = parseHarnessThemeChoice(choice);
     switch (parsed.kind) {
@@ -166,7 +168,7 @@ export function HarnessThemeSettings() {
       case "theme": {
         const definition = getThemeDefinition(parsed.themeId);
         return definition
-          ? { label: definition.label, hint: undefined, definition }
+          ? { label: themeName(definition), hint: undefined, definition }
           : { label: "Missing theme", hint: "uses default", definition: null };
       }
     }
@@ -252,7 +254,7 @@ export function HarnessThemeSettings() {
                         <HarnessThemeOptionLabel
                           appearance={resolvedTheme}
                           definition={definition}
-                          label={definition.label}
+                          label={themeName(definition)}
                         />
                       </SelectItem>
                     ))}

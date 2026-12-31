@@ -5,7 +5,7 @@ import * as Context from "effect/Context";
 import { withAutoTarget } from "../../AgentToolCatalog.ts";
 import { deferMcpCatalogFor } from "../../DeferredMcpCatalog.ts";
 import { withCompactAgentCatalog } from "../../EagerAgentToolCatalog.ts";
-import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
+import { advertisedJsonSchema, advertisedToolOutputSchema } from "../../advertisedJsonSchema.ts";
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
 import { ProjectToolkit } from "../project/tools.ts";
 
@@ -104,6 +104,27 @@ describe("orchestrator MCP tool guidance", () => {
       assert.include(String(compact.description), line);
     }
   });
+
+  it.each(["monitor_list", "monitor_start"] as const)(
+    "distinguishes watcher output from durable jobs for %s in both catalogs",
+    (name) => {
+      const tool = OrchestratorToolkit.tools[name];
+      const full = {
+        name: tool.name,
+        description: Tool.getDescription(tool),
+        inputSchema: advertisedJsonSchema(tool),
+      };
+      for (const entry of [full, withCompactAgentCatalog(full)]) {
+        const description = String(entry.description);
+        if (name === "monitor_list") {
+          assert.match(description, /watcher.*includeOutput|includeOutput.*watcher/i);
+          assert.include(description, "logPath");
+        } else {
+          assert.match(description, /durable.*wakes on exit/i);
+        }
+      }
+    },
+  );
 
   it("carries the card, monitor and secret rules the orchestration rules leave to tools", () => {
     const text = (tool: Tool.Any) => JSON.stringify(Tool.getJsonSchema(tool)) + tool.description;
@@ -294,6 +315,10 @@ describe("orchestrator MCP tool guidance", () => {
   });
 
   it("publishes an actionable schedule schema and compatibility string branch", () => {
+    assert.equal(
+      Context.getOrUndefined(ScheduleTaskTool.annotations, Tool.Title),
+      "Schedule a task",
+    );
     const schema = Tool.getJsonSchema(ScheduleTaskTool) as {
       readonly type?: unknown;
       readonly properties?: Readonly<
@@ -307,6 +332,15 @@ describe("orchestrator MCP tool guidance", () => {
     assert.isAtLeast(schema.properties?.schedule?.anyOf?.length ?? 0, 2);
     assert.include(ScheduleTaskTool.description ?? "", "schedule is an object");
     assert.include(ScheduleTaskTool.description ?? "", "nextRunAt");
+  });
+
+  it("advertises schedule delivery and setup without promising a URL", () => {
+    for (const tool of [ScheduleTaskTool, OrchestratorToolkit.tools.list_scheduled_tasks]) {
+      const output = JSON.stringify(advertisedToolOutputSchema(tool));
+      assert.include(output, '"sent"');
+      assert.include(output, '"webhookSetup"');
+      assert.notInclude(output, '"webhookUrl"');
+    }
   });
 
   it("says council members are told to stay read-only, not enforced", () => {

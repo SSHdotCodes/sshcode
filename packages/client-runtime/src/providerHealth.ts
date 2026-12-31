@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   activeProviderFailure,
   rememberedAccountFailure,
@@ -5,19 +6,19 @@ import {
   type ServerProviderRecentFailure,
 } from "@t3tools/contracts";
 
-const DAY = new Intl.DateTimeFormat(undefined, {
+const DAY = localDateTimeFormatter(undefined, {
   year: "numeric",
   month: "numeric",
   day: "numeric",
 });
-const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
-const WEEKDAY_TIME = new Intl.DateTimeFormat(undefined, {
+const TIME = localDateTimeFormatter(undefined, { hour: "numeric", minute: "2-digit" });
+const WEEKDAY_TIME = localDateTimeFormatter(undefined, {
   weekday: "short",
   hour: "numeric",
   minute: "2-digit",
 });
 
-const DATE_TIME = new Intl.DateTimeFormat(undefined, {
+const DATE_TIME = localDateTimeFormatter(undefined, {
   month: "short",
   day: "numeric",
   hour: "numeric",

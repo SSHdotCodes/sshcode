@@ -1,4 +1,5 @@
 import { isFinishedOnceTask } from "@t3tools/client-runtime/scheduled-message";
+import { HELD_BOT_ROUTINE } from "@t3tools/client-runtime/scheduled-task-history";
 import type { ScheduledTask, ScheduledTaskUpsertSchedule } from "@t3tools/contracts";
 
 const MINUTE = 60_000;
@@ -109,7 +110,7 @@ export function describeSchedule(
 export function describeScheduledTask(
   task: Pick<
     ScheduledTask,
-    "schedule" | "enabled" | "nextRunAt" | "lastRunStatus" | "missedRunAt"
+    "schedule" | "enabled" | "nextRunAt" | "lastRunStatus" | "lastRunHeldByBot" | "missedRunAt"
   > & { readonly lastRunAt?: ScheduledTask["lastRunAt"] },
   now: number,
   formatInstant: (instant: string) => string = (instant) => new Date(instant).toLocaleString(),
@@ -118,6 +119,7 @@ export function describeScheduledTask(
     const when = formatInstant(
       task.lastRunStatus === "succeeded" && task.lastRunAt ? task.lastRunAt : task.schedule.runAt,
     );
+    if (task.lastRunHeldByBot) return `${HELD_BOT_ROUTINE} · ${when}`;
     return task.lastRunStatus === "succeeded" ? `Sent ${when}` : `Paused before it ran · ${when}`;
   }
   const next = !task.enabled
@@ -128,5 +130,6 @@ export function describeScheduledTask(
         ? formatNextScheduledTaskRun(task.nextRunAt, now)
         : "Not scheduled";
   const missed = task.missedRunAt ? ` · Missed ${formatInstant(task.missedRunAt)}` : "";
-  return `${describeSchedule(task.schedule, formatInstant)} · ${next}${missed}`;
+  const held = task.lastRunHeldByBot ? ` · ${HELD_BOT_ROUTINE}` : "";
+  return `${describeSchedule(task.schedule, formatInstant)} · ${next}${missed}${held}`;
 }

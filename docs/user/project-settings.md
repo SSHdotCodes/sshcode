@@ -82,6 +82,8 @@ Choose **Schedule message…** from the chat composer's **+** menu to send a tex
 prompt on a specific day and time. This works in new and existing chats. The
 picker uses your device's time zone and saves the chosen instant. Attachments,
 inline context, and model comparisons must be removed before scheduling.
+To send it every day, choose **Repeat this message…**: a new
+[scheduled task](#scheduled-tasks) opens with the message, chat and time filled in.
 
 The message is saved on the selected computer, so you can close the app.
 At delivery, it steers a working agent or starts an idle agent. If the
@@ -112,6 +114,12 @@ Its row says **Missed** and you can choose **Run now**. On desktop and web,
 turn on **Run once when the computer is back** under **At a time** to catch up
 automatically. Even after several missed days, the task runs just once before
 returning to its usual schedule.
+
+On desktop and web, a task whose last run failed, needs you or was missed stands at the top when
+you open the list. **Last sent** and **Open chat** in its row open the chat that run started.
+Choose **Run history** in the task’s menu to find earlier runs. **Failed or waiting**
+groups failures, open questions and requests for approval. A routine marked
+**Held while the bot was paused** goes to the bot when it resumes.
 
 On desktop and web, choose **Every interval** to repeat on selected days.
 **Limit hours** uses the running computer’s local time. The end time is
@@ -168,12 +176,19 @@ controls agent browser access. **Source control** has automatic pull, the
 default merge method and the writer model for Git messages and reviews.
 
 The Project category, shown while a project is selected, holds the project's name, icon, actions,
-checkouts and removal. Actions belong to a project: editing them creates the project's own list
-on each selected computer, and reset returns to the computer's shared list. A project's
-`t3.json` actions can be imported there. When no action runs on worktree creation, a new worktree
-runs the `runOnWorktreeCreate` script from its own `t3.json`, unless the project has its own
-action list. Subagents in a new worktree start only after that setup finishes, waiting up to 10
-minutes, and are told if it failed.
+checkouts and removal. Actions belong to a project: editing them creates the project's own list on
+each selected computer, and reset returns to the computer's shared list. A project's `t3.json`
+actions can be imported there. When no action runs on worktree creation, a new worktree runs the
+`runOnWorktreeCreate` script from its own `t3.json`, unless the project has its own action list. A
+branch whose `t3.json` has another command than your project folder and the default branch on
+`origin`, such as someone else's pull request, does not run it: open the terminal from the setup
+card, where the command waits for you to press Enter. A pull request from another repository, such
+as a fork, never runs a setup or settle command by itself, also when the command is your own: the
+files it would run are not yours. Setup waits typed in the terminal and automatic settle skips it,
+in the pull request's worktree and in worktrees started from it, until its commits are on a branch
+of yours or in your repository.
+
+Subagents in a new worktree wait up to 10 minutes for setup and learn if it failed.
 
 On macOS and Linux, repositories can opt into faster chat and subagent launches from the default
 worktree location. Add `worktreeSetupCache.inputs` to `t3.json` with Git globs for every tracked
@@ -182,9 +197,9 @@ worktree starts, SSHCode prepares a spare checkout in the background at low prio
 has run for five seconds, by running the setup action with `T3CODE_WORKTREE_SETUP_CACHE=prepare`
 to install into `node_modules`. The next new worktree claims the spare and runs the action with
 `T3CODE_WORKTREE_SETUP_CACHE=reuse` so it can recreate checkout-specific files without another
-install. With the variable unset, the action should perform its normal full setup. A changed
-input, copied parent edits or an unavailable spare uses full setup. A starting chat or subagent
-stops any spare that is still being prepared.
+install. With the variable unset, the action should perform its normal full setup. SSHCode checks
+the inputs again after copying parent edits. A changed input or an unavailable spare requires
+full setup. A starting chat or subagent stops any spare that is still being prepared.
 
 Only the repository with the most recent new worktree, within the last 24 hours, keeps spares. The
 default is one spare. On macOS, a setup that opts into `worktreeSetupCache.copyOnWrite` keeps two
@@ -227,6 +242,10 @@ Under **Settings → Storage**, check **Where your data is** for the selected
 computer. Back it up before removing anything. Alongside chats and settings,
 this folder can contain entire projects created by name and files from chats
 without a project. Removing the app leaves this folder in place.
+
+The same row shows how much of the disk is free and how large your chats are. **Measure worktrees
+and files** adds up the rest. Worktrees can share files with each other, so deleting one may free
+less than its size.
 
 ## Storage cleanup
 
@@ -272,10 +291,11 @@ Local changes, unpushed commits, or live execution prevent removal. Conversation
 **Cancel stale queued runs** stops queued input older than three days with no live execution
 and keeps its messages visible in conversation history.
 
-**Reclaim space** shows the database size, free pages, WAL size, estimated gain, and required
-free disk space before you run it. Database writes wait during reclamation. It preserves history
-and requires room for temporary database copies plus a safety margin. If active readers keep
-the WAL open, try again after those reads finish.
+New chat databases return unused space in small steps between runs. For an older database,
+use **Reclaim space** once while chats are idle to enable this. The first cleanup can take
+time because it rebuilds the file. It preserves history, and database writes wait while it runs.
+Review the estimated gain and required free space first. If active readers keep the WAL open,
+try again after those reads finish.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Completed background job logs and long-inactive terminal histories also expire

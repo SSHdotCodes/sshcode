@@ -78,8 +78,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     accountMove: Schema.optional(AccountMove),
   }),
   /**
-   * Holds a delegated child's result while the agent may continue a run that ended on a
-   * quiet spell, then settles the task if no continuation came. Due once the grace passes.
+   * Holds a delegated child's result until the check for a continuation. Due after
+   * a quiet turn's grace period or immediately for a remote subagent at its limit.
    */
   Schema.Struct({
     type: Schema.Literal("provider-continuation.await"),

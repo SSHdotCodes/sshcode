@@ -308,6 +308,99 @@ describe("hideSecretsFromReaders", () => {
     const mixed = `\u001b[32mOK\u001b[0m\n\u001b[31mDB_PASSWORD\u001b[0m=\u001b[33m${secret}\u001b[0m`;
     expect(hideSecretsFromReaders(mixed)).toBe("\u001b[32mOK\u001b[0m\nDB_PASSWORD=[REDACTED]");
   });
+
+  it("hides the secret word for cargo, vault, wandb, bw, ngrok, and rabbitmqctl even with options, without hiding other subcommands", () => {
+    for (const [command, expected] of [
+      [`cargo login ${secret}`, "cargo login [REDACTED]"],
+      [`cargo login --registry crates-io ${secret}`, "cargo login --registry crates-io [REDACTED]"],
+      [`cargo login --registry=crates-io ${secret}`, "cargo login --registry=crates-io [REDACTED]"],
+      [`cargo login -v ${secret}`, "cargo login -v [REDACTED]"],
+      [`cargo -vv login ${secret}`, "cargo -vv login [REDACTED]"],
+      [`cargo --color always login ${secret}`, "cargo --color always login [REDACTED]"],
+      [`bw --raw unlock ${secret}`, "bw --raw unlock [REDACTED]"],
+      [
+        `cargo +nightly login --registry crates-io ${secret}`,
+        "cargo +nightly login --registry crates-io [REDACTED]",
+      ],
+      [`cargo login -- -${secret}`, "cargo login -- [REDACTED]"],
+      [`vault login ${secret}`, "vault login [REDACTED]"],
+      [`vault login ${secret}==`, "vault login [REDACTED]"],
+      [`vault login -no-print ${secret}`, "vault login -no-print [REDACTED]"],
+      [
+        `vault login -address=https://vault.example ${secret}`,
+        "vault login -address=https://vault.example [REDACTED]",
+      ],
+      [
+        `vault login -address https://vault.example ${secret}`,
+        "vault login -address https://vault.example [REDACTED]",
+      ],
+      [
+        `vault login -ns=prod -method=token ${secret}`,
+        "vault login -ns=prod -method=token [REDACTED]",
+      ],
+      [`vault login -- -${secret}`, "vault login -- [REDACTED]"],
+      [`wandb login --relogin ${secret}`, "wandb login --relogin [REDACTED]"],
+      [
+        `wandb login --host https://wandb.example ${secret}`,
+        "wandb login --host https://wandb.example [REDACTED]",
+      ],
+      [
+        `wandb login --host=https://wandb.example ${secret}`,
+        "wandb login --host=https://wandb.example [REDACTED]",
+      ],
+      [
+        `bw login --method 0 alice@example.com ${secret}`,
+        "bw login --method 0 alice@example.com [REDACTED]",
+      ],
+      [
+        `bw login --code 123456 --method 0 alice@example.com ${secret}`,
+        "bw login --code 123456 --method 0 alice@example.com [REDACTED]",
+      ],
+      [`bw unlock --raw ${secret}`, "bw unlock --raw [REDACTED]"],
+      [
+        `ngrok authtoken --config ngrok.yml ${secret}`,
+        "ngrok authtoken --config ngrok.yml [REDACTED]",
+      ],
+      [
+        `ngrok config add-authtoken --config ngrok.yml ${secret}`,
+        "ngrok config add-authtoken --config ngrok.yml [REDACTED]",
+      ],
+      [
+        `rabbitmqctl add_user -p /vhost alice ${secret}`,
+        "rabbitmqctl add_user -p /vhost alice [REDACTED]",
+      ],
+    ] as const) {
+      for (const hide of [sanitizeProcessCommand, sanitizeDiagnosticText, hideSecretsFromReaders]) {
+        expect(hide(command), `${hide.name}: ${command}`).toBe(expected);
+      }
+    }
+
+    for (const benign of [
+      "cargo login --registry crates-io",
+      "cargo login --registry && echo hi",
+      "cargo test login foo",
+      "cargo -vv test login greeting",
+      "cargo --offline run -- login greeting",
+      "cargo +nightly --color=always test login greeting",
+      "bw --raw get item login greeting",
+      "rabbitmqctl --quiet list_users add_user alice greeting",
+      "cargo build --bin login foo",
+      "cargo run -- login foo",
+      "vault login -method=oidc",
+      "vault login -address https://vault.example",
+      "vault login -method=userpass username=alice",
+      "vault write login foo",
+      "wandb login --host https://wandb.example",
+      "wandb sync login foo",
+      "bw login --method 0 alice@example.com",
+      "bw get item login foo bar",
+      "bw unlock --check",
+    ]) {
+      for (const hide of [sanitizeProcessCommand, sanitizeDiagnosticText, hideSecretsFromReaders]) {
+        expect(hide(benign), `${hide.name}: ${benign}`).toBe(benign);
+      }
+    }
+  });
 });
 
 it("knows a field that holds a secret by its name", () => {

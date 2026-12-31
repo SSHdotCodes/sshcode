@@ -20,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { isLiveStreamOverflow } from "./LiveStreamBudget.ts";
 import {
+  archiveForClient,
   archivedShellStreamItemFromThreadShell,
   buildActiveShellSnapshot,
   coalesceShellApplicationEvents,
@@ -159,6 +160,29 @@ describe("loadShellSnapshotParts", () => {
 function shellFixture(overrides: Partial<OrchestrationV2ThreadShell>): OrchestrationV2ThreadShell {
   return { id: "thread-a", archivedAt: null, ...overrides } as OrchestrationV2ThreadShell;
 }
+
+it.effect("resumes only an identical archive, independently of active chat traffic", () =>
+  Effect.gen(function* () {
+    const row = shellFixture({ title: "First", archivedAt: DateTime.makeUnsafe(100) });
+    const archive = { schemaVersion: 1, snapshotSequence: 2, projects: [], threads: [row] };
+    expect(yield* archiveForClient(archive, undefined)).toBe(archive);
+    const first = yield* archiveForClient(archive, null);
+    expect(first.threads).toEqual([row]);
+    expect(first.threadsDigest).toBeTruthy();
+    const later = { ...archive, snapshotSequence: 200, threads: [{ ...row }] };
+    expect(yield* archiveForClient(later, first.threadsDigest)).toEqual({
+      ...first,
+      snapshotSequence: 200,
+      threads: [],
+    });
+    const changed = [{ ...row, title: "Edited" }];
+    const edited = yield* archiveForClient({ ...later, threads: changed }, first.threadsDigest);
+    expect(edited.threads).toEqual(changed);
+    expect(edited.threadsDigest).not.toBe(first.threadsDigest);
+    const empty = yield* archiveForClient({ ...later, threads: [] }, edited.threadsDigest);
+    expect(empty.threadsDigest).not.toBe(edited.threadsDigest);
+  }),
+);
 
 describe("coalesceStoredThreadEvents", () => {
   it("keeps the newest stored event per thread and preserves sequence order", () => {

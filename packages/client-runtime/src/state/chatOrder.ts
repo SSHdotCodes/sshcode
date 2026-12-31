@@ -1,3 +1,4 @@
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -172,6 +173,7 @@ export type ChatOrderInput = ChatStatusInput &
     readonly lastVisitedAt?: string | null | undefined;
     readonly latestUserAuthoredMessageAt?: string | null | undefined;
     readonly unsettledAt?: string | null | undefined;
+    readonly source?: EnvironmentThreadShell["source"] | undefined;
   };
 
 const TOP_LEVEL_LINEAGE = { relationshipToParent: null } as const;
@@ -234,7 +236,8 @@ export function chatWaitsOnYou(
   }
   if (status === "working") return false;
   if (thread.hasActionableProposedPlan === true) return true;
-  if (status === "waiting") return false;
+  if (status === "waiting" || hasPausedSubagents(thread.source?.pendingBackgroundTasks))
+    return false;
   return (
     hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt }) &&
     (nowMs === undefined || chatSettlesAt(thread, nowMs) === null)
@@ -303,7 +306,12 @@ export function chatPlace(
   const nowMs = options?.nowMs;
   if (options?.held === true || chatWaitsOnYou(thread, nowMs, options?.localLastVisitedAt))
     return { tier: 0, orderMs: chatActivityMs(thread) };
-  if (isChatBusy(thread) || (nowMs !== undefined && chatSettlesAt(thread, nowMs) !== null))
+  if (
+    isChatBusy(thread) ||
+    // A usage limit paused its subagents: they go on by themselves, and so does the chat.
+    hasPausedSubagents(thread.source?.pendingBackgroundTasks) ||
+    (nowMs !== undefined && chatSettlesAt(thread, nowMs) !== null)
+  )
     return { tier: 1, orderMs: chatAskedMs(thread) };
   return { tier: 2, orderMs: chatActivityMs(thread) };
 }

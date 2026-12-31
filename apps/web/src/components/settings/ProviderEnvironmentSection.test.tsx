@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import type { ProviderInstanceEnvironmentVariable } from "@t3tools/contracts";
+import { SharedKeyId, type ProviderInstanceEnvironmentVariable } from "@t3tools/contracts";
+import { receiveWindowMessage } from "../../chatWindow/windowMessages";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -259,4 +260,37 @@ it("asks before a shared key takes the place of a saved value", async () => {
   // Nothing is lost here that is not on the page.
   await pickShared("PLAIN");
   expect(confirm).toHaveBeenCalledTimes(2);
+});
+
+it("hides custom variable names, address and shared key across the controls without changing a save", async () => {
+  const id = SharedKeyId.make("sample");
+  const environment = [
+    { name: "ZUQ_BASE", value: "https://zuqhost.invalid", sensitive: false },
+    { name: "OPENAI_API_KEY", value: "", sensitive: true, sharedKey: id },
+  ];
+  await act(async () =>
+    root.render(
+      <ProviderEnvironmentSection
+        environment={environment}
+        sharedKeys={{ [id]: { label: "Zuqshared", value: "" } }}
+        onChange={save}
+      />,
+    ),
+  );
+  expect(host.innerHTML).toContain("Zuqshared");
+  expect(field("name 1").value).toBe("ZUQ_BASE");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(host.innerHTML).not.toMatch(/zuq/i);
+  expect(field("name 1").readOnly).toBe(true);
+  expect(field("value 1").readOnly).toBe(true);
+  expect(field("name 2").value).toBe("OPENAI_API_KEY");
+  await add();
+  await type("name 3", "OPENROUTER_API_KEY");
+  expect(save.mock.lastCall?.[0].slice(0, 2)).toEqual(environment);
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: false } }),
+  );
+  expect(field("value 1").value).toBe("https://zuqhost.invalid");
 });

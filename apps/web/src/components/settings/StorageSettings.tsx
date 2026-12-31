@@ -13,6 +13,7 @@ import type {
   StorageCleanupInput,
   WorktreeCleanupRules,
   ExecutionEnvironmentPlatformOs,
+  ServerSettings,
 } from "@t3tools/contracts";
 import { isFullPath, isRootFolder } from "@t3tools/shared/path";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
@@ -376,6 +377,41 @@ function CleanupResults({
   );
 }
 
+const listed = new Intl.ListFormat("en");
+
+/** What a cleanup deletes on one computer by the rules that are on there, in the rules' words. */
+function cleanupTargets(settings: ServerSettings): string[] {
+  const days = (count: number) => (count === 1 ? "1 day" : `${count} days`);
+  const worktrees = (rules: WorktreeCleanupRules) => [
+    ...(rules.worktreeOnMerge ? ["merged worktrees"] : []),
+    ...(rules.worktreeOnDelete ? ["worktrees of deleted chats"] : []),
+    ...(rules.worktreeUnchanged ? ["unchanged worktrees"] : []),
+    ...(rules.worktreeAfterDays === null
+      ? []
+      : [`worktrees inactive for ${days(rules.worktreeAfterDays)}`]),
+    ...(rules.worktreeSettledAfterDays === null
+      ? []
+      : rules.worktreeSettledAfterDays === 0
+        ? ["settled worktrees"]
+        : [`worktrees settled for ${days(rules.worktreeSettledAfterDays)}`]),
+  ];
+  const { browserArtifactsAfterDays, logsAfterDays } = settings.storageCleanup;
+  const ownRules = Object.values(settings.projectSettingsOverrides).filter(
+    ({ worktreeCleanup }) =>
+      worktreeCleanup?.mode === "custom" && worktrees(worktreeCleanup.rules).length > 0,
+  ).length;
+  return [
+    ...worktrees(resolveWorktreeCleanup(settings, null)),
+    ...(browserArtifactsAfterDays === null
+      ? []
+      : [`browser artifacts older than ${days(browserArtifactsAfterDays)}`]),
+    ...(logsAfterDays === null ? [] : [`rotated logs older than ${days(logsAfterDays)}`]),
+    ...(ownRules === 0
+      ? []
+      : [`worktrees by the own rules of ${ownRules === 1 ? "1 project" : `${ownRules} projects`}`]),
+  ];
+}
+
 function CleanupSection() {
   const nowMs = useNowMinuteMs();
   const namesHidden = usePrivacyMode();
@@ -415,25 +451,6 @@ function CleanupSection() {
       [connectedEnvironments],
     ),
   );
-  const hasRules = supported.some((environment) => {
-    const settings = environment.serverConfig?.settings;
-    if (!settings) return false;
-    const enabled = (rules: WorktreeCleanupRules) =>
-      rules.worktreeAfterDays !== null ||
-      rules.worktreeSettledAfterDays !== null ||
-      rules.worktreeOnMerge ||
-      rules.worktreeOnDelete ||
-      rules.worktreeUnchanged;
-    return (
-      settings.storageCleanup.browserArtifactsAfterDays !== null ||
-      settings.storageCleanup.logsAfterDays !== null ||
-      enabled(resolveWorktreeCleanup(settings, null)) ||
-      Object.values(settings.projectSettingsOverrides).some(
-        (override) =>
-          override.worktreeCleanup?.mode === "custom" && enabled(override.worktreeCleanup.rules),
-      )
-    );
-  });
   if (supported.length === 0) return null;
   // What an action did can name the worktree it removed.
   const lastAction = ({ maintenance, bytesFreed }: StorageCleanupReport) =>
@@ -445,12 +462,15 @@ function CleanupSection() {
   const summaries = supported.map((environment) => {
     const query = state.find((entry) => entry.environmentId === environment.environmentId);
     const report = query?.report ?? null;
+    const settings = environment.serverConfig?.settings;
     // A review replaces the last run's report, with nothing in it that was done.
     const onlyReviewed =
       report?.maintenance !== undefined && report.maintenance.message === undefined;
     return {
       environment,
       report,
+      allowed: query?.allowed === true,
+      deletes: settings ? cleanupTargets(settings) : [],
       description: report
         ? onlyReviewed
           ? `Storage reviewed ${formatRelativeTimeLabel(report.finishedAt, nowMs)}. Nothing was deleted.`
@@ -462,35 +482,31 @@ function CleanupSection() {
             : "Cleanup hasn't run yet.",
     };
   });
+  const hasRules = summaries.some(({ deletes }) => deletes.length > 0);
+  const selected = summaries.filter(({ allowed, deletes }) => allowed && deletes.length > 0);
   const deleteNow = async () => {
     if (pending) return;
     setPending("delete");
     try {
       await Promise.all(
-        supported
-          .filter((environment) =>
-            state.some(
-              (entry) => entry.environmentId === environment.environmentId && entry.allowed,
-            ),
-          )
-          .map(async (environment) => {
-            const result = await run({ environmentId: environment.environmentId, input: {} });
-            if (result._tag === "Success") {
-              const failures = result.value.entries.filter((entry) => entry.outcome === "failed");
-              if (failures.length > 0)
-                toastManager.add({
-                  type: "error",
-                  title: `Cleanup failed on ${environment.label}`,
-                  description: failures[0]!.reason,
-                });
-            } else if (!isAtomCommandInterrupted(result)) {
+        selected.map(async ({ environment }) => {
+          const result = await run({ environmentId: environment.environmentId, input: {} });
+          if (result._tag === "Success") {
+            const failures = result.value.entries.filter((entry) => entry.outcome === "failed");
+            if (failures.length > 0)
               toastManager.add({
                 type: "error",
-                title: `Could not run cleanup on ${environment.label}`,
-                description: failureMessage(squashAtomCommandFailure(result), "Try again."),
+                title: `Cleanup failed on ${environment.label}`,
+                description: failures[0]!.reason,
               });
-            }
-          }),
+          } else if (!isAtomCommandInterrupted(result)) {
+            toastManager.add({
+              type: "error",
+              title: `Could not run cleanup on ${environment.label}`,
+              description: failureMessage(squashAtomCommandFailure(result), "Try again."),
+            });
+          }
+        }),
       );
     } finally {
       setPending(null);
@@ -535,19 +551,31 @@ function CleanupSection() {
               <span>
                 {!hasRules
                   ? "Turn on a cleanup rule to use this."
-                  : summaries.map(({ environment, description }) => (
+                  : summaries.map(({ environment, allowed, deletes, description }) => (
                       <span key={environment.environmentId} className="block">
-                        {supported.length > 1 ? `${environment.label}: ` : ""}
+                        {connectedEnvironments.length > 1 ? `${environment.label}: ` : ""}
+                        {!allowed
+                          ? "Read-only. "
+                          : deletes.length > 0
+                            ? `Deletes ${listed.format(deletes)}. `
+                            : "No rule is on. "}
                         {description}
                       </span>
                     ))}
+                {connectedEnvironments
+                  .filter((environment) => !supported.includes(environment))
+                  .map((environment) => (
+                    <span key={environment.environmentId} className="block">
+                      {environment.label}: Update SSHCode to run cleanup here.
+                    </span>
+                  ))}
               </span>
             }
             control={
               <Button
                 variant="outline"
                 size="sm"
-                disabled={pending !== null || !hasRules || !state.some((entry) => entry.allowed)}
+                disabled={pending !== null || selected.length === 0}
                 onClick={() => void deleteNow()}
               >
                 {pending === "delete" ? "Deleting…" : "Delete now"}

@@ -48,7 +48,7 @@ describe("a chat's automations", () => {
       "Morning summary",
       "Renew iPhone profile",
     ]);
-    expect(groups.foldLabel).toBe("Other automations");
+    expect(groups.foldLabel).toBe("Other scheduled tasks");
   });
 
   it("keeps a failed run and a running task in view ahead of the next event", () => {
@@ -105,6 +105,11 @@ describe("a chat's automations", () => {
     expect(
       threadAutomationStatus(once("Done", -3, { lastRunStatus: "succeeded" }), now).label,
     ).toBe("Done");
+  });
+
+  it("shows Held for a one-time routine that waited for a bot", () => {
+    const held = once("Check", -1, { lastRunStatus: "succeeded", lastRunHeldByBot: true });
+    expect(threadAutomationStatus(held, now).label).toBe("Held");
   });
 
   it("distinguishes an expired pause from a delivered one-time message", () => {

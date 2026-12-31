@@ -14,7 +14,7 @@ import {
   SourceControlProviderKind,
   ThreadId,
 } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -189,9 +189,14 @@ vi.mock("~/state/session", async (original) => ({
   useEnvironmentScope: () => true,
 }));
 
-import type { SearchOverlayMode } from "./CommandPalette.logic";
+import {
+  buildCommandPaletteRows,
+  type CommandPaletteActionItem,
+  type SearchOverlayMode,
+} from "./CommandPalette.logic";
+import { CommandPaletteVirtualizedResults } from "./CommandPaletteResults";
 import { CommandPaletteDialog } from "./CommandPalette";
-import { CommandDialog } from "./ui/command";
+import { Command, CommandDialog } from "./ui/command";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -217,6 +222,10 @@ const put = (text: string) => {
   field().dispatchEvent(new Event("input", { bubbles: true }));
 };
 const type = (text: string) => act(async () => put(text));
+const press = (key: string) =>
+  act(async () => {
+    field().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
 const enterKey = (options: KeyboardEventInit = {}) =>
   field().dispatchEvent(
     new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options }),
@@ -666,6 +675,19 @@ it("finds working chats by status and title, and follows changes while the palet
         turnWait: { subagents: 2 },
       },
     },
+    {
+      ...chat("paused", "Parser team"),
+      runtime: { status: "ready" },
+      source: {
+        pendingBackgroundTasks: [
+          {
+            taskId: "a",
+            kind: "subagent",
+            usageLimitPause: { resetAt: "2026-01-02T00:00:00.000Z", planName: "Codex" },
+          },
+        ],
+      },
+    },
     { ...chat("offline", "Parser offline"), environmentId: "offline", runtime: running },
     { ...chat("archived", "Parser archive"), archivedAt: lead.updatedAt, runtime: running },
     { ...subagentChat, runtime: running },
@@ -684,6 +706,9 @@ it("finds working chats by status and title, and follows changes while the palet
   expect(results()).not.toContain("Parser work");
   await type("is:waiting");
   expect(results()).toContain("Parser monitor");
+  expect(results()).toContain("Parser team");
+  await type("is:ready");
+  expect(results()).not.toContain("Parser team");
   await type("is:input");
   expect(results()).toContain("Parser question");
   await type("is:subagent is:working parser");
@@ -765,6 +790,27 @@ it("opens a folder that is a project already on the person's newest chat", async
   expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "lead" } });
 });
 
+it("reads subagent titles for Open beside only when the submenu opens", async () => {
+  const title = vi.fn(() => "Check the compiler");
+  const other = {
+    ...subagentChat,
+    get title() {
+      return title();
+    },
+  };
+  mocks.projects = [project];
+  mocks.activeThread = chat("lead", "Fix the parser");
+  mocks.threads = [mocks.activeThread, other];
+  await show();
+  await type("open beside");
+  expect(title).not.toHaveBeenCalled();
+  await click("Open beside");
+  expect(document.body.textContent).toContain("Check the compiler");
+  expect(document.body.textContent).not.toContain("Fix the parser");
+  await type("compiler");
+  expect(document.body.textContent).toContain("Check the compiler");
+});
+
 it("hides chat and project names everywhere while the screen is recorded", async () => {
   mocks.privacy = true;
   mocks.projects = [project];
@@ -774,20 +820,132 @@ it("hides chat and project names everywhere while the screen is recorded", async
   const shown = () => document.querySelector("[data-command-palette]")!.textContent;
   expect(shown()).toContain("New chat in this project");
   expect(shown()).not.toMatch(/Harbor|Salary letter|parser/);
+  const alias = privacyLabel(true, "Chat", "other", "");
+  await type(alias);
+  expect(shown()).toContain(alias);
+  expect(shown()).not.toContain(privacyLabel(true, "Chat", "lead", ""));
+  await type("");
   await click("Open beside");
   expect(shown()).not.toMatch(/Harbor|Salary letter/);
   expect(shown()).toContain(privacyLabel(true, "Chat", "other", ""));
+  await type(alias);
+  expect(shown()).toContain(alias);
+  mocks.privacy = false;
+  await show();
+  expect(shown()).toContain("No matching");
+  mocks.privacy = true;
+  await show();
+  expect(shown()).toContain(alias);
+  await type("Salary");
+  expect(shown()).toContain(alias);
+  expect(shown()).not.toContain("Salary letter");
 });
+
+it("finds the project name from the chat header in search and New chat in while recording", async () => {
+  mocks.privacy = true;
+  mocks.projects = [project];
+  const alias = privacyLabel(true, "Project", project.id, "");
+  await show();
+  const options = () => document.querySelector("[data-command-palette]")!.textContent;
+  await type(alias);
+  expect(options()).toContain(alias);
+  await type("New chat in");
+  await click("New chat in…");
+  await type(alias);
+  expect(options()).toContain(alias);
+  expect(options()).not.toContain(project.title);
+});
+
+it.each([0, 1])(
+  "keeps the chat under the pointer on row %i when the other computer answers",
+  async (index) => {
+    mocks.secondComputer = true;
+    const first = chat("same", "Lamp desk");
+    const next = chat("next", "Lamp rack");
+    const late = { ...chat("same", "Lamp"), environmentId: EnvironmentId.make("second") };
+    // The list can change after a server has returned its first page too.
+    let pending = index === 1;
+    const search = vi.spyOn(queries, "useThreadSearch").mockImplementation((_, query) => ({
+      matches: [],
+      query,
+      failed: false,
+      isPending: pending,
+      pagination: undefined,
+    }));
+    const rows = () => [...document.querySelectorAll<HTMLElement>("[role=option]")];
+    try {
+      mocks.threads = [first, next];
+      await show();
+      await type("lamp");
+      const pointed = rows()[index]!;
+      const label = pointed.textContent;
+      await act(async () => {
+        pointed.dispatchEvent(
+          new MouseEvent("mousemove", { bubbles: true, clientX: 10, clientY: 20 }),
+        );
+      });
+      pending = false;
+      mocks.threads = [late, first, next];
+      await show();
+      expect(rows()[index]?.textContent).toBe(label);
+      expect(rows()).toHaveLength(3);
+      await act(async () => rows()[index]!.click());
+      expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({
+        params: { environmentId, threadId: index === 0 ? first.id : next.id },
+      });
+      if (index === 0) {
+        await act(async () => {
+          rows()[0]!.dispatchEvent(
+            new MouseEvent("mouseout", { bubbles: true, relatedTarget: field() }),
+          );
+        });
+      } else {
+        await type("lam");
+      }
+      expect(rows()[0]?.textContent).toMatch(/^Lamp(?! desk| rack)/);
+    } finally {
+      search.mockRestore();
+    }
+  },
+);
+
+it.each(["", "is:working", "is:working alpha", "alpha"])(
+  "keeps the pointed chat in place when a chat joins or leaves %j",
+  async (query) => {
+    const [first, second, third, newChat] = ["one", "two", "three", "new"].map((id, index) => ({
+      ...chat(id, `alpha ${id}`),
+      runtime: { status: "running" },
+      updatedAt: `2026-01-0${index === 3 ? 9 : 5 - index}T00:00:00.000Z`,
+    }));
+    mocks.threads = [first, second, third];
+    await show();
+    if (query) await type(query);
+    const rows = () =>
+      [...document.querySelectorAll<HTMLElement>("[role=option]")].filter((row) =>
+        row.textContent?.includes("alpha "),
+      );
+    expect(rows()[1]?.textContent).toContain("alpha two");
+    await act(async () => {
+      rows()[1]!.dispatchEvent(
+        new MouseEvent("mousemove", { bubbles: true, clientX: 10, clientY: 20 }),
+      );
+    });
+    mocks.threads = [newChat, first, second, third];
+    await show();
+    expect(rows()[1]?.textContent).toContain("alpha two");
+    mocks.threads = [newChat, second, third];
+    await show();
+    expect(rows()[1]?.textContent).toContain("alpha two");
+    await act(async () => rows()[1]!.click());
+    expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "two" } });
+  },
+);
 
 it("keeps the highlight on a chat while others move past it", async () => {
   const chats = ["one", "two", "three"].map((id, index) => ({
     ...chat(id, `alpha ${id}`),
     updatedAt: `2026-01-0${5 - index}T00:00:00.000Z`,
   }));
-  const press = (key: string) =>
-    act(async () => {
-      field().dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-    });
   const rows = () =>
     [...document.querySelectorAll("[role=option]")].map(
       (row) => /alpha (one|two|three)/.exec(row.textContent ?? "")?.[1],
@@ -819,6 +977,37 @@ it("keeps the highlight on a chat while others move past it", async () => {
   await press("ArrowDown");
   await enter();
   expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "three" } });
+});
+
+it("does not open a different chat when the chosen chat stops matching before Enter", async () => {
+  const chats = ["one", "two", "three"].map((id, index) => ({
+    ...chat(id, `alpha ${id}`),
+    runtime: { status: "running" },
+    updatedAt: `2026-01-0${5 - index}T00:00:00.000Z`,
+  }));
+  mocks.threads = chats;
+  await show();
+  await type("is:working");
+  await press("ArrowDown");
+  await press("ArrowDown");
+  const active = () => document.querySelector("[role=option][data-active]")?.textContent;
+  expect(active()).toContain("alpha two");
+  mocks.threads = [chats[0], chats[2]];
+  await show();
+  await enter();
+  expect(mocks.navigate).not.toHaveBeenCalled();
+  expect(active()).toBeUndefined();
+  // A reconnect can briefly empty the list entirely.
+  mocks.threads = [];
+  await show();
+  mocks.threads = [chats[0], chats[2]];
+  await show();
+  await enter();
+  expect(mocks.navigate).not.toHaveBeenCalled();
+  await press("ArrowDown");
+  expect(active()).toContain("alpha one");
+  await enter();
+  expect(mocks.navigate.mock.lastCall?.[0]).toMatchObject({ params: { threadId: "one" } });
 });
 
 it("finds unsent replies on the right computer and follows a cleared draft without exposing its text", async () => {
@@ -1036,4 +1225,63 @@ it("distinguishes muted chats and chats with pinned messages", async () => {
   await type("has:pins");
   expect(rows()).toContain("Decisions");
   expect(rows()).not.toMatch(/Quiet|Pinned chat/);
+});
+
+it("keeps unchanged results while typing and opens them with the latest search", async () => {
+  const titles = vi.fn(() => "Read the report");
+  const report: CommandPaletteActionItem = {
+    kind: "action",
+    value: "report",
+    get title() {
+      return titles();
+    },
+    icon: null,
+    searchTerms: ["report"],
+    run: async () => {},
+  };
+  const highlight = Atom.make<string | null>(null);
+  const listRef = { current: null };
+  const keybindings = [] as const;
+  const opened: string[] = [];
+  const draw = (query: string) => {
+    const { rows, itemValues } = buildCommandPaletteRows([
+      {
+        label: "Chats",
+        value: "chats",
+        items: [
+          report,
+          {
+            kind: "action",
+            title: "Result for " + query,
+            value: "other",
+            icon: null,
+            searchTerms: [query],
+            run: report.run,
+          },
+        ],
+      },
+    ]);
+    return act(async () =>
+      root.render(
+        <Command virtualized items={itemValues}>
+          <CommandPaletteVirtualizedResults
+            rows={rows}
+            highlight={highlight}
+            keybindings={keybindings}
+            isActionsOnly={false}
+            listRef={listRef}
+            onExecuteItem={(item) => opened.push(query + "/" + item.value)}
+          />
+        </Command>,
+      ),
+    );
+  };
+  await draw("rep");
+  expect(titles).toHaveBeenCalled();
+  titles.mockClear();
+  await draw("repo");
+  expect(document.body.textContent).toContain("Result for repo");
+  expect(titles).not.toHaveBeenCalled();
+  await click("Read the report");
+  expect(opened).toEqual(["repo/report"]);
 });

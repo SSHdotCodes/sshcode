@@ -1,6 +1,7 @@
-import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import { displayThreadTitle, privacyLabel } from "@t3tools/client-runtime/privacy";
 import { resolveChatStatus } from "@t3tools/client-runtime/state/chat-order";
 import { turnWait } from "@t3tools/shared/chatControls";
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
 import {
@@ -24,7 +25,6 @@ import {
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
-  makeThreadSearchTitleStrength,
 } from "@t3tools/shared/threadSearch";
 import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
@@ -61,7 +61,11 @@ export function parsePaletteChatFilter(query: string) {
 
 export function paletteChatStatus(thread: SidebarThreadSummary) {
   const status = resolveChatStatus(thread);
-  return status === "working" && turnWait(thread.source) !== null ? "waiting" : status;
+  const waits =
+    (status === "working" && turnWait(thread.source) !== null) ||
+    // Its subagents go on once their usage limit resets.
+    (status === "ready" && hasPausedSubagents(thread.source.pendingBackgroundTasks));
+  return waits ? "waiting" : status;
 }
 
 /** A PR's relations include archived threads that normal palette search omits. */
@@ -177,6 +181,7 @@ export interface CommandPaletteThreadContentMatch {
   readonly snippet: string;
   readonly query: string;
   readonly messageId?: string | null;
+  readonly matchedPullRequest?: string;
   readonly matchedModel?: string;
   readonly matchedHarness?: string;
   readonly titleCorrection?: string;
@@ -198,6 +203,7 @@ export interface CommandPaletteItem {
   readonly searchRecency?: number;
   readonly searchAboutTerms?: ReadonlyArray<string>;
   readonly threadSearchKey?: string;
+  readonly projectId?: Project["id"];
   /** `threadSearchKey` of the chat this one was before it moved, or became when it did. */
   readonly movedFromKey?: string;
   readonly movedToKey?: string;
@@ -218,14 +224,22 @@ export interface CommandPaletteActionItem extends CommandPaletteItem {
   readonly run: () => Promise<void>;
 }
 
-export interface CommandPaletteSubmenuItem extends CommandPaletteItem {
+export type CommandPaletteSubmenuItem = CommandPaletteItem & {
   readonly kind: "submenu";
   readonly addonIcon: ReactNode;
-  readonly groups: ReadonlyArray<CommandPaletteGroup>;
   readonly initialQuery?: string;
-  /** Makes a small, stable action submenu searchable directly from the root. */
-  readonly searchChildren?: boolean;
-}
+} & (
+    | {
+        readonly groups: ReadonlyArray<CommandPaletteGroup>;
+        /** Makes a small, stable action submenu searchable directly from the root. */
+        readonly searchChildren?: boolean;
+      }
+    // A long list that isn't searched from the root can wait until the submenu opens.
+    | {
+        readonly buildGroups: () => ReadonlyArray<CommandPaletteGroup>;
+        readonly searchChildren?: false;
+      }
+  );
 
 export interface CommandPaletteGroup {
   readonly value: string;
@@ -257,6 +271,25 @@ export type CommandPaletteRow =
 /** Chat IDs can repeat on another computer. Keep the bare ID for search and privacy labels. */
 export function paletteItemKey(item: CommandPaletteItem) {
   return item.threadSearchKey ?? item.value;
+}
+
+/** Keep the pointed chat at its row. If an earlier chat leaves, fill its hole
+ * from the remaining results instead of moving every later chat up. */
+export function holdChatRows<T extends CommandPaletteItem>(
+  items: readonly T[],
+  keys: readonly string[] | undefined,
+) {
+  if (!keys?.some((key, i) => !items[i] || paletteItemKey(items[i]) !== key)) return items;
+  const positions = new Map(keys.slice(0, items.length).map((key, i) => [key, i]));
+  const held = new Map<number, T>();
+  const rest = items.filter((item) => {
+    const index = positions.get(paletteItemKey(item));
+    if (index === undefined || held.has(index)) return true;
+    held.set(index, item);
+    return false;
+  });
+  let next = 0;
+  return items.map((_, i) => held.get(i) ?? rest[next++]!);
 }
 
 /**
@@ -352,6 +385,7 @@ export function buildProjectActionItems(input: {
   return input.projects.map((project) => ({
     kind: "action",
     value: `${input.valuePrefix}:${project.environmentId}:${project.id}`,
+    projectId: project.id,
     searchTerms: [
       project.displayName,
       project.title,
@@ -567,24 +601,42 @@ function rankCommandPaletteItemMatch(
   return Math.max(0, shownRank);
 }
 
+/** Index the same name the row shows, including in a submenu opened before privacy changed. */
+export function privatePaletteTitle(item: CommandPaletteItem) {
+  if (/^(thread|open-beside):/.test(item.value) || item.threadSearchKey !== undefined) {
+    return privacyLabel(true, "Chat", item.value.replace(/^(?:thread|open-beside:[^:]+):/, ""), "");
+  }
+  return /^(project|new-thread-in):(?!no-project)/.test(item.value)
+    ? privacyLabel(true, "Project", item.projectId ?? item.value, "")
+    : null;
+}
+
 const itemSearchCache = new WeakMap<
   CommandPaletteItem,
-  { fields: string[]; shown: string; haystack: string; title: string }
+  { fields: string[]; shown: string; haystack: string; title: string; privacy: boolean }
 >();
 
-function itemSearchData(item: CommandPaletteItem) {
+function itemSearchData(item: CommandPaletteItem, privacy: boolean) {
   const cached = itemSearchCache.get(item);
-  if (cached) return cached;
-  const fields = item.searchTerms.map(normalizeSearchText).filter(Boolean);
+  if (cached?.privacy === privacy) return cached;
+  const normalized = item.searchTerms.map(normalizeSearchText);
+  const fields = normalized.filter(Boolean);
   // An action's own terms leave out words of its row, such as "Open" in "Open settings". A chat's
   // first term is its title, which the row may show in other words.
   const isChat = item.searchRecency !== undefined || item.threadSearchKey !== undefined;
-  const shown = !isChat && typeof item.title === "string" ? normalizeSearchText(item.title) : "";
+  const alias = privacy ? privatePaletteTitle(item) : null;
+  const shown =
+    alias !== null
+      ? normalizeSearchText(alias)
+      : !isChat && typeof item.title === "string"
+        ? normalizeSearchText(item.title)
+        : "";
   const data = {
+    privacy,
     fields,
     shown,
     haystack: [...fields, shown].join(" "),
-    title: normalizeSearchText(item.searchTerms[0] ?? ""),
+    title: normalized[0] ?? "",
   };
   itemSearchCache.set(item, data);
   return data;
@@ -615,19 +667,26 @@ export function withThreadContentSearchMatches(
 export function filterCommandPaletteGroups(input: {
   activeGroups: ReadonlyArray<CommandPaletteGroup>;
   query: string;
+  privacy?: boolean;
   isInSubmenu: boolean;
   onlyChats?: boolean;
+  heldChatKeys?: readonly string[] | undefined;
   projectSearchItems: ReadonlyArray<CommandPaletteActionItem>;
   settingsSearchItems?: ReadonlyArray<CommandPaletteActionItem>;
   threadSearchItems: ReadonlyArray<CommandPaletteActionItem>;
 }): CommandPaletteGroup[] {
+  const privacy = input.privacy ?? false;
   const isActionsFilter = !input.onlyChats && input.query.startsWith(">");
   const searchQuery = isActionsFilter ? input.query.slice(1) : input.query;
   const normalizedQuery = normalizeSearchText(searchQuery);
   const chatGroup = { value: "threads-search", label: "Chats", items: input.threadSearchItems };
 
   if (normalizedQuery.length === 0) {
-    if (input.onlyChats) return chatGroup.items.length ? [chatGroup] : [];
+    if (input.onlyChats) {
+      return chatGroup.items.length
+        ? [{ ...chatGroup, items: holdChatRows(chatGroup.items, input.heldChatKeys) }]
+        : [];
+    }
     if (isActionsFilter) {
       return input.activeGroups.filter((group) => group.value === "actions");
     }
@@ -690,9 +749,17 @@ export function filterCommandPaletteGroups(input: {
   }
 
   const results = searchableGroups.flatMap((group) => {
-    const cached = groupSearchCache.get(group.items);
+    const isThreadGroup = group.value === "threads-search";
+    const recent = groupSearchCache.get(group.items);
+    // Workspace matches distinguish spellings that normalizeSearchText folds together.
+    const cached = recent?.find(
+      (entry) =>
+        entry.query === searchQuery &&
+        entry.isThreadGroup === isThreadGroup &&
+        entry.privacy === privacy,
+    );
     let items: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem>;
-    if (cached?.query === normalizedQuery) {
+    if (cached) {
       items = cached.items;
     } else {
       const ranked: Array<{
@@ -707,7 +774,6 @@ export function filterCommandPaletteGroups(input: {
         activityAt: string | null;
       }> = [];
       const matchesContext = makeThreadSearchContextMatcher(searchQuery);
-      const isThreadGroup = group.value === "threads-search";
       // Once a ranked answer includes the exact title, leave any other copies of
       // that title in activity order. Moved chats are paired after ranking.
       const rankedTitle =
@@ -716,15 +782,13 @@ export function filterCommandPaletteGroups(input: {
           (item) =>
             item.threadContentMatch?.matchStrength !== undefined &&
             normalizeSearchText(item.threadContentMatch.query) === normalizedQuery &&
-            itemSearchData(item).title === normalizedQuery,
+            itemSearchData(item, privacy).title === normalizedQuery,
         );
-      const titleStrength = !isThreadGroup
-        ? undefined
-        : rankedTitle
-          ? makeThreadSearchTitleStrength(searchQuery)
-          : makeChatTitleStrength(searchQuery);
+      const titleStrength = isThreadGroup
+        ? makeChatTitleStrength(searchQuery, !rankedTitle)
+        : undefined;
       for (const [index, item] of group.items.entries()) {
-        const data = itemSearchData(item);
+        const data = itemSearchData(item, privacy);
         const contentMatch =
           item.threadContentMatch !== undefined &&
           normalizeSearchText(item.threadContentMatch.query) === normalizedQuery;
@@ -737,9 +801,11 @@ export function filterCommandPaletteGroups(input: {
           literalRank < 950 && item.searchRecency !== undefined && fuzzyQuery.length >= 2
             ? scoreSubsequenceMatch(data.title, fuzzyQuery)
             : null;
+        const aliasMatch = isThreadGroup && privacy && matchesContext(data.shown);
         const about =
           isThreadGroup &&
-          ((contentMatch && item.threadContentMatch?.about === true) ||
+          (aliasMatch ||
+            (contentMatch && item.threadContentMatch?.about === true) ||
             (item.searchAboutTerms ?? [item.searchTerms[0] ?? ""]).some(matchesContext));
         if (!literalMatch && !contentMatch && !about && fuzzyScore === null) continue;
         ranked.push({
@@ -750,11 +816,14 @@ export function filterCommandPaletteGroups(input: {
           about,
           literal:
             isThreadGroup &&
-            ((contentMatch && item.threadContentMatch?.literal === true) ||
+            (aliasMatch ||
+              (contentMatch && item.threadContentMatch?.literal === true) ||
               matchesContext(item.searchTerms[0] ?? "")),
           matchStrength:
             (contentMatch ? item.threadContentMatch?.matchStrength : undefined) ??
-            (titleStrength && about ? 1 + titleStrength(item.searchTerms[0] ?? "") : 0),
+            (titleStrength && about
+              ? 1 + titleStrength(aliasMatch ? data.shown : (item.searchTerms[0] ?? ""))
+              : 0),
           // The typed letters themselves, such as a pasted chat ID, are closer than any meaning.
           closeness: contentMatch ? (item.threadContentMatch?.closeness ?? 0) : 1_000,
           activityAt:
@@ -789,17 +858,22 @@ export function filterCommandPaletteGroups(input: {
         ];
       }
 
-      groupSearchCache.set(group.items, { query: normalizedQuery, items });
+      // React can revisit the visible results while preparing the deferred query.
+      // Keep both rankings until a third query or a different group arrives.
+      const result = { query: searchQuery, isThreadGroup, privacy, items };
+      groupSearchCache.set(group.items, recent?.[0] ? [result, recent[0]] : [result]);
     }
 
     if (items.length === 0) {
       return [];
     }
 
+    // Keep the pointed chat in reach even if a late page would push it past the cap.
+    const ordered = isThreadGroup ? holdChatRows(items, input.heldChatKeys) : items;
     if (group.value === "threads-search" && items.length > THREAD_SEARCH_RESULT_LIMIT) {
-      const visible = items.slice(0, THREAD_SEARCH_RESULT_LIMIT);
+      const visible = ordered.slice(0, THREAD_SEARCH_RESULT_LIMIT);
       // A pasted chat ID must still be reachable when a broad match fills the page.
-      const directLookup = items.find(
+      const directLookup = ordered.find(
         (item, index) =>
           index >= THREAD_SEARCH_RESULT_LIMIT &&
           item.value.startsWith("thread:") &&
@@ -814,7 +888,7 @@ export function filterCommandPaletteGroups(input: {
         },
       ];
     }
-    return [{ value: group.value, label: group.label, items }];
+    return [{ value: group.value, label: group.label, items: ordered }];
   });
 
   // Settings list their title and section first, then aliases the row never shows.
@@ -826,11 +900,11 @@ export function filterCommandPaletteGroups(input: {
     chats?.value === "threads-search" &&
     settings?.value === "settings-search" &&
     chats.items.some((chat) => {
-      const { title } = itemSearchData(chat);
+      const { title } = itemSearchData(chat, privacy);
       return queryTokens.every((word) => title.includes(word));
     }) &&
     !settings.items.some((item) => {
-      const visible = itemSearchData(item).fields.slice(0, 2);
+      const visible = itemSearchData(item, privacy).fields.slice(0, 2);
       return queryTokens.every((word) => visible.some((field) => field.includes(word)));
     })
   ) {
@@ -949,10 +1023,12 @@ export function getCommandPaletteInputPlaceholder(mode: CommandPaletteMode): str
 
 const groupSearchCache = new WeakMap<
   ReadonlyArray<CommandPaletteActionItem | CommandPaletteSubmenuItem>,
-  {
+  ReadonlyArray<{
     query: string;
+    isThreadGroup: boolean;
+    privacy: boolean;
     items: Array<CommandPaletteActionItem | CommandPaletteSubmenuItem>;
-  }
+  }>
 >();
 
 const itemPresentationCache = new WeakMap<CommandPaletteItem, CommandPaletteItem>();

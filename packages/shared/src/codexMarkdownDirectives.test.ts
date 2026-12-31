@@ -188,6 +188,13 @@ describe("native Markdown adapters", () => {
 });
 
 describe("directive copy adapter", () => {
+  it("leaves terminal colors out of a whole reply without changing literal escapes", () => {
+    const text = "Results\n\n```console\n\u001b[32mPASS\u001b[0m  parser\n```\n\nUse `\\x1b[32m`.";
+    expect(renderCodexDirectivesForCopy(text)).toBe(
+      "Results\n\n```console\nPASS  parser\n```\n\nUse `\\x1b[32m`.",
+    );
+  });
+
   it("copies the Markdown representations shown by citation chips and template cards", () => {
     expect(
       renderCodexDirectivesForCopy(

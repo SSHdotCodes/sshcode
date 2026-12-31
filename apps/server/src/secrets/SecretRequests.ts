@@ -16,7 +16,9 @@
  * @module SecretRequests
  */
 import {
-  type ApiKeyError,
+  ApiKeyError,
+  type ApiKeyManageInput,
+  type ApiKeyMetadata,
   CommandId,
   fitsSecretRequest,
   SecretRef,
@@ -33,10 +35,12 @@ import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's FileSystem has no lstat.
 import * as NodeFS from "node:fs";
 
+import { privateToolChat } from "../bots/botsRuntime.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { keyChat } from "./ProjectAccess.ts";
 import { repositoryAt } from "./ProjectWorkspace.ts";
 import * as ApiKeyStore from "./ApiKeyStore.ts";
+import { allowedReceipt, connectedLaunch, type ConnectRequests } from "./ConnectRequest.ts";
 import { secretCardRequestId, type SecretCard } from "./SecretCards.ts";
 import * as Redacted from "effect/Redacted";
 import * as Cause from "effect/Cause";
@@ -44,6 +48,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import { identity } from "effect/Function";
@@ -57,6 +62,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { readThemeFileGuarded as readRegularFile } from "../environmentTheme.ts";
 import * as Metrics from "../observability/Metrics.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 
 const SECRET_REF_PREFIX = "secret-ref:";
@@ -96,6 +102,14 @@ const decodeStored = Schema.decodeUnknownOption(StoredSecret);
 
 /** A card the server can record an answer on. */
 type AnswerableCard = SecretCard & { readonly runId: RunId; readonly nodeId: NodeId };
+/** A card that asks to give a saved key to one program or address. */
+type ConnectRequest = NonNullable<NonNullable<SecretCard["apiKey"]>["connect"]>;
+type ConnectCard = { readonly card: AnswerableCard; readonly request: ConnectRequest };
+
+/** An older app sends a proposal back without the fields it does not know. */
+const sameConnection = (asked: ConnectRequest["connection"], sent: ConnectRequest["connection"]) =>
+  Equal.equals(asked, sent) ||
+  Equal.equals({ ...asked, resolved: undefined }, { ...sent, resolved: undefined });
 
 /** When the sweep deletes a value, as an ISO time. */
 const deletionTime = (savedAt: number) =>
@@ -130,7 +144,16 @@ export class SecretRequests extends Context.Service<
   SecretRequests,
   {
     readonly projectCommands?: NonNullable<ApiKeyStore.ApiKeyStore["Service"]["projectCommands"]>;
+    /**
+     * What Settings does with saved keys. Each key lists the open cards that ask for it, and a
+     * decision here closes them, as an answer on a card is one for Settings too.
+     */
     readonly manageApiKeys: ApiKeyStore.ApiKeyStore["Service"]["manage"];
+    /** The requests for a key that a new one from `threadId` has to fit in with. */
+    readonly connectRequests: (
+      threadId: ThreadId,
+      keyId: string,
+    ) => Effect.Effect<ConnectRequests, SecretRequestError>;
     /**
      * Answers a pending request in a thread. Saving stores the value under a
      * new ref and queues a handle-only notice to the asking thread.
@@ -175,6 +198,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
   // Beside the store's own files so the same owner-only directory and cleanup rules apply.
   const filesDir = store.directory === undefined ? undefined : path.join(store.directory, "files");
 
@@ -207,12 +231,29 @@ const make = Effect.gen(function* () {
         return yield* new SecretRequestError({ reason: "settings_write_required" });
       }
       const access = item.apiKey?.access;
+      const connectRequest = item.apiKey?.connect;
       const apiKeyRequestId =
-        item.apiKey === undefined || access
+        item.apiKey === undefined || access || connectRequest
           ? undefined
           : `api-key:${refFor(salt, input.threadId, item.id)}`;
       if (access && (input.answer.type === "save" || input.answer.type === "use-saved"))
         return yield* new SecretRequestError({ reason: "load_failed" });
+      if (connectRequest && input.answer.type !== "connect" && input.answer.type !== "decline")
+        // An app from before this card drew a paste box for it.
+        return yield* new SecretRequestError({ reason: "settings_write_required" });
+      if (input.answer.type === "connect") {
+        if (!connectRequest) return yield* new SecretRequestError({ reason: "load_failed" });
+        if (item.secretStatus !== "pending")
+          return yield* new SecretRequestError({ reason: "already_answered" });
+        yield* allowConnectCard(
+          { card: item, request: connectRequest },
+          records.thread.title,
+          input.answer.itself === true,
+        );
+        // Another chat may have asked for the very same program.
+        yield* settleCards;
+        return;
+      }
       if (input.answer.type === "approve-project") {
         // A save from an old client can never mean "approve". Re-read both
         // the host folder and the key selection before accepting this card.
@@ -248,16 +289,27 @@ const make = Effect.gen(function* () {
           ".";
         return yield* allowAndRecord(
           item,
-          commands.approve(input.threadId, access, repo).pipe(
-            Effect.mapError(changed),
-            Effect.map((approval) => ({ undo: commands.revoke(approval) })),
-          ),
+          commands
+            .approve(
+              input.threadId,
+              access,
+              repo,
+              item.apiKey?.itself === true && input.answer.itself === true,
+            )
+            .pipe(
+              Effect.mapError(changed),
+              Effect.map((approval) => ({ undo: commands.revoke(approval) })),
+            ),
           () => ({
             summary,
             next: "Call prepare_api_key with the requested names together and run the returned command.",
           }),
         );
       }
+      // The card said that commands of this chat get the key itself too, and so does the app
+      // that showed it. An older card or app promised the provider's address only.
+      const saysItself =
+        item.apiKey?.itself === true && "itself" in input.answer && input.answer.itself === true;
       // Saving a key from this chat's card is also the approval to use it here. Without that
       // approval the owner only gets the usual access card, so a failure is not theirs to fix.
       const finishKey = (id: string) =>
@@ -267,6 +319,7 @@ const make = Effect.gen(function* () {
             (error) =>
               new SecretRequestError({
                 reason: error.reason === "unavailable" ? "already_answered" : "store_failed",
+                ...(error.reason === "storage" && error.detail ? { detail: error.detail } : {}),
               }),
           ),
           // Only the first time: a repeated answer must not bring back an approval the owner revoked.
@@ -276,6 +329,8 @@ const make = Effect.gen(function* () {
                   .approveSaved(
                     keyChat(apiKeys.projectCommands.machine, input.threadId, records.thread.title),
                     id,
+                    undefined,
+                    saysItself,
                   )
                   .pipe(Effect.ignore)
               : Effect.void,
@@ -300,9 +355,15 @@ const make = Effect.gen(function* () {
       const discard =
         apiKeyRequestId === undefined
           ? removeSaved(refs)
-          : apiKeys
-              .remove(apiKeyRequestId)
-              .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
+          : apiKeys.remove(apiKeyRequestId).pipe(
+              Effect.mapError(
+                (error) =>
+                  new SecretRequestError({
+                    reason: "store_failed",
+                    ...(error.reason === "storage" && error.detail ? { detail: error.detail } : {}),
+                  }),
+              ),
+            );
       if (reply.type === "use-saved" && item.apiKey !== undefined) {
         const { name, provider, savedId } = item.apiKey;
         // Confirming names the provider of the key this card is about. Any other pick must be one
@@ -319,6 +380,7 @@ const make = Effect.gen(function* () {
                   name,
                   ...(confirms ? { provider } : {}),
                   fits: (key) => confirms || fitsSecretRequest(item, key),
+                  itself: saysItself,
                 })
                 .pipe(Effect.mapError(savedKeyError)),
             ),
@@ -369,7 +431,15 @@ const make = Effect.gen(function* () {
               expiresAt: asked.expiresAt ?? null,
               value: Redacted.make(asked.values[0]!),
             })
-            .pipe(Effect.mapError(() => new SecretRequestError({ reason: "store_failed" })));
+            .pipe(
+              Effect.mapError(
+                (error) =>
+                  new SecretRequestError({
+                    reason: "store_failed",
+                    ...(error.reason === "storage" && error.detail ? { detail: error.detail } : {}),
+                  }),
+              ),
+            );
           return {
             receipt: `Saved ${saved.label} · ${saved.scope === "all" ? "all chats" : "this chat"}`,
             next: `Call prepare_api_key with ${apiKey.name} to get a command; never ask for the value in chat.`,
@@ -412,10 +482,9 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if (save === undefined) {
             yield* discard;
-            const declined = `The user declined "${item.label}".`;
             const { failure } = yield* recordAnswer(
               item,
-              { secretStatus: "declined", answerNotice: declined, answerNoticeSummary: declined },
+              { secretStatus: "declined", ...declinedNotice(item) },
               restore,
             );
             if (failure !== undefined) return yield* failure;
@@ -447,9 +516,243 @@ const make = Effect.gen(function* () {
       );
     }).pipe(answerLock.withPermits(1), Effect.withSpan("SecretRequests.answer"));
 
+  const declinedNotice = (item: SecretCard) =>
+    item.apiKey?.connect
+      ? {
+          answerNotice: `The user answered "Not now" to "${item.label}"`,
+          answerNoticeSummary: `${item.label} · Not now`,
+        }
+      : {
+          answerNotice: `The user declined "${item.label}".`,
+          answerNoticeSummary: `The user declined "${item.label}".`,
+        };
+
+  /** Tells the agent what works now, with the exact command where there is one. */
+  const allowedNotice = (item: SecretCard, { connection, args }: ConnectRequest) =>
+    connectedLaunch(apiKeys, item.apiKey!.name, connection, args).pipe(
+      Effect.map(({ next }) => ({ summary: allowedReceipt(item.label), next })),
+    );
+
+  const openConnectCards = projections.getOpenSecretRequests.pipe(
+    Effect.map((items) =>
+      items.flatMap((card): ConnectCard[] =>
+        card.apiKey?.connect && card.runId !== null && card.nodeId !== null
+          ? [
+              {
+                card: { ...card, runId: card.runId, nodeId: card.nodeId },
+                request: card.apiKey.connect,
+              },
+            ]
+          : [],
+      ),
+    ),
+  );
+
+  const connectRequests: SecretRequests["Service"]["connectRequests"] = (threadId, keyId) =>
+    Effect.gen(function* () {
+      const { turnItems } = yield* threadManagement.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["secret_request"],
+        messageRoles: [],
+      });
+      return {
+        mine: turnItems.flatMap((item) =>
+          item.type === "secret_request" &&
+          item.secretStatus === "saved" &&
+          item.apiKey?.connect?.keyId === keyId
+            ? [item.apiKey.connect.connection]
+            : [],
+        ),
+        asked: (yield* openConnectCards).flatMap(({ card, request }) =>
+          card.threadId !== threadId && request.keyId === keyId ? [request.connection] : [],
+        ),
+      };
+    }).pipe(
+      Effect.mapError((cause) => new SecretRequestError({ reason: "load_failed", cause })),
+      Effect.withSpan("SecretRequests.connectRequests"),
+    );
+
+  /** Gives the key to exactly what the card shows. A card that no longer can be allowed ends. */
+  const allowConnectCard = ({ card, request }: ConnectCard, title: string, saidForChat: boolean) =>
+    Effect.gen(function* () {
+      if (request.until <= (yield* Clock.currentTimeMillis)) {
+        yield* endCard(card);
+        return yield* new SecretRequestError({ reason: "proposal_ended" });
+      }
+      const notice = yield* allowedNotice(card, request);
+      yield* allowAndRecord(
+        card,
+        apiKeys
+          .allowConnection({
+            id: request.keyId,
+            connection: request.connection,
+            thread: { id: card.threadId, title },
+            forChat: request.forChat === true && saidForChat,
+          })
+          .pipe(
+            Effect.catch((error) =>
+              error.reason === "storage"
+                ? Effect.fail(
+                    new SecretRequestError({
+                      reason: "store_failed",
+                      ...(error.detail ? { detail: error.detail } : {}),
+                    }),
+                  )
+                : error.reason === "invalid_project"
+                  ? // The chat is linked by now. Its card stays open and says why.
+                    Effect.fail(new SecretRequestError({ reason: "settings_write_required" }))
+                  : endCard(card, changedNotice(card)).pipe(
+                      Effect.andThen(
+                        Effect.fail(new SecretRequestError({ reason: "proposal_ended" })),
+                      ),
+                    ),
+            ),
+          ),
+        () => notice,
+      );
+    }).pipe(Effect.uninterruptible);
+
+  const changedNotice = (item: SecretCard) =>
+    `${item.apiKey!.name} was changed or removed before the user answered. Call prepare_api_key again if you still need it.`;
+
+  /**
+   * Closes a card nobody answered, and says whether it did. `notice` reaches the agent; without
+   * one it is not woken.
+   */
+  const endCard = (item: AnswerableCard, notice?: string) =>
+    recordAnswer(item, {
+      secretStatus: "cancelled",
+      ...(notice === undefined ? {} : { answerNotice: notice, answerNoticeSummary: notice }),
+    }).pipe(Effect.map(({ failure }) => failure === undefined));
+
+  /** Closes the requests for keys that changed or went. A chat hears of each key once. */
+  const endChanged = (cards: ReadonlyArray<ConnectCard>) =>
+    Effect.gen(function* () {
+      const told = new Set<string>();
+      for (const { card, request } of cards) {
+        const chat = `${card.threadId}\u0000${request.keyId}`;
+        if (yield* endCard(card, told.has(chat) ? undefined : changedNotice(card))) told.add(chat);
+      }
+    });
+
+  /**
+   * Closes every open request something else decided: its program has the key by now (allowed in
+   * another chat, or just before the server ended), its key is gone, or its day is over. An
+   * address is allowed per chat, so the same one asked for elsewhere stays open. Callers hold
+   * `answerLock`.
+   */
+  const settleCards = Effect.gen(function* () {
+    const open = yield* openConnectCards;
+    if (!open.length) return;
+    const keys = yield* apiKeys.list();
+    const now = yield* Clock.currentTimeMillis;
+    const gone: ConnectCard[] = [];
+    for (const asked of open) {
+      const { card, request } = asked;
+      const key = keys.find((row) => row.id === request.keyId);
+      if (
+        request.connection.kind !== "api" &&
+        key?.connections?.some((c) => Equal.equals(c, request.connection))
+      ) {
+        const { summary, next } = yield* allowedNotice(card, request);
+        yield* recordAnswer(card, {
+          secretStatus: "saved",
+          // A chat linked since it asked is not handed the command, and asking there is refused.
+          answerNotice: `${summary} ${privateToolChat(card.threadId) ? next : "Call prepare_api_key again for the command."}`,
+          answerNoticeSummary: summary,
+        });
+      } else if (!key) gone.push(asked);
+      else if (request.until <= now) yield* endCard(card);
+    }
+    yield* endChanged(gone);
+  }).pipe(
+    Effect.uninterruptible,
+    Effect.catchCause((cause) => Effect.logWarning("Could not settle key requests", cause)),
+    Effect.withSpan("SecretRequests.settleCards"),
+  );
+
+  /** Each key with the open requests for it. The keys are listed even when those cannot be read. */
+  const requested = (rows: ReadonlyArray<ApiKeyMetadata>) =>
+    Effect.gen(function* () {
+      const open = yield* openConnectCards.pipe(
+        Effect.tapError((cause) => Effect.logWarning("Could not read open key requests", cause)),
+        Effect.orElseSucceed((): ConnectCard[] => []),
+      );
+      const now = yield* Clock.currentTimeMillis;
+      return rows.map((row) => {
+        const proposals: NonNullable<ApiKeyMetadata["proposals"]>[number][] = [];
+        for (const { card, request } of open) {
+          const { keyId, until, ...proposal } = request;
+          if (keyId !== row.id || until <= now) continue;
+          // Settings decides once for every chat that asks for the same.
+          if (proposals.some((p) => Equal.equals(p.connection, proposal.connection))) continue;
+          proposals.push({ ...proposal, threadId: card.threadId });
+        }
+        return proposals.length ? { ...row, proposals } : row;
+      });
+    });
+
+  /** Settings decides for every chat that asks for exactly this. */
+  const decide = (input: ApiKeyManageInput) =>
+    Effect.gen(function* () {
+      const storage = () => new ApiKeyError({ reason: "storage" });
+      const asked =
+        input.action === "connect" || input.action === "dismiss" || input.action === "assign"
+          ? (yield* openConnectCards.pipe(Effect.mapError(storage))).filter(
+              ({ request }) =>
+                request.keyId === input.id &&
+                (input.action === "assign" || sameConnection(request.connection, input.connection)),
+            )
+          : [];
+      if (input.action === "connect" && asked.length) {
+        // A chat linked since it asked keeps its card: nobody may answer for it.
+        const here = asked.filter(({ card }) => privateToolChat(card.threadId));
+        if (!here.length)
+          return yield* new ApiKeyError({
+            reason: "invalid_connection",
+            detail: "The chat that asks is linked now. Its request stays open.",
+          });
+        for (const each of here) {
+          const { thread } = yield* threadManagement
+            .getThreadRecords(each.card.threadId, [])
+            .pipe(Effect.mapError(storage));
+          yield* allowConnectCard(each, thread.title, input.forChat === true).pipe(
+            Effect.mapError((error) =>
+              error.reason === "proposal_ended" || error.reason === "settings_write_required"
+                ? new ApiKeyError({ reason: "invalid_connection", detail: error.message })
+                : new ApiKeyError({
+                    reason: "storage",
+                    ...(error.detail ? { detail: error.detail } : {}),
+                  }),
+            ),
+          );
+        }
+      }
+      const rows = yield* apiKeys.manage(
+        input.action === "connect" && asked.length ? { action: "list" } : input,
+      );
+      if (input.action === "dismiss")
+        for (const { card } of asked) {
+          const { failure } = yield* recordAnswer(card, {
+            secretStatus: "declined",
+            ...declinedNotice(card),
+          });
+          if (failure) return yield* storage();
+        }
+      // As a default key it may no longer go where these ask.
+      if (input.action === "assign") yield* endChanged(asked);
+      yield* settleCards;
+      return rows;
+    }).pipe(Effect.uninterruptible, answerLock.withPermits(1));
+
+  const manageApiKeys: SecretRequests["Service"]["manageApiKeys"] = (input) =>
+    (input.action === "list" ? apiKeys.manage(input) : decide(input)).pipe(
+      Effect.flatMap(requested),
+    );
+
   const savedKeyError = (error: ApiKeyError) =>
     new SecretRequestError({
       reason: error.reason === "storage" ? "store_failed" : "saved_key_unavailable",
+      ...(error.reason === "storage" && error.detail ? { detail: error.detail } : {}),
     });
 
   /**
@@ -460,9 +763,9 @@ const make = Effect.gen(function* () {
   const recordAnswer = (
     item: AnswerableCard,
     answered: {
-      readonly secretStatus: "saved" | "declined";
-      readonly answerNotice: string;
-      readonly answerNoticeSummary: string;
+      readonly secretStatus: "saved" | "declined" | "cancelled";
+      readonly answerNotice?: string;
+      readonly answerNoticeSummary?: string;
     },
     restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = identity,
   ) =>
@@ -850,7 +1153,10 @@ const make = Effect.gen(function* () {
   );
   // Once at startup, then hourly; a value lingers at most an hour past expiry.
   yield* sweep;
+  const settle = settleCards.pipe(answerLock.withPermits(1));
+  yield* settle.pipe(Effect.forkScoped);
   yield* sweep.pipe(
+    Effect.andThen(settle),
     Effect.repeat(Schedule.spaced("1 hour")),
     Effect.delay("1 hour"),
     Effect.forkScoped,
@@ -860,7 +1166,8 @@ const make = Effect.gen(function* () {
     answer,
     collect,
     consume,
-    manageApiKeys: apiKeys.manage,
+    manageApiKeys,
+    connectRequests,
     ...(apiKeys.projectCommands ? { projectCommands: apiKeys.projectCommands } : {}),
   });
 });

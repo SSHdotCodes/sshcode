@@ -5,7 +5,25 @@ import {
   hasVisibleToastAction,
   shouldHideCollapsedToastContent,
   shouldRenderThreadScopedToast,
+  toastPositionForPath,
 } from "./toast.logic";
+
+describe("toastPositionForPath", () => {
+  it("leaves a page's buttons at the top right free, and a chat's message box at the bottom", () => {
+    for (const page of [
+      "/settings",
+      "/settings/connections",
+      "/overview",
+      "/pull-requests",
+      "/notes",
+      "/workflows/env/flow",
+      "/team/env/lead",
+    ])
+      assert.equal(toastPositionForPath(page), "bottom-left", page);
+    for (const chat of ["/", "/new", "/draft/1", "/env/thread", "/terminal/env/1"])
+      assert.equal(toastPositionForPath(chat), "top-right", chat);
+  });
+});
 
 describe("hasVisibleToastAction", () => {
   it("treats a labeled action as visible", () => {

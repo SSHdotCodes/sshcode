@@ -8,7 +8,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { vi } from "vite-plus/test";
 
-import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+import {
+  COMPOSER_DRAFT_STORAGE_KEY,
+  DraftId,
+  receiveDraftChoice,
+  useComposerDraftStore,
+} from "../composerDraftStore";
 import { layerEnvironmentOwnedDataCleanup } from "../connection/platform";
 import { DraftSyncCoordinator } from "./DraftSyncCoordinator";
 
@@ -18,6 +23,7 @@ type Port = Parameters<typeof startDraftSync>[0];
 const state = vi.hoisted(() => ({
   computers: [] as Array<{ readonly environmentId: string }>,
   push: vi.fn<(input: { readonly text: string }) => Promise<boolean | null>>(),
+  conflict: vi.fn<Port["conflict"]>(),
   sync: null as unknown as ReturnType<typeof startDraftSync>,
 }));
 
@@ -32,11 +38,12 @@ vi.mock("@t3tools/client-runtime/state/composer-sync", async (load) => {
           ...store,
           environmentId,
           push: state.push,
-          conflict: () => {},
+          conflict: state.conflict,
         })),
     }),
   };
 });
+
 vi.mock("./environments", () => ({ useEnvironments: () => ({ environments: state.computers }) }));
 vi.mock("./server", async () => {
   const { Atom } = await import("effect/reactivity");
@@ -61,6 +68,61 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+it.effect.each(["phone", ""])(
+  "an idle window keeps another window's edit when the phone writes %j",
+  (incoming) =>
+    Effect.gen(function* () {
+      const target = { environmentId: mac, threadId: ThreadId.make("two-windows") };
+      const id = composerSyncKey(target.threadId);
+      const key = COMPOSER_DRAFT_STORAGE_KEY + ":thread:mac:two-windows";
+      const flush = () => window.dispatchEvent(new Event("t3code:flush-pending-storage"));
+      state.push.mockReset().mockResolvedValue(true);
+      state.conflict.mockClear();
+      yield* showComputers(mac);
+      state.sync.receive(new Map([[id, "original"]]));
+      flush();
+      const original = JSON.parse(localStorage.getItem(key)!);
+      // The second window has saved its edit locally but its write is still in transit.
+      localStorage.setItem(
+        key,
+        JSON.stringify({ ...original, draft: { ...original.draft, prompt: "other window" } }),
+      );
+      state.sync.receive(incoming ? new Map([[id, incoming]]) : new Map(), "change");
+      flush();
+      expect(JSON.parse(localStorage.getItem(key)!).draft.prompt).toBe("other window");
+      expect(useComposerDraftStore.getState().getComposerDraft(target)?.prompt).toBe(
+        "other window",
+      );
+      expect(state.conflict).toHaveBeenCalledWith(id, expect.objectContaining({ other: incoming }));
+      expect(state.push).not.toHaveBeenCalled();
+      const oldValue = localStorage.getItem(key);
+      const newValue = incoming
+        ? JSON.stringify({ ...original, draft: { ...original.draft, prompt: incoming } })
+        : null;
+      const event = new StorageEvent("storage", {
+        key,
+        oldValue,
+        newValue,
+        storageArea: localStorage,
+      });
+      const choice = () => state.conflict.mock.calls.at(-1)?.[1]?.other;
+      // A delayed notice is stale if storage no longer matches it.
+      receiveDraftChoice(event, choice);
+      expect(choice()).toBe(incoming);
+      if (newValue === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, newValue);
+      receiveDraftChoice(event, choice);
+      expect(choice()).toBeUndefined();
+      expect(useComposerDraftStore.getState().getComposerDraft(target)?.prompt ?? "").toBe(
+        incoming,
+      );
+      flush();
+      expect(JSON.parse(localStorage.getItem(key) ?? "null")?.draft?.prompt ?? "").toBe(incoming);
+      yield* showComputers();
+      useComposerDraftStore.getState().clearComposerContent(target);
+    }),
+);
 
 it.effect("a computer removed here and added again still has the drafts of the other devices", () =>
   Effect.gen(function* () {

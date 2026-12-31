@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import { Alert } from "react-native";
 
 import { environmentCatalog } from "../../connection/catalog";
+import { subscribeConnectionCatalogNotices } from "../../connection/catalog-store";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 /**
@@ -25,6 +26,14 @@ export function IntroductionConflictAlert() {
       void dismiss(conflict.environmentId);
     }
   }, [conflicts, dismiss]);
+
+  useEffect(
+    () =>
+      subscribeConnectionCatalogNotices((notice) => {
+        Alert.alert("Saved computers couldn't be read", notice);
+      }),
+    [],
+  );
 
   return null;
 }

@@ -30,6 +30,7 @@ import * as PlatformError from "effect/PlatformError";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ApiKeyVault from "./ApiKeyVault.ts";
 import type { SecretCard } from "./SecretCards.ts";
@@ -43,6 +44,10 @@ import {
 const threadId = ThreadId.make("thread-orchestrator");
 const turnItemId = TurnItemId.make("turn-item:secret-request:1");
 const projectId = ProjectId.make("project-1");
+
+const layerNoOpenCards = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+  getOpenSecretRequests: Effect.succeed([]),
+});
 
 /** Runs `body` against the service with an in-memory store and a thread holding one request. */
 const withService = <A, E>(
@@ -139,6 +144,7 @@ const withService = <A, E>(
               : Effect.sync(() => void stored.delete(name)),
         }),
       ),
+      layerNoOpenCards,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadRecords: () => {
           if (tried && unreadable > 0) {
@@ -668,6 +674,7 @@ it.effect("drops values nobody used once they expire, and keeps the rest", () =>
             }),
           ),
           Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+          Layer.provide(layerNoOpenCards),
         ),
       ),
       Effect.scoped,
@@ -719,6 +726,7 @@ it.effect("a secret whose save was cut off leaves the disk after 24 hours", () =
       SecretRequests.layer.pipe(
         Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
         Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+        Layer.provide(layerNoOpenCards),
       ),
     );
 
@@ -778,6 +786,7 @@ it.effect("a sweep that cannot read a value keeps it for its 24 hours", () =>
           Layer.provide(Layer.succeed(ServerSecretStore.ServerSecretStore, failing)),
           Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
           Layer.provide(Layer.mock(ThreadManagementService.ThreadManagementService)({})),
+          Layer.provide(layerNoOpenCards),
         ),
       ),
       Effect.scoped,
@@ -1997,6 +2006,41 @@ const chatCaller = (id = threadId, ancestors: ThreadId[] = []) => ({
   current: async () => true,
 });
 
+it.effect.each(["chat", "all"] as const)(
+  "a key pasted for a provider SSHCode does not know works in its chat at once (%s)",
+  (scope) =>
+    withKeys("Remote", ({ keys }) =>
+      Effect.gen(function* () {
+        const name = ApiKeyName.make("PARALLEL_API_KEY");
+        const request = (id: ThreadId, ancestors: ThreadId[] = []) =>
+          keys.projectCommands!.request(
+            { ...chatCaller(id, ancestors), chat: { ...chatCaller(id).chat, device: "Remote" } },
+            [name],
+            true,
+          );
+        yield* withService(
+          ({ service, dispatched }) =>
+            Effect.gen(function* () {
+              yield* service.answer({
+                threadId,
+                turnItemId,
+                answer: { type: "save", secret: "typed-by-hand", scope, expiresAt: null },
+              });
+              assert.include(dispatched[0] as object, { secretStatus: "saved" });
+              assert.notInclude(JSON.stringify(dispatched), "typed-by-hand");
+            }),
+          { keys, card: { label: "Parallel key", apiKey: { name } } },
+        );
+        assert.deepEqual((yield* request(threadId)).direct, [name]);
+        const other = ThreadId.make("another-chat");
+        if (scope === "all") {
+          assert.deepEqual((yield* request(other, [threadId])).direct, [name]);
+          assert.lengthOf((yield* request(other)).access?.keys ?? [], 1);
+        } else assert.equal((yield* request(other).pipe(Effect.flip)).reason, "unavailable");
+      }),
+    ),
+);
+
 it.effect("a saved key answers a key card without a copy, under the name the chat asked for", () =>
   withKeys("Mac", ({ keys, add, files }) =>
     Effect.gen(function* () {
@@ -2101,12 +2145,16 @@ it.effect("confirming a provider sets it on the saved key and approves the chat"
         ["CHAT_KEY", own],
       ] as const) {
         const request = keys.projectCommands!.request(chatCaller(), [name], true);
-        assert.equal((yield* request.pipe(Effect.flip)).reason, "no_provider");
+        // Without a provider it would reach the command itself, not an address.
+        const before = yield* request;
+        assert.deepEqual(before.direct ?? before.access?.keys.map((key) => key.endpoint), [
+          name === "CHAT_KEY" ? name : null,
+        ]);
         yield* withService(({ service }) => service.answer(useSaved(id)), {
           keys,
           card: card(name, id),
         });
-        assert.property(yield* request, "ticket");
+        assert.deepEqual((yield* request).direct, []);
       }
       // Another chat's key is out of reach even when a card names it.
       yield* withService(

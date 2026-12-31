@@ -110,3 +110,35 @@ it("keeps the images it saved when one more does not fit", async () => {
   const reopened = (await openWindow()).getState().getComposerDraft(chat("images"));
   expect(reopened?.images.map((entry) => entry.id)).toEqual(["small"]);
 });
+
+it("leaves room for what is typed when pictures fill the storage", async () => {
+  vi.stubGlobal("localStorage", limitedStorage(5 * 1024 * 1024));
+  const store = await openWindow();
+  const pictures = ["one", "two"].map((id) => {
+    const file = new File([id], `${id}.png`, { type: "image/png" });
+    return { id, name: file.name, mimeType: file.type, sizeBytes: file.size, file };
+  });
+  for (const picture of pictures)
+    store.getState().addImage(chat("pictures"), {
+      ...picture,
+      type: "image",
+      previewUrl: `blob:${picture.id}`,
+    });
+  await store.getState().syncPersistedAttachments(
+    chat("pictures"),
+    pictures.map(({ file: _file, ...picture }) => ({
+      ...picture,
+      dataUrl: `data:image/png;base64,${"A".repeat(2_500_000)}`,
+    })),
+  );
+  store.getState().setPrompt(chat("text"), "y".repeat(500_000));
+  await save();
+
+  // The first one fits, and the second one is named as not saved.
+  expect(store.getState().getComposerDraft(chat("pictures"))?.nonPersistedImageIds).toEqual([
+    "two",
+  ]);
+  const reopened = (await openWindow()).getState();
+  expect(reopened.getComposerDraft(chat("text"))?.prompt).toHaveLength(500_000);
+  expect(reopened.getComposerDraft(chat("pictures"))?.images).toHaveLength(1);
+});

@@ -236,6 +236,13 @@ export function usageWindowsForModel(
   });
 }
 
+/** A limit on some models only, such as "Weekly · Fable"; the account's other models still work. */
+export function isScopedLimitWindow(window: ServerProviderUsageWindow): boolean {
+  if ((window.modelIds?.length ?? 0) > 0 || (window.providerIds?.length ?? 0) > 0) return true;
+  const pool = limitPool(window.id);
+  return pool === undefined ? window.label.includes(" · ") : pool !== everyModel;
+}
+
 /**
  * Models covered by a rejected usage window. Without an explicit window, only
  * infer a scope when the failed model's own window is full and global ones have room.
@@ -252,11 +259,7 @@ export function usageLimitModelIds(
 ): ReadonlyArray<string> | undefined {
   if (!provider.usageLimits || provider.usageLimits.unavailable) return undefined;
   const windows = provider.usageLimits.windows.filter((window) => !window.informational);
-  const isScoped = (window: ServerProviderUsageWindow) => {
-    if ((window.modelIds?.length ?? 0) > 0 || (window.providerIds?.length ?? 0) > 0) return true;
-    const pool = limitPool(window.id);
-    return pool === undefined ? window.label.includes(" · ") : pool !== everyModel;
-  };
+  const isScoped = isScopedLimitWindow;
   const limited = (window: ServerProviderUsageWindow) =>
     isUsageWindowLimited(afterReset(window, now));
   let rejected: ReadonlyArray<ServerProviderUsageWindow>;

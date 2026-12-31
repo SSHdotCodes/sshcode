@@ -32,6 +32,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -571,8 +572,11 @@ describe("AcpRegistryAdapterV2", () => {
           requestRuntimeRestart: true,
         });
         for (const pid of [-foreground[0]!, ...foreground]) {
-          // A busy Mac still lists an ended group for a moment, and answers EPERM for it.
-          assert.throws(() => process.kill(pid, 0), /ESRCH|EPERM/);
+          // A busy Mac still lists an ended process for a moment, or answers EPERM for its group.
+          yield* Effect.try(() => assert.throws(() => process.kill(pid, 0), /ESRCH|EPERM/)).pipe(
+            Effect.retry({ times: 100, schedule: Schedule.spaced("20 millis") }),
+            TestClock.withLive,
+          );
         }
         for (const pid of [-background[0]!, ...background]) process.kill(pid, 0);
       }).pipe(Effect.provide(layerTest), Effect.scoped),

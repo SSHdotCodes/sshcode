@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { RowWorkingGlow } from "./RowAura";
 import { SessionAvatar } from "./SessionAvatar";
 import { SessionAura, isSessionAuraRendered } from "./SessionAura";
 
@@ -156,6 +160,33 @@ describe("SessionAura", () => {
     act(() => root!.unmount());
     root = null;
     expect(unobserved).toContain(aura);
+  });
+
+  it("takes the working glow's animation away while its row is out of sight", () => {
+    // jsdom leaves out rules inside a media query, so this one comes without its wrapper.
+    const css = NodeFS.readFileSync(NodePath.join(import.meta.dirname, "sessionAura.css"), "utf8")
+      .replaceAll(/\/\*[\s\S]*?\*\//g, "")
+      .replaceAll(
+        /@media \(prefers-reduced-motion: no-preference\) \{((?:[^{}]*\{[^{}]*\})*)\s*\}/g,
+        "$1",
+      );
+    const style = document.createElement("style");
+    style.textContent = Array.from(css.matchAll(/[^{}]*\[data-row-glow\][^{}]*\{[^{}]*\}/g)).join(
+      "\n",
+    );
+    document.head.append(style);
+    try {
+      act(() => root!.render(<RowWorkingGlow />));
+      const glow = container!.querySelector<HTMLElement>("[data-row-glow]")!;
+      const animation = () => getComputedStyle(glow).animation;
+      expect(animation()).toContain("row-glow-breathe");
+      triggerIntersection(glow, false);
+      expect(animation()).toBe("none");
+      triggerIntersection(glow, true);
+      expect(animation()).toContain("row-glow-breathe");
+    } finally {
+      style.remove();
+    }
   });
 
   it("groups additive layers inside one blend container while keeping normal layers outside", () => {

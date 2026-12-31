@@ -1,5 +1,6 @@
 export * from "./projectKeys.ts";
 export * from "./keyAccess.ts";
+export * from "./connectRequest.ts";
 import {
   assignedProjectKey,
   defaultApiKeyOrigin,
@@ -9,6 +10,7 @@ import {
   secretNames,
 } from "@t3tools/contracts";
 import type {
+  ApiKeyRequest,
   OrchestrationV2TurnItem,
   SecretRequestAnswerInput,
   ApiKeyScope,
@@ -18,7 +20,10 @@ import type {
 } from "@t3tools/contracts";
 
 import * as Redacted from "effect/Redacted";
-import { accessDetails, type AccessScope } from "./keyAccess.ts";
+import * as DateTime from "effect/DateTime";
+import { privacyLabel } from "./privacy.ts";
+import { connectDetails, connectionNames, keySiteLabel } from "./connectRequest.ts";
+import { accessDetails, KEY_ITSELF, type AccessScope } from "./keyAccess.ts";
 import { notificationMessageId } from "./work-log/restartNotice.ts";
 
 /** Create a one-shot command, never a query, draft or setting. */
@@ -80,7 +85,7 @@ const API_KEY_SAVE_REASONS = new Set(["owner_required", "storage", "invalid_key"
  */
 export function apiKeySaveError(
   failure: unknown,
-  fallback = "Couldn’t save this key. If that name already exists, replace it in Settings › API keys.",
+  fallback = "Couldn’t save this key. If that name already exists, replace it in Settings › Providers.",
 ): string {
   return typeof failure === "object" &&
     failure !== null &&
@@ -130,6 +135,7 @@ export function secretRequestInputs(
 export const takesSavedKey = (item: Pick<SecretRequestItem, "fields" | "apiKey">) =>
   item.fields === undefined &&
   item.apiKey?.access === undefined &&
+  item.apiKey?.connect === undefined &&
   item.apiKey?.savedId === undefined;
 
 /** The owner's saved keys that fit a card, best match first. Never the value. */
@@ -173,15 +179,41 @@ export const savedKeyAction = (item: Pick<SecretRequestItem, "delivery" | "apiKe
       };
 
 /**
- * What a card says that the owner answers with one tap instead of a value: keys to allow, or the
- * provider of the saved key `savedId` to confirm. Undefined for a card with a paste box.
+ * What a card says that the owner answers with one tap instead of a value: keys to allow, a program
+ * or address that wants one, or the provider of the saved key `savedId` to confirm. Undefined for a
+ * card with a paste box. `folded` rows belong behind "Details". The same while names are hidden:
+ * nobody can allow what they cannot read.
  */
 export function secretRequestApproval(
-  item: Pick<SecretRequestItem, "reason" | "apiKey">,
+  item: Pick<SecretRequestItem, "label" | "reason" | "apiKey">,
   scope: AccessScope,
 ) {
   const { apiKey } = item;
-  if (apiKey?.access) return accessDetails(apiKey.access, scope);
+  if (apiKey?.access)
+    return {
+      ...accessDetails(apiKey.access, scope, apiKey.alone === true, apiKey.itself === true),
+      decline: "Decline",
+      folded: false,
+    };
+  if (apiKey?.connect) {
+    const { connection } = apiKey.connect;
+    const recipient = apiKeyRecipient(connection, apiKey.name, apiKey.alone === true);
+    return {
+      heading: item.label,
+      rows: connectDetails(apiKey.connect, apiKey.name, recipient),
+      repo: undefined,
+      paths: [],
+      summary: item.reason,
+      notice: connection.target.startsWith("https:")
+        ? `${recipient} Only allow addresses you trust.`
+        : `It gets the key each time it runs, from any chat, until you disconnect it in Settings.${
+            apiKey.connect.forChat ? ` ${KEY_ITSELF}, until you revoke that in Settings.` : ""
+          } Only allow programs you trust.`,
+      confirm: "Allow",
+      decline: "Not now",
+      folded: true,
+    };
+  }
   const provider =
     apiKey?.savedId !== undefined && apiKey.provider !== undefined
       ? requestedKeyProvider(apiKey.name, apiKey.provider)
@@ -195,8 +227,12 @@ export function secretRequestApproval(
     repo: undefined,
     paths: [],
     summary: item.reason,
-    notice: `You already saved this key. SSHCode will send it only to ${provider.title}.`,
+    notice: apiKey.itself
+      ? `You already saved this key. SSHCode sends it to ${provider.title}. ${KEY_ITSELF}.`
+      : `You already saved this key. SSHCode will send it only to ${provider.title}.`,
     confirm: "Use this key",
+    decline: "Decline",
+    folded: false,
   };
 }
 
@@ -236,14 +272,17 @@ const PENDING_ELSEWHERE_DISPLAY: SecretRequestDisplay = {
  * thread (a fork) can only be answered where it was asked.
  */
 export function secretRequestDisplay(
-  item: Pick<SecretRequestItem, "secretStatus" | "fields" | "apiKey">,
+  item: Pick<SecretRequestItem, "secretStatus" | "fields" | "apiKey"> &
+    Partial<Pick<SecretRequestItem, "completedAt">>,
   visibility: "local" | "inherited" | "synthetic",
 ): SecretRequestDisplay {
+  const connect = item.apiKey?.connect;
   switch (item.secretStatus) {
     case "pending":
       return visibility === "local" ? PENDING_DISPLAY : PENDING_ELSEWHERE_DISPLAY;
     case "saved":
       if (item.apiKey?.access) return { kind: "answered", outcome: "saved", label: "Approved" };
+      if (connect) return { kind: "answered", outcome: "saved", label: "Allowed" };
       return item.fields === undefined
         ? SAVED_DISPLAY
         : {
@@ -255,9 +294,15 @@ export function secretRequestDisplay(
                 : `All ${item.fields.length} parts saved privately`,
           };
     case "declined":
-      return DECLINED_DISPLAY;
+      return connect
+        ? { kind: "answered", outcome: "declined", label: "Not now" }
+        : DECLINED_DISPLAY;
     case "cancelled":
-      return ENDED_DISPLAY;
+      return connect &&
+        item.completedAt &&
+        DateTime.toEpochMillis(item.completedAt) >= connect.until
+        ? { kind: "answered", outcome: "ended", label: "No answer for a day" }
+        : ENDED_DISPLAY;
   }
 }
 
@@ -280,19 +325,31 @@ export function secretRequestAnswerInput(
     | { readonly type: "use-saved"; readonly keyId: string }
     | { readonly type: "decline" },
 ): SecretRequestAnswerInput | null {
+  // Tells the server that this app showed what the card's mark means before the owner pressed.
+  const itself = item.apiKey?.itself ? { itself: true as const } : {};
+  // The card has one thing to allow, so an approval of it needs no scope.
+  if (item.apiKey?.connect && answer.type === "approve-project")
+    return {
+      threadId: item.threadId,
+      turnItemId: item.id,
+      answer: {
+        type: "connect",
+        ...(item.apiKey.connect.forChat ? { itself: true as const } : {}),
+      },
+    };
   if (answer.type === "approve-project") {
     const access = item.apiKey?.access;
     if (!access || access.chat.id !== item.threadId || (answer.scope === "repo" && !access.repo))
       return null;
-    return { threadId: item.threadId, turnItemId: item.id, answer };
+    return { threadId: item.threadId, turnItemId: item.id, answer: { ...answer, ...itself } };
   }
-  if (item.apiKey?.access && answer.type !== "decline") return null;
+  if ((item.apiKey?.access || item.apiKey?.connect) && answer.type !== "decline") return null;
   if (answer.type === "decline") {
     return { threadId: item.threadId, turnItemId: item.id, answer: { type: "decline" } };
   }
   if (answer.type === "use-saved") {
     return item.fields === undefined
-      ? { threadId: item.threadId, turnItemId: item.id, answer }
+      ? { threadId: item.threadId, turnItemId: item.id, answer: { ...answer, ...itself } }
       : null;
   }
   const { values, ...rest } = answer;
@@ -304,7 +361,9 @@ export function secretRequestAnswerInput(
     threadId: item.threadId,
     turnItemId: item.id,
     answer:
-      item.fields === undefined ? { ...rest, secret: secrets[0]! } : { type: "save", secrets },
+      item.fields === undefined
+        ? { ...rest, secret: secrets[0]!, ...itself }
+        : { type: "save", secrets },
   };
 }
 
@@ -396,6 +455,9 @@ export function apiKeyExpiryLabel(expiresAt: number | null): string {
 
 const keyMachines = ["Mac", "Remote"] as const;
 
+/** Whether a key comes from a computer that has no second one. No line about it names a computer. */
+export const keyOfOneComputer = (item: Pick<ApiKeyMetadata, "alone">) => item.alone === true;
+
 export function apiKeyWhere(item: ApiKeyMetadata, localLabel?: string) {
   if (item.originalMacCopy) return "Mac and Remote · Managed on Mac";
   if (!item.devices) return localLabel ?? item.storedOn ?? "This computer";
@@ -406,12 +468,13 @@ export function apiKeyWhere(item: ApiKeyMetadata, localLabel?: string) {
     .join(" · ");
 }
 
-export function apiKeyConnectionLabel(binding: ApiKeyConnection) {
+export function apiKeyConnectionLabel(binding: ApiKeyConnection, alone = false, hidden = false) {
+  const { device, target, tool, variable } = connectionNames(binding, hidden);
   if (binding.kind === "api")
     return [
-      binding.device,
+      ...(alone ? [] : [device]),
       binding.providerProxy ? "Provider proxy" : "Provider API",
-      binding.target,
+      target,
     ].join(" · ");
   const delivery =
     binding.delivery === "file"
@@ -422,13 +485,24 @@ export function apiKeyConnectionLabel(binding: ApiKeyConnection) {
           ? "standard input"
           : "environment";
   return [
-    binding.tool,
-    binding.device,
-    binding.variable,
+    tool,
+    ...(alone ? [] : [device]),
+    variable,
     binding.kind === "harness" ? "private endpoint" : delivery,
-    binding.target,
+    target,
   ].join(" · ");
 }
+/** Under "This chat only" on a card that asks for a key: who else in the chat finds the key. */
+export const KEY_CHAT_ONLY_NOTE = "Its subagents can use it too.";
+
+/** The line on a card that asks for a key, about where the key goes once it is saved. */
+export function apiKeySentTo(key: Pick<ApiKeyRequest, "name" | "provider" | "itself">) {
+  const provider = apiKeyProviderLabel(key);
+  return (
+    provider && (key.itself ? `Sent to ${provider}. ${KEY_ITSELF}.` : `Sent only to ${provider}`)
+  );
+}
+
 /** The provider a requested or saved key is sent to, e.g. "OpenRouter · openrouter.ai". */
 export function apiKeyProviderLabel(key: Pick<ApiKeyMetadata, "name" | "provider">) {
   const found =
@@ -447,8 +521,19 @@ export function apiKeyDescription(item: ApiKeyMetadata, localLabel?: string) {
   ].join(" · ");
 }
 
-/** One sentence naming the program or address that gets the key, and where it runs. */
-export function apiKeyRecipient(c: ApiKeyConnection, name: string) {
+/**
+ * One sentence naming the program or address that gets the key, and where it runs. `alone`: the
+ * key's computer has no second one, so the sentence names none.
+ */
+export function apiKeyRecipient(
+  c: ApiKeyConnection,
+  name: string,
+  alone = false,
+  displayName = name,
+  hidden = false,
+) {
+  const { device, tool, target } = connectionNames(c, hidden);
+  const on = alone ? "" : ` on ${device}`;
   const origin = /^https:\/\/[^/]+/i.exec(c.target)?.[0];
   if (!origin) {
     const how =
@@ -461,17 +546,24 @@ export function apiKeyRecipient(c: ApiKeyConnection, name: string) {
           : c.delivery === "helper"
             ? "from a helper command"
             : "in its environment";
-    return `${c.target} runs as you on ${c.device} and gets ${name} ${how}.`;
+    const program =
+      c.resolved === undefined
+        ? target
+        : `${target}, a link to ${privacyLabel(hidden, "File", c.resolved, c.resolved)},`;
+    return `${program} runs as you${on} and gets ${displayName} ${how}.`;
   }
+  const site = keySiteLabel(hidden, origin);
   const fallback = c.providerProxy ? defaultApiKeyOrigin(name) : undefined;
   const where = !c.providerProxy
-    ? origin
+    ? site
     : fallback
-      ? `${origin} instead of the default ${fallback}`
-      : `${origin}, a custom address`;
+      ? `${site} instead of the default ${fallback}`
+      : `${site}, a custom address`;
   return c.kind === "api"
-    ? `Requests from ${c.device} send ${name} to ${where}.`
+    ? alone
+      ? `Requests with ${displayName} go to ${where}.`
+      : `Requests from ${device} send ${displayName} to ${where}.`
     : c.kind === "harness"
-      ? `${c.tool} on ${c.device} gets a private handle. SSHCode sends ${name} to ${where}.`
-      : `SSHCode sends ${name} to ${where} for ${c.tool} on ${c.device}.`;
+      ? `${tool}${on} gets a private handle. SSHCode sends ${displayName} to ${where}.`
+      : `SSHCode sends ${displayName} to ${where} for ${tool}${on}.`;
 }

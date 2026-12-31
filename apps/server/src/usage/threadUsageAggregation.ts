@@ -425,6 +425,7 @@ function finalizeThreadUsage(
     readonly today: { tokens: typeof EMPTY_TOTALS; costUsd: number; unpricedTokens: number };
     readonly subagentRuns: Set<string>;
     readonly models: Map<string, { runs: Set<string>; tokens: number }>;
+    readonly perSubagent: ReadonlyMap<ThreadId, { costUsd: number; unpricedTokens: number }>;
     readonly appRunThreads: Set<ThreadId>;
     readonly recordedSessions: Set<string>;
     readonly weekly: Map<ThreadId, number>;
@@ -511,6 +512,11 @@ function finalizeThreadUsage(
     subagents: [...state.models]
       .map(([model, value]) => ({ model, runs: value.runs.size, tokens: value.tokens }))
       .sort((a, b) => b.tokens - a.tokens),
+    perSubagent: [...state.perSubagent].map(([threadId, { costUsd, unpricedTokens }]) => ({
+      threadId,
+      costUsd,
+      unpricedTokens,
+    })),
     weeklyShare:
       state.weeklyTotal > 0 && input.weeklyStartMs !== null && input.weeklyEndMs !== null
         ? {
@@ -563,6 +569,22 @@ export const aggregateThreadUsage = Effect.fn("Usage.aggregateThreadUsage")(func
     appRunThreads.add(run.threadId);
   }
   const recordedSessions = new Set<string>();
+  // By the subagent of this chat that the usage comes under, however deep.
+  const perSubagent = new Map<ThreadId, ReturnType<typeof empty>>();
+  const amountUnder = new Map<ThreadId, ReturnType<typeof empty>>();
+  const subagentAmount = (owner: UsageThreadBinding) => {
+    const known = amountUnder.get(owner.threadId);
+    if (known) return known;
+    let subagent = owner.threadId;
+    for (const id of ancestors(owner)) {
+      if (id === input.threadId) break;
+      subagent = id;
+    }
+    const amount = perSubagent.get(subagent) ?? empty();
+    perSubagent.set(subagent, amount);
+    amountUnder.set(owner.threadId, amount);
+    return amount;
+  };
   const add = (
     amount: ReturnType<typeof empty>,
     record: UsageRecord,
@@ -616,6 +638,8 @@ export const aggregateThreadUsage = Effect.fn("Usage.aggregateThreadUsage")(func
       add(allTime, record, priced.costUsd, priced.costSource === "unpriced");
       if (toDay(record.timestampMs) === todayKey)
         add(today, record, priced.costUsd, priced.costSource === "unpriced");
+      if (owned && owned.owner.threadId !== input.threadId)
+        add(subagentAmount(owned.owner), record, priced.costUsd, priced.costSource === "unpriced");
       if (owned && (owned.nativeSubagent || owned.owner.threadId !== input.threadId)) {
         const countSession = owned.nativeSubagent || !appRunThreads.has(owned.owner.threadId);
         if (countSession) subagentRuns.add(sessionKey);
@@ -715,6 +739,7 @@ export const aggregateThreadUsage = Effect.fn("Usage.aggregateThreadUsage")(func
     today,
     subagentRuns,
     models,
+    perSubagent,
     appRunThreads,
     recordedSessions,
     weekly,

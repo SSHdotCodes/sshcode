@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { isElectron } from "../env";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
 export const environmentSession = createEnvironmentSessionAtoms(connectionAtomRuntime);
@@ -46,13 +47,31 @@ export function useEnvironmentScopesPending(environmentId: EnvironmentId): boole
   return AsyncResult.isInitial(result) || sessionLookupFailed(result);
 }
 
-/**
- * Whether this connection is refused the computer's own sign-ins and saved keys: a browser tab or
- * T3 Connect, not the owner's app. Trying again does not help, so say where it does work.
- */
+/** Whether this connection is refused the computer's own sign-ins and saved keys. */
 export function useOwnerActionsRefused(environmentId: EnvironmentId): boolean {
   const access = useAtomValue(environmentSession.ownerAccessAtom(environmentId));
   return access === "t3-connect" || access === "not-owner";
+}
+
+/**
+ * Why this connection is refused the computer's own sign-ins and saved keys, or null when it isn't:
+ * a browser tab, T3 Connect, or a login that isn't the owner's. Trying again does not help. The
+ * desktop app is refused too while T3 Connect stands in for its own line to the computer.
+ */
+export function useOwnerActionsRefusal(
+  environmentId: EnvironmentId,
+  computer: string,
+): string | null {
+  const access = useAtomValue(environmentSession.ownerAccessAtom(environmentId));
+  if (access !== "t3-connect" && access !== "not-owner") return null;
+  if (!isElectron) {
+    return access === "t3-connect"
+      ? "Only the SSHCode desktop app can do this, not a browser."
+      : `This browser isn't signed in to ${computer} as its owner. Pair it again over a direct connection, with a link that includes Manage access.`;
+  }
+  return access === "t3-connect"
+    ? `SSHCode reaches ${computer} through T3 Connect right now, and this needs a direct connection.`
+    : `SSHCode isn't signed in to ${computer} as its owner.`;
 }
 
 /** The scope check for an atom that reads session states itself. */

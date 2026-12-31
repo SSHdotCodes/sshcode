@@ -22,7 +22,9 @@ const CACHE_MS = 30 * 60_000;
 
 const FENCED_CODE = /```[\s\S]*?(?:```|$)/g;
 const INLINE_CODE = /`[^`\n]*`/g;
-const LINK_OR_PATH = /\b(?:https?:\/\/|www\.)\S+|(?:~|\.{0,2})\/\S+|\S+@\S+\.\S+/g;
+// An email consumes a whole token. Trying again at every character of a
+// long identifier makes counting a single pasted line quadratic.
+const LINK_OR_PATH = /\b(?:https?:\/\/|www\.)\S+|(?:~|\.{0,2})\/\S+|(?<!\S)\S[^\s@]*@\S+\.\S+/g;
 const WORD = /[A-Za-z][A-Za-z']*/g;
 
 /** Counting this much text takes a few milliseconds. */
@@ -59,47 +61,64 @@ export const countPersonalWords = Effect.fnUntraced(function* (texts: Iterable<s
 type PersonalWordsReader = Effect.Effect<ComposerPersonalWords, SqlError>;
 
 /** One reader for the whole server: every window that connects asks for the same words. */
-const readers = new WeakMap<SqlClient.SqlClient, PersonalWordsReader>();
+const readers = new WeakMap<
+  SqlClient.SqlClient,
+  { full: PersonalWordsReader; preview: PersonalWordsReader }
+>();
 
 export const makePersonalWordsReader = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const shared = readers.get(sql);
   if (shared !== undefined) return shared;
   let cached: { readonly at: number; readonly value: ComposerPersonalWords } | null = null;
-  const read = Effect.gen(function* () {
-    // Newest first by row id: rows are appended as messages arrive, and this
-    // walks the table backwards instead of sorting it.
-    const typed = yield* sql<{ readonly text: string | null }>`
+  const read = (quick: boolean) =>
+    Effect.gen(function* () {
+      // Bound the first look by rows visited even when almost no messages are
+      // from the owner. Both passes use exactly the same filters.
+      const recent = quick
+        ? sql`AND rowid > (SELECT MAX(rowid) - 64 FROM orchestration_v2_projection_messages)`
+        : sql``;
+      // Newest first by row id: rows are appended as messages arrive, and this
+      // walks the table backwards instead of sorting it.
+      const typed = yield* sql<{ readonly text: string | null }>`
       SELECT json_extract(payload_json, '$.text') AS text
       FROM orchestration_v2_projection_messages
-      WHERE role = 'user'
+      WHERE role = 'user' ${recent}
         AND json_extract(payload_json, '$.createdBy') = 'user'
         AND json_extract(payload_json, '$.creationSource') IN ('web', 'mobile')
       ORDER BY rowid DESC
       LIMIT ${MAX_MESSAGES}
     `.pipe(NodeSqliteClient.backgroundRead);
-    const replies = yield* sql<{ readonly text: string | null }>`
+      const replies = yield* sql<{ readonly text: string | null }>`
       SELECT substr(json_extract(payload_json, '$.text'), 1, ${AGENT_REPLY_CHARS}) AS text
       FROM orchestration_v2_projection_messages
-      WHERE role = 'assistant'
+      WHERE role = 'assistant' ${recent}
       ORDER BY rowid DESC
       LIMIT ${MAX_AGENT_REPLIES}
     `.pipe(NodeSqliteClient.backgroundRead);
-    const texts = (rows: ReadonlyArray<{ readonly text: string | null }>) =>
-      rows.flatMap((row) => (typeof row.text === "string" ? [row.text] : []));
-    return {
-      words: yield* countPersonalWords([...texts(typed), ...texts(replies)]),
-    } satisfies ComposerPersonalWords;
-  });
+      const texts = (rows: ReadonlyArray<{ readonly text: string | null }>) =>
+        rows.flatMap((row) => (typeof row.text === "string" ? [row.text] : []));
+      return {
+        words: yield* countPersonalWords([...texts(typed), ...texts(replies)]),
+      } satisfies ComposerPersonalWords;
+    });
   // Windows that connect together, as after a restart, wait for one count.
   const oneAtATime = yield* Semaphore.make(1);
-  const reader: PersonalWordsReader = Effect.gen(function* () {
+  const full: PersonalWordsReader = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
-    if (cached && now - cached.at < CACHE_MS) return cached.value;
-    const value = yield* read;
+    if (cached && now >= cached.at && now - cached.at < CACHE_MS) return cached.value;
+    const value = yield* read(false);
     cached = { at: now, value };
     return value;
   }).pipe(oneAtATime.withPermit);
+  // Keep a preview independent of the full count already running for another window.
+  const recent = yield* Effect.cachedWithTTL(read(true), "30 seconds");
+  const preview: PersonalWordsReader = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    if (cached && now >= cached.at && now - cached.at < CACHE_MS) return cached.value;
+    return { ...(cached?.value ?? (yield* recent)), refreshing: true };
+  });
+  const reader = { full, preview };
   readers.set(sql, reader);
   return reader;
 });

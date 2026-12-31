@@ -164,6 +164,19 @@ it.each<[string, unknown, unknown]>([
   expect(Option.isSome(decoders[name]!(meant))).toBe(true);
 });
 
+it("accepts explicit catch-up for one-shot schedules and keeps the fixed-time choice", () => {
+  const scheduleTask = toolInputReader(tools.schedule_task);
+  const once = { type: "once", runAt: "2027-01-15T14:30:00Z" };
+  expect(scheduleTask({ schedule: { ...once, runMissed: true } })).toEqual({
+    input: { schedule: once },
+  });
+  expect(scheduleTask({ schedule: { ...once, runMissed: false } }).note).toContain("runMissed");
+  for (const runMissed of [false, true]) {
+    const schedule = { type: "fixed_time", timeOfDay: "09:00", runMissed };
+    expect(scheduleTask({ schedule })).toEqual({ input: { schedule } });
+  }
+});
+
 it("names what a call sent in vain, once, with what is taken there", () => {
   const note = (name: string, sent: unknown) => toolInputReader(allTools[name]!)(sent).note;
   expect(note("search_x", { query: "x", since: "2027", max: 5 })).toBe(

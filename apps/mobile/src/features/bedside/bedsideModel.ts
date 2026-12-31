@@ -2,7 +2,11 @@ import {
   connectionWorkStatus,
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
-import { chatActivityMs, resolveChatStatus } from "@t3tools/client-runtime/state/chat-order";
+import {
+  chatActivityMs,
+  chatNeedsYou,
+  resolveChatStatus,
+} from "@t3tools/client-runtime/state/chat-order";
 import {
   resolveThreadWaitingStartedAt,
   resolveThreadWorkingStartedAt,
@@ -109,6 +113,9 @@ function classify(
   };
 }
 
+const waitsForYou = ({ state }: { readonly state: BedsideState }) =>
+  state === "needsYou" || state === "failed";
+
 /**
  * Chats that need the user first, then failed, working and recently finished
  * ones, each newest first. Pass the same thread shells Home lists.
@@ -125,6 +132,8 @@ export function buildBedsideSnapshot(input: {
       continue;
     const entry = classify(thread, input.now, input.connectionPhases.get(thread.environmentId));
     if (entry === null) continue;
+    // A chat that was put away does not ask, here or on Home.
+    if (waitsForYou(entry) && !chatNeedsYou(thread, undefined, input.now)) continue;
     entries.push({ key: `${thread.environmentId}:${thread.id}`, thread, ...entry });
   }
   entries.sort(
@@ -138,7 +147,7 @@ export function buildBedsideSnapshot(input: {
       .slice(0, BEDSIDE_MAX_ROWS)
       .map(({ key, thread, state, label }) => ({ key, thread, state, label })),
     more: Math.max(0, entries.length - BEDSIDE_MAX_ROWS),
-    needsYou: entries.filter((entry) => entry.state === "needsYou").length,
+    needsYou: entries.filter(waitsForYou).length,
     working: entries.filter((entry) => entry.state === "working").length,
   };
 }

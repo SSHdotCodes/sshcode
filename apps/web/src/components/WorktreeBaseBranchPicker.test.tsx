@@ -16,7 +16,6 @@ vi.mock("../state/queries", () => ({
     loadNext: () => {},
   }),
 }));
-vi.mock("../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 
 import { __setClientSettingsForTests } from "../hooks/useSettings";
 import { WorktreeBaseBranchPicker } from "./WorktreeBaseBranchPicker";
@@ -24,6 +23,40 @@ import { WorktreeBaseBranchPicker } from "./WorktreeBaseBranchPicker";
 afterEach(() => {
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.unstubAllGlobals();
+});
+
+it("shows a local branch when a new project has no remote", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: false });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  act(() =>
+    root.render(
+      <>
+        <label htmlFor="base">Base branch</label>
+        <WorktreeBaseBranchPicker
+          id="base"
+          baseRefs={{
+            refs: [{ name: "main", current: true, isDefault: true, worktreePath: null }],
+            hasPrimaryRemote: false,
+            isRepo: true,
+            totalCount: 1,
+            nextCursor: null,
+          }}
+          environmentId={EnvironmentId.make("mac")}
+          cwd="/repo"
+          value="main"
+          onValueChange={() => {}}
+          startFromOrigin
+          onStartFromOriginChange={() => {}}
+        />
+      </>,
+    ),
+  );
+  const label = document.getElementById("base")?.textContent;
+  act(() => root.unmount());
+  container.remove();
+  expect(label).toBe("From main");
 });
 
 it.each([
@@ -41,6 +74,7 @@ it.each([
         <label htmlFor="base">Base branch</label>
         <WorktreeBaseBranchPicker
           id="base"
+          baseRefs={null}
           environmentId={EnvironmentId.make("mac")}
           cwd="/repo"
           value="secret-branch"

@@ -12,7 +12,10 @@ const { writeFile, confirmFile, readScope, getUnsavedFile, connectedIds } = vi.h
   readScope: vi.fn(),
   getUnsavedFile: vi.fn(),
 }));
-vi.mock("~/state/environments", () => ({ useConnectedEnvironmentIds: connectedIds }));
+vi.mock("~/state/environments", () => ({
+  readConnectedEnvironmentIds: connectedIds,
+  useConnectedEnvironmentIds: connectedIds,
+}));
 vi.mock("~/state/projects", () => ({ projectEnvironment: { writeFile: {} } }));
 vi.mock("~/state/session", () => ({
   readEnvironmentScope: readScope,
@@ -20,8 +23,10 @@ vi.mock("~/state/session", () => ({
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => writeFile }));
 vi.mock("./projectFilesQueryState", () => ({
+  checkBeforeFileSave: () => false,
   clearProjectFileQueryData: vi.fn(),
   confirmProjectFileQueryData: confirmFile,
+  getProjectFileContentsSent: () => new Set<string>(),
   getProjectFileWriteCondition: () => ({}),
   getUnsavedProjectFileQueryData: getUnsavedFile,
   keepProjectFileQueryData: vi.fn(),
@@ -198,7 +203,7 @@ describe("file-save React lifecycle", () => {
         await act(async () => renderer!.unmount());
         renderer = null;
       }
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(60_000);
       expect(writeFile).not.toHaveBeenCalled();
       expect(confirmFile).not.toHaveBeenCalled();
       expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
@@ -209,7 +214,7 @@ describe("file-save React lifecycle", () => {
     readScope.mockReturnValue(false);
     getUnsavedFile.mockReturnValue({ contents: "pending draft" });
     mount();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(writeFile).not.toHaveBeenCalled();
 
     readScope.mockReturnValue(true);
@@ -238,7 +243,7 @@ describe("file-save React lifecycle", () => {
     writeFile.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("not connected"))));
     changeHandler()("typed during a restart");
     getUnsavedFile.mockReturnValue({ contents: "typed during a restart" });
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
     const rerender = () =>
       act(() =>
@@ -251,12 +256,12 @@ describe("file-save React lifecycle", () => {
     connectedIds.mockReturnValue([]);
     rerender();
     writeFile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(writeFile).not.toHaveBeenCalled();
 
     connectedIds.mockReturnValue([environmentId]);
     rerender();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(writeFile).toHaveBeenCalledOnce();
     expect(writeFile.mock.calls[0]![0].input.contents).toBe("typed during a restart");
     expect(onPendingChange).toHaveBeenLastCalledWith("file.txt", false);

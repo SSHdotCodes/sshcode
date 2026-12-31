@@ -98,6 +98,15 @@ export function backgroundWorkTaskHoldsCompletion(task: CompletionHoldingWork): 
 }
 
 /**
+ * Whether a usage limit holds some of a lead's subagents. They hold no turn meanwhile, but go on by
+ * themselves once it resets, so the lead is not finished yet either.
+ */
+export const hasPausedSubagents = (
+  tasks: ReadonlyArray<PendingBackgroundWorkTask> | undefined,
+): boolean =>
+  tasks?.some((task) => task.kind === "subagent" && !task.held && task.usageLimitPause) ?? false;
+
+/**
  * A running agent is blocked only when its commands, tools and subagents in
  * progress are all thread waits. Edits, searches and compaction do not count:
  * the chat list reads pending items through an index that holds only those

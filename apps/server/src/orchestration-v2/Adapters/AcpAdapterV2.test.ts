@@ -4168,6 +4168,7 @@ describe("AcpAdapterV2", () => {
               nativeThreadHasTurns: options?.nativeThreadHasTurns ?? ordinal > 1,
             });
             let persisted = providerThread;
+            const compactions: Array<readonly [number | undefined, number | undefined]> = [];
             // Every thread update in order, with how it is persisted.
             const emitted: Array<{
               readonly thread: OrchestrationV2ProviderThread;
@@ -4179,6 +4180,11 @@ describe("AcpAdapterV2", () => {
               Stream.tap((event) =>
                 Effect.sync(() => {
                   if (event.type === "turn.terminal") terminal = true;
+                  if (event.type === "turn_item.updated" && event.turnItem.type === "compaction")
+                    compactions.push([
+                      event.turnItem.beforeTokenCount,
+                      event.turnItem.afterTokenCount,
+                    ]);
                   if (event.type !== "provider_thread.updated") return;
                   persisted = event.providerThread;
                   emitted.push({
@@ -4198,6 +4204,7 @@ describe("AcpAdapterV2", () => {
                   prompt: rawProtocolPromptText(event),
                   providerThread: persisted,
                   emitted,
+                  compactions,
                 };
               }
             }
@@ -4348,9 +4355,19 @@ describe("AcpAdapterV2", () => {
         const dropped = yield* silent.runTurn(before.providerThread, "More work.");
         assert.equal(dropped.prompt, "More work.");
         assert.isTrue(dropped.providerThread.nativeMetadata?.acpInstructions?.compacted);
+        // The chat shows it, once.
+        assert.deepEqual(before.compactions, []);
+        assert.deepEqual(dropped.compactions, [[511_423, 31_382]]);
+        assert.equal(dropped.providerThread.contextUsage?.usedTokens, 31_382);
         const restored = yield* silent.runTurn(dropped.providerThread, "After the checkpoint.");
         assert.isTrue(sent(restored));
         assert.include(restored.prompt, "SSHCode orchestration");
+        // Its own summary doesn't say where the rest of the chat is. Said once, then not again.
+        const search = `t3_thread_read({threadId:"${threadId}",query:"<words>"})`;
+        assert.notInclude(before.prompt, search);
+        assert.include(restored.prompt, search);
+        assert.deepEqual(restored.compactions, []);
+        assert.equal((yield* silent.runTurn(restored.providerThread, "And on.")).prompt, "And on.");
 
         const steady = yield* attach({ T3_ACP_USAGE_USED_TOKENS: "100000,90000" });
         const steadyFirst = yield* steady.runTurn(conversation("native-steady"), "Work.", {
@@ -8855,7 +8872,7 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
-  it.effect("ends pending foreground tools and flushes child text on a prompt RPC failure", () =>
+  it.effect.each(["prompt failed", "Connection error."])("tools on RPC failure (%s)", (reason) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const mockAgentPath = acpMockAgentPath;
@@ -8890,6 +8907,12 @@ describe("AcpAdapterV2", () => {
                       status: "pending",
                     },
                     {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "running-root-tool",
+                      title: "Read file",
+                      status: "in_progress",
+                    },
+                    {
                       sessionUpdate: "tool_call_update",
                       toolCallId: "child-a",
                       status: "in_progress",
@@ -8914,7 +8937,7 @@ describe("AcpAdapterV2", () => {
                     yield* handler!({ sessionId: "mock-session-1", update });
                   return yield* new EffectAcpErrors.AcpRequestError({
                     code: -32603,
-                    errorMessage: "prompt failed",
+                    errorMessage: reason,
                   });
                 }),
             }),
@@ -8963,6 +8986,16 @@ describe("AcpAdapterV2", () => {
           : [],
       );
       assert.deepEqual(pending, ["pending", "failed"]);
+      const running = events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.nativeItemRef?.nativeId === "running-root-tool"
+          ? [event.turnItem.status]
+          : [],
+      );
+      assert.deepEqual(
+        running,
+        reason === "Connection error." ? ["running", "failed"] : ["running"],
+      );
       const childText = events.flatMap((event) =>
         event.type === "turn_item.updated" &&
         event.turnItem.type === "assistant_message" &&
@@ -8972,6 +9005,171 @@ describe("AcpAdapterV2", () => {
       );
       assert.equal(childText.at(-1), "ONE");
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "routes a late tool_call_update after a disconnected RPC failure to the failed turn while idle instead of waking a continuation",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const mockAgentPath = acpMockAgentPath;
+        type Runtime = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let handler: Parameters<Runtime["handleSessionUpdate"]>[0] | undefined;
+        let promptCount = 0;
+        const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+        const instanceId = ProviderInstanceId.make("acp-late-tool-while-idle");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          continuationRequests: {
+            offer: (request) =>
+              Effect.sync(() => {
+                offers.push(request);
+              }),
+          },
+          flavor: {
+            enablePostSettleContinuation: true,
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (next) =>
+                  Effect.sync(() => {
+                    handler = next;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    promptCount += 1;
+                    if (promptCount === 1) {
+                      yield* handler!({
+                        sessionId: "mock-session-1",
+                        update: {
+                          sessionUpdate: "tool_call",
+                          toolCallId: "running-root-tool",
+                          title: "Read file",
+                          status: "in_progress",
+                        },
+                      });
+                      return yield* new EffectAcpErrors.AcpRequestError({
+                        code: -32603,
+                        errorMessage: "Connection error.",
+                      });
+                    }
+                    yield* handler!({
+                      sessionId: "mock-session-1",
+                      update: {
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Retried cleanly." },
+                      },
+                    });
+                    return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+                  }),
+              }),
+            }),
+          },
+        });
+        const threadId = ThreadId.make("acp-late-tool-while-idle-thread");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-late-tool-while-idle-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const turn1Input = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        });
+        const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        const firstDone = yield* Deferred.make<void>();
+        const lateUpdateSeen = yield* Deferred.make<void>();
+        const secondDone = yield* Deferred.make<void>();
+        let terminals = 0;
+        const collector = yield* runtime.events.pipe(
+          Stream.runForEach((event) =>
+            Effect.gen(function* () {
+              collected.push(event);
+              if (
+                event.type === "turn_item.updated" &&
+                event.turnItem.nativeItemRef?.nativeId === "running-root-tool" &&
+                event.turnItem.runId === turn1Input.runId &&
+                event.turnItem.status === "completed"
+              ) {
+                yield* Deferred.succeed(lateUpdateSeen, undefined);
+              }
+              if (event.type === "turn.terminal") {
+                terminals += 1;
+                if (terminals === 1) yield* Deferred.succeed(firstDone, undefined);
+                if (terminals === 2) yield* Deferred.succeed(secondDone, undefined);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turn1Input);
+        yield* Deferred.await(firstDone);
+        // Now activeTurn is null while waiting for the internet. The local tool finishes late.
+        yield* handler!({
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "running-root-tool",
+            status: "completed",
+            rawOutput: { output: "late local result" },
+          },
+        });
+        yield* Deferred.await(lateUpdateSeen);
+        // Must not trigger a spurious continuation run during the outage.
+        assert.deepEqual(offers, []);
+        // Must update Turn 1's row (not be dropped or held for Turn 2).
+        const turn1ToolUpdates = collected.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "running-root-tool" &&
+            event.turnItem.runId === turn1Input.runId,
+        );
+        assert.equal(turn1ToolUpdates.length, 3);
+        const lastTurn1Item = turn1ToolUpdates.at(-1)!;
+        assert.equal(lastTurn1Item.type, "turn_item.updated");
+        if (lastTurn1Item.type === "turn_item.updated") {
+          assert.equal(lastTurn1Item.turnItem.status, "completed");
+        }
+        // Starting the retry turn must not replay Turn 1's tool update into Turn 2.
+        const turn2Input = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          ordinal: 2,
+        });
+        yield* runtime.startTurn(turn2Input);
+        yield* Deferred.await(secondDone);
+        const turn2Tools = collected.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.runId === turn2Input.runId &&
+            event.turnItem.nativeItemRef?.nativeId === "running-root-tool",
+        );
+        assert.deepEqual(turn2Tools, []);
+        yield* Fiber.interrupt(collector);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   // Copilot can keep its prompt open until an async shell exits.
@@ -10446,8 +10644,14 @@ describe("AcpAdapterV2", () => {
         Stream.runHead,
       );
       yield* harness.natives[0]!.notify("_test/exit", {});
-      const [exited] = yield* harness.terminals(1);
+      const events = yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const exited = events.find((event) => event.type === "turn.terminal");
       assert.equal(exited?.status, "failed");
+      const approval = events.find((event) => event.type === "runtime_request.updated");
+      assert.equal(approval?.runtimeRequest.status, "cancelled");
       // The watchdog of the dead prompt must not fail it a second time.
       yield* TestClock.adjust("1 hour");
       assert.lengthOf(harness.natives, 1);

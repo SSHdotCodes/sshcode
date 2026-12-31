@@ -1,3 +1,5 @@
+import { displayBot } from "../bots/botName";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { BOTS_TITLE } from "@t3tools/client-runtime/state/bots";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
@@ -78,7 +80,8 @@ const SidebarBotRow = memo(function SidebarBotRow(props: {
   readonly bot: Bot;
   readonly runtime: BotRuntimeState | undefined;
 }) {
-  const { environmentId, bot } = props;
+  const { environmentId } = props;
+  const bot = displayBot(props.bot, usePrivacyLabel());
   const presence = useBotPresence(environmentId, bot, props.runtime);
   const { open, setPaused, remove } = useBotActions();
   const { isMobile, setOpenMobile } = useSidebar();
@@ -122,7 +125,7 @@ const SidebarBotRow = memo(function SidebarBotRow(props: {
         await setPaused(environmentId, bot, clicked.value === "pause");
         return;
       case "delete":
-        await remove(environmentId, bot);
+        await remove(environmentId, props.bot);
         return;
     }
   };

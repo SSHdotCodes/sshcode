@@ -10,6 +10,10 @@ const isCommandExecutionRequestApprovalParams = Schema.is(
 const isThreadReadResponse = Schema.is(CodexSchema.V2ThreadReadResponse);
 const isThreadResumeResponse = Schema.is(CodexSchema.V2ThreadResumeResponse);
 const isThreadForkResponse = Schema.is(CodexSchema.V2ThreadForkResponse);
+const decodeTurnCompleted = Schema.decodeUnknownSync(CodexSchema.V2TurnCompletedNotification);
+const decodeContentItem = Schema.decodeUnknownSync(CodexSchema.ClientRequest__ContentItem);
+const isUserInput = Schema.is(CodexSchema.ClientRequest__UserInput);
+const isContentItem = Schema.is(CodexSchema.ClientRequest__ContentItem);
 const isTurnCompletedNotification = Schema.is(CodexSchema.V2TurnCompletedNotification);
 const decodeThreadResumeResponse = Schema.decodeUnknownSync(CodexSchema.V2ThreadResumeResponse);
 const isServerNotificationCollabAgentTool = Schema.is(
@@ -46,6 +50,43 @@ it("keeps async questions in live notifications and thread history", () => {
   ]) {
     assert.deepEqual(Schema.decodeSync(schema)(item), item);
   }
+});
+
+it("decodes a whole turn when Codex 0.180 stores user and tool audio by file id", () => {
+  const items = [
+    {
+      type: "userMessage",
+      id: "prompt",
+      content: [
+        { type: "audio", fileId: "file-prompt" },
+        { type: "audio", url: "data:audio/wav;base64,AA==" },
+      ],
+    },
+    {
+      type: "functionCallOutput",
+      id: "tool",
+      name: "listen",
+      output: [{ type: "input_audio", file_id: "file-output" }],
+    },
+    { type: "agentMessage", id: "answer", text: "Finished.", phase: "final_answer" },
+  ] as const;
+  const turn = { id: "turn", items, itemsView: "full", status: "completed" } as const;
+  const payload = { threadId: "chat", turn };
+  assert.deepEqual(decodeTurnCompleted(payload), payload);
+  for (const item of items) {
+    for (const schema of [
+      CodexSchema.V2ItemCompletedNotification__ThreadItem,
+      CodexSchema.V2ThreadReadResponse__ThreadItem,
+      CodexSchema.V2ThreadResumeResponse__ThreadItem,
+      CodexSchema.V2ThreadForkResponse__ThreadItem,
+    ]) {
+      assert.deepEqual(Schema.decodeUnknownSync(schema)(item), item);
+    }
+  }
+  const content = { type: "input_audio", file_id: "file-message" } as const;
+  assert.deepEqual(decodeContentItem(content), content);
+  assert.isFalse(isUserInput({ type: "audio" }));
+  assert.isFalse(isContentItem({ type: "input_audio" }));
 });
 
 it("accepts generated images identified by fileId without inline result", () => {

@@ -1,3 +1,4 @@
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import type { EnvironmentId, SourceControlProviderAuth } from "@t3tools/contracts";
 import { EyeIcon, EyeOffIcon } from "lucide-react";
 import { useState } from "react";
@@ -57,7 +58,10 @@ export function GitHubAccountSettings({
     label: "save GitHub account settings",
   });
   const [saving, setSaving] = useState(false);
-  const [revealed, setRevealed] = useState(false);
+  const [show, setRevealed] = useState(false);
+  const hidden = usePrivacyMode();
+  const label = usePrivacyLabel();
+  const revealed = show && !hidden;
   const groups = groupGitHubAccounts(auth.accounts ?? []);
 
   const save = async (
@@ -100,6 +104,7 @@ export function GitHubAccountSettings({
         <Button
           size="icon-xs"
           variant="ghost-muted"
+          disabled={hidden}
           onClick={() => setRevealed((current) => !current)}
           aria-label={revealed ? "Hide GitHub accounts" : "Reveal GitHub accounts"}
           aria-pressed={revealed}
@@ -108,6 +113,7 @@ export function GitHubAccountSettings({
         </Button>
       </div>
       {groups.map((group) => {
+        const host = label("Site", group.host, group.host);
         const choice = hosts[group.host];
         const enabled = choice?.enabled ?? true;
         const stalePin =
@@ -117,7 +123,7 @@ export function GitHubAccountSettings({
           <div key={group.host} className="grid gap-2">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0 space-y-0.5">
-                <span className="text-xs font-medium text-foreground">{group.host}</span>
+                <span className="text-xs font-medium text-foreground">{host}</span>
                 {group.selectable.length === 1 && group.selectable[0] !== undefined ? (
                   <p className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
                     <span>Signed in as</span>
@@ -128,7 +134,7 @@ export function GitHubAccountSettings({
               <Switch
                 checked={enabled}
                 disabled={saving}
-                aria-label={`Use GitHub on ${group.host}`}
+                aria-label={`Use GitHub on ${host}`}
                 onCheckedChange={(checked) => void save(group.host, { enabled: checked })}
               />
             </div>
@@ -146,7 +152,7 @@ export function GitHubAccountSettings({
                       });
                     }}
                   >
-                    <SelectTrigger size="sm" aria-label={`GitHub account for ${group.host}`}>
+                    <SelectTrigger size="sm" aria-label={`GitHub account for ${host}`}>
                       <SelectValue>
                         {(value: string) =>
                           value === ACTIVE_ACCOUNT ? (
@@ -215,7 +221,10 @@ export function GitHubAccountSettings({
                 className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground"
               >
                 <RedactedLogin revealed={revealed} account={entry.account} />
-                <span>can't be used: {entry.error ?? "gh reports this login as invalid."}</span>
+                <span>
+                  can't be used:{" "}
+                  {(hidden ? undefined : entry.error) ?? "gh reports this login as invalid."}
+                </span>
               </p>
             ))}
             {group.environmentVariable ? (

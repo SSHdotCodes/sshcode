@@ -104,9 +104,15 @@ export interface ThreadCommandInput extends CommandMetadata {
   readonly threadId: ThreadId;
 }
 
-export type DeleteThreadInput = ThreadCommandInput;
-export type ArchiveThreadInput = ThreadCommandInput;
-export type UnarchiveThreadInput = ThreadCommandInput;
+export interface ArchiveRowInput extends ThreadCommandInput {
+  readonly expectedArchivedAt?: string;
+}
+export type DeleteThreadInput = ArchiveRowInput;
+export interface ArchiveThreadInput extends ThreadCommandInput {
+  /** Ids of the monitors the person was told this stops. */
+  readonly stopsMonitors?: ReadonlyArray<string>;
+}
+export type UnarchiveThreadInput = ArchiveRowInput;
 export type SettleThreadInput = ThreadCommandInput;
 
 export interface UnsettleThreadInput extends ThreadCommandInput {
@@ -251,6 +257,7 @@ export interface RespondToThreadApprovalInput extends ThreadCommandInput {
 }
 
 export interface RespondToThreadUserInputInput extends ThreadCommandInput {
+  readonly requireUnarchived?: boolean;
   readonly resendAfterSocketLoss?: boolean;
   readonly requestId: RuntimeRequestId;
   readonly answers: ProviderUserInputAnswers;
@@ -481,18 +488,20 @@ export const createThread = Effect.fn("EnvironmentCommands.createThread")(functi
 });
 
 function simpleThreadCommand(
-  type:
-    | "thread.delete"
-    | "thread.archive"
-    | "thread.unarchive"
-    | "thread.settle"
-    | "thread.pin"
-    | "thread.unpin",
+  type: "thread.delete" | "thread.unarchive" | "thread.settle" | "thread.pin" | "thread.unpin",
   input: ThreadCommandInput,
+  expectedArchivedAt?: string,
 ) {
   return allocateCommandId(input).pipe(
     Effect.flatMap((commandId) => {
-      const attempt = dispatch({ type, commandId, threadId: input.threadId });
+      const attempt = dispatch({
+        type,
+        commandId,
+        threadId: input.threadId,
+        ...(expectedArchivedAt !== undefined
+          ? { expectedArchivedAt: DateTime.makeUnsafe(expectedArchivedAt) }
+          : {}),
+      });
       return type === "thread.pin" || type === "thread.unpin"
         ? attempt
         : sendConnectedCommand(attempt);
@@ -503,19 +512,27 @@ function simpleThreadCommand(
 export const deleteThread = Effect.fn("EnvironmentCommands.deleteThread")(function* (
   input: DeleteThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.delete", input);
+  return yield* simpleThreadCommand("thread.delete", input, input.expectedArchivedAt);
 });
 
 export const archiveThread = Effect.fn("EnvironmentCommands.archiveThread")(function* (
   input: ArchiveThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.archive", input);
+  const commandId = yield* allocateCommandId(input);
+  return yield* sendConnectedCommand(
+    dispatch({
+      type: "thread.archive",
+      commandId,
+      threadId: input.threadId,
+      ...(input.stopsMonitors?.length ? { stopsMonitors: input.stopsMonitors } : {}),
+    }),
+  );
 });
 
 export const unarchiveThread = Effect.fn("EnvironmentCommands.unarchiveThread")(function* (
   input: UnarchiveThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.unarchive", input);
+  return yield* simpleThreadCommand("thread.unarchive", input, input.expectedArchivedAt);
 });
 
 export const settleThread = Effect.fn("EnvironmentCommands.settleThread")(function* (
@@ -789,11 +806,15 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
     input.message.attachments,
     attachments,
   );
+  // Retry only the read, never the attachment upload. The phone outbox owns its retries.
+  const readThread = () => {
+    const read = getProjection(input.threadId);
+    return input.resendAfterSocketLoss ? sendWithSocketRecovery(read) : read;
+  };
   const bootstrap = input.bootstrap?.createThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
   if (bootstrap !== undefined || prepareWorktree !== undefined) {
-    const existingProjection =
-      bootstrap === undefined ? yield* getProjection(input.threadId) : null;
+    const existingProjection = bootstrap === undefined ? yield* readThread() : null;
     const thread = bootstrap ?? existingProjection!.thread;
     const workspaceStrategy =
       prepareWorktree !== undefined
@@ -871,7 +892,7 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
   }
 
   const serverResolvesCommandContext = yield* supportsServerResolvedCommandContext();
-  const projection = serverResolvesCommandContext ? null : yield* getProjection(input.threadId);
+  const projection = serverResolvesCommandContext ? null : yield* readThread();
   const activeRun = projection?.runs.findLast(
     (run) =>
       run.status === "preparing" ||
@@ -976,7 +997,7 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
   input: InterruptThreadTurnInput,
 ) {
   if (input.subagentId !== undefined) {
-    const projection = yield* getProjection(input.threadId);
+    const projection = yield* sendConnectedCommand(getProjection(input.threadId));
     const subagent = projection.subagents.find((agent) => agent.id === input.subagentId);
     if (subagent?.runId == null) return { sequence: 0 };
     return yield* sendConnectedCommand(
@@ -1055,6 +1076,7 @@ export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondTo
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
       requestId: input.requestId,
+      ...(input.requireUnarchived ? { requireUnarchived: true as const } : {}),
       answers: input.answers,
       ...(input.attachmentsByQuestionId === undefined
         ? {}
@@ -1106,11 +1128,18 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
           ? known
           : undefined;
     if (!checkpoint || !(yield* supportsServerResolvedCommandContext())) {
-      const { checkpoints } = yield* getProjection(input.threadId);
-      const persisted =
-        checkpoints.find(
-          (candidate) => candidate.id === input.checkpointId && candidate.scopeId === input.scopeId,
-        ) ?? atTurn(checkpoints);
+      // A bare ordinal can refer to different work after reconnecting.
+      const read = getProjection(input.threadId);
+      const { checkpoints } = yield* checkpoint || input.throughRunOrdinal !== undefined
+        ? sendConnectedCommand(read)
+        : read;
+      // Another window can replace a turn while its checkpoint is being checked.
+      const target = checkpoint;
+      const persisted = target
+        ? checkpoints.find(
+            (candidate) => candidate.id === target.id && candidate.scopeId === target.scopeId,
+          )
+        : atTurn(checkpoints);
       // A missing checkpoint (no git repository) still rewinds the conversation.
       if (!persisted || (persisted.status !== "ready" && persisted.status !== "missing")) {
         return yield* new OrchestrationV2CheckpointUnavailableError({
@@ -1280,7 +1309,7 @@ const prepareQueuedRunEdit = Effect.fn("EnvironmentCommands.prepareQueuedRunEdit
     (input.edit === undefined && expanded.context !== suppliedContext) ||
     missingDebugRefs.size > 0
   ) {
-    const projection = yield* getProjection(input.threadId);
+    const projection = yield* sendWithSocketRecovery(getProjection(input.threadId));
     const run = projection.runs.find((run) => run.id === input.runId);
     const savedContext = projection.messages.find(
       (message) => message.id === run?.userMessageId,

@@ -1,3 +1,4 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { useParams } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
@@ -72,6 +73,7 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           stackedThreadToast({
             type: "error",
             title,
+            data: { whenNamesHidden: { description: "The clone did not change." } },
             description: error instanceof Error ? error.message : "An error occurred.",
           }),
         );
@@ -108,6 +110,8 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
       const key = renderKey(clone);
       const tracked = toasts.current.get(clone.projectId);
       const name = projectCloneDisplayName(clone);
+      const project = privacyLabel(true, "Project", clone.projectId, name);
+      const folder = privacyLabel(true, "Folder", clone.destinationPath, clone.destinationPath);
       // Handlers run later than this pass, so they look the toast up then.
       const closeToast = () => {
         const current = toasts.current.get(clone.projectId);
@@ -135,7 +139,13 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
               );
             },
           },
-          data: { hideCopyButton: true },
+          data: {
+            hideCopyButton: true,
+            whenNamesHidden: {
+              title: `Cloning ${project}`,
+              description: projectCloneProgressSummary({ ...clone, detail: null }),
+            },
+          },
         });
         if (tracked) {
           toastManager.update(tracked.toastId, options);
@@ -160,7 +170,10 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
               openProject(clone.projectId);
             },
           },
-          data: { hideCopyButton: true },
+          data: {
+            hideCopyButton: true,
+            whenNamesHidden: { title: `Cloned ${project}`, description: folder },
+          },
         });
         if (tracked) {
           toastManager.update(tracked.toastId, options);
@@ -189,6 +202,10 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           },
         },
         data: {
+          whenNamesHidden: {
+            title: cancelled ? `Cancelled cloning ${project}` : `Could not clone ${project}`,
+            description: cancelled ? folder : "The clone failed.",
+          },
           ...(cancelled ? { hideCopyButton: true } : {}),
           secondaryActionProps: {
             children: "Remove project",

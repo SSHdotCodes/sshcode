@@ -1,5 +1,8 @@
-import type { ContextMenuItem } from "@t3tools/contracts";
+import type { ContextMenuItem, OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
+
+// Task ids for app-owned monitors in the background-work line, apart from provider tasks.
+export const APP_MONITOR_TASK_PREFIX = "app-monitor:";
 
 /**
  * Ids for the per-thread action menu. Snooze presets are dispatched as
@@ -113,7 +116,10 @@ export interface ThreadActionMenuState {
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects a thread with an attached provider, so disable it here rather than let the action fail. */
   readonly isRunning: boolean;
-  readonly monitorCount?: number;
+  readonly longRunningWork?:
+    | { readonly monitorCount: number; readonly runningSubagentCount: number }
+    | undefined;
+  readonly pendingBackgroundTasks?: ReadonlyArray<OrchestrationV2PendingBackgroundTask> | undefined;
   readonly supports: {
     readonly settlement: boolean;
     /** Server understands thread.auto-settle.set. */
@@ -142,11 +148,41 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
   ].includes(action);
 }
 
-/** Undo can restore an archived chat, but it cannot restart its monitors. */
-export function archiveActionLabel(action: string, monitors = 0) {
-  return monitors > 0
-    ? `${action} and stop ${monitors} ${monitors === 1 ? "monitor" : "monitors"}`
-    : action;
+/**
+ * The app-owned monitors `archiveActionLabel` counted, to send along with the archive: the
+ * server refuses to end a durable job nobody was told about, such as one started since.
+ */
+export const monitorsToStop = (thread: {
+  readonly pendingBackgroundTasks?: ReadonlyArray<{ readonly taskId: string }>;
+}) =>
+  (thread.pendingBackgroundTasks ?? []).flatMap(({ taskId }) =>
+    taskId.startsWith(APP_MONITOR_TASK_PREFIX)
+      ? [taskId.slice(APP_MONITOR_TASK_PREFIX.length)]
+      : [],
+  );
+
+/** Undo restores the chat, but cannot restart its subagents and monitors. */
+export function archiveActionLabel(
+  action: string,
+  ...threads: ReadonlyArray<
+    Pick<ThreadActionMenuState, "longRunningWork" | "pendingBackgroundTasks">
+  >
+) {
+  let monitors = 0;
+  let subagents = 0;
+  for (const thread of threads) {
+    monitors += thread.longRunningWork?.monitorCount ?? 0;
+    // The running count excludes subagents waiting for their limit to reset. Archive cancels
+    // their automatic restarts too.
+    subagents += thread.longRunningWork?.runningSubagentCount ?? 0;
+    for (const task of thread.pendingBackgroundTasks ?? []) {
+      if (task.kind === "subagent" && !task.held && task.usageLimitPause) subagents++;
+    }
+  }
+  const count = (kind: string, total: number) =>
+    total > 0 ? [`${total} ${kind}${total === 1 ? "" : "s"}`] : [];
+  const stopped = [...count("subagent", subagents), ...count("monitor", monitors)];
+  return stopped.length > 0 ? `${action} and stop ${stopped.join(" and ")}` : action;
 }
 
 export function markReadMenuItem(count?: number) {
@@ -348,9 +384,9 @@ export function buildThreadActionMenuItems(
         ]),
     {
       id: "archive",
-      label: archiveActionLabel("Archive", state.monitorCount),
+      label: archiveActionLabel("Archive", state),
       icon: "archive",
-      ...(state.isRunning ? { disabled: true, sublabel: "Stop the agent session first." } : {}),
+      ...(state.isRunning ? { disabled: true, sublabel: "Press Stop in the chat first." } : {}),
       separatorBefore: state.move === undefined,
     },
     {

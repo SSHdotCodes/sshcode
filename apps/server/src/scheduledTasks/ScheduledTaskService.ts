@@ -44,6 +44,7 @@ import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
+import * as Equal from "effect/Equal";
 import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -60,6 +61,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as OwnerSession from "../auth/OwnerSession.ts";
 import type { AutoModel } from "../modelRouting/AutoModel.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
+import { pendingTaskNeeds } from "../mcp/pendingTaskRequests.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -388,6 +390,8 @@ const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
 const MISSED_RUN = "The scheduled time was missed.";
 const INTERRUPTED_RUN = "Run was interrupted by a server restart.";
+// Older servers counted a routine accepted by a paused bot as a failed send.
+const LEGACY_BOT_HOLD = "Held: the bot is paused.";
 
 const SCHEDULED_SUFFIX = ":scheduled";
 /** Names one occurrence of a repeating task, so sending it again after a restart adds no second message. */
@@ -1061,6 +1065,7 @@ export const layer = Layer.effect(
       readonly error: string | null;
       readonly pause: boolean;
       readonly startedAtIso: string;
+      readonly lastRunAt: string;
       readonly onceRunAt: string | null;
       readonly legacyReplay: boolean;
     }) => {
@@ -1070,6 +1075,7 @@ export const layer = Layer.effect(
       return sql<{ run_count: number }>`
         UPDATE scheduled_tasks
         SET updated_at = ${input.completedAtIso},
+            last_run_at = ${input.lastRunAt},
             next_run_at = ${input.nextRunAtIso},
             last_run_status = ${input.status},
             last_run_error = ${input.error},
@@ -1275,9 +1281,8 @@ export const layer = Layer.effect(
     ) {
       let markedAt: string | null = null;
       const run = Effect.gen(function* () {
-        let held: string | null = null;
-        const startedAt = yield* localNow;
-        const startedAtIso = iso(startedAt);
+        let skipped: string | null = null;
+        const selectedAt = yield* localNow;
 
         // The in-memory snapshot may be stale: re-read before touching run
         // state. The task may have been deleted, paused, or postponed since
@@ -1306,7 +1311,7 @@ export const layer = Layer.effect(
           trigger === "scheduled" &&
           (!active.enabled ||
             Option.isNone(parsedNextRunAt) ||
-            DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
+            DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(selectedAt))
         ) {
           return active;
         }
@@ -1322,7 +1327,7 @@ export const layer = Layer.effect(
           if (queued) {
             yield* rescheduleMissedRun(
               active,
-              startedAt,
+              yield* localNow,
               "The previous occurrence is still queued.",
             );
             return active;
@@ -1337,18 +1342,6 @@ export const layer = Layer.effect(
             current.nextRunAt !== active.nextRunAt
           )
             return active;
-        }
-        // Sleep or a slow queue lookup can carry an otherwise due slot outside its window.
-        if (
-          trigger === "scheduled" &&
-          active.schedule.type === "interval" &&
-          (active.schedule.hours || active.schedule.weekdays?.length)
-        ) {
-          const now = yield* localNow;
-          if (!allowsIntervalRun(active.schedule, now)) {
-            yield* rescheduleMissedRun(active, now, "Outside the scheduled days or hours.");
-            return active;
-          }
         }
         // A queued delivery must not run a task that was paused, deleted and
         // recreated under the same id, or switched to another trigger while
@@ -1381,17 +1374,36 @@ export const layer = Layer.effect(
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`${SCHEDULE_MESSAGE_PREFIX}${fireKey}`);
+        const { runs } = yield* durableState.read;
+        const previous = runs.find((run) => run.id === commandId);
+        // Resume delivers held routines as one note, with no individual chat receipt.
+        // A retry of the same press must not deliver it again as a separate message.
+        const alreadyHeld = previous?.heldByBot || previous?.error === LEGACY_BOT_HOLD;
+        // Send now can save the delivery before a crash leaves the one-time schedule
+        // unfinished. Finish that same occurrence, even if the bot has since changed state.
+        const delivered =
+          alreadyHeld ||
+          (previous?.dispatchStatus === "dispatched" &&
+            (previous.trigger === "manual" || manualCommandId !== undefined));
+        if (
+          trigger === "manual" &&
+          delivered &&
+          (onceRunAt === null ||
+            (active.lastRunStatus === "succeeded" && active.nextRunAt === null))
+        ) {
+          // A later run may already have replaced the result of the press being retried.
+          return withHistory(
+            active,
+            runs.filter((run) => run.taskId === active.id),
+          );
+        }
         // Older tasks recorded an occurrence in history and cleared its next run on completion.
         const legacyReplay =
           onceRunAt !== null &&
           active.nextRunAt === null &&
           active.runCount > 0 &&
           (active.lastRunStatus === "succeeded" || active.lastRunStatus === "failed") &&
-          (yield* durableState.read).runs.some(
-            (run) =>
-              run.id === commandId &&
-              (run.dispatchStatus === "dispatched" || run.dispatchStatus === "failed"),
-          );
+          (previous?.dispatchStatus === "dispatched" || previous?.dispatchStatus === "failed");
         // Dispatch from the fresh row so prompt/model/binding edits made
         // after the poll read are honoured. A webhook prompt was rendered
         // from the row when the request arrived.
@@ -1402,8 +1414,8 @@ export const layer = Layer.effect(
           projectId: active.projectId,
           scheduledAt:
             trigger === "scheduled"
-              ? (active.nextRunAt ?? startedAtIso)
-              : (webhook?.receivedAt ?? startedAtIso),
+              ? (active.nextRunAt ?? iso(selectedAt))
+              : (webhook?.receivedAt ?? iso(selectedAt)),
           trigger,
           dispatchStatus: "dispatching",
           dispatchedAt: null,
@@ -1414,7 +1426,38 @@ export const layer = Layer.effect(
           runStatus: null,
           finishedAt: null,
         };
-        yield* saveRun(occurrence);
+        if (!delivered) yield* saveRun(occurrence);
+        // The computer may have slept or corrected its clock while we checked the chat
+        // and saved history. Claim only a slot that is still due on this clock.
+        const startedAt = yield* localNow;
+        if (trigger === "scheduled" && Option.isSome(parsedNextRunAt)) {
+          const due = parsedNextRunAt.value;
+          if (DateTime.isGreaterThan(due, startedAt)) {
+            // The same occurrence is still ahead. Don't leave it marked as sending.
+            yield* durableState.update((state) => ({
+              ...state,
+              runs: state.runs.filter(
+                (run) => run.id !== commandId || run.dispatchStatus !== "dispatching",
+              ),
+            }));
+            return active;
+          }
+          const skip = isMissedFixedTimeRun(active.schedule, due, startedAt)
+            ? MISSED_RUN
+            : active.schedule.type === "interval" && !allowsIntervalRun(active.schedule, startedAt)
+              ? "Outside the scheduled days or hours."
+              : null;
+          if (skip !== null) {
+            if ((yield* rescheduleMissedRun(active, startedAt, skip)) === undefined)
+              yield* saveRun({
+                ...occurrence,
+                dispatchStatus: "skipped",
+                error: "The schedule changed before this run could start.",
+              });
+            return active;
+          }
+        }
+        const startedAtIso = iso(startedAt);
         markedAt = startedAtIso;
         if (!(yield* markRunning(active, startedAtIso, trigger === "scheduled"))) {
           markedAt = null;
@@ -1422,7 +1465,7 @@ export const layer = Layer.effect(
             trigger === "scheduled"
               ? "The schedule changed before this run could start."
               : "This schedule is gone. It may have been deleted.";
-          yield* saveRun({ ...occurrence, dispatchStatus: "skipped", error });
+          if (!delivered) yield* saveRun({ ...occurrence, dispatchStatus: "skipped", error });
           if (trigger !== "scheduled") return yield* taskError(error, { taskId: active.id });
           return active;
         }
@@ -1433,6 +1476,7 @@ export const layer = Layer.effect(
         // aborting before markCompleted.
         const result = yield* Effect.exit(
           Effect.gen(function* () {
+            if (delivered) return null;
             const targetThreadId = active.threadId;
             const draftTarget =
               active.schedule.type === "once" &&
@@ -1443,28 +1487,39 @@ export const layer = Layer.effect(
             const deliveryCommandId = draftTarget
               ? CommandId.make(`${commandId}:initial-message`)
               : commandId;
-            const sendToTarget = () =>
-              targetThreadId === null
-                ? Effect.fail(
-                    taskError("This schedule has no chat to send to. Edit it and pick one.", {
-                      taskId: active.id,
+            const sendToTarget = () => {
+              if (targetThreadId === null)
+                return Effect.fail(
+                  taskError("This schedule has no chat to send to. Edit it and pick one.", {
+                    taskId: active.id,
+                  }),
+                );
+              const send = (mode: "auto" | "queue") =>
+                threadManagement.sendToThread({
+                  projectId: active.projectId,
+                  commandId: deliveryCommandId,
+                  threadId: targetThreadId,
+                  messageId,
+                  scheduledTaskId: active.id,
+                  text: prompt,
+                  attachments: [],
+                  // No model: a chat that already exists keeps the one its owner picked.
+                  // The schedule's stored model switched a bound chat every morning and
+                  // it stayed switched until the owner's next message.
+                  mode,
+                  createdBy: active.createdBy,
+                  creationSource: active.creationSource,
+                });
+              // A turn that waits on a question takes no agent's message, and a one-time schedule
+              // has no later run: it waits in the queue for the answer.
+              return active.schedule.type === "once"
+                ? send("auto").pipe(
+                    Effect.catchTags({
+                      OrchestratorSteerBlockedByQuestionError: () => send("queue"),
                     }),
                   )
-                : threadManagement.sendToThread({
-                    projectId: active.projectId,
-                    commandId: deliveryCommandId,
-                    threadId: targetThreadId,
-                    messageId,
-                    scheduledTaskId: active.id,
-                    text: prompt,
-                    attachments: [],
-                    // No model: a chat that already exists keeps the one its owner picked.
-                    // The schedule's stored model switched a bound chat every morning and
-                    // it stayed switched until the owner's next message.
-                    mode: active.schedule.type === "once" ? "auto" : "queue",
-                    createdBy: active.createdBy,
-                    creationSource: active.creationSource,
-                  });
+                : send("queue");
+            };
             const targetIsEmpty = () =>
               Effect.gen(function* () {
                 if (targetThreadId === null) return false;
@@ -1490,8 +1545,9 @@ export const layer = Layer.effect(
               // while Bots are off, saved bots' routines must not run at all.
               const hold = holdBotRoutine(targetThreadId, prompt);
               if (hold !== null && (yield* hold)) {
-                held = botsActive() ? "Held: the bot is paused." : "Skipped: Bots are off.";
-                return yield* taskError(held, { taskId: active.id });
+                if (botsActive()) return null;
+                skipped = "Skipped: Bots are off.";
+                return yield* taskError(skipped, { taskId: active.id });
               }
             }
             if (targetThreadId !== null && !prepareTarget) {
@@ -1563,18 +1619,19 @@ export const layer = Layer.effect(
           result._tag === "Failure"
             ? Option.getOrUndefined(Cause.findErrorOption(result.cause))
             : undefined;
-        // The bot already has a held message, so sending it again would double it.
-        const finalReason = held ?? finalDispatchReason(failure);
+        const heldByBot = delivered ? alreadyHeld : runSucceeded && dispatched === null;
+        const finalReason = skipped ?? finalDispatchReason(failure);
         const lastRunError = runSucceeded ? null : dispatchErrorMessage(failure);
         const projection = dispatched?.projection;
         const run =
           dispatched && "run" in dispatched
             ? dispatched.run
             : projection?.runs.find((candidate) => candidate.userMessageId === messageId);
-        yield* saveRun({
+        const record: ScheduledTaskRunRecord = {
           ...occurrence,
           dispatchStatus: runSucceeded ? "dispatched" : "failed",
           dispatchedAt: runSucceeded ? iso(completedAt) : null,
+          ...(heldByBot ? { heldByBot: true } : {}),
           error: lastRunError,
           threadId:
             dispatched !== null && "threadId" in dispatched
@@ -1586,7 +1643,8 @@ export const layer = Layer.effect(
             run?.completedAt === null || run?.completedAt === undefined
               ? null
               : iso(run.completedAt),
-        });
+        };
+        if (!delivered || previous?.error === LEGACY_BOT_HOLD) yield* saveRun(record);
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         // Read the origin first, then re-read and write the task in one transaction so a pause,
         // resume or edit cannot land between reading the schedule and saving its next run.
@@ -1604,25 +1662,27 @@ export const layer = Layer.effect(
               scheduleSource.enabled &&
               scheduleSource.schedule.type !== "once" &&
               scheduleSource.threadId === active.threadId;
-            // The poll skips a task that is starting a run, so a fixed time that came while Run now
-            // did is still owed.
-            const fixedTimePassed =
-              trigger === "manual" &&
+            // The poll skips a task while it starts a run. A replacement slot set by an edit
+            // belongs to the next poll, as does a fixed time that passed during Run now.
+            const keepNextRun =
               scheduleSource.enabled &&
-              scheduleSource.schedule.type === "fixed_time" &&
               scheduleSource.nextRunAt !== null &&
-              scheduleSource.nextRunAt <= iso(completedAt);
+              (scheduleSource.nextRunAt !== active.nextRunAt ||
+                (trigger === "manual" &&
+                  scheduleSource.schedule.type === "fixed_time" &&
+                  scheduleSource.nextRunAt <= iso(completedAt)));
+            const lastRunAt = delivered ? (previous?.dispatchedAt ?? startedAtIso) : startedAtIso;
             const completed: ScheduledTask = {
               ...scheduleSource,
               enabled: scheduleSource.enabled && !pause,
               updatedAt: iso(completedAt),
-              lastRunAt: startedAtIso,
+              lastRunAt,
               nextRunAt:
                 pause ||
                 (scheduleSource.schedule.type === "once" &&
                   isSameSchedule(active.schedule, scheduleSource.schedule))
                   ? null
-                  : fixedTimePassed
+                  : keepNextRun
                     ? scheduleSource.nextRunAt
                     : nextRunAt(
                         scheduleSource,
@@ -1630,6 +1690,7 @@ export const layer = Layer.effect(
                         trigger === "scheduled" ? scheduleSource.nextRunAt : null,
                       ),
               lastRunStatus,
+              ...(heldByBot ? { lastRunHeldByBot: true } : {}),
               lastRunError: pause ? SCHEDULE_PAUSED_CHAT_DELETED : lastRunError,
             };
             let runCount = completed.runCount;
@@ -1646,6 +1707,7 @@ export const layer = Layer.effect(
                 error: completed.lastRunError,
                 pause,
                 startedAtIso,
+                lastRunAt,
                 onceRunAt,
                 legacyReplay,
               });
@@ -1921,16 +1983,50 @@ export const layer = Layer.effect(
       ),
     );
 
+    // The delivery history distinguishes a routine held by a bot from a message sent
+    // to its chat. Editing the schedule must report the same outcome as listing it.
+    const withHistory = (
+      task: ScheduledTask,
+      runs: ReadonlyArray<ScheduledTaskRunRecord>,
+    ): ScheduledTask => {
+      const latest = runs[0];
+      const missed =
+        task.schedule.type === "fixed_time" &&
+        latest?.dispatchStatus === "skipped" &&
+        latest.error === MISSED_RUN;
+      const ran = runs.find((run) => run.dispatchStatus !== "skipped");
+      const held =
+        (task.lastRunStatus === "failed" && task.lastRunError === LEGACY_BOT_HOLD) ||
+        (task.lastRunStatus === "succeeded" && ran?.heldByBot);
+      const sent =
+        !held &&
+        task.lastRunStatus === "succeeded" &&
+        ran?.dispatchStatus === "dispatched" &&
+        (task.threadId === null || task.threadId === ran.threadId);
+      return {
+        ...task,
+        ...(missed ? { missedRunAt: latest.scheduledAt } : {}),
+        ...(held
+          ? {
+              lastRunStatus: "succeeded" as const,
+              lastRunError: null,
+              lastRunHeldByBot: true as const,
+            }
+          : {}),
+        ...(sent && task.threadId === null && ran.threadId
+          ? { lastRunThreadId: ran.threadId }
+          : {}),
+        ...(sent && ran.runId ? { lastRunId: ran.runId } : {}),
+      };
+    };
+
     const list: ScheduledTaskService["Service"]["list"] = () =>
-      Effect.zipWith(listRows(), durableState.read, (tasks, { runs }) => ({
-        tasks: tasks.map((task) => {
-          if (task.schedule.type !== "fixed_time") return task;
-          const latest = runs.find((run) => run.taskId === task.id);
-          return latest?.dispatchStatus === "skipped" && latest.error === MISSED_RUN
-            ? { ...task, missedRunAt: latest.scheduledAt }
-            : task;
-        }),
-      })).pipe(
+      Effect.zipWith(listRows(), durableState.read, (tasks, { runs }) => {
+        const history = Map.groupBy(runs, (run) => run.taskId);
+        return {
+          tasks: tasks.map((task) => withHistory(task, history.get(task.id) ?? [])),
+        };
+      }).pipe(
         Effect.mapError((cause) =>
           taskError("Your schedules could not be loaded. Try again.", { cause }),
         ),
@@ -2120,10 +2216,11 @@ export const layer = Layer.effect(
           schedule,
           projectId: input.projectId,
           threadId: input.threadId ?? null,
-          workspaceStrategy: yield* runnableWorkspaceStrategy(
-            input.projectId,
-            input.workspaceStrategy,
-          ),
+          // A prompt or time edit must not turn a temporary fallback into a permanent choice.
+          // Delivery still checks the project on every run.
+          workspaceStrategy: Equal.equals(existingTask?.workspaceStrategy, input.workspaceStrategy)
+            ? input.workspaceStrategy
+            : yield* runnableWorkspaceStrategy(input.projectId, input.workspaceStrategy),
           modelSelection: input.modelSelection,
           ...modelChoice({
             accountPinned: input.accountPinned,
@@ -2210,7 +2307,10 @@ export const layer = Layer.effect(
           yield* notifyChanged;
           if (existingTask?.enabled && !task.enabled) yield* withdrawQueued(existingTask);
         }
-        return { task: (yield* findTask(id)) ?? task };
+        const current = (yield* findTask(id)) ?? task;
+        if (current.lastRunStatus === "never") return { task: current };
+        const runs = (yield* durableState.read).runs.filter((run) => run.taskId === id);
+        return { task: withHistory(current, runs) };
       });
 
     const createLock = yield* KeyedLock.make<string>();
@@ -2235,12 +2335,14 @@ export const layer = Layer.effect(
         Effect.map((task) => ({ task })),
       );
 
-    const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = (input) =>
+    // Read the schedule and set its next run together. Otherwise Resume can send a message
+    // at its old time after another window moved it.
+    const changeEnabled = (input: ScheduledTaskSetEnabledInput, origin: WebhookOrigin) =>
       Effect.gen(function* () {
         const answers = input.pauseQuestionId ?? null;
-        if (input.enabled && answers !== null) return yield* keepRunning(input.id, answers);
-        const existing = yield* loadTask(input.id);
-        if (existing.enabled === input.enabled) return { task: existing };
+        const existing = yield* findTask(input.id, origin);
+        if (!existing) return yield* goneSchedule(input.id);
+        if (existing.enabled === input.enabled) return { existing, changed: false };
         const now = yield* localNow;
         const updatedAt = iso(now);
         const next =
@@ -2263,18 +2365,28 @@ export const layer = Layer.effect(
             AND (json_extract(quiet_runs_json, '$.keepsRunning') IS NOT 1
               OR json_extract(quiet_runs_json, '$.questionId') IS NOT ${answers})
           RETURNING task_id
-        `.pipe(
-          Effect.mapError((cause) =>
-            taskError("This schedule could not be changed. Try again.", {
-              taskId: input.id,
-              cause,
-            }),
-          ),
-        );
-        if (updated.length > 0) {
-          yield* notifyChanged;
-          if (!input.enabled) yield* withdrawQueued(existing);
-        }
+        `;
+        return { existing, changed: updated.length > 0 };
+      }).pipe(
+        sql.withTransaction,
+        Effect.mapError((cause) =>
+          isScheduledTaskError(cause)
+            ? cause
+            : taskError("This schedule could not be changed. Try again.", {
+                taskId: input.id,
+                cause,
+              }),
+        ),
+      );
+
+    const setEnabled: ScheduledTaskService["Service"]["setEnabled"] = (input) =>
+      Effect.gen(function* () {
+        if (input.enabled && input.pauseQuestionId != null)
+          return yield* keepRunning(input.id, input.pauseQuestionId);
+        const { existing, changed } = yield* changeEnabled(input, yield* readWebhookOrigin);
+        if (!changed) return { task: existing };
+        yield* notifyChanged;
+        if (!input.enabled) yield* withdrawQueued(existing);
         return { task: yield* loadTask(input.id) };
       });
 
@@ -2311,12 +2423,6 @@ export const layer = Layer.effect(
           return yield* taskError("Webhook tasks run when their URL receives a request.", {
             taskId: input.id,
           });
-        }
-        if (input.commandId !== undefined) {
-          const runId = `scheduled-task:${task.id}:manual:${input.commandId}`;
-          const { runs } = yield* durableState.read;
-          if (runs.some((run) => run.id === runId && run.dispatchStatus === "dispatched"))
-            return { task };
         }
         const next = yield* runTask(task, "manual", undefined, input.commandId).pipe(
           Effect.mapError((cause) =>
@@ -3211,6 +3317,7 @@ export const layer = Layer.effect(
 
     const listRuns: ScheduledTaskService["Service"]["listRuns"] = (input) =>
       Effect.gen(function* () {
+        const sending = (yield* Ref.get(activeRuns)).has(input.id);
         const state = yield* durableState.read;
         const history = state.runs.filter((run) => run.taskId === input.id);
         const cursor =
@@ -3227,7 +3334,8 @@ export const layer = Layer.effect(
         const projections = new Map(
           yield* Effect.forEach(threadIds, (threadId) =>
             threadManagement
-              .getThreadRecords(threadId, ["runs", "messages"], {
+              .getThreadRecords(threadId, ["runs", "messages", "runtimeRequests", "nodes"], {
+                pendingRuntimeRequestControls: true,
                 messageIds: page
                   .filter((entry) => entry.threadId === threadId)
                   .map((entry) => entry.messageId),
@@ -3248,7 +3356,18 @@ export const layer = Layer.effect(
               ),
           ),
         );
+        // Open cards belong to a particular turn, even in a chat used by many schedules.
+        // They are live state, never saved alongside the outcome.
+        const open = new Map<CommandId, ScheduledTaskRunRecord["needs"]>();
         const refreshed = page.map((entry) => {
+          if (entry.error === LEGACY_BOT_HOLD)
+            return {
+              ...entry,
+              dispatchStatus: "dispatched" as const,
+              error: null,
+              heldByBot: true as const,
+            };
+          if (entry.heldByBot) return entry;
           if (entry.threadId === null) return entry;
           const projection = projections.get(entry.threadId);
           // A steer shares another prompt's run and can move to a follow-up if declined.
@@ -3263,6 +3382,16 @@ export const layer = Layer.effect(
           if (projection == null || run === undefined) return entry;
           // A turn that a retry or a restart carries on ends with its last run.
           const last = ThreadManagementService.latestContinuation(projection.runs, run);
+          if (projection.runtimeRequests?.length) {
+            const needs = pendingTaskNeeds({
+              runtimeRequests: projection.runtimeRequests.filter((request) =>
+                projection.nodes.some(
+                  (node) => node.id === request.nodeId && node.runId === last.id,
+                ),
+              ),
+            });
+            if (needs) open.set(entry.id, needs);
+          }
           const finishedAt = last.completedAt === null ? null : iso(last.completedAt);
           return entry.runId === run.id &&
             entry.runStatus === last.status &&
@@ -3285,11 +3414,24 @@ export const layer = Layer.effect(
         }
         return {
           // Keep the stored chat identity for history, but only offer a link while it opens.
-          runs: refreshed.map((run) => {
+          runs: refreshed.map((stored) => {
+            // A disk that filled up in the middle of a run kept its end from being saved.
+            const run =
+              stored.dispatchStatus !== "dispatching" || sending
+                ? stored
+                : stored.runId !== null
+                  ? { ...stored, dispatchStatus: "dispatched" as const }
+                  : {
+                      ...stored,
+                      dispatchStatus: "interrupted" as const,
+                      error: "The end of this run could not be saved.",
+                    };
             if (run.threadId === null) return run;
             const projection = projections.get(run.threadId);
             if (projection == null || projection.thread?.deletedAt != null)
               return { ...run, threadId: null };
+            const needs = open.get(run.id);
+            if (needs) return { ...run, needs };
             if (
               run.runStatus === "cancelled" &&
               projection.runs.some(

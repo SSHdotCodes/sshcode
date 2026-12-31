@@ -1,6 +1,8 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import { DEFAULT_AGENT_BEHAVIOR } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { vi } from "vite-plus/test";
 
 import {
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
@@ -22,9 +24,39 @@ import {
   t3AcpPreviousStateFromDigests,
   t3OrchestrationPromptForFirstRun,
   t3OrchestrationSystemPrompt,
+  withAgentBehaviorLevels,
 } from "./orchestrationInstructions.ts";
 
-describe("T3 orchestration provider instructions", () => {
+describe("SSHCode orchestration provider instructions", () => {
+  it.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "routes long and paid jobs through durable commands unless switched off",
+    () => {
+      try {
+        for (const tokens of ["default", "low"] as const) {
+          for (const child of [false, true]) {
+            withAgentBehaviorLevels({ ...DEFAULT_AGENT_BEHAVIOR, tokens }, () => {
+              const read = () => orchestrationInstructionsFor("job", () => true, child);
+              vi.stubEnv("T3CODE_RESTART_JOBS", "0");
+              const ordinary = read();
+              vi.stubEnv("T3CODE_RESTART_JOBS", undefined);
+              const trial = read();
+              assert.match(trial, /paid.*monitor_start.*durable:true.*clientRequestId/i);
+              assert.include(trial, "schedule_task");
+              // A Linux update can adopt a native command as a job after the agent exits.
+              assert.notInclude(trial, "restarts kill those");
+              assert.isAtMost(trial.length, ordinary.length);
+              assert.isUndefined(t3OrchestrationSystemPrompt(false, "job"));
+              vi.stubEnv("T3CODE_RESTART_JOBS", "1");
+              assert.equal(read(), trial);
+            });
+          }
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it("teaches Antigravity its native media viewer once per session", () => {
     const state = t3AcpInstructionState({
       interactionMode: "default",
@@ -123,13 +155,15 @@ describe("T3 orchestration provider instructions", () => {
       "preserve the exit status",
       "line-buffered milestones",
       "wakeOn:false",
-      "waits under an hour can use a native Monitor or exiting background command",
-      "longer waits use `monitor_start`",
-      "`durable:true` for your own process",
-      "read-only check with `restartable:true`",
-      "durable takes neither",
-      "check `monitor_list` after a restart",
-      "Before ending a turn while your own long work still runs",
+      // Measured with Claude Haiku 5.5: named in passing, it was used in 0 of 8 long runs.
+      "Run every paid or 10m+ command via `monitor_start` `durable:true`",
+      "never in your shell or its background",
+      "a fresh `clientRequestId`",
+      "retry identically",
+      "check `monitor_list` before rerunning",
+      "native Monitor or exiting background command",
+      "read-only `restartable:true` check",
+      "Shorter work running at turn end",
     ])
       assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, guidance);
     // The chat already shows what an agent waits on; listing it again is noise.
@@ -191,7 +225,7 @@ describe("T3 orchestration provider instructions", () => {
     });
     const acp = t3AcpPromptWithInstructions({ prompt: "Do it.", state });
     assert.include(acp, T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT.trim());
-    assert.include(acp, "supported T3 transport fallback");
+    assert.include(acp, "SSHCode transport fallback");
     assert.notInclude(acp, "orchestrator_capabilities");
     assert.notInclude(acp, "Delegate with");
     assert.equal(
@@ -233,7 +267,7 @@ describe("T3 orchestration provider instructions", () => {
     );
   });
 
-  it("only exposes the system prompt when the T3 MCP server is attached", () => {
+  it("only exposes the system prompt when the SSHCode MCP server is attached", () => {
     assert.equal(t3OrchestrationSystemPrompt(false), undefined);
     assert.equal(t3OrchestrationSystemPrompt(true), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
   });
@@ -441,7 +475,7 @@ describe("T3 orchestration provider instructions", () => {
       "schedule_task",
       "create_threads",
       "local time zone",
-      "Before ending a turn",
+      "Shorter work running at turn end",
     ]) {
       assert.include(solo, kept);
     }
@@ -466,7 +500,7 @@ describe("T3 orchestration provider instructions", () => {
     assert.notInclude(injected, "delegate_task` starts");
     assert.notInclude(injected, "acp-mcp-call delegate_task");
     assert.include(injected, "acp-mcp-call orchestrator_capabilities");
-    assert.include(injected, "supported T3 transport fallback");
+    assert.include(injected, "SSHCode transport fallback");
   });
 });
 

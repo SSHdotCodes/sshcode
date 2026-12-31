@@ -195,6 +195,26 @@ it("shows the write warning before approval and acknowledges the grant", async (
   );
 });
 
+it("keeps the peer folder private in link settings", () => {
+  state.namesHidden = true;
+  state.configs.set(environmentId, { environment: { capabilities: { threadLinksWrite: true } } });
+  state.thread = { id: threadId, threadLinks: [shellLink(linkId, remote({ state: "active" }))] };
+  state.command.mockResolvedValue(AsyncResult.success({}));
+  act(() =>
+    root.render(
+      <RemoteLinkSettingsDialog
+        environmentId={environmentId}
+        threadId={threadId}
+        linkId={linkId}
+        open
+        onOpenChange={() => {}}
+      />,
+    ),
+  );
+  expect(document.body.textContent).not.toContain("paper-plans");
+  expect(document.body.textContent).toMatch(/Folder \w+/);
+});
+
 it("requires a separate confirmation when settings raises a link to Read and write", async () => {
   state.configs.set(environmentId, { environment: { capabilities: { threadLinksWrite: true } } });
   state.thread = { id: threadId, threadLinks: [shellLink(linkId, remote({ state: "active" }))] };
@@ -471,7 +491,7 @@ it("reads the held messages once their computer is back, in a chat where nothing
   expect(container.textContent).toContain("please look at this");
 });
 
-it("shows no real name on the cards while names are hidden", async () => {
+it("shows who asks on cards that need an answer during screen recording privacy", async () => {
   state.command.mockImplementation(() => listHeldResult([waitingMessage]));
   state.thread = {
     ...heldThread(1, "2026-11-29T12:00:00.000Z"),
@@ -497,8 +517,7 @@ it("shows no real name on the cards while names are hidden", async () => {
   shown = said();
   await expand();
   shown += said();
-  expect(names.filter((name) => shown.includes(name))).toEqual([]);
-  // The code to compare and the message itself stay.
+  expect(names.filter((name) => !shown.includes(name))).toEqual([]);
   expect(shown).toContain("4 8 2 1");
   expect(shown).toContain("please look at this");
 });

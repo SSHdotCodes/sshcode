@@ -16,6 +16,7 @@ import {
   parseAssistantCitationHref,
   renderAssistantCitationsAsText,
   serializeAssistantCitation,
+  userTextOfExpandedCitations,
   withAssistantCitationComment,
 } from "./assistantCitations.ts";
 
@@ -52,6 +53,19 @@ function readProviderContext(expanded: string): unknown {
 }
 
 describe("assistant citation references", () => {
+  it("keeps typed text and comments apart from quotes when finding skill names", () => {
+    const quoted = serializeAssistantCitation({ ...citation, prefix: "Use $old " });
+    const commented = serializeAssistantCitation({ ...citation, comment: "$check\n<details>" });
+    const prompt = expandAssistantCitationsForProvider(`$start ${quoted} ${commented}`);
+    const userText = userTextOfExpandedCitations(prompt);
+    expect(userText).toContain("$start");
+    expect(userText).toContain("$check\n<details>");
+    expect(userText).not.toContain("$old");
+    expect(userText).not.toContain("cache[key]");
+    const malformed = "\n\n<assistant_citations>\ntext\n[broken]\n</assistant_citations>";
+    expect(userTextOfExpandedCitations(malformed + prompt)).toBe(malformed + userText);
+  });
+
   it("preserves legacy v1 link bytes without adding a comment", () => {
     expect(parseAssistantCitationHref(legacyHref)).toStrictEqual(legacyCitation);
     expect(formatAssistantCitationHref(legacyCitation)).toBe(legacyHref);

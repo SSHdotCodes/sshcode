@@ -1,7 +1,15 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
+/** Fresh job scopes start at zero. An adopted shell can share an older agent's scope. */
+export const JobMemory = Schema.Struct({
+  unit: Schema.String,
+  scopeAtStart: Schema.optionalKey(Schema.Int),
+  sharedAtStart: Schema.optionalKey(Schema.Int),
+});
+export type JobMemory = typeof JobMemory.Type;
 /**
  * Isolates long-lived agent and terminal processes from the server on Linux.
  *
@@ -39,6 +47,8 @@ export interface AgentScopeShape {
      */
     readonly survivesRestart?: boolean | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
+  /** A shared count says a program died while this job ran, never which program. */
+  readonly jobOom?: (memory: JobMemory) => Effect.Effect<"job" | "shared" | undefined>;
   /**
    * Whether the latest agent scope of this thread was killed because the
    * machine or the agents slice ran out of memory. The answer holds until the
@@ -84,14 +94,63 @@ export interface AgentScopeShape {
     /** Epoch ms. An agent whose chat was stopped or ended since leaves nothing (`endLeft`). */
     readonly turnBeganAt: number;
   }) => Effect.Effect<void>;
+  /**
+   * The commands a running agent started that write to a file of their own, so nothing of theirs
+   * is lost when the agent ends. One that writes into the agent (a pipe, a terminal) is not here.
+   */
+  readonly ownOutput?: (unit: string) => Effect.Effect<ReadonlyArray<AgentCommand>>;
+  /**
+   * For a planned restart: records these commands of `ownOutput`, so that they outlive the agent
+   * and stay with the chat until `endLeft`. False when they can't, and nothing is recorded.
+   */
+  readonly leave?: (input: {
+    readonly unit: string;
+    readonly threadId: string;
+    readonly instanceId: string;
+    readonly programs: ReadonlyArray<AgentCommand>;
+    /** Enough to finish recording these jobs after a crash during shutdown. */
+    readonly adopting?: ReadonlyArray<AgentJob>;
+  }) => Effect.Effect<boolean>;
+  /**
+   * After `leave`: ends the agent and its tools at once. Asked to close, an agent such as Claude
+   * Code ends its commands first. Does nothing for any other agent.
+   */
+  readonly endLeaving?: (unit: string, kept?: ReadonlyArray<AgentCommand>) => Effect.Effect<void>;
   /** Whether a closing agent's scope holds programs that go on without it. */
   readonly goesOn?: (unit: string) => Effect.Effect<boolean>;
   /** The chats whose idle agents left something running. */
-  readonly left?: Effect.Effect<ReadonlyArray<{ readonly threadId: string }>>;
+  readonly left?: Effect.Effect<
+    ReadonlyArray<{
+      readonly threadId: string;
+      readonly jobMemory?: JobMemory;
+      readonly adopting?: ReadonlyArray<AgentJob>;
+    }>
+  >;
   /** Ends what idle agents of a chat, or of accounts, left running. */
   readonly endLeft?: (
-    owner: { readonly threadId: string } | { readonly instanceIds: ReadonlyArray<string> },
+    owner:
+      | { readonly threadId: string; readonly unit?: string }
+      | { readonly instanceIds: ReadonlyArray<string> },
   ) => Effect.Effect<void>;
+}
+
+/** A command being handed to the monitor service. Recovery never needs its shell input. */
+export interface AgentJob extends Pick<AgentCommand, "pid" | "startTime" | "cwd" | "output"> {
+  readonly description: string;
+  readonly startedAt: number;
+  readonly adoptedFrom: ReadonlyArray<string>;
+}
+
+export interface AgentCommand {
+  /** Leads the command's own process group. */
+  readonly pid: number;
+  readonly startTime: number;
+  readonly ranMs: number;
+  /** Its arguments as the system has them, often a shell with the command quoted inside. */
+  readonly commandLine: string;
+  readonly cwd: string;
+  /** The file that gets both its output and its errors. */
+  readonly output: string;
 }
 
 /** Effect's Node spawner represents a signal exit as a PlatformError with this native cause. */
@@ -106,6 +165,7 @@ export function agentExitWasSigkill(error: unknown): boolean {
 export interface AgentScopeCommand {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  readonly jobMemory?: JobMemory;
   /** The systemd scope the command runs in, for `stop`. */
   readonly unit?: string | undefined;
 }

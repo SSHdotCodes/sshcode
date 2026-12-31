@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Same-user CLI authenticates the local launch before reading the OS vault.
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
-import { ApiKeyName, MODAL_ID, MODAL_SECRET } from "@t3tools/contracts";
-import { safeForOneUse, VALID_KEY_ID } from "./ApiKeyLedger.ts";
+import { ApiKeyName, MODAL_ID, MODAL_SECRET, ProjectKeyAccess, ThreadId } from "@t3tools/contracts";
+import { active, safeForOneUse, VALID_KEY_ID, type StoredKey } from "./ApiKeyLedger.ts";
+import { validCommand } from "./ProjectAccess.ts";
 
 // Only the launcher and the local server consult this OS keyring entry. It is
 // per installation and never synchronized, put in argv or sent over the socket.
@@ -19,8 +20,64 @@ const lease = Schema.Struct({
     }),
   ).check(Schema.isMaxLength(20)),
   modal: Schema.optional(Schema.Struct({ id, secret: id })),
+  /** Keys without a known address: the command gets each one under these variables. */
+  native: Schema.optional(
+    Schema.Array(
+      Schema.Struct({ id, variables: Schema.Array(ApiKeyName).check(Schema.isMinLength(1)) }),
+    ).check(Schema.isMaxLength(20)),
+  ),
+  /**
+   * What the launcher looks for in the key list once the server is gone. Only a command that
+   * holds every key itself gets it, from a server that says so when it ends a command on purpose.
+   */
+  watch: Schema.optional(
+    Schema.Struct({
+      access: ProjectKeyAccess,
+      ancestors: Schema.Array(ThreadId).check(Schema.isMaxLength(64)),
+      /** One for each key of `access`, in its order. */
+      grants: Schema.Array(
+        Schema.Struct({
+          approvalId: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
+          itself: Schema.optional(Schema.Literal(true)),
+        }),
+      ).check(Schema.isMaxLength(20)),
+    }),
+  ),
 });
 export type CommandLease = typeof lease.Type;
+/** The launcher reads its lease in one piece of at most this many bytes. */
+export const LEASE_BYTES = 16384;
+/**
+ * What the server writes before it ends a command on purpose: a revoked approval, a removed or
+ * expired key, a chat that is shared now. A connection that closes without it means that the
+ * server stopped.
+ */
+export const LEASE_ENDED = "end\n";
+
+/** Whether the key list still gives a command what its lease gave it. */
+export function leaseStands(
+  rows: readonly StoredKey[],
+  { access, ancestors, grants }: NonNullable<CommandLease["watch"]>,
+  now: number,
+) {
+  if (grants.length !== access.keys.length) return false;
+  const stored = (id: string | undefined) => {
+    const row = id === undefined ? undefined : rows.find((r) => r.id === id);
+    return id === undefined || (!!row && active(row) && (row.expiresAt ?? Infinity) > now);
+  };
+  return (
+    access.keys.every((key) => stored(key.id) && stored(key.partnerId)) &&
+    validCommand(
+      rows,
+      access.chat.id,
+      { chat: access.chat, ...(access.repo ? { repo: access.repo } : {}), ancestors },
+      access.keys.map((key, index) => {
+        const { approvalId, itself } = grants[index]!;
+        return { key, ...(approvalId ? { approvalId } : {}), ...(itself ? { itself } : {}) };
+      }),
+    )
+  );
+}
 export const encodeLease = Schema.encodeSync(Schema.fromJsonString(lease));
 export const decodeLease = Schema.decodeUnknownSync(Schema.fromJsonString(lease));
 

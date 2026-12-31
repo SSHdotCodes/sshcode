@@ -45,7 +45,10 @@ import {
   isPendingUserInputOptionSelected,
   buildPendingUserInputAnswers,
 } from "./threadActivity";
-import { createStableThreadFeedProjector } from "./threadFeedProjection";
+import {
+  createStableThreadFeedProjector,
+  createThreadFeedPresentationProjector,
+} from "./threadFeedProjection";
 
 const threadId = ThreadId.make("thread-1");
 const sourceThreadId = ThreadId.make("thread-source");
@@ -865,6 +868,30 @@ describe("buildThreadFeed", () => {
     expect(activity?.getFullDetail()).toContain(message);
   });
 
+  it("keeps an agent's exit signal in the full error instead of the activity preview", () => {
+    const message = "Claude was killed by signal SIGKILL.";
+    const entries = buildThreadFeed([
+      projected(
+        {
+          ...base("exit", "2026-06-20T00:00:02.000Z", 1),
+          type: "error",
+          status: "failed",
+          title: "Provider error",
+          failure: { class: "transport_error", message, code: null, retryable: null },
+        },
+        0,
+      ),
+    ]);
+    const activity = entries.flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    )[0];
+    expect(activity?.summary).toBe(
+      "Claude stopped unexpectedly. Check what it finished, then try again.",
+    );
+    expect(activity?.detail).toBeNull();
+    expect(activity?.getFullDetail()).toContain("SIGKILL");
+  });
+
   it("shows server automatic retry state and remaining attempts on mobile", () => {
     const item = {
       ...base("automatic-retry", "2026-06-20T00:00:02.000Z", 1),
@@ -1587,6 +1614,73 @@ describe("buildThreadFeed", () => {
       new Set(),
     );
     expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for under 1s");
+  });
+
+  it("keeps the work clock when a restarted reply finishes in under a second", () => {
+    const feed = buildThreadFeed([
+      projected(userMessage("2026-06-20T00:00:00.000Z"), 0),
+      projected(command("2026-06-20T00:00:00.100Z"), 1),
+      projected(assistantMessage("2026-06-20T00:00:00.300Z"), 2),
+    ]);
+    const present = createThreadFeedPresentationProjector();
+    const expanded = new Set<RunId>();
+    const label = (workStartedAt?: DateTime.Utc) => {
+      const run = {
+        id: runId,
+        status: "completed" as const,
+        restartContinuationOfRunId: RunId.make("original"),
+        startedAt: DateTime.makeUnsafe("2026-06-20T00:00:00.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-06-20T00:00:00.300Z"),
+        workStartedAt,
+      };
+      return present(feed, null, expanded, undefined, null, false, [run]).find(
+        (entry) => entry.type === "run-fold",
+      )?.label;
+    };
+    expect(label()).toBe("Worked for under 1s");
+    expect(label(DateTime.makeUnsafe("2026-06-19T23:59:34.000Z"))).toBe("Worked for 26s");
+  });
+
+  it("does not count the wait for the first message of a forked chat as its source's last turn", () => {
+    const run2 = RunId.make("run-2");
+    const later = "2026-06-20T00:34:00.000Z";
+    const feed = buildThreadFeed([
+      projected(userMessage("2026-06-20T00:00:00.000Z"), 0, "inherited"),
+      projected(command("2026-06-20T00:00:01.000Z"), 1, "inherited"),
+      projected(assistantMessage("2026-06-20T00:00:02.000Z"), 2, "inherited"),
+      projected(
+        {
+          ...base("handoff", later, 3),
+          runId: run2,
+          type: "handoff",
+          contextHandoffId: ContextHandoffId.make("handoff"),
+          fromProviderThreadIds: [],
+          toProviderThreadId: ProviderThreadId.make("target"),
+          fromProviderInstanceIds: [ProviderInstanceId.make("codex")],
+          toProviderInstanceId: ProviderInstanceId.make("codex"),
+          strategy: "full_thread_summary",
+        },
+        3,
+      ),
+      projected(
+        {
+          ...userMessage(later),
+          id: TurnItemId.make("item-user-2"),
+          messageId: MessageId.make("message-user-2"),
+          runId: run2,
+          ordinal: 4,
+        },
+        4,
+      ),
+    ]);
+    const latestRun = {
+      runId: run2,
+      status: "running" as const,
+      startedAt: later,
+      completedAt: null,
+    };
+    const entries = deriveThreadFeedPresentation(feed, latestRun, new Set());
+    expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for 2.0s");
   });
 
   it.each([true, false])("keeps timing and labels earlier restarts (%s)", (restarted) => {
@@ -3907,7 +4001,7 @@ it("adds no image strip for an image the user attached; the message already show
     projected(
       viewed(
         "read-attachment",
-        "/Users/me/.t3/userdata/attachments/thread-1-34e2a8c1-bbc2-4774-8ba1-74624b45019f.png",
+        "/Users/me/.t3/userdata/attachments/thread-1-22222222-2222-4222-8222-222222222222.png",
         1,
       ),
       1,

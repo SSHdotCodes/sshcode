@@ -24,7 +24,7 @@ import {
   linkDirectionNote,
   linkedPeerIds,
   linkModelDisplayName,
-  linkShortFolder,
+  linkFolderDisplay,
   matchesLinkSearch,
   supportsRemoteThreadLinks,
 } from "@t3tools/client-runtime/thread-links";
@@ -62,6 +62,11 @@ export function LinkChatDialog({
   readonly source: EnvironmentThreadShell;
   readonly onClose: () => void;
 }) {
+  // The menu item that opened the dialog has gone. Its chat has focus again.
+  const [opener] = useState(() => {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && active !== document.body ? active : null;
+  });
   const [pane, setPane] = useState<"this" | "remote">("this");
   const [query, setQuery] = useState("");
   const [peerId, setPeerId] = useState<ThreadId | null>(null);
@@ -76,9 +81,8 @@ export function LinkChatDialog({
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(source.environmentId)) ?? EMPTY_PROVIDERS;
   const serverConfigs = useServerConfigs();
-  const remoteSupported = supportsRemoteThreadLinks(
-    serverConfigs.get(source.environmentId)?.environment.capabilities ?? {},
-  );
+  const config = serverConfigs.get(source.environmentId);
+  const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
   const linkCommand = useAtomCommand(serverEnvironment.threadLinksCommand);
   const roots = useMemo(
     () =>
@@ -91,10 +95,8 @@ export function LinkChatDialog({
   );
   const directory = (thread: EnvironmentThreadShell) =>
     thread.worktreePath ?? roots.get(thread.projectId) ?? null;
-  const folderLabel = (path: string | null) =>
-    path === null ? "No folder" : privacy ? "Folder hidden" : path;
-  const shortFolder = (path: string | null) =>
-    path === null || privacy ? folderLabel(path) : linkShortFolder(path);
+  const displayFolder = (path: string | null) =>
+    linkFolderDisplay(path, config?.scratchWorkspaceRoot, privacy);
   const modelDisplayName = (thread: EnvironmentThreadShell) =>
     linkModelDisplayName(thread.modelSelection, providers);
   const candidates = useMemo(() => linkCandidates(threads, source), [source, threads]);
@@ -116,25 +118,29 @@ export function LinkChatDialog({
     }
     return byId;
   }, [candidates, nowMs, threads]);
-  const peer = candidates.find((thread) => thread.id === peerId);
-  const sourceTitle = privateLabel("Chat", source.id, source.title);
-  const sourcePath = directory(source);
-  const peerPath = peer === undefined ? null : directory(peer);
-  const sameFolder = sourcePath === peerPath;
-  const peerTitle = peer === undefined ? "" : privateLabel("Chat", peer.id, peer.title);
-  const direction =
-    peer === undefined ? null : linkDirectionNote(source, peer, sourceTitle, peerTitle);
-  const visibleCandidates = candidates.filter((thread) =>
-    matchesLinkSearch(
+  const visibleCandidates = candidates.filter((thread) => {
+    const folder = displayFolder(directory(thread));
+    return matchesLinkSearch(
       [
         privateLabel("Chat", thread.id, thread.title),
-        folderLabel(directory(thread)),
+        folder.path ?? folder.label,
         modelDisplayName(thread),
         thread.modelSelection.model,
       ],
       query,
-    ),
-  );
+    );
+  });
+  const peer = visibleCandidates.find((thread) => thread.id === peerId);
+  const sourceTitle = privateLabel("Chat", source.id, source.title);
+  const sourcePath = directory(source);
+  const peerPath = peer === undefined ? null : directory(peer);
+  const sameFolder = sourcePath === peerPath;
+  const sourceFolder = displayFolder(sourcePath);
+  const peerFolder = displayFolder(peerPath);
+  const peerTitle = peer === undefined ? "" : privateLabel("Chat", peer.id, peer.title);
+  const direction =
+    peer === undefined ? null : linkDirectionNote(source, peer, sourceTitle, peerTitle);
+
   const submit = async () => {
     if (peer === undefined || submitting) return;
     setSubmitting(true);
@@ -166,7 +172,7 @@ export function LinkChatDialog({
         if (!open) onClose();
       }}
     >
-      <DialogPopup>
+      <DialogPopup finalFocus={opener ? () => (opener.isConnected ? opener : false) : true}>
         <DialogHeader>
           <DialogTitle>Link chats</DialogTitle>
           <DialogDescription>
@@ -225,13 +231,11 @@ export function LinkChatDialog({
                       </p>
                     ) : (
                       visibleCandidates.map((thread) => {
-                        const path = directory(thread);
-                        const folderShort = shortFolder(path);
+                        const { path, label: folderShort } = displayFolder(directory(thread));
                         const modelName = modelDisplayName(thread);
                         const activityAt = sidebarSessionActivityAt(thread) ?? thread.updatedAt;
                         const relativeTime = formatRelativeTimeLabel(activityAt, nowMs);
                         const paint = candidatePaintings.get(thread.id);
-                        const showPathTooltip = path !== null && !privacy;
                         return (
                           <button
                             key={thread.id}
@@ -249,7 +253,7 @@ export function LinkChatDialog({
                                 {privateLabel("Chat", thread.id, thread.title)}
                               </span>
                               <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-                                {showPathTooltip ? (
+                                {path !== undefined ? (
                                   <Tooltip>
                                     <TooltipTrigger
                                       render={
@@ -287,23 +291,15 @@ export function LinkChatDialog({
                   </div>
                   {sameFolder ? (
                     <span className="min-w-0 text-muted-foreground">
-                      <MiddleTruncate value={folderLabel(sourcePath)} />
+                      <MiddleTruncate value={sourceFolder.path ?? sourceFolder.label} />
                     </span>
                   ) : (
                     <fieldset aria-label="Shared folder" className="grid min-w-0 gap-1.5">
                       {(
                         [
-                          [
-                            "from",
-                            `This chat's folder · ${shortFolder(sourcePath)}`,
-                            folderLabel(sourcePath),
-                          ],
-                          [
-                            "other",
-                            `“${peerTitle}” folder · ${shortFolder(peerPath)}`,
-                            folderLabel(peerPath),
-                          ],
-                          ["separate", "Each keeps its own", null],
+                          ["from", `This chat's folder · ${sourceFolder.label}`, sourceFolder.path],
+                          ["other", `“${peerTitle}” folder · ${peerFolder.label}`, peerFolder.path],
+                          ["separate", "Each keeps its own", undefined],
                         ] as const
                       ).map(([choice, label, path]) => (
                         <label key={choice} className="flex min-w-0 items-center gap-2">
@@ -315,7 +311,7 @@ export function LinkChatDialog({
                           />
                           <span className="grid min-w-0 grid-cols-[minmax(0,1fr)]">
                             <span className="truncate">{label}</span>
-                            {path !== null && (
+                            {path !== undefined && (
                               <span className="min-w-0 text-xs text-muted-foreground">
                                 <MiddleTruncate value={path} />
                               </span>

@@ -20,7 +20,7 @@ import { environmentCatalog } from "../connection/catalog";
 import { isElectron } from "../env";
 import { useEnvironmentThemeSync } from "../hooks/useEnvironmentTheme";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
-import { usePrivacyLabel } from "../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "../hooks/usePrivacyMode";
 import { undoLatestThreadAction } from "../hooks/showThreadUndoNotice";
 import { useWindowControlsInset } from "../hooks/useWindowControlsInset";
 import { listenForWindowShortcuts } from "../lib/windowShortcuts";
@@ -91,6 +91,7 @@ function SignedOut() {
 }
 
 function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const hideNames = usePrivacyMode();
   const panelAnimations = usePanelAnimationSettings();
   const style = {
     "--panel-animation-duration": `${panelAnimations.durationMs}ms`,
@@ -105,8 +106,8 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   useEffect(() => markServerReached(), []);
 
   return (
-    <ToastProvider>
-      <AnchoredToastProvider>
+    <ToastProvider hideNames={hideNames}>
+      <AnchoredToastProvider hideNames={hideNames}>
         <AppearanceSync />
         <ThemeSync />
         <TitleSync threadRef={threadRef} />

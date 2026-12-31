@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
 import {
   createSecretRedactor,
+  NO_KNOWN_PROVIDER,
   PROJECT_TICKET_REFUSED,
   runSecretCommand,
   TICKET_USED,
@@ -121,6 +122,20 @@ it("a ticket used twice says so plainly and how to get a new one", () =>
       }),
     ).rejects.toThrow(TICKET_USED);
   }, 410));
+
+it("names a way out for a key without a known address", () =>
+  withEndpoint(async (endpoint) => {
+    await expect(
+      runSecretCommand({
+        endpoint,
+        ticket: "fake-unknown",
+        name: "FAKE_API_KEY",
+        command: [process.execPath, "-e", "throw new Error('must not run')"],
+      }),
+    ).rejects.toThrow(NO_KNOWN_PROVIDER);
+    // `connect` is refused on every server that hands out this ticket.
+    expect(NO_KNOWN_PROVIDER).not.toContain("connect");
+  }, 409));
 
 it("refuses remote endpoints, credentials in URLs, and mismatched names", async () => {
   await expect(

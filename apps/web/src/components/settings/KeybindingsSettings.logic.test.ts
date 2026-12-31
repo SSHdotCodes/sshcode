@@ -208,6 +208,25 @@ describe("KeybindingsSettings.logic", () => {
     ]);
   });
 
+  it("records and runs Option+Space when macOS types a non-breaking space", () => {
+    const event = {
+      key: "\u00a0",
+      code: "Space",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+    };
+    expect(keybindingFromKeyboardEvent(event, "MacIntel")).toBe("alt+space");
+    const bindings = compileResolvedKeybindingsConfig([{ command: "chat.new", key: "alt+space" }]);
+    expect(resolveShortcutCommand(event, bindings, { platform: "MacIntel" })).toBe("chat.new");
+    expect(
+      resolveShortcutCommand({ ...event, altKey: false, key: " " }, bindings, {
+        platform: "MacIntel",
+      }),
+    ).toBeNull();
+  });
+
   it("records the letter for its macOS Option glyph and preserves other layout keys", () => {
     const event = {
       key: "π",

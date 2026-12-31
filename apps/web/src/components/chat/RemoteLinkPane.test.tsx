@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -32,6 +34,7 @@ vi.mock("~/state/entities", () => ({
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => state.command }));
 vi.mock("~/hooks/useCopyToClipboard", () => ({ writeTextToClipboard: vi.fn() }));
 
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { RemoteLinkPane } from "./RemoteLinkPane";
 
 const source = {
@@ -54,6 +57,7 @@ function button(name: string) {
 }
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.invites = "ok";
   state.writing = false;
@@ -99,6 +103,30 @@ it("shows the public-address line without Create invite on a dialer-only server 
     "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below.",
   );
   expect(button("Link")).toBeDefined();
+});
+
+it("withdraws an open QR and masks a live invitation while Copy still uses its real link", async () => {
+  const inviteUrl = "https://share.example.test/link#secret";
+  state.command.mockResolvedValue(
+    AsyncResult.success({ linkId: CommandId.make("invitation"), inviteUrl }),
+  );
+  render();
+  await act(async () => button("Create invite").click());
+  const link = () => container.querySelector<HTMLInputElement>("input[readonly]")!;
+  expect(link().value).toBe(inviteUrl);
+  act(() => button("Show QR").click());
+  expect(container.querySelector("svg")).not.toBeNull();
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(link().value).toMatch(/^Site \w+$/);
+  expect(container.querySelector("svg")).toBeNull();
+  await act(async () => button("Copy").click());
+  expect(writeTextToClipboard).toHaveBeenCalledWith(inviteUrl, "invite link");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
+  expect(link().value).toBe(inviteUrl);
 });
 
 it("creates an invite, keeps the one-time link only while mounted, and loses it when closed", async () => {
@@ -161,6 +189,14 @@ it("stops waiting once the other side approved a pasted invite, or used the one 
   render(chatWith("active", "dialer"));
   expect(container.textContent).not.toContain("Waiting for approval");
   expect(container.textContent).toContain("Linked with “Studio”");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(container.textContent).not.toContain("Studio");
+  expect(container.textContent).toMatch(/Linked with “Chat \w+”/);
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
 
   await act(async () => button("Create invite").click());
   render(chatWith("pending", "host"));

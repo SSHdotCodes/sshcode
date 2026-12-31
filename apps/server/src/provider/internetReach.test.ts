@@ -1,3 +1,6 @@
+import * as NodeDns from "node:dns";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { vi } from "vite-plus/test";
 import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 
@@ -86,6 +89,159 @@ describe("internetReach", () => {
       yield* TestClock.adjust("6 seconds");
       yield* reachable;
       assert.strictEqual(probes, 2);
+    }),
+  );
+
+  it.live(
+    "one handshake for overlapping checks, then a fresh check after a hotel sign-in page",
+    () =>
+      Effect.gen(function* () {
+        const { server, port } = yield* listening;
+        let connections = 0;
+        server.on("connection", (socket) => {
+          connections++;
+          socket.end("HTTP/1.1 302 Found\r\nLocation: http://hotel.example/\r\n\r\n");
+        });
+        const check = makeProviderProbe();
+        const target = `https://localhost:${port}`;
+        assert.deepEqual(
+          yield* Effect.all([check(target), check(target), check(target)], {
+            concurrency: "unbounded",
+          }),
+          [false, false, false],
+        );
+        assert.equal(connections, 1);
+        assert.isFalse(yield* check(target));
+        assert.equal(connections, 2);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "an hour with only loopback stays quiet and checks again on the first connected sweep",
+    () =>
+      Effect.gen(function* () {
+        let connected = false;
+        const interfaces = () => ({
+          adapter: [
+            {
+              address: connected ? "192.0.2.3" : "127.0.0.1",
+              family: "IPv4" as const,
+              internal: !connected,
+              mac: "00:00:00:00:00:00",
+              netmask: "255.255.255.0",
+              cidr: null,
+            },
+          ],
+        });
+        const lookup = vi
+          .spyOn(NodeDns.promises, "lookup")
+          .mockRejectedValue(new Error("ENOTFOUND"));
+        try {
+          const probe = makeProviderProbe()("agent.example").pipe(
+            Effect.provideService(HostProcess.NetworkInterfaces, interfaces),
+          );
+          for (let i = 0; i < 720; i++) {
+            assert.isFalse(yield* probe);
+            yield* TestClock.adjust("5 seconds");
+          }
+          assert.equal(lookup.mock.calls.length, 60);
+          assert.isFalse(yield* probe);
+          const offline = lookup.mock.calls.length;
+          yield* TestClock.adjust("5 seconds");
+          connected = true;
+          yield* probe;
+          assert.equal(lookup.mock.calls.length, offline + 1);
+        } finally {
+          lookup.mockRestore();
+        }
+      }),
+  );
+
+  it.effect("honors proxy exceptions on default hosts and backs off a missed proxy", () =>
+    Effect.gen(function* () {
+      const lookup = vi.spyOn(NodeDns.promises, "lookup").mockRejectedValue(new Error("offline"));
+      try {
+        const probe = makeProviderProbe({
+          HTTPS_PROXY: "http://proxy.example:3128",
+          no_proxy: ".direct.example:443",
+        });
+        for (let i = 0; i < 3; i++) {
+          yield* probe("a.direct.example");
+          yield* probe("indirect.example");
+          yield* TestClock.adjust("5 seconds");
+        }
+        assert.deepEqual(
+          lookup.mock.calls.map(([host]) => host),
+          ["a.direct.example", "proxy.example"],
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* probe("indirect.example");
+        assert.equal(lookup.mock.calls.length, 3);
+      } finally {
+        lookup.mockRestore();
+      }
+    }).pipe(
+      Effect.provideService(HostProcess.NetworkInterfaces, () => ({
+        lo0: [
+          {
+            internal: true,
+            address: "127.0.0.1",
+            family: "IPv4",
+            cidr: null,
+            mac: "00:00:00:00:00:00",
+            netmask: "255.0.0.0",
+          },
+        ],
+      })),
+    ),
+  );
+
+  it.effect("virtual interfaces alone do not repeat failed probes while Wi-Fi is down", () =>
+    Effect.gen(function* () {
+      const lookup = vi.spyOn(NodeDns.promises, "lookup").mockRejectedValue(new Error("offline"));
+      try {
+        const addresses = [
+          {
+            internal: false,
+            address: "192.0.2.1",
+            family: "IPv4" as const,
+            cidr: null,
+            mac: "00:00:00:00:00:00",
+            netmask: "255.255.255.0",
+          },
+        ];
+        let wireless = false;
+        const interfaces = () => ({
+          tailscale0: addresses,
+          utun3: addresses,
+          docker0: addresses,
+          en0: wireless ? addresses : [],
+        });
+        const probe = makeProviderProbe()("agent.example").pipe(
+          Effect.provideService(HostProcess.NetworkInterfaces, interfaces),
+        );
+        yield* probe;
+        yield* TestClock.adjust("5 seconds");
+        yield* probe;
+        assert.equal(lookup.mock.calls.length, 1);
+        wireless = true;
+        yield* probe;
+        assert.equal(lookup.mock.calls.length, 2);
+      } finally {
+        lookup.mockRestore();
+      }
+    }),
+  );
+
+  it.effect("does not keep an offline answer after the clock steps back", () =>
+    Effect.gen(function* () {
+      let up = false;
+      const reachable = shareAnswer(Effect.sync(() => up));
+      yield* TestClock.adjust("70 minutes");
+      assert.isFalse(yield* reachable);
+      up = true;
+      yield* TestClock.setTime(0);
+      assert.isTrue(yield* reachable);
     }),
   );
 

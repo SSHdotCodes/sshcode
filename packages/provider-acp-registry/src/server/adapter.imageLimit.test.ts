@@ -88,7 +88,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "session/prompt":
       prompts++;
-      if (prompts === 2 && scenario === "rate-limited") {
+      if (prompts === 1 && scenario === "sampling") {
+        send({ id, error: { code: -32603, message: 'Status 400. Body: {"message":"This model does not support temperature.","code":"3051"}' } });
+      } else if (prompts === 1 && scenario === "different-cap") {
+        send({ id, error: { code: -32603, message: "Total number of images exceeds the maximum allowed of 12." } });
+      } else if (prompts === 2 && scenario === "rate-limited") {
         send({ id, error: { code: -31001, message: "Rate limit exceeded for model glm-5-4" } });
       } else if (prompts === 2 && scenario === "auth-expired") {
         send({ id, error: { code: -32000, message: "Authentication required: OAuth token expired" } });
@@ -123,6 +127,8 @@ const layerTest = Layer.mergeAll(
 const runScenario = Effect.fnUntraced(function* (
   scenario:
     | "recovered"
+    | "sampling"
+    | "different-cap"
     | "cap-again"
     | "setup-fails"
     | "another-agent"
@@ -292,6 +298,36 @@ const runScenario = Effect.fnUntraced(function* (
 });
 
 describe("Mistral Vibe image-limit recovery", () => {
+  it.effect("does not resend a request refused for sampling under the same 3051 code", () =>
+    Effect.gen(function* () {
+      const { first, trace } = yield* runScenario("sampling");
+      expect(trace.filter((frame) => frame.method === "session/new")).toHaveLength(1);
+      expect(trace.filter((frame) => frame.method === "session/prompt")).toHaveLength(1);
+      expect(first.at(-1)).toMatchObject({
+        type: "turn.terminal",
+        status: "failed",
+        failure: { message: expect.stringContaining("temperature") },
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("recovers using the model's reported image cap even without a code", () =>
+    Effect.gen(function* () {
+      const { first, trace } = yield* runScenario("different-cap");
+      expect(first.at(-1)).toMatchObject({ type: "turn.terminal", status: "completed" });
+      expect(trace.filter((frame) => frame.method === "session/prompt")).toHaveLength(2);
+      expect(first).toContainEqual(
+        expect.objectContaining({
+          type: "turn_item.updated",
+          turnItem: expect.objectContaining({
+            type: "system_notice",
+            message: expect.stringContaining("12-image limit"),
+          }),
+        }),
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect(
     "closes an unused replacement when its configuration fails and reloads the original",
     () =>

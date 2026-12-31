@@ -1,5 +1,6 @@
 "use client";
 
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { FILL_PREVIEW_VIEWPORT, type ScopedThreadRef } from "@t3tools/contracts";
 import { PanelRightIcon, PictureInPicture2, XIcon } from "lucide-react";
 import {
@@ -225,6 +226,7 @@ function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly 
               environmentId={threadRef.environmentId}
               threadId={threadRef.threadId}
               tabId={tabId}
+              navStatus={snapshot.navStatus}
               visible
               followSize={false}
               controlPosition="bottom"
@@ -267,8 +269,9 @@ function DeviceMiniPlayer({
   const device = deviceState.devices.find(
     (entry) => entry.hostId === source.hostId && entry.id === source.deviceId,
   );
-  const hostLabel =
-    deviceState.hosts.find((host) => host.id === source.hostId)?.label ?? "Device host";
+  const host = deviceState.hosts.find((host) => host.id === source.hostId);
+  const label = usePrivacyLabel();
+  const hostLabel = host ? label("Computer", host.id, host.label) : "Device host";
   const cornerRadius = useCallback(
     (player: PreviewMiniPlayerSize) => resolveDeviceMiniPlayerCornerRadius(source.platform, player),
     [source.platform],

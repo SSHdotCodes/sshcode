@@ -35,6 +35,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import { FetchHttpClient } from "effect/http";
 
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
@@ -55,6 +56,7 @@ import * as Scheduler from "../../scheduling/Scheduler.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../../sourceControl/SourceControlProviderRegistry.ts";
 import * as EffectWorker from "../EffectWorker.ts";
+import { taskReference } from "../taskReference.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderContinuationService from "../ProviderContinuationService.ts";
@@ -253,6 +255,7 @@ export function layerWorstMoments(
   folder: string,
   programs: ReadonlyArray<string>,
   moments: ReadonlyArray<string> = MOMENTS,
+  database = NodePath.join(folder, "worst.sqlite"),
 ) {
   const work = NodePath.join(folder, "work");
   const base = NodePath.join(folder, "base");
@@ -267,9 +270,12 @@ export function layerWorstMoments(
       driver: ProviderDriverKind.make(program.driver),
       displayName: name,
       enabled: true,
-      environment: Object.entries({ HOME: home, ...program.environment?.(home) }).map(
-        ([variable, value]) => ({ name: variable, value, sensitive: false }),
-      ),
+      environment: Object.entries({
+        HOME: home,
+        // After a long outage the idle program has closed. Pi needs its real session file.
+        ...(moment === "restart" || moment === "offline" ? { WORST_RESTART_HOME: home } : {}),
+        ...program.environment?.(home),
+      }).map(([variable, value]) => ({ name: variable, value, sensitive: false })),
       config: program.config(writeExecutable(home, name, program), home),
     };
   }
@@ -329,7 +335,7 @@ export function layerWorstMoments(
     ),
     Layer.provideMerge(Layer.merge(RuntimeLayer.layer, ProjectionStore.layer)),
     Layer.provide(McpSessionRegistryTestkit.layer),
-    Layer.provide(SqlitePersistence.layerFromPath(NodePath.join(folder, "worst.sqlite"))),
+    Layer.provideMerge(SqlitePersistence.layerFromPath(database)),
     Layer.provide(
       Layer.mock(CheckpointStore.CheckpointStore)({
         isGitRepository: () => Effect.succeed(false),
@@ -448,17 +454,21 @@ export const makeSkippingClock = () => {
     monotonicTimeNanos: Effect.sync(() => real.monotonicTimeNanosUnsafe() + nanos()),
     sleep: (duration) => Effect.suspend(() => sleepUntil(now() + Duration.toMillis(duration))),
   };
-  const skip = Effect.fnUntraced(function* (duration: Duration.Input) {
-    for (let left = Duration.toMillis(duration); left > 0; left -= 5_000) {
-      ahead += Math.min(left, 5_000);
+  const jump = (duration: Duration.Input) =>
+    Effect.suspend(() => {
+      ahead += Duration.toMillis(duration);
       const due = skipped;
       skipped = Deferred.makeUnsafe();
-      yield* Deferred.succeed(due, undefined);
+      return Deferred.succeed(due, undefined).pipe(Effect.asVoid);
+    });
+  const skip = Effect.fnUntraced(function* (duration: Duration.Input) {
+    for (let left = Duration.toMillis(duration); left > 0; left -= 5_000) {
+      yield* jump(Math.min(left, 5_000));
       // What a timer set off reaches the chat before the next step.
       yield* real.sleep(Duration.millis(20));
     }
   });
-  return { clock, skip };
+  return { clock, skip, jump };
 };
 
 /** What a person and a lead do with the chats of one account. */
@@ -510,10 +520,15 @@ const makeHands = Effect.fnUntraced(function* (folder: string, program: string, 
       dispatchMode: { type: "start_immediately" },
     });
   /** A lead that waits for this task of a subagent on the account, and the subagent's chat. */
-  const delegate = Effect.fnUntraced(function* (task: string) {
+  const delegate = Effect.fnUntraced(function* (task: string, sameAccount = false) {
     const lead = threadIdOf(program, moment, "lead");
-    yield* create(lead, leadSelection);
-    yield* say(lead, "Wait for it. MOMENT:silent", leadSelection);
+    const account = sameAccount ? own : leadSelection;
+    yield* create(lead, account);
+    yield* say(
+      lead,
+      sameAccount ? "Start a task. MOMENT:leader" : "Wait for it. MOMENT:silent",
+      account,
+    );
     const leading = (yield* until(lead, (candidate) =>
       candidate.runs.some((run) => run.status === "running" && run.rootNodeId !== null),
     )).runs[0]!;
@@ -539,7 +554,29 @@ const makeHands = Effect.fnUntraced(function* (folder: string, program: string, 
     until(lead, (candidate) => candidate.subagents.some((entry) => !OPEN.has(entry.status))).pipe(
       Effect.map(({ subagents: [task] }) => `${task?.status}: ${task?.result ?? "nothing"}`),
     );
-  return { orchestrator, id, chatOf, until, create, say, delegate, told };
+  const followUps = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    sends: ReadonlyArray<"auto" | "queue" | "steer">,
+  ) {
+    const sent = sends.map((_, i) => `dayword${i}`);
+    for (const [i, mode] of sends.entries()) {
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id("send")),
+        threadId,
+        messageId: MessageId.make(id("message")),
+        text: sent[i]!,
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        ...(mode === "queue"
+          ? { dispatchMode: { type: "queue_after_active" as const } }
+          : { dispatchMode: { type: "start_immediately" as const }, deliveryIntent: mode }),
+      });
+    }
+    return sent;
+  });
+  return { orchestrator, id, chatOf, until, create, say, delegate, told, followUps };
 });
 
 /**
@@ -635,6 +672,7 @@ export const playMoment = Effect.fn("playMoment")(function* (
 const OUTAGE_CHATS = { atOnce: "offline", midway: "cut-off", stopped: "offline" };
 
 export interface OutageOutcome {
+  readonly completedCommands: number;
   /** The turns of each chat: how each ended, whether it is tried again, and its words. */
   readonly chats: Record<
     string,
@@ -654,14 +692,14 @@ export interface OutageOutcome {
 }
 
 /**
- * Takes the internet from a program for some minutes while its chats work, and gives it back.
+ * Four minutes offline with the lid open, then another 66 asleep, then back online.
  * `network` is what the server finds when it looks, and `skip` passes the time.
  */
 export const playOutage = Effect.fn("playOutage")(function* (
   folder: string,
   program: string,
   network: { up: boolean },
-  skip: (duration: Duration.Input) => Effect.Effect<void>,
+  { skip, jump }: Pick<ReturnType<typeof makeSkippingClock>, "skip" | "jump">,
 ) {
   const hands = yield* makeHands(folder, program, "offline");
   const home = NodePath.join(folder, slug(program), "offline");
@@ -685,7 +723,11 @@ export const playOutage = Effect.fn("playOutage")(function* (
         ...chat.turnItems.flatMap((item) => {
           if (item.runId !== run.id) return [];
           if (item.type === "assistant_message") return [item.text.trim()];
-          if (item.type === "error" && run.providerRetryContinuationOfRunId !== undefined)
+          if (
+            item.type === "error" &&
+            (run.providerRetryContinuationOfRunId !== undefined ||
+              run.automaticProviderRetry === undefined)
+          )
             return [item.failure.message];
           return [];
         }),
@@ -709,7 +751,17 @@ export const playOutage = Effect.fn("playOutage")(function* (
     runId: (yield* hands.chatOf(stopped)).runs[0]!.id,
     holdQueue: true,
   });
+  if (program === "Gemini") {
+    NodeFS.writeFileSync(NodePath.join(home, "finish-command"), "");
+    yield* hands.until(chats.get("midway")!, (chat) =>
+      chat.turnItems.some(
+        (item) => item.type === "command_execution" && item.status === "completed",
+      ),
+    );
+  }
   yield* skip("4 minutes");
+  yield* jump("66 minutes");
+  yield* skip("5 seconds");
   const waiting = yield* lookAtAll;
   NodeFS.rmSync(gone);
   network.up = true;
@@ -746,6 +798,10 @@ export const playOutage = Effect.fn("playOutage")(function* (
     ),
     failure: look(waiting.get("atOnce")!, 1).failure,
     open: [...after.values()].flatMap(openIn),
+    completedCommands: after
+      .get("midway")!
+      .turnItems.filter((item) => item.type === "command_execution" && item.status === "completed")
+      .length,
     heard: NodeFS.readFileSync(NodePath.join(home, "heard.log"), "utf8")
       .split("\n")
       .filter(Boolean)
@@ -764,7 +820,11 @@ export const playCompactDay = Effect.fn("playCompactDay")(
     const home = NodePath.join(folder, slug(program), "compact");
     return yield* Effect.gen(function* () {
       yield* startWorstMoments;
-      const { orchestrator, create, until, say, id } = yield* makeHands(folder, program, "compact");
+      const { orchestrator, create, until, say, followUps } = yield* makeHands(
+        folder,
+        program,
+        "compact",
+      );
       const threadId = threadIdOf(program, "compact", "chat");
       yield* create(threadId);
       yield* say(threadId, "Get ready.");
@@ -779,22 +839,7 @@ export const playCompactDay = Effect.fn("playCompactDay")(
           runOf(chat, 2)?.status === "running" || chat.runs.some((run) => run.status === "failed"),
       );
       if (runOf(compacting, 2)?.status !== "running") return ["did not start compacting"];
-      const sent = sends.map((_, i) => `dayword${i}`);
-      for (const [i, mode] of sends.entries()) {
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(id("send")),
-          threadId,
-          messageId: MessageId.make(id("message")),
-          text: sent[i]!,
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-          ...(mode === "queue"
-            ? { dispatchMode: { type: "queue_after_active" as const } }
-            : { dispatchMode: { type: "start_immediately" as const }, deliveryIntent: mode }),
-        });
-      }
+      const sent = yield* followUps(threadId, sends);
       const queued = yield* orchestrator.getThreadProjection(threadId);
       const issues: string[] = [];
       if (queued.runs.filter((r) => r.status === "queued").length !== sent.length)
@@ -822,10 +867,111 @@ export const playCompactDay = Effect.fn("playCompactDay")(
   Effect.provide(NodeServices.layer),
 );
 
+/** The first power cut catches a summary with a working subagent and two follow-ups.
+ * The next catches recovery itself, before the effect worker can send the queue. */
+export const playRestartDay = Effect.fn("playRestartDay")(
+  function* (program: string, steerFirst: boolean, afterTasks: boolean) {
+    const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "restart-day-",
+    });
+    const moment = "restart";
+    const home = NodePath.join(folder, slug(program), moment);
+    const thread = threadIdOf(program, moment, "lead");
+    const boot = (n: number) =>
+      layerWorstMoments(folder, [program], [moment], NodePath.join(folder, n + ".sqlite"));
+    const snapshot = (n: number) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        // Take the copy before the old runtime can end its turns during shutdown.
+        yield* sql`VACUUM INTO ${NodePath.join(folder, n + ".sqlite")}`;
+      });
+    const words = yield* Effect.gen(function* () {
+      yield* startWorstMoments;
+      const { orchestrator, followUps, delegate, say, until } = yield* makeHands(
+        folder,
+        program,
+        moment,
+      );
+      const { child } = yield* delegate("Report back. MOMENT:worker", true);
+      if (!child) return yield* Effect.die("no child thread");
+      yield* until(child, (chat) => chat.messages.some((m) => m.role === "assistant"));
+      NodeFS.writeFileSync(NodePath.join(home, "finish-leader"), "");
+      yield* until(thread, (chat) => runOf(chat, 1)?.status === "completed");
+      yield* say(thread, "/compact");
+      yield* until(thread, (chat) => runOf(chat, 2)?.status === "running");
+      // The projection can show "running" before the driver has received the command.
+      yield* Effect.callback<void>((resume) => {
+        const check = () => {
+          if (!NodeFS.existsSync(NodePath.join(home, "compacting"))) return;
+          watcher.close();
+          resume(Effect.void);
+        };
+        const watcher = NodeFS.watch(home, check);
+        check();
+        return Effect.sync(() => watcher.close());
+      });
+      const words = yield* followUps(thread, steerFirst ? ["steer", "queue"] : ["queue", "steer"]);
+      const queued = yield* orchestrator.getThreadProjection(thread);
+      if (queued.runs.filter((r) => r.status === "queued").length !== 2)
+        return yield* Effect.die("follow-ups did not wait for compaction");
+      yield* snapshot(1);
+      return words;
+    }).pipe(Effect.scoped, Effect.provide(boot(0)));
+    yield* Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService).recover;
+      if (afterTasks) yield* (yield* Orchestrator.OrchestratorV2).recoverDelegatedTasks;
+      yield* snapshot(2);
+    }).pipe(Effect.scoped, Effect.provide(boot(1)));
+    for (const gate of ["summary", "worker"])
+      NodeFS.writeFileSync(NodePath.join(home, "finish-" + gate), "");
+    return yield* Effect.gen(function* () {
+      yield* startWorstMoments;
+      const { until } = yield* makeHands(folder, program, moment);
+      const done = yield* until(
+        thread,
+        (chat) =>
+          // The worker may have claimed the report but not started its delivery turn yet.
+          chat.subagents.every(
+            (task) =>
+              !OPEN.has(task.status) &&
+              task.completionDelivery?.state !== "pending" &&
+              task.completionDelivery?.state !== "claimed",
+          ) && chat.runs.every((r) => !OPEN.has(r.status)),
+      );
+      const issues: string[] = [];
+      const log = NodeFS.readFileSync(NodePath.join(home, "heard.log"), "utf8");
+      const heard = log.match(/dayword\d+/gu) ?? [];
+      if (words.join() !== heard.join()) issues.push(`sent ${words.join()}, heard ${heard.join()}`);
+      const task = done.subagents[0];
+      if (done.subagents.length !== 1 || task?.status !== "completed" || !task.result)
+        issues.push("expected one finished subagent with a result");
+      else {
+        const reference = taskReference(task.id);
+        const result = task.result;
+        const reports = log
+          .split("\n")
+          .filter((line) => line.includes(reference) && line.includes(result));
+        if (reports.length !== 1) issues.push(`lead got ${reports.length} reports`);
+      }
+      for (const word of words) {
+        const matches = done.messages.filter((m) => m.role === "user" && m.text === word);
+        if (
+          matches.length !== 1 ||
+          done.runs.find((r) => r.id === matches[0]?.runId)?.status !== "completed"
+        )
+          issues.push("missing or incomplete " + word);
+      }
+      return issues;
+    }).pipe(Effect.scoped, Effect.provide(boot(2)));
+  },
+  Effect.scoped,
+  Effect.provide(NodeServices.layer),
+);
+
 /** A command from a stopped turn answers during the next one. Two new calls
  * have the same native id, but their commands, handles and outputs differ. */
 export const playCallDay = Effect.fn("playCallDay")(
-  function* (order: string, late: string, replay: boolean, stop: boolean) {
+  function* (order: string, late: string, replay: boolean, stop: boolean, delayedStart = false) {
     const folder = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
       prefix: "call-day-",
     });
@@ -847,7 +993,10 @@ export const playCallDay = Effect.fn("playCallDay")(
         });
         yield* until(threadId, (chat) => !OPEN.has(runOf(chat, 1)!.status));
       }
-      yield* say(threadId, `MOMENT:calls-next ${order} ${late} ${replay ? "replay" : ""}`);
+      yield* say(
+        threadId,
+        `MOMENT:calls-next ${order} ${late} ${replay ? "replay" : ""} ${delayedStart ? "start-last" : ""}`,
+      );
       const position = stop ? 2 : 1;
       const after = yield* until(threadId, (chat) => {
         const current = runOf(chat, position);

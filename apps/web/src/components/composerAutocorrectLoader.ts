@@ -20,6 +20,7 @@ let corrector: RemoteCorrector | null = null;
 let loading = false;
 let failedAt = 0;
 let personalWords: ReadonlyMap<string, number> | null = null;
+const wordsByComputer = new Map<string, ComposerPersonalWords["words"]>();
 const personalWordsFetchedAt = new Map<string, number>();
 
 export function readLearnedWords(): string[] {
@@ -76,7 +77,7 @@ export function getComposerAutocorrector(): ComposerAutocorrector | null {
 /** Fetches the owner's words from one environment at most every 30 minutes. */
 export function refreshComposerPersonalWords(
   environmentId: string,
-  read: () => Promise<ComposerPersonalWords | undefined>,
+  read: (preview: boolean) => Promise<ComposerPersonalWords | undefined>,
 ): void {
   const last = personalWordsFetchedAt.get(environmentId) ?? 0;
   if (Date.now() - last < PERSONAL_WORDS_TTL_MS) return;
@@ -89,7 +90,7 @@ export function refreshComposerPersonalWords(
  */
 function fetchPersonalWords(
   environmentId: string,
-  read: () => Promise<ComposerPersonalWords | undefined>,
+  read: (preview: boolean) => Promise<ComposerPersonalWords | undefined>,
   retryAfterMs: number,
 ): void {
   const askedAt = Date.now();
@@ -101,13 +102,23 @@ function fetchPersonalWords(
       fetchPersonalWords(environmentId, read, Math.min(retryAfterMs * 2, PERSONAL_WORDS_TTL_MS));
     }, retryAfterMs);
   };
-  void read().then((result) => {
+  const apply = (result: ComposerPersonalWords | undefined) => {
+    if (personalWordsFetchedAt.get(environmentId) !== askedAt) return;
     if (!result) return retry();
-    const words = new Map(personalWords ?? []);
-    for (const { word, count } of result.words) {
-      words.set(word, Math.max(words.get(word) ?? 0, count));
+    // A complete count replaces this computer's preview without dropping
+    // words that another computer uses.
+    wordsByComputer.set(environmentId, result.words);
+    const words = new Map<string, number>();
+    for (const list of wordsByComputer.values()) {
+      for (const { word, count } of list) words.set(word, Math.max(words.get(word) ?? 0, count));
     }
     personalWords = words;
     corrector?.setPersonalWords(words);
+  };
+  // After the first load this window already has a dictionary to use while it waits.
+  void read(!wordsByComputer.has(environmentId)).then((result) => {
+    apply(result);
+    if (result?.refreshing && personalWordsFetchedAt.get(environmentId) === askedAt)
+      void read(false).then(apply, retry);
   }, retry);
 }

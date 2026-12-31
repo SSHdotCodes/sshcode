@@ -13,8 +13,10 @@ import {
   effortOfSelection,
   gradesFromSnapshots,
   limitsFromProviders,
+  modelPickGuidance,
   pickBarShare,
   pickRank,
+  pickRule,
   pickRouteIcon,
   picksBasis,
   pickValueText,
@@ -450,7 +452,7 @@ describe("buildModelPicks", () => {
     sessions: 1,
   });
   const environment = (
-    buckets: ReadonlyArray<ReturnType<typeof bucket>>,
+    buckets: ReadonlyArray<ReturnType<typeof bucket> & Pick<ModelTotals, "timing">>,
     source = { provider: "codex", instanceId: "codex", displayName: "Codex" },
   ) =>
     ({
@@ -904,6 +906,175 @@ describe("buildModelPicks", () => {
         ...overrides,
       });
 
+    it("excludes a release on all routes without removing its plan usage or retiring its predecessor", () => {
+      const providers = [
+        account("codex", "Club", "Club", 30),
+        provider("relay", { models: [{ ...versions[0], slug: "vendor/apex-3:free" }] }),
+      ];
+      const guidance = modelPickGuidance([
+        undefined,
+        { leaveOut: ["apex-3"], leaveOutRoutes: [], byWork: [] },
+      ]);
+      const picks = build({ providers, ...guidance });
+      expect(picks.candidates.map((candidate) => candidate.key)).toEqual(["apex-2"]);
+      for (const pick of Object.values(picks.picks)) {
+        expect(pick.ranked.map((candidate) => candidate.key)).toEqual(["apex-2"]);
+      }
+      expect(picks.plans[0]?.usedUsd).toBe(400);
+      expect(build({ providers, ...modelPickGuidance([undefined]) })).toEqual(build({ providers }));
+    });
+
+    it("checks the account, hidden ids, and both kinds of training before ranking a route", () => {
+      const guidance = modelPickGuidance([
+        { leaveOut: [], leaveOutRoutes: [{ instanceId: "codex", model: "apex-2" }], byWork: [] },
+      ]);
+      const original = provider("codex");
+      const sibling = provider("other");
+      const training = (currentValue: boolean) =>
+        provider("other", {
+          models: [
+            {
+              ...versions[1],
+              capabilities: {
+                optionDescriptors: [{ type: "boolean", trainsOnContent: true, currentValue }],
+              },
+            },
+          ],
+        });
+      const rank = (second: typeof sibling) =>
+        build({ providers: [original, second], ...guidance }).picks.quality.winner;
+      expect(rank(sibling)?.route.instanceId).toBe("other");
+      expect(rank({ ...sibling, trainsOnContent: true })).toBeNull();
+      expect(rank(training(true))).toBeNull();
+      expect(rank(training(false))?.route.instanceId).toBe("other");
+      expect(
+        build({ providers: [training(true)], environments: [] }).picks.quality.winner?.route
+          .instanceId,
+      ).toBe("other");
+    });
+
+    it("catches an excluded model in saved aliases, dated usage, and grades without a current listing", () => {
+      const guidance = modelPickGuidance([
+        { leaveOut: ["apex-2"], leaveOutRoutes: [], byWork: [] },
+      ]);
+      const providers = [
+        provider("codex", { models: [{ ...versions[1], aliases: ["nickname"] }] }),
+      ];
+      for (const model of [
+        "nickname",
+        "apex-2-20261010",
+        "lab/apex-2:free",
+        "apex-2-high",
+        "custom:relay:apex-2-fast",
+      ]) {
+        const picks = build({
+          providers,
+          ...guidance,
+          environments: [environment([bucket("2026-11-08", model, 400, 4_000_000)])],
+          snapshots: [
+            {
+              models: [
+                {
+                  instanceId: "codex",
+                  model,
+                  stats: { runs: 1, rated: 1, average: 9, completed: 1 },
+                },
+              ],
+            } as never,
+          ],
+        });
+        expect(picks.candidates, model).toEqual([]);
+      }
+    });
+
+    it("counts only the most frequent work on this release across computers and names the measured sample", () => {
+      const choices = (model: string, work: string, count: number) => ({ model, work, count });
+      const report = (...byWork: ReturnType<typeof choices>[]) => ({
+        byWork,
+        leaveOut: [],
+        leaveOutRoutes: [],
+      });
+      const picked = (reports: ReturnType<typeof report>[]) =>
+        build({
+          ...modelPickGuidance(reports),
+          providers: [
+            provider("codex", {
+              models: [...versions, { ...versions[0], slug: "home-flash", name: "Home Flash" }],
+            }),
+          ],
+          environments: [
+            environment([
+              {
+                ...bucket("2026-11-09", "apex-3", 30, 600_000),
+                timing: { outputTokens: 400_000, seconds: 8000, responses: 412 },
+              },
+            ]),
+          ],
+        });
+      const old = report(choices("apex-2", "coding", 300));
+      const current = report(
+        choices("vendor/apex-3:free", "design work", 42),
+        choices("apex-3", "research", 55),
+      );
+      const picks = picked([old, current, report(choices("apex-3", "design work", 42))]);
+      const plain = picked([old]);
+      for (const pick of Object.values(picks.picks)) {
+        const description = describePick(pick, picks)!;
+        expect(description.lines[0]).toBe("Auto chose it 84 times for design work");
+        const original = describePick(plain.picks[pick.kind], plain)!;
+        expect(original.lines.join(" ")).not.toContain("Auto");
+        expect(description.lines.length).toBeLessThanOrEqual(original.lines.length);
+        if (pick.kind === "speed")
+          expect(description.headline.unit).toContain("measured over 412 of your answers");
+      }
+      const rare = picked([report(choices("apex-3", "research", 1))]);
+      expect(describePick(rare.picks.quality, rare)?.lines[0]).toBe(
+        "Auto chose it once for research",
+      );
+      expect(pickRule("speed")).toContain("80%");
+    });
+
+    it("leaves an old release out even when no account lists both releases", () => {
+      const providers = [
+        provider("codex", { models: [versions[1]] }),
+        provider("codex_b", { models: [versions[0]] }),
+      ];
+      const table = {
+        ...benchmarks,
+        models: [
+          ...benchmarks.models,
+          { id: "apex-3", label: "Apex 3", scores: { index: 78 }, outputTokensPerSecond: 49 },
+        ],
+      };
+      const picks = build({ providers, table });
+      expect(picks.candidates.map((candidate) => candidate.key)).toEqual(["apex-3"]);
+      expect(picks.candidates[0]?.route.instanceId).toBe("codex_b");
+      expect(
+        build({ providers: [providers[0]!, { ...providers[1]!, hiddenModels: ["apex-3"] }], table })
+          .picks.quality.winner?.key,
+      ).toBe("apex-2");
+    });
+
+    it("retires gateway aliases that the public figures resolve to an older release", () => {
+      const picks = build({
+        providers: [
+          provider("codex", { models: versions }),
+          provider("relay", { models: [{ ...versions[1], slug: "vendor/apex-2-fast" }] }),
+        ],
+      });
+      expect(picks.candidates.map((candidate) => candidate.key)).toEqual(["apex-3"]);
+    });
+
+    it("does not revive an old version only past usage still lists", () => {
+      const picks = build({ providers: [provider("codex", { models: [versions[0]] })] });
+      expect(picks.candidates.map((candidate) => candidate.key)).not.toContain("apex-2");
+    });
+
+    it("does not retire a release on the strength of a hidden upgrade", () => {
+      const providers = [{ ...account("codex", "Club", "Club", 30), hiddenModels: ["apex-3"] }];
+      expect(build({ providers }).picks.quality.winner?.key).toBe("apex-2");
+    });
+
     it("takes over the older one's usage and, until it is measured, its figures", () => {
       const picks = build({ balanceAccounts: () => false });
       expect(picks.candidates.map((candidate) => candidate.key)).not.toContain("apex-2");
@@ -921,6 +1092,22 @@ describe("buildModelPicks", () => {
       expect(describePick(picks.picks.quality, picks)?.lines).toContain(
         "Scored as Apex 2 until its own figures are published",
       );
+    });
+
+    it("never calls the older release's timings the user's measurements of its successor", () => {
+      const timing = { outputTokens: 100_000, seconds: 600, responses: 100 };
+      const older = { ...bucket("2026-11-08", "apex-2", 400, 4_000_000), timing };
+      const newer = {
+        ...bucket("2026-11-09", "apex-3", 100, 500_000),
+        timing: { ...timing, responses: 50 },
+      };
+      const ranked = (buckets: (typeof older)[]) =>
+        build({
+          balanceAccounts: () => false,
+          environments: [environment(buckets)],
+        }).picks.speed.winner?.speed;
+      expect(ranked([older])?.basis).not.toBe("yours");
+      expect(ranked([older, newer])).toMatchObject({ basis: "yours", responses: 50 });
     });
 
     it("predicts a visible account even when the hidden account has more room or more history", () => {
@@ -1539,12 +1726,57 @@ describe("wording", () => {
       "93% of the top quality score",
     ]);
     expect(pickValueText("speed", timed.picks.speed.ranked[1]!, timed.picks.speed)).toBe(
-      "4.0× as long",
+      "4.0× as long · Public",
     );
     expect(pickBarShare("speed", timed.picks.speed.ranked[1]!, timed.picks.speed)).toBeCloseTo(
       0.25,
       5,
     );
+  });
+
+  it("never calls the winner slower than a model without a task size", () => {
+    const timing = (rate: number) => ({
+      responses: 200,
+      outputTokens: 1_000 * rate,
+      seconds: 1_000,
+    });
+    const timed = pickBestModels({
+      routes: [
+        { ...routes[0]!, timing: timing(114) },
+        { ...routes[1]!, timing: timing(57) },
+      ],
+      grades: [],
+      limits: [],
+      benchmarks: {
+        ...benchmarks,
+        models: benchmarks.models.map((row) =>
+          row.id === "solid-1" ? { ...row, outputTokensPerTask: 24_000 } : row,
+        ),
+      },
+      now: NOW,
+    });
+    expect(timed.picks.speed.winner?.label).toBe("Solid 1");
+    expect(describePick(timed.picks.speed, timed)!.lines).toEqual([
+      "Measured over 200 of your answers",
+      "Finishes the same benchmark work soonest (estimated), at 93% of the top quality score",
+    ]);
+  });
+
+  it("names the user's sample and labels even a faster public runner-up", () => {
+    const timed = pickBestModels({
+      routes: [
+        { ...routes[0]!, timing: { responses: 412, outputTokens: 400_000, seconds: 8_000 } },
+        routes[1]!,
+      ],
+      grades: [],
+      limits: [],
+      benchmarks,
+      now: NOW,
+    });
+    const speed = timed.picks.speed;
+    expect(speed.winner?.label).toBe("Apex 2");
+    expect(describePick(speed, timed)?.lines[0]).toMatch(/measured over 412 of your answers/i);
+    expect(pickValueText("speed", speed.ranked[1]!, speed)).toContain("Public");
   });
 
   it("says when speed is a public figure", () => {

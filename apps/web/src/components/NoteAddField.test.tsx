@@ -15,7 +15,7 @@ function Field() {
 }
 
 function input() {
-  return container.querySelector<HTMLInputElement>('input[aria-label="Add an idea"]')!;
+  return container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Add an idea"]')!;
 }
 function addButton() {
   return Array.from(container.querySelectorAll("button")).find(
@@ -23,7 +23,7 @@ function addButton() {
   );
 }
 async function type(text: string) {
-  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
   await act(async () => {
     setValue.call(input(), text);
     input().dispatchEvent(new Event("input", { bubbles: true }));
@@ -62,4 +62,18 @@ it("keeps the text as a draft when the field loses focus", async () => {
   expect(add).not.toHaveBeenCalled();
   expect(input().value).toBe("Half a thought");
   expect(addButton()).toBeDefined();
+});
+
+it("adds on Enter only after the input method has finished composing", async () => {
+  await type("First line\nSecond line");
+  const pressEnter = (isComposing: boolean) =>
+    act(async () => {
+      input().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing }),
+      );
+    });
+  await pressEnter(true);
+  expect(add).not.toHaveBeenCalled();
+  await pressEnter(false);
+  expect(add).toHaveBeenCalledOnce();
 });

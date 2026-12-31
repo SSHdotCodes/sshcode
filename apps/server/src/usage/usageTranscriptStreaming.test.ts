@@ -251,6 +251,36 @@ describe("large usage records", () => {
     expect([...partial!.records, ...appended!.records]).toEqual(full?.records);
   });
 
+  it("counts equal Codex replies when the running total advances across an append", async () => {
+    const count = (total: number | null) => ({
+      type: "event_msg",
+      timestamp,
+      padding: content,
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 100, output_tokens: 10 },
+          total_token_usage: total === null ? null : { total_tokens: total },
+        },
+      },
+    });
+    const path = NodePath.join(dir, "history.jsonl");
+    const first = await scan([codex[0], codex[1], count(110)], "codex");
+    await NodeFSP.appendFile(
+      path,
+      [count(110), count(null), count(220), count(220)]
+        .map((row) => JSON.stringify(row) + "\n")
+        .join(""),
+    );
+    const next = await readTranscriptRecords(path, "codex", first.position);
+    expect(next?.resumed).toBe(true);
+    expect(next?.records.map((record) => record.totals.outputTokens)).toEqual([10]);
+    expect((await readTranscriptRecords(path, "codex"))?.records).toEqual([
+      ...first.records,
+      ...next!.records,
+    ]);
+  });
+
   it("preserves Codex model switches and duplicate suppression across streaming resumes", async () => {
     const path = NodePath.join(dir, "history.jsonl");
     const first = await scan(

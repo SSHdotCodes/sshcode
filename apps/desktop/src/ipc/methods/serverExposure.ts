@@ -33,10 +33,9 @@ export const setServerExposureMode = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.serverExposure.setMode")(function* (mode) {
     const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-    const change = yield* serverExposure.setMode(mode);
-    if (change.requiresRelaunch) {
-      yield* lifecycle.relaunch(`serverExposureMode=${mode}`);
-    }
+    const change = yield* serverExposure.setMode(mode, (restore) =>
+      lifecycle.relaunch(`serverExposureMode=${mode}`, restore),
+    );
     return change.state;
   }),
 });
@@ -48,12 +47,12 @@ export const setTailscaleServeEnabled = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.serverExposure.setTailscaleServeEnabled")(function* (input) {
     const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-    const change = yield* serverExposure.setTailscaleServeEnabled(input);
-    if (change.requiresRelaunch) {
-      yield* lifecycle.relaunch(
-        change.state.tailscaleServeEnabled ? "tailscale-serve-enabled" : "tailscale-serve-disabled",
-      );
-    }
+    const change = yield* serverExposure.setTailscaleServeEnabled(input, (restore) =>
+      lifecycle.relaunch(
+        input.enabled ? "tailscale-serve-enabled" : "tailscale-serve-disabled",
+        restore,
+      ),
+    );
     return change.state;
   }),
 });

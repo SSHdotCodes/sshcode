@@ -32,7 +32,6 @@ interface Sandbox {
   readonly scope: McpThreadInvocationScope;
   readonly files: Host.SandboxFiles;
   tabId?: PreviewTabId;
-  readyMs: number;
   usedAt: number;
   seeded: boolean;
   stopping: boolean;
@@ -64,7 +63,6 @@ const summary = (sandbox: Sandbox) => ({
   id: sandbox.files.id,
   url: `http://127.0.0.1:${sandbox.files.serverPort}/`,
   tabId: sandbox.tabId,
-  readyMs: sandbox.readyMs,
 });
 
 const startingSummary = ({ id, stage }: Start) => ({ id, starting: stage });
@@ -80,6 +78,8 @@ export class QaSandbox extends Context.Service<
   }
 >()("t3/preview/QaSandbox") {}
 
+const PROMPTED_KNOWN_MS = 60 * 60_000;
+
 export const make = Effect.gen(function* () {
   const host = yield* Host.QaSandboxHost;
   const previewBrowser = Option.getOrUndefined(
@@ -92,6 +92,8 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sandboxes = new Map<string, Sandbox>();
   const starts = new Set<Start>();
+  /** When each chat last received the fake model's words. */
+  const promptedAt = new Map<string, number>();
   // One start at a time per chat: the next finds the sandbox the first one made.
   const startLocks = yield* KeyedLock.make<string>();
   const stopLocks = yield* KeyedLock.make<string>();
@@ -223,7 +225,7 @@ export const make = Effect.gen(function* () {
             running.seeded = true;
           }
           running.usedAt = yield* Clock.currentTimeMillis;
-          return { ...summary(running), reused: true, fixturePrompts: FIXTURE_PROMPTS };
+          return { ...summary(running), reused: true };
         }
         const first = owned[0];
         if (owned.length >= 2 && first) {
@@ -243,7 +245,6 @@ export const make = Effect.gen(function* () {
             owner,
             scope,
             files,
-            readyMs: 0,
             usedAt: startedAt,
             seeded: false,
             stopping: false,
@@ -289,10 +290,8 @@ export const make = Effect.gen(function* () {
           input: { selector: "[data-sidebar]", timeoutMs: 60_000 },
           timeoutMs: 60_000,
         });
-        const now = yield* Clock.currentTimeMillis;
-        sandbox.readyMs = now - startedAt;
-        sandbox.usedAt = now;
-        return { ...summary(sandbox), fixturePrompts: FIXTURE_PROMPTS };
+        sandbox.usedAt = yield* Clock.currentTimeMillis;
+        return summary(sandbox);
       });
       return yield* start.pipe(
         Effect.onInterrupt(() => {
@@ -357,11 +356,15 @@ export const make = Effect.gen(function* () {
       const owner = ownerKey(scope);
       if (input.action === "status") {
         yield* touch(scope);
-        return status(owner);
+        const listed = status(owner);
+        // The words again each time: compaction may have dropped them from the agent's memory.
+        return listed.sandboxes.some((sandbox) => "tabId" in sandbox)
+          ? { ...listed, fixturePrompts: FIXTURE_PROMPTS }
+          : listed;
       }
       if (input.action === "stop") return yield* stopOwned(owner, input.id);
       const key = [owner, input.repositoryPath ?? "", input.seed ?? ""].join("\n");
-      return yield* startSoon({
+      const answer = yield* startSoon({
         key,
         work: start(scope, input, key).pipe(Effect.catchCause(cleanupFailed(owner))),
         still: (ranMs) =>
@@ -370,6 +373,15 @@ export const make = Effect.gen(function* () {
             note: `Still starting after ${Math.round(ranMs / 1_000)} s; it goes on. Call start again to wait for it.`,
           })),
       });
+      // Told here and not in the start itself, whose first caller may have stopped waiting.
+      if (!("tabId" in answer)) return answer;
+      const now = yield* Clock.currentTimeMillis;
+      const told = promptedAt.get(owner);
+      if (told !== undefined && now - told < PROMPTED_KNOWN_MS) {
+        return { ...answer, fixturePrompts: "As before; status lists them." };
+      }
+      promptedAt.set(owner, now);
+      return { ...answer, fixturePrompts: FIXTURE_PROMPTS };
     }).pipe(Effect.catchCause(cleanupFailed(ownerKey(scope))));
 
   return QaSandbox.of({ run, touch });

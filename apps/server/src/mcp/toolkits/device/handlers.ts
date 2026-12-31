@@ -1,12 +1,15 @@
 import {
   type DeviceError,
   type DeviceHostId,
+  type DeviceHostSummary,
   type DeviceId,
   type DevicePlatform,
   type DeviceServiceState,
   type DeviceSummary,
   type DeviceToolCloseInput,
+  type DeviceToolDevice,
   type DeviceToolError,
+  type DeviceToolHost,
   type DeviceToolOpenInput,
   type DeviceToolOpenResult,
   type DeviceToolScreenshotResult,
@@ -16,6 +19,7 @@ import {
   type OrchestratorMcpFailure,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
@@ -30,6 +34,29 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as AnswerSoon from "../../../utils/answerSoon.ts";
 import { loadCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
+
+const otherHost = (hostId: DeviceHostId) => (hostId === LOCAL_DEVICE_HOST_ID ? {} : { hostId });
+
+const toolDevice = (device: DeviceSummary): DeviceToolDevice => ({
+  id: device.id,
+  ...(device.version.toLowerCase().includes(device.platform) ? {} : { platform: device.platform }),
+  name: device.name,
+  version: device.version,
+  ...otherHost(device.hostId),
+  ...(device.booted ? { booted: true } : {}),
+  ...(device.physical ? { physical: true } : {}),
+});
+
+const toolHost = (host: DeviceHostSummary): DeviceToolHost => ({
+  id: host.id,
+  label: host.label,
+  platforms: host.platforms,
+  ...(host.toolInspectionError === undefined
+    ? {}
+    : { toolInspectionError: host.toolInspectionError }),
+  ...(host.hubInstalled ? {} : { hubInstalled: false }),
+  ...(host.agentDeviceInstalled ? {} : { agentDeviceInstalled: false }),
+});
 
 /** The flags that pin every agent-device command to one device. */
 export function agentDeviceTargetArgs(device: DeviceSummary): ReadonlyArray<string> {
@@ -78,6 +105,10 @@ export function agentDeviceQuickStart(
     platformNotes,
   ].join("\n");
 }
+
+/** What a chat that was given the guide above reads for its next devices. */
+export const agentDeviceReminder =
+  "As before: every agentDevice.targetArgs on every command. Subcommand `help` lists the others.";
 
 const requireDeviceAccess = Effect.gen(function* () {
   const scope = yield* McpInvocationContext.requireThreadMcpCapability("device").pipe(
@@ -156,7 +187,7 @@ const stillOpening = (state: DeviceServiceState, threadId: ThreadId, hostId: Dev
 
 const openDevice = Effect.fnUntraced(function* (threadId: ThreadId, input: DeviceToolOpenInput) {
   const devices = yield* DeviceService.DeviceService;
-  const state = yield* devices.listHost(input.hostId ?? LOCAL_DEVICE_HOST_ID);
+  const state = yield* devices.listHost(input.hostId ?? LOCAL_DEVICE_HOST_ID, input.deviceId);
   if (state.hostStatus === "disabled") {
     return yield* new DeviceToolUnavailableError({
       reason:
@@ -214,25 +245,29 @@ const openDevice = Effect.fnUntraced(function* (threadId: ThreadId, input: Devic
   );
   const command = path.join(shimDir, platform === "win32" ? "agent-device.cmd" : "agent-device");
   return {
-    device,
+    device: toolDevice(device),
     agentDevice: { command, targetArgs },
     quickStart: agentDeviceQuickStart(device, targetArgs, command),
   };
 });
+
+const GUIDE_KNOWN_MS = 60 * 60_000;
 
 /** A finished open is quick to ask for again; after a failed one that would install or boot anew. */
 const makeDeviceOpen = AnswerSoon.make<DeviceToolOpenResult, DeviceToolError>({
   keep: Exit.isFailure,
   keepFor: "5 minutes",
 }).pipe(
-  Effect.map((openSoon) =>
-    McpToolAccess.actsAsCaller((input: DeviceToolOpenInput) =>
+  Effect.map((openSoon) => {
+    // By chat and platform. Told anew each hour: compaction may have dropped it by then.
+    const toldAt = new Map<string, number>();
+    return McpToolAccess.actsAsCaller((input: DeviceToolOpenInput) =>
       Effect.gen(function* () {
         const scope = yield* requireDeviceAccess;
         const { threadId } = scope.thread;
         const hostId = input.hostId ?? LOCAL_DEVICE_HOST_ID;
         const devices = yield* DeviceService.DeviceService;
-        return yield* openSoon({
+        const opened = yield* openSoon({
           key: [threadId, hostId, input.platform ?? "", input.deviceId ?? ""].join("\n"),
           work: openDevice(threadId, input),
           still: () =>
@@ -240,9 +275,17 @@ const makeDeviceOpen = AnswerSoon.make<DeviceToolOpenResult, DeviceToolError>({
               Effect.fail(stillOpening(state, threadId, hostId)),
             ),
         });
+        const now = yield* Clock.currentTimeMillis;
+        const [, platform] = opened.agentDevice.targetArgs;
+        const guide = `${threadId}\n${platform}`;
+        const told = toldAt.get(guide);
+        if (told !== undefined && now - told < GUIDE_KNOWN_MS)
+          return { ...opened, quickStart: agentDeviceReminder };
+        toldAt.set(guide, now);
+        return opened;
       }).pipe(Effect.mapError(toolError)),
-    ),
-  ),
+    );
+  }),
 );
 
 const takeScreenshot = Effect.fnUntraced(function* (
@@ -270,7 +313,7 @@ const takeScreenshot = Effect.fnUntraced(function* (
   }
   const shot = yield* devices.screenshot(target);
   return {
-    device: shot.device,
+    device: toolDevice(shot.device),
     screenshot: {
       mimeType: "image/png" as const,
       data: Buffer.from(shot.png).toString("base64"),
@@ -351,15 +394,15 @@ const handlers = {
       }
       const open = state.sessions
         .filter((session) => session.threadId === scope.thread.threadId)
-        .map((session) => ({ hostId: session.hostId, deviceId: session.deviceId }));
+        .map((session) => ({ ...otherHost(session.hostId), deviceId: session.deviceId }));
       return {
         hostStatuses: Object.fromEntries(
           Object.entries(state.hostStatuses).filter(([id]) => !hostId || id === hostId),
         ),
-        hosts: hostId ? state.hosts.filter((host) => host.id === hostId) : state.hosts,
-        devices: hostId
-          ? state.devices.filter((device) => device.hostId === hostId)
-          : state.devices,
+        hosts: state.hosts.filter((host) => !hostId || host.id === hostId).map(toolHost),
+        devices: state.devices
+          .filter((device) => !hostId || device.hostId === hostId)
+          .map(toolDevice),
         open,
       };
     }).pipe(Effect.mapError(toolError)),

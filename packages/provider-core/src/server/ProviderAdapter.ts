@@ -768,6 +768,8 @@ export interface ProviderAdapterV2SideChatInput {
 }
 
 export interface ProviderAdapterV2SideChatCurrent {
+  /** Ends this answer if a permission change would stop the main turn. */
+  readonly permissionsTightened?: Effect.Effect<void, ProviderAdapterV2Error>;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly modelSelection?: ModelSelection;
   readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
@@ -895,6 +897,8 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly threadId?: ThreadId;
     readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
+    /** The conversation took prompts before, so a missing one was lost rather than never begun. */
+    readonly hasTurns?: boolean;
     /** While another program holds the session, go on in a full copy of it, under a new id. */
     readonly copyWhenHeld?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
@@ -1009,9 +1013,18 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly canResumeAfterRelease?: boolean;
   /** The scope this session's own agent process runs in now (`AgentScope.wrap`). */
   readonly scopeUnit?: Effect.Effect<string | undefined>;
+  /** A shell with its own output file can keep running after this provider is killed. */
+  readonly keepsShellCommands?: boolean;
   readonly respondToRuntimeRequest: (
     input: ProviderAdapterV2RuntimeRequestResponseInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** Some drivers announce a turn before sending its prompt. On restart, can the
+   * resumed conversation account for that prompt? Unknown leaves the history alone. */
+  readonly hasRestartPrompt?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly turn: OrchestrationV2ProviderTurn;
+    readonly text: string;
+  }) => Effect.Effect<boolean | undefined, ProviderAdapterV2Error>;
   readonly readThreadSnapshot: (
     input: ProviderAdapterV2ReadThreadSnapshotInput,
   ) => Effect.Effect<ProviderAdapterV2ThreadSnapshot, ProviderAdapterV2Error>;
@@ -1041,6 +1054,8 @@ export interface ProviderAdapterV2SessionRuntime {
    */
   readonly askSideQuestion?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
+    /** A side chat uses the current policy. A handoff asks the outgoing process as it is. */
+    readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
     readonly question: string;
     readonly history: ReadonlyArray<ProviderAdapterV2SideQuestionExchange>;
     /** The provider's servers refused this question for now and the harness asks again. */

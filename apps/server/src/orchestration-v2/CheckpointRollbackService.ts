@@ -786,17 +786,28 @@ export const layer: Layer.Layer<
       // Cleanup may block on the workspace lock held by Git. Publish the rewind
       // first, then finish cleanup before the next turn can take its baseline: a
       // snapshot left behind would stand for the files that turn starts from.
-      if (discarded.length > 0) {
-        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: discarded }).pipe(
-          Effect.catch((cause) =>
-            input.willRetry === true
-              ? Effect.fail(cause)
-              : Effect.logWarning("Could not discard rewound checkpoints", {
-                  threadId: input.threadId,
-                  cause,
-                }),
-          ),
-        );
+      // A stopped turn may have captured a move before it had an ending checkpoint.
+      if (
+        discarded.length > 0 ||
+        (checkpoint.ordinalWithinScope > 0 && checkpoint.status === "ready")
+      ) {
+        yield* checkpoints
+          .deleteStaleRefs({
+            scope,
+            keptRef: checkpoint.ref,
+            filesKept: !restoreFiles,
+            checkpoints: discarded,
+          })
+          .pipe(
+            Effect.catch((cause) =>
+              input.willRetry === true
+                ? Effect.fail(cause)
+                : Effect.logWarning("Could not discard rewound checkpoints", {
+                    threadId: input.threadId,
+                    cause,
+                  }),
+            ),
+          );
       }
     });
 

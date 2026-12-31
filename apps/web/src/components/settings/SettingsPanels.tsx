@@ -21,7 +21,14 @@ import { SettingsGroup } from "./SettingsGroup";
 import { SettingsAdvanced } from "./SettingsAdvanced";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { NotificationSettings } from "./NotificationSettings";
-import { CheckIcon, ChevronRightIcon, SearchIcon, SettingsIcon, XIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  SearchIcon,
+  SettingsIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import type { CSSProperties, ReactNode } from "react";
 import {
@@ -100,7 +107,10 @@ import {
   resolveDesktopUpdateButtonAction,
   shouldToastDesktopUpdateActionResult,
 } from "../../components/desktopUpdate.logic";
-import { showDesktopUpdateWaitingToast } from "../../components/desktopUpdate.toast";
+import {
+  showDesktopUpdateWaitingToast,
+  useWorkflowUpdateWait,
+} from "../../components/desktopUpdate.toast";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
 import {
@@ -182,6 +192,7 @@ import {
 import { CodeFontPreview, PromptFontPreview, TerminalFontPreview } from "./SettingsFontPreviews";
 import { discoverInstalledFonts, FontFamilyPicker, useFontEnumeration } from "./FontFamilyPicker";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Switch } from "../ui/switch";
 import { Checkbox } from "../ui/checkbox";
 import { ScopedSwitch } from "./ScopedSwitch";
@@ -217,6 +228,10 @@ import {
   useSettingsSearchTargetId,
 } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import {
+  BACKGROUND_ACTIVITY_PROFILE_LABELS,
+  RESPONSE_STREAMING_MODE_LABELS,
+} from "./settingValueLabels";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { PanelAnimationsPreview } from "./PanelAnimationsPreview";
 
@@ -224,11 +239,6 @@ const ENVIRONMENT_IDENTIFICATION_LABELS: Record<EnvironmentIdentificationMode, s
   artwork: "Artwork",
   pill: "Version pill",
   none: "None",
-};
-
-const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, string> = {
-  turn: "Wait for the full response",
-  paragraph: "Show finished paragraphs",
 };
 
 const RESPONSE_STREAMING_MODE_DESCRIPTIONS: Record<ResponseStreamingMode, string> = {
@@ -264,12 +274,6 @@ const QUIT_CONFIRMATION_MODE_LABELS: Record<QuitConfirmationMode, string> = {
   direct: "Direct",
   hold: "Hold",
   "double-click": "Double press",
-};
-
-const BACKGROUND_ACTIVITY_PROFILE_LABELS: Record<BackgroundActivityProfile, string> = {
-  balanced: "Balanced",
-  performance: "Performance",
-  "battery-saver": "Battery saver",
 };
 
 type BackgroundActivityProfileOption = BackgroundActivityProfile | "advanced";
@@ -487,7 +491,10 @@ function AboutVersionSection() {
   }, [isUpdateActionPending, updateState]);
 
   const action = updateState ? resolveDesktopUpdateButtonAction(updateState) : "none";
-  const buttonTooltip = updateState ? getDesktopUpdateButtonTooltip(updateState) : null;
+  const workflowWait = useWorkflowUpdateWait(updateState?.installWhenIdle);
+  const buttonTooltip = updateState
+    ? getDesktopUpdateButtonTooltip(updateState, workflowWait)
+    : null;
   const buttonDisabled =
     action === "none"
       ? !canCheckForUpdate(updateState)
@@ -506,7 +513,8 @@ function AboutVersionSection() {
   const buttonLabel =
     actionLabel[action] ?? statusLabel[updateState?.status ?? ""] ?? "Check for Updates";
   const description = waiting
-    ? `Installs when chats finish (${formatWorkingChats(waiting.working)} working).`
+    ? (workflowWait ??
+      `Installs when chats finish (${formatWorkingChats(waiting.working)} working).`)
     : action === "install"
       ? updateState?.downloadedVersion
         ? `Update ${updateState.downloadedVersion} downloaded and ready to install.`
@@ -1208,7 +1216,7 @@ export function AppearanceSettingsPanel() {
         />
         <SettingsRow
           {...searchableSetting("screen-recording-privacy")}
-          description="Mask chat titles, project and computer names, and paths in navigation. Messages, files, and previews stay visible."
+          description="Mask chat titles, project and computer names, and paths in navigation. Messages, files, previews, and requests you answer stay visible."
           control={
             <Switch
               checked={settings.screenRecordingPrivacy}
@@ -3246,7 +3254,7 @@ export function ChatsSettingsPanel() {
         />
         <SettingsRow
           {...searchableSetting("default-diff-file-state")}
-          description="Start with files expanded or collapsed when opening diffs or a pull request's Code tab."
+          description="Start with files expanded or collapsed when opening diffs or a pull request's Code tab. Collapsed still opens small files."
           resetAction={
             settings.diffFilesCollapsed !== DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed ? (
               <SettingResetButton
@@ -3650,13 +3658,63 @@ export function ChatsSettingsPanel() {
   );
 }
 
+// Keep every title, date and control in the document. Pictures also subscribe to the
+// chat's appearance and fetch assets, so start those only as the row approaches.
+function ArchivedChatRow({
+  eager,
+  onContextMenu,
+  children,
+}: {
+  eager: boolean;
+  onContextMenu: React.MouseEventHandler<HTMLLIElement>;
+  children: (showPictures: boolean) => ReactNode;
+}) {
+  const [seen, setSeen] = useState(false);
+  const showPictures = eager || seen || typeof IntersectionObserver === "undefined";
+  const watch = useCallback((row: HTMLLIElement | null) => {
+    if (!row) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) setSeen(true);
+      },
+      { root: row.closest("[data-settings-page-scroll]"), rootMargin: "480px 0px" },
+    );
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <li
+      ref={showPictures ? undefined : watch}
+      className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2.5 gap-y-0.5 px-3 py-1.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @lg/archive:grid-cols-[auto_1fr_auto_auto]"
+      onContextMenu={onContextMenu}
+    >
+      {children(showPictures)}
+    </li>
+  );
+}
+
+function newestArchiveFirst(left: EnvironmentThreadShell, right: EnvironmentThreadShell) {
+  const leftKey = left.archivedAt ?? left.createdAt;
+  const rightKey = right.archivedAt ?? right.createdAt;
+  return rightKey.localeCompare(leftKey) || right.id.localeCompare(left.id);
+}
+
 export function ArchivedThreadsPanel() {
   const nowMs = useNowMinuteMs();
   const { scope } = useSettingsScope();
   const privateLabel = usePrivacyLabel();
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
   const [searchQuery, setSearchQuery] = useState("");
+  const [newest, setNewest] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const backToTop = () => {
+    const page = searchInputRef.current?.closest<HTMLElement>("[data-settings-page-scroll]");
+    if (page) page.scrollTop = 0;
+  };
+  const search = (query: string) => {
+    setSearchQuery(query);
+    backToTop();
+  };
   const {
     snapshots: archivedSnapshots,
     failedEnvironmentIds: failedArchiveEnvironmentIds,
@@ -3719,12 +3777,6 @@ export function ArchivedThreadsPanel() {
     );
 
     const archivedProjects = Array.from(projectsByEnvironmentAndId.values());
-    const sortArchivedThreads = (list: Array<(typeof threads)[number]>) =>
-      list.toSorted((left, right) => {
-        const leftKey = left.archivedAt ?? left.createdAt;
-        const rightKey = right.archivedAt ?? right.createdAt;
-        return rightKey.localeCompare(leftKey) || right.id.localeCompare(left.id);
-      });
     const groups: Array<{
       readonly project: {
         readonly id: ProjectId;
@@ -3747,7 +3799,7 @@ export function ArchivedThreadsPanel() {
       if (projectThreads.length > 0) {
         groups.push({
           project,
-          threads: sortArchivedThreads(projectThreads),
+          threads: projectThreads.sort(newestArchiveFirst),
         });
       }
     }
@@ -3771,7 +3823,7 @@ export function ArchivedThreadsPanel() {
             workspaceRoot: "",
             isFallback: true,
           },
-          threads: sortArchivedThreads(orphanedThreads),
+          threads: orphanedThreads.sort(newestArchiveFirst),
         });
       }
     }
@@ -3783,11 +3835,55 @@ export function ArchivedThreadsPanel() {
       new Map(environments.map((environment) => [environment.environmentId, environment.label])),
     [environments],
   );
-  const filteredArchivedGroups = useMemo(
-    () => filterArchivedThreadGroups(archivedGroups, searchQuery, environmentLabels),
-    [archivedGroups, environmentLabels, searchQuery],
-  );
   const hasSearchQuery = searchQuery.trim().length > 0;
+  // The same project can be on two computers, and only one of them holds the chat.
+  const severalComputers =
+    new Set(archivedGroups.map(({ project }) => project.environmentId)).size > 1;
+  const sections = useMemo(() => {
+    // Keep the folder visible even when the search leaves only one of two namesakes.
+    const names = new Map<string, number>();
+    for (const { project } of archivedGroups) {
+      const key = `${project.environmentId}:${project.title}`;
+      names.set(key, (names.get(key) ?? 0) + 1);
+    }
+    const projectTitle = (
+      project: (typeof archivedGroups)[number]["project"],
+      withComputer: boolean,
+    ) => {
+      const namesakes = names.get(`${project.environmentId}:${project.title}`) ?? 0;
+      return [
+        project.isFallback ? project.title : privateLabel("Project", project.id, project.title),
+        namesakes > 1 && project.workspaceRoot
+          ? privateLabel("Folder", project.workspaceRoot, project.workspaceRoot)
+          : null,
+        withComputer
+          ? privateLabel(
+              "Computer",
+              project.environmentId,
+              environmentLabels.get(project.environmentId) ?? "",
+            )
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    };
+    const filtered = filterArchivedThreadGroups(archivedGroups, searchQuery, environmentLabels, {
+      project: (project) => projectTitle(project, true),
+      thread: (thread) => privateLabel("Chat", thread.id, thread.title),
+    });
+    const groups = filtered.map(({ project, threads }) => {
+      const title = projectTitle(project, severalComputers);
+      return { project, title, rows: threads.map((thread) => ({ thread, projectLabel: title })) };
+    });
+    if (!newest || archivedGroups.length < 2 || groups.length === 0) return groups;
+    const rows = groups.flatMap((group) => group.rows);
+    rows.sort((a, b) => newestArchiveFirst(a.thread, b.thread));
+    return [{ project: null, title: "Newest archived chats", rows }];
+  }, [archivedGroups, searchQuery, newest, severalComputers, privateLabel, environmentLabels]);
+  const firstRows = useMemo(
+    () => new Set(sections.flatMap(({ rows }) => rows.map(({ thread }) => thread)).slice(0, 24)),
+    [sections],
+  );
   const totalArchivedCount = useMemo(
     () => archivedGroups.reduce((count, group) => count + group.threads.length, 0),
     [archivedGroups],
@@ -3796,7 +3892,26 @@ export function ArchivedThreadsPanel() {
   const unavailable =
     !isLoadingArchive &&
     archivedGroups.length === 0 &&
-    (archiveError !== null || archiveNotice.offline !== null);
+    (archiveError !== null || (archiveNotice.offline !== null && archivedSnapshots.length === 0));
+
+  const deleteArchivedThread = useCallback(
+    async (threadRef: ScopedThreadRef, thread: EnvironmentThreadShell) => {
+      const result = await confirmAndDeleteThread(threadRef, thread.title, thread);
+      if (result._tag === "Success") {
+        refreshArchivedThreads();
+      } else if (!isAtomCommandInterrupted(result)) {
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Could not delete chat",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+      }
+    },
+    [confirmAndDeleteThread, refreshArchivedThreads],
+  );
 
   const handleArchivedThreadContextMenu = useCallback(
     async (
@@ -3816,7 +3931,7 @@ export function ArchivedThreadsPanel() {
       );
 
       if (clicked === "unarchive") {
-        const result = await unarchiveThread(threadRef);
+        const result = await unarchiveThread(threadRef, { expectedArchivedAt: thread.archivedAt });
         if (result._tag === "Success") {
           refreshArchivedThreads();
         } else if (!isAtomCommandInterrupted(result)) {
@@ -3832,64 +3947,66 @@ export function ArchivedThreadsPanel() {
         return;
       }
 
-      if (clicked === "delete") {
-        const result = await confirmAndDeleteThread(threadRef, thread.title, thread);
-        if (result._tag === "Success") {
-          refreshArchivedThreads();
-        } else if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Could not delete chat",
-              description: error instanceof Error ? error.message : "An error occurred.",
-            }),
-          );
-        }
-      }
+      if (clicked === "delete") await deleteArchivedThread(threadRef, thread);
     },
-    [confirmAndDeleteThread, refreshArchivedThreads, unarchiveThread],
+    [deleteArchivedThread, refreshArchivedThreads, unarchiveThread],
   );
 
   return (
     <SettingsPageContainer className="gap-4">
       {totalArchivedCount > 0 || hasSearchQuery ? (
-        <div className="px-3 sm:px-4">
-          <InputGroup>
-            <InputGroupAddon align="inline-start">
-              <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
-            </InputGroupAddon>
-            <InputGroupInput
-              ref={searchInputRef}
-              type="search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape" && searchQuery.length > 0) {
-                  event.preventDefault();
-                  setSearchQuery("");
-                }
-              }}
-              placeholder="Search archived chats"
-              aria-label="Search archived chats"
-            />
-            {searchQuery.length > 0 ? (
-              <InputGroupAddon align="inline-end">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="Clear search"
-                  onClick={() => {
-                    setSearchQuery("");
-                    searchInputRef.current?.focus();
-                  }}
-                >
-                  <XIcon className="size-3.5" />
-                </Button>
+        <div className="sticky top-0 z-10 -mt-4 -mb-2 flex flex-wrap items-center gap-2 bg-background px-3 pt-6 pb-2 sm:px-4">
+          <div className="min-w-0 flex-[1_1_12rem]">
+            <InputGroup>
+              <InputGroupAddon align="inline-start">
+                <SearchIcon aria-hidden className="size-4 text-muted-foreground" />
               </InputGroupAddon>
-            ) : null}
-          </InputGroup>
+              <InputGroupInput
+                ref={searchInputRef}
+                type="search"
+                value={searchQuery}
+                onChange={(event) => search(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && searchQuery.length > 0) {
+                    event.preventDefault();
+                    search("");
+                  }
+                }}
+                placeholder="Search archived chats"
+                aria-label="Search archived chats"
+              />
+              {searchQuery.length > 0 ? (
+                <InputGroupAddon align="inline-end">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Clear search"
+                    onClick={() => {
+                      search("");
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                </InputGroupAddon>
+              ) : null}
+            </InputGroup>
+          </div>
+          {archivedGroups.length > 1 ? (
+            <ToggleGroup
+              aria-label="Archived chat order"
+              value={[newest ? "newest" : "project"]}
+              onValueChange={([order]) => {
+                if (!order) return;
+                setNewest(order === "newest");
+                backToTop();
+              }}
+            >
+              <Toggle value="project">By project</Toggle>
+              <Toggle value="newest">Newest</Toggle>
+            </ToggleGroup>
+          ) : null}
         </div>
       ) : null}
       {archiveError || archiveNotice.offline ? (
@@ -3912,7 +4029,7 @@ export function ArchivedThreadsPanel() {
           ) : null}
         </SettingsSearchTarget>
       ) : null}
-      {filteredArchivedGroups.length === 0 && !unavailable ? (
+      {sections.length === 0 && !unavailable ? (
         <SettingsSection
           id={isLoadingArchive ? undefined : searchableSetting("archive").id}
           title={searchableSetting("archive").title}
@@ -3926,7 +4043,9 @@ export function ArchivedThreadsPanel() {
                 ? "Loading archived chats…"
                 : hasSearchQuery
                   ? "No matching archived chats"
-                  : "No archived chats"
+                  : archiveNotice.offline
+                    ? "No archived chats on connected computers"
+                    : "No archived chats"
             }
             description={
               isLoadingArchive
@@ -3937,35 +4056,29 @@ export function ArchivedThreadsPanel() {
             }
           >
             {hasSearchQuery ? (
-              <Button type="button" variant="outline" size="xs" onClick={() => setSearchQuery("")}>
+              <Button type="button" variant="outline" size="xs" onClick={() => search("")}>
                 Clear search
               </Button>
             ) : null}
           </ListState>
         </SettingsSection>
       ) : (
-        filteredArchivedGroups.map(({ project, threads: projectThreads }, index) => (
+        sections.map(({ project, title, rows }, index) => (
           <SettingsSection
-            key={`${project.environmentId}:${project.id}`}
+            key={project ? `${project.environmentId}:${project.id}` : "newest"}
             id={index === 0 ? searchableSetting("archive").id : undefined}
-            title={
-              project.isFallback
-                ? project.title
-                : privateLabel("Project", project.id, project.title)
-            }
-            icon={project.isFallback ? undefined : <ProjectFavicon project={project} />}
+            title={title}
+            icon={!project || project.isFallback ? undefined : <ProjectFavicon project={project} />}
             variant="plain"
             headerAction={
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {projectThreads.length}
-              </span>
+              <span className="text-xs text-muted-foreground tabular-nums">{rows.length}</span>
             }
           >
-            <ul className="@container/archive divide-y divide-border/60 border-t border-border/60">
-              {projectThreads.map((thread) => (
-                <li
-                  key={thread.id}
-                  className="grid grid-cols-[auto_1fr_auto] items-center gap-x-2.5 gap-y-0.5 px-3 py-2 hover:bg-accent/40 focus-within:bg-accent/40 sm:px-4 @lg/archive:grid-cols-[auto_1fr_auto_auto]"
+            <ul className="@container/archive isolate divide-y divide-border/60 border-t border-border/60 **:scroll-mt-20">
+              {rows.map(({ thread, projectLabel }) => (
+                <ArchivedChatRow
+                  key={`${thread.environmentId}:${thread.id}`}
+                  eager={firstRows.has(thread)}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     void (async () => {
@@ -3994,75 +4107,105 @@ export function ArchivedThreadsPanel() {
                     })();
                   }}
                 >
-                  <span className="row-span-2 self-start @lg/archive:self-center">
-                    <ChatRowPictureOf thread={thread} now={nowMs} size={22} />
-                  </span>
-                  <h3 className="min-w-0 text-sm font-medium wrap-anywhere">
-                    <Link
-                      to="/$environmentId/$threadId"
-                      params={{ environmentId: thread.environmentId, threadId: thread.id }}
-                      className="outline-none hover:underline focus-visible:underline"
-                    >
-                      {privateLabel("Chat", thread.id, thread.title)}
-                    </Link>
-                  </h3>
-                  <p className="col-start-2 row-start-2 min-w-0 text-xs text-muted-foreground tabular-nums">
-                    Archived {formatRelativeTimeLabel(thread.archivedAt ?? thread.createdAt, nowMs)}
-                    {" · Created "}
-                    {formatRelativeTimeLabel(thread.createdAt, nowMs)}
-                  </p>
-                  <span className="justify-self-end @lg/archive:row-span-2">
-                    {providerEntriesByEnvironment.has(thread.environmentId) ? (
-                      <ChatAgentLogo
-                        thread={thread}
-                        providerEntryByInstanceId={providerEntriesByEnvironment.get(
-                          thread.environmentId,
-                        )!}
-                        column
-                      />
-                    ) : null}
-                  </span>
-                  <span className="justify-self-end @lg/archive:row-span-2">
-                    {thread.source.movedTo !== undefined ? (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        render={
-                          <Link
-                            to="/$environmentId/$threadId"
-                            params={{ environmentId: thread.environmentId, threadId: thread.id }}
+                  {(showPictures) => (
+                    <>
+                      <span className="row-span-2 self-start @lg/archive:self-center">
+                        {showPictures ? (
+                          <ChatRowPictureOf thread={thread} now={nowMs} size={22} />
+                        ) : null}
+                      </span>
+                      <h3 className="min-w-0 text-sm font-medium wrap-anywhere">
+                        <Link
+                          to="/$environmentId/$threadId"
+                          params={{ environmentId: thread.environmentId, threadId: thread.id }}
+                          className="outline-none hover:underline focus-visible:underline"
+                        >
+                          {privateLabel("Chat", thread.id, thread.title)}
+                        </Link>
+                      </h3>
+                      <p className="col-start-2 row-start-2 min-w-0 text-xs wrap-anywhere text-muted-foreground tabular-nums">
+                        {!project ? (
+                          <>
+                            <bdi>{projectLabel}</bdi> ·{" "}
+                          </>
+                        ) : null}
+                        Archived{" "}
+                        {formatRelativeTimeLabel(thread.archivedAt ?? thread.createdAt, nowMs)}
+                        {" · Created "}
+                        {formatRelativeTimeLabel(thread.createdAt, nowMs)}
+                      </p>
+                      <span className="justify-self-end @lg/archive:row-span-2">
+                        {showPictures && providerEntriesByEnvironment.has(thread.environmentId) ? (
+                          <ChatAgentLogo
+                            thread={thread}
+                            providerEntryByInstanceId={providerEntriesByEnvironment.get(
+                              thread.environmentId,
+                            )!}
+                            column
                           />
-                        }
-                      >
-                        Open chat
-                      </Button>
-                    ) : (
-                      <UnarchiveButton
-                        unarchive={async () => {
-                          const result = await unarchiveThread(
-                            scopeThreadRef(thread.environmentId, thread.id),
-                          );
-                          if (result._tag === "Success") {
-                            refreshArchivedThreads();
-                            return true;
+                        ) : null}
+                      </span>
+                      <span className="flex items-center gap-1 justify-self-end @lg/archive:row-span-2">
+                        {thread.source.movedTo !== undefined ? (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            render={
+                              <Link
+                                to="/$environmentId/$threadId"
+                                params={{
+                                  environmentId: thread.environmentId,
+                                  threadId: thread.id,
+                                }}
+                              />
+                            }
+                          >
+                            Open chat
+                          </Button>
+                        ) : (
+                          <UnarchiveButton
+                            unarchive={async () => {
+                              const result = await unarchiveThread(
+                                scopeThreadRef(thread.environmentId, thread.id),
+                                { expectedArchivedAt: thread.archivedAt },
+                              );
+                              if (result._tag === "Success") {
+                                refreshArchivedThreads();
+                                return true;
+                              }
+                              if (!isAtomCommandInterrupted(result)) {
+                                const error = squashAtomCommandFailure(result);
+                                toastManager.add(
+                                  stackedThreadToast({
+                                    type: "error",
+                                    title: "Could not unarchive chat",
+                                    description:
+                                      error instanceof Error ? error.message : "An error occurred.",
+                                  }),
+                                );
+                              }
+                              return false;
+                            }}
+                          />
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost-muted"
+                          size="icon-xs"
+                          aria-label={`Delete ${privateLabel("Chat", thread.id, thread.title)}`}
+                          onClick={() =>
+                            void deleteArchivedThread(
+                              scopeThreadRef(thread.environmentId, thread.id),
+                              thread,
+                            )
                           }
-                          if (!isAtomCommandInterrupted(result)) {
-                            const error = squashAtomCommandFailure(result);
-                            toastManager.add(
-                              stackedThreadToast({
-                                type: "error",
-                                title: "Could not unarchive chat",
-                                description:
-                                  error instanceof Error ? error.message : "An error occurred.",
-                              }),
-                            );
-                          }
-                          return false;
-                        }}
-                      />
-                    )}
-                  </span>
-                </li>
+                        >
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </span>
+                    </>
+                  )}
+                </ArchivedChatRow>
               ))}
             </ul>
           </SettingsSection>

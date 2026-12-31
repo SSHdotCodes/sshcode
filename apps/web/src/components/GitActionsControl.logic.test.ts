@@ -5,6 +5,7 @@ import { assert, describe, it } from "vite-plus/test";
 import {
   buildMenuItems,
   describeGitActionFailure,
+  mayUndoCommit,
   resolveAutoFeatureBranchName,
   resolveLiveThreadBranchUpdate,
   resolveQuickAction,
@@ -375,13 +376,110 @@ describe("when: ref is behind upstream", () => {
 });
 
 describe("when: ref has diverged from upstream", () => {
-  it("resolveQuickAction returns a disabled sync hint", () => {
+  it("resolveQuickAction offers a pull that joins the two", () => {
     const quick = resolveQuickAction(status({ aheadCount: 2, behindCount: 1 }), false);
-    assert.deepEqual(quick, {
+    assert.deepInclude(quick, {
       label: "Sync branch",
-      disabled: true,
-      kind: "show_hint",
-      hint: "You have 2 commits the remote lacks, and it has 1 you lack. Ask the agent to rebase, then push.",
+      disabled: false,
+      kind: "run_pull",
+      diverged: true,
+    });
+  });
+});
+
+describe("undoing the last commit", () => {
+  it("is offered while the commit may be on this computer alone", () => {
+    assert.isTrue(mayUndoCommit(status({ aheadCount: 1 })));
+    assert.isTrue(mayUndoCommit(status({ hasUpstream: false, hasPrimaryRemote: false })));
+    assert.isFalse(mayUndoCommit(status()));
+    assert.isFalse(mayUndoCommit(status({ hasUpstream: false })));
+    assert.isFalse(
+      mayUndoCommit(status({ aheadCount: 1, unfinishedWork: { kind: "rebase", branch: "x" } })),
+    );
+    assert.isFalse(
+      mayUndoCommit(status({ hasUpstream: false, hasPrimaryRemote: false, headCommit: null })),
+    );
+    assert.isFalse(mayUndoCommit(null));
+  });
+});
+
+describe("when: a merge stopped at conflicts", () => {
+  it("finishes a detached merge in place without trying to create a branch", () => {
+    const quick = resolveQuickAction(
+      status({
+        refName: null,
+        hasUpstream: false,
+        hasWorkingTreeChanges: true,
+        unfinishedWork: { kind: "merge" },
+      }),
+      false,
+    );
+    assert.deepEqual(quick, {
+      label: "Finish merge",
+      disabled: false,
+      kind: "run_action",
+      action: "commit",
+    });
+  });
+
+  it("offers the agent when an older computer would skip an empty merge", () => {
+    const quick = resolveQuickAction(
+      status({ unfinishedWork: { kind: "merge" } }),
+      false,
+      false,
+      true,
+      false,
+    );
+    assert.equal(quick.kind, "ask_agent");
+    assert.include(quick.handoff?.prompt ?? "", "The merge in this folder is not finished.");
+  });
+
+  it("offers the same Finish merge in the menu when no files changed", () => {
+    const merge = status({ unfinishedWork: { kind: "merge" } });
+    const item = buildMenuItems(merge, false, false)[0]!;
+    assert.equal(item.label, "Finish merge");
+    assert.isFalse(item.disabled);
+    assert.isTrue(buildMenuItems(merge, true, false)[0]!.disabled);
+    assert.isTrue(buildMenuItems(status(), false)[0]!.disabled);
+  });
+
+  it("finishes a merge with no changes before publishing a local repository", () => {
+    const quick = resolveQuickAction(
+      status({
+        hasUpstream: false,
+        hasPrimaryRemote: false,
+        unfinishedWork: { kind: "merge" },
+      }),
+      false,
+      false,
+      false,
+    );
+    assert.deepEqual(quick, {
+      label: "Finish merge",
+      disabled: false,
+      kind: "run_action",
+      action: "commit",
+    });
+  });
+
+  it("resolveQuickAction hands them to the agent instead of offering a commit", () => {
+    const quick = resolveQuickAction(
+      status({
+        hasWorkingTreeChanges: true,
+        unfinishedWork: { kind: "merge", branch: "feature/test" },
+        workingTree: {
+          files: [{ path: "a.ts", insertions: 1, deletions: 0, conflicted: true }],
+          insertions: 1,
+          deletions: 0,
+        },
+      }),
+      false,
+    );
+    assert.deepInclude(quick, {
+      label: "Resolve conflicts",
+      disabled: false,
+      kind: "ask_agent",
+      hint: "The merge stopped at conflicts in 1 file.",
     });
   });
 });
@@ -578,6 +676,20 @@ describe("when: working tree has local changes and ref is behind upstream", () =
         dialogAction: "create_pr",
       },
     ]);
+  });
+});
+
+describe("when: HEAD is detached and there are local changes", () => {
+  it("resolveQuickAction commits them on a branch of their own", () => {
+    const detached = status({ refName: null, hasWorkingTreeChanges: true, hasUpstream: false });
+    assert.deepEqual(resolveQuickAction(detached, false), {
+      label: "Commit on new branch",
+      disabled: false,
+      kind: "run_action",
+      action: "commit",
+      newBranch: true,
+    });
+    assert.isTrue(resolveQuickAction(detached, true).disabled);
   });
 });
 

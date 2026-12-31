@@ -83,6 +83,42 @@ describe("monitor process groups", () => {
     ),
   );
 
+  // As a terminal and an agent's own shell: one of these names the running server's data folder.
+  it.live("starts a command without the settings and credentials of the server", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const service = yield* MonitorService.MonitorService;
+      yield* service.start({
+        threadId,
+        cwd: process.cwd(),
+        requestNamespace: "test",
+        command:
+          "env | grep -E '^(T3CODE_(HOME|PORT|DEV_AUTH_TOKEN|OTLP_HEADERS)|OWN_SETTING)='; exit 4",
+        description: "Environment test",
+      });
+      const events = yield* service.events.pipe(
+        Stream.takeUntil((event) => event.notification.outcome === "failed"),
+        Stream.runCollect,
+      );
+      expect(events.map((event) => event.notification.detail)).toEqual(["OWN_SETTING=kept"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(MonitorService.layer.pipe(Layer.provide(NodeServices.layer))),
+      Effect.provideService(HostProcess.Environment, {
+        PATH: "/bin:/usr/bin",
+        HOME: process.cwd(),
+        SHELL: "/bin/sh",
+        // Off, as for the other tests here: this one is about the command's environment.
+        T3CODE_RESTART_JOBS: "0",
+        OWN_SETTING: "kept",
+        T3CODE_HOME: "/made-up/live",
+        T3CODE_PORT: "1",
+        T3CODE_DEV_AUTH_TOKEN: "made-up",
+        T3CODE_OTLP_HEADERS: "authorization=made-up",
+      }),
+    ),
+  );
+
   it.live("reports the line a progress bar ends as, not each time it was redrawn", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;

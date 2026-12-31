@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { EnvironmentId, ThreadId, WorkflowRunId, type WorkflowRun } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { setKeptText } from "../../hooks/useKeptText";
 
 const mocks = vi.hoisted(() => ({
   runs: [] as unknown[],
@@ -65,6 +68,7 @@ const run: WorkflowRun = {
 let root: Root;
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Element.prototype.getAnimations = () => [];
   vi.stubGlobal(
@@ -82,8 +86,33 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  setKeptText("workflow-rerun:mac:run", "");
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+it("keeps the run status while a separate row points to the question", () => {
+  mocks.runs = [
+    {
+      ...run,
+      agents: [
+        {
+          threadId: run.leadThreadId,
+          nodeId: snapshot.rootNodeId,
+          slot: 0,
+          title: "Lead",
+          status: "waiting",
+          needs: "input",
+          startedAt: run.createdAt,
+          completedAt: null,
+        },
+      ],
+    },
+  ];
+  act(() => root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />));
+  expect(document.querySelector("header")?.textContent).toContain("Running");
+  expect(document.body.textContent).toContain("Lead · input");
+  expect(document.body.textContent?.match(/Needs you/g)).toHaveLength(1);
 });
 
 it("distinguishes a finished lead from a workflow whose required boxes never ran", () => {
@@ -166,12 +195,16 @@ it("keeps the task you changed for another run when the window closes by a click
   await show("next");
   await click("Run again");
   expect(task()!.value).toBe("The next task");
+  await show("run");
+  await click("Run again");
+  expect(task()!.value).toBe("Reproduce the paper on the big set");
 });
 
 it.each([
   { place: "the run", href: "/", opens: 1 },
   { place: "another page", href: "/settings", opens: 0 },
-])("a run started again opens for who is still at $place", async ({ href, opens }) => {
+  { place: "another visit to the same run", href: "/", opens: 0 },
+])("a run started again opens for who is still at $place", async ({ place, href, opens }) => {
   mocks.runs = [{ ...run, status: "completed", origin: "workflows" }];
   mocks.href = "/";
   mocks.navigate.mockClear();
@@ -193,8 +226,44 @@ it.each([
   await act(async () => start.click());
   expect(mocks.start).toHaveBeenCalled();
   mocks.href = href;
+  if (place === "another visit to the same run") {
+    act(() => root.render(null));
+    await act(async () =>
+      root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />),
+    );
+  }
   await act(async () => answer({ ok: true, value: { runId: "next" } }));
   expect(mocks.navigate).toHaveBeenCalledTimes(opens);
+});
+
+it("keeps the task and waits for a fresh Run again when the drawing changes", async () => {
+  mocks.runs = [{ ...run, status: "completed", origin: "workflows" }];
+  mocks.workflows = [snapshot];
+  mocks.start.mockClear().mockResolvedValue({ ok: false, message: "Offline", issues: [] });
+  const show = () =>
+    act(async () => root.render(<WorkflowRunPage environmentId={environmentId} runId={run.id} />));
+  const open = () =>
+    act(async () =>
+      [...document.querySelectorAll("button")]
+        .find((button) => button.textContent === "Run again")!
+        .click(),
+    );
+  const task = () => document.querySelector("textarea")!;
+  await show();
+  await open();
+  const newer = { ...snapshot, updatedAt: "2026-12-25T00:00:00.000Z" };
+  mocks.workflows = [newer];
+  await show();
+  await act(async () => task().form!.requestSubmit());
+  expect(mocks.start).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("changed");
+  expect(task().value).toBe(run.task);
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Close"]')!.click());
+  await open();
+  await act(async () => task().form!.requestSubmit());
+  expect(mocks.start).toHaveBeenCalledWith(
+    expect.objectContaining({ expectedUpdatedAt: newer.updatedAt }),
+  );
 });
 
 it("keeps the original drawing in history but starts the current workflow by name", async () => {
@@ -254,4 +323,13 @@ it("shows the current drawing's problems before asking for another task", async 
     to: "/workflows/$environmentId/$workflowId",
     params: { environmentId, workflowId: snapshot.id },
   });
+});
+
+it("redraws the workflow name on a live run", async () => {
+  expect(document.body.textContent).toContain(snapshot.name);
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(document.body.textContent).not.toContain(snapshot.name);
+  expect(document.body.textContent).toMatch(/Task \w+/);
 });

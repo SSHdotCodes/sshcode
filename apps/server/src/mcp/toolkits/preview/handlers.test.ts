@@ -401,6 +401,7 @@ describe("preview_act upload access", () => {
               Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
               Layer.mock(BrowserObservations.BrowserObservations)({
                 observeActionChange: () => Effect.succeed(undefined),
+                newUrl: (_namespace, _tabId, url) => Effect.succeed(url),
               }),
               Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
                 invoke: (request) =>
@@ -702,6 +703,7 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
                 Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
                 Layer.mock(BrowserObservations.BrowserObservations)({
                   observeActionChange: () => Effect.succeed(undefined),
+                  newUrl: (_namespace, _tabId, url) => Effect.succeed(url),
                 }),
                 Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
                   invoke: (request) =>
@@ -828,11 +830,16 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             });
             expect(status.structuredContent).toMatchObject({
               tabId: null,
-              url: null,
-              title: null,
               defaultProfileId: "incognito",
-              profiles: [{ id: "incognito", name: "Incognito", incognito: true }],
-              tabs: [expect.objectContaining({ tabId: "caller-tab", ownedByCaller: true })],
+              profiles: [{ id: "incognito" }],
+              otherTabs: [
+                {
+                  tabId: "caller-tab",
+                  url: "http://localhost:3000",
+                  owner: "you",
+                  profileId: "incognito",
+                },
+              ],
             });
             expect(JSON.stringify(status.structuredContent)).not.toContain("owner-tab");
             expect(JSON.stringify(status.structuredContent)).not.toContain("profile-work");
@@ -867,9 +874,10 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             profiles: expect.arrayContaining([
               expect.objectContaining({ id: "profile-work", name: "Work" }),
             ]),
-            tabs: expect.arrayContaining([
-              expect.objectContaining({ tabId: "owner-tab", ownedByCaller: false }),
-            ]),
+            owner: "human",
+            profileId: "profile-work",
+            visible: true,
+            otherTabs: [expect.objectContaining({ tabId: "caller-tab", owner: "you" })],
           });
         }),
       ),
@@ -926,6 +934,7 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
                 Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
                 Layer.mock(BrowserObservations.BrowserObservations)({
                   observeActionChange: () => Effect.succeed(undefined),
+                  newUrl: (_namespace, _tabId, url) => Effect.succeed(url),
                 }),
                 Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
                   invoke: (request) =>
@@ -1120,14 +1129,14 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
         );
         yield* Effect.gen(function* () {
           const observations = yield* BrowserObservations.BrowserObservations;
-          const first = yield* observations.observe("test", page, { mode: "full" });
+          yield* observations.observe("test", page, { mode: "full" });
           const server = yield* McpServer.McpServer;
           const result = yield* server.callTool({
             name: "preview_act",
             arguments: { action: "click", x: 15, y: 25 },
           });
           expect(result.structuredContent).toMatchObject({
-            page: { baseSnapshotId: first.snapshotId, unchanged: true },
+            page: { unchanged: true },
           });
           expect(current).toBe("other");
           expect(result.structuredContent).toHaveProperty(
@@ -1201,6 +1210,7 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
                 Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
                 Layer.mock(BrowserObservations.BrowserObservations)({
                   observeActionChange: () => Effect.succeed(undefined),
+                  newUrl: (_namespace, _tabId, url) => Effect.succeed(url),
                 }),
                 Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
                   invoke: (request) =>

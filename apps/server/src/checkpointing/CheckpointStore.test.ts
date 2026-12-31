@@ -136,6 +136,47 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
     }),
   );
   describe("diffCheckpoints", () => {
+    it.effect(
+      "includes unchanged cells only when a notebook comparison needs both complete sides",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const store = yield* CheckpointStore.CheckpointStore;
+          const thread = ThreadId.make("thread-notebook-test");
+          const save = (number: number) =>
+            Effect.gen(function* () {
+              const checkpointRef = checkpointRefForThreadTurn(thread, number);
+              yield* writeTextFile(
+                NodePath.join(cwd, "trial.ipynb"),
+                JSON.stringify(
+                  {
+                    cells: [
+                      { cell_type: "markdown", source: "Unchanged introduction" },
+                      { cell_type: "code", source: ["x = 3", "y = 4", "z = " + number] },
+                    ],
+                  },
+                  null,
+                  1,
+                ),
+              );
+              yield* store.captureCheckpoint({ cwd, checkpointRef });
+              return checkpointRef;
+            });
+          const input = {
+            cwd,
+            fromCheckpointRef: yield* save(0),
+            toCheckpointRef: yield* save(1),
+            ignoreWhitespace: false,
+            filePaths: ["trial.ipynb"],
+          };
+          expect(yield* store.diffCheckpoints(input)).not.toContain("Unchanged introduction");
+          expect(yield* store.diffCheckpoints({ ...input, fullContext: true })).toContain(
+            "Unchanged introduction",
+          );
+        }),
+    );
+
     it.effect("returns full oversized checkpoint diffs without truncation", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();

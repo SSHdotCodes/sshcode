@@ -405,6 +405,33 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
     ),
   );
 
+  it.effect("searches the web to find links, and for nothing else", () =>
+    Effect.gen(function* () {
+      const links = ["https://x.com/someone/status/1"];
+      yield* withFakeCodexEnv(
+        { output: JSON.stringify({ links }), requireArg: 'web_search="live"' },
+        (textGeneration) =>
+          Effect.gen(function* () {
+            const found = yield* textGeneration.findLinks!({
+              cwd: process.cwd(),
+              prompt: "Find the post.",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            });
+            expect(found.links).toEqual(links);
+          }),
+      );
+      yield* withFakeCodexEnv(
+        { output: JSON.stringify({ title: "Remove shapes" }), forbidArg: "web_search" },
+        (textGeneration) =>
+          textGeneration.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Remove shapes",
+            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+          }),
+      );
+    }),
+  );
+
   it.effect("keeps plugins and apps off over launch args that turn them on", () =>
     withFakeCodexEnv(
       {

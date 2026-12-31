@@ -30,7 +30,10 @@ export function LocalEnvironmentSetting() {
     setIsUpdating(true);
     setError(null);
     try {
+      // Only comes back when the restart was called off: the switch already shows the old value.
       await setEnabled(!enabled);
+      setConfirmOpen(false);
+      setIsUpdating(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn't change this setting.");
       setIsUpdating(false);

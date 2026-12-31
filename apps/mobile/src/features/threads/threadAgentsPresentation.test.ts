@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveSubagentRowPresentation, subagentStopTarget } from "./threadAgentsPresentation";
+import {
+  agentsSheetOrder,
+  resolveSubagentRowPresentation,
+  subagentStopTarget,
+} from "./threadAgentsPresentation";
 
 const base = {
   title: null,
@@ -9,6 +13,29 @@ const base = {
   result: null,
   childThreadId: "thread-child" as never,
 };
+
+describe("agentsSheetOrder", () => {
+  it("opens on what asks, then what works, then what failed", () => {
+    const rows = [
+      { id: "works", status: "running" },
+      { id: "asks", status: "waiting" },
+      { id: "idle", status: "idle" },
+      { id: "done", status: "completed" },
+      { id: "failed", status: "failed" },
+      { id: "done-and-asked-later", status: "completed" },
+      { id: "failed-later", status: "failed" },
+    ] as const;
+    expect(agentsSheetOrder(rows, (row) => row.id.includes("ask")).map((row) => row.id)).toEqual([
+      "asks",
+      "works",
+      "idle",
+      "failed",
+      "failed-later",
+      "done",
+      "done-and-asked-later",
+    ]);
+  });
+});
 
 describe("resolveSubagentRowPresentation", () => {
   it.each([
@@ -36,6 +63,19 @@ describe("resolveSubagentRowPresentation", () => {
       resolveSubagentRowPresentation({ ...row, status: "failed" }, "connected", true).tone,
     ).toBe("failed");
   });
+
+  it.each(["offline", "reconnecting"] as const)(
+    "keeps the question visible while %s without running the clock",
+    (phase) => {
+      expect(
+        resolveSubagentRowPresentation({ ...base, status: "waiting" }, phase, true),
+      ).toMatchObject({
+        statusLabel: "Needs you",
+        live: false,
+        detail: null,
+      });
+    },
+  );
 
   it("leads with progress while the agent is working", () => {
     const row = resolveSubagentRowPresentation({

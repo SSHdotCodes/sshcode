@@ -1,3 +1,5 @@
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import { act, type ReactNode } from "react";
@@ -40,12 +42,25 @@ vi.mock("./fileSurfaceChrome", async (importOriginal) => ({
   FileSurfaceNotice: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }));
 
+/** What remembering an answer needs of a browser window. */
+const browserWindow = () => {
+  const stored = new Map<string, string>();
+  return Object.assign(new EventTarget(), {
+    localStorage: {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => void stored.set(key, value),
+      removeItem: (key: string) => void stored.delete(key),
+    },
+  });
+};
+
 describe("a picture this browser cannot draw", () => {
   it.each([
     ["scan.tiff", "image/tiff", "Save it to open in an app that supports tiff files."],
     ["photo.png", "image/png", "Could not load image."],
   ])("says for %s what the person can do", async (name, mimeType, message) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("window", browserWindow());
     refresh.mockReset().mockResolvedValue("https://environment.test/picture");
     let renderer!: ReactTestRenderer;
     await act(async () => {
@@ -73,6 +88,7 @@ describe("attachment HTML preview recovery", () => {
 
   beforeEach(() => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("window", browserWindow());
     now = 0;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     refresh.mockReset().mockResolvedValueOnce(originalUrl).mockResolvedValue(renewedUrl);
@@ -101,6 +117,26 @@ describe("attachment HTML preview recovery", () => {
       );
     });
   };
+
+  it("redraws the filename and frame title without loading a different attachment", async () => {
+    __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+    await openRemote();
+    const shown = () => JSON.stringify(renderer.toJSON());
+    expect(shown()).toContain("document.html");
+    try {
+      await act(async () =>
+        persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+      );
+      expect(shown()).not.toContain("document.html");
+      expect(shown()).toMatch(/File \w+/);
+      expect(refresh).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () =>
+        persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+      );
+    }
+    expect(shown()).toContain("document.html");
+  });
 
   const toggleMode = async (label: string) => {
     await act(async () => {
@@ -157,8 +193,57 @@ describe("attachment HTML preview recovery", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  const sandbox = () => String(renderer.root.findByType("iframe").props.sandbox);
+  const choose = async (label: string) => {
+    await act(async () => {
+      renderer.root
+        .findAllByType("button")
+        .find((button) => button.children.includes(label))!
+        .props.onClick();
+    });
+  };
+
+  it("asks before a draft's page runs scripts, and can turn them off again", async () => {
+    const open = (file: Blob) => (
+      <AttachmentFilePreview
+        name="document.html"
+        mimeType="text/html"
+        sizeBytes={file.size}
+        file={file}
+      />
+    );
+    await act(async () => {
+      renderer = create(open(new Blob(["<script>1</script>"], { type: "text/html" })));
+    });
+    expect(sandbox()).not.toContain("allow-scripts");
+    await choose("Run");
+    expect(sandbox()).toContain("allow-scripts");
+    await choose("Turn scripts off");
+    expect(sandbox()).not.toContain("allow-scripts");
+    await choose("Run");
+    // Another file in the same place is another question.
+    await act(async () => {
+      renderer.update(open(new Blob(["<script>2</script>"], { type: "text/html" })));
+    });
+    expect(sandbox()).not.toContain("allow-scripts");
+  });
+
+  it("remembers the answer for an attachment that is opened again", async () => {
+    await openRemote();
+    expect(sandbox()).not.toContain("allow-scripts");
+    await choose("Run");
+    expect(sandbox()).toContain("allow-scripts");
+    await act(() => renderer.unmount());
+    await openRemote();
+    expect(sandbox()).toContain("allow-scripts");
+    await choose("Turn scripts off");
+    await act(() => renderer.unmount());
+    await openRemote();
+    expect(sandbox()).not.toContain("allow-scripts");
+  });
+
   it("can return to rendered HTML after local source decoding fails", async () => {
-    const bytes = new Uint8Array([0x3c, 0x70, 0x3e, 0xe9]);
+    const bytes = new Uint8Array([0x3c, 0x70, 0x3e, 0x00]);
     const file = new Blob([bytes], { type: "text/html" });
     vi.spyOn(file, "stream").mockImplementation(
       () =>
@@ -180,7 +265,7 @@ describe("attachment HTML preview recovery", () => {
       );
     });
     await toggleMode("Show HTML source");
-    expect(renderer.root.findByProps({ role: "alert" }).children.join("")).toContain("not UTF-8");
+    expect(renderer.root.findByProps({ role: "alert" }).children.join("")).toContain("binary data");
 
     await toggleMode("Show rendered page");
     expect(renderer.root.findAllByProps({ role: "alert" })).toHaveLength(0);

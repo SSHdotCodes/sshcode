@@ -2487,8 +2487,12 @@ if (command === "serve") {
         Effect.map((pid) => [...launchedPids, pid]),
         Effect.orElseSucceed(() => launchedPids),
         Effect.map((pids) => {
-          for (const pid of pids) {
-            if (isAlive(pid)) process.kill(pid, "SIGKILL");
+          for (const pid of new Set(pids)) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // It has ended by itself.
+            }
           }
         }),
       ),
@@ -2756,6 +2760,133 @@ if (command === "serve") {
         assert.equal((yield* fs.readFileString(`${stateDir}/managed`)).trim(), "managed");
       }).pipe(Effect.provide(NodeServices.layer)),
     60_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "fails fast instead of waiting out the readiness budget when a launched server exits on startup",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launch-crash-" });
+        const home = `${root}/home`;
+        const stateDir = `${home}/.sshcode/ssh-launch/test-state`;
+        const crashServer = `${root}/crash-t3.cjs`;
+        const launch = `${root}/launch.sh`;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(`${stateDir}/port`, `${yield* freeLoopbackPort}\n`);
+        yield* fs.writeFileString(
+          crashServer,
+          'console.error("fatal startup error"); process.exit(1);\n',
+        );
+        yield* fs.writeFileString(
+          launch,
+          SshTunnel.buildRemoteLaunchScript({ nodeScriptPath: crashServer }).replaceAll(
+            'wait_ready "60000"',
+            'wait_ready "15000"',
+          ),
+        );
+        const startedAt = process.hrtime.bigint();
+        const result = yield* runScript(home, [launch, "test-state"]);
+        const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+        assert.equal(result.exitCode, 1, result.stdout);
+        assert.include(result.stderr, "fatal startup error");
+        assert.isBelow(elapsedMs, 5_000);
+        assert.isFalse(yield* fs.exists(`${stateDir}/pid`));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    30_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "does not adopt another HTTP server on its port when the newly launched server exits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launch-stolen-" });
+        const home = `${root}/home`;
+        const stateDir = `${home}/.sshcode/ssh-launch/test-state`;
+        const crashServer = `${root}/crash-t3.cjs`;
+        const launch = `${root}/launch.sh`;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(crashServer, 'console.error("EADDRINUSE"); process.exit(1);\n');
+
+        // Another HTTP server owns the port after pick_port releases it. Wait
+        // until the launched process has already exited before answering 200 so
+        // this test exercises the exact post-crash adoption path deterministically.
+        const other = yield* spawner.spawn(
+          ChildProcess.make(process.execPath, [
+            "-e",
+            `const fs = require("node:fs");
+             const http = require("node:http");
+             const { spawnSync } = require("node:child_process");
+             const pidFile = ${JSON.stringify(`${stateDir}/pid`)};
+             const isDead = (pid) => {
+               try { process.kill(pid, 0); } catch (e) { return e && e.code === "ESRCH"; }
+               try { return /\\) [ZX] /.test(fs.readFileSync("/proc/" + pid + "/stat", "utf8")); } catch {}
+               const r = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+               return r.status === 0 && /^(?:Z|$)/.test((r.stdout || "").trim());
+             };
+             const s = http.createServer((_req, res) => {
+               const poll = () => {
+                 try {
+                   const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+                   if (Number.isInteger(pid) && pid > 0 && isDead(pid)) {
+                     res.end("other");
+                     return;
+                   }
+                 } catch {}
+                 setTimeout(poll, 10);
+               };
+               poll();
+             });
+             s.listen(0, "127.0.0.1", () => console.log(s.address().port));`,
+          ]),
+        );
+        const stolenPort = Number(
+          Option.getOrThrow(
+            yield* other.stdout.pipe(Stream.decodeText(), Stream.splitLines, Stream.runHead),
+          ),
+        );
+        const built = SshTunnel.buildRemoteLaunchScript({ nodeScriptPath: crashServer });
+        const script = built
+          .replace('REMOTE_PORT="$(pick_port)" || true', `REMOTE_PORT="${stolenPort}"`)
+          .replaceAll('wait_ready "60000"', 'wait_ready "5000"');
+        assert.notEqual(script, built);
+        yield* fs.writeFileString(launch, script);
+
+        const result = yield* runScript(home, [launch, "test-state"]);
+        assert.equal(result.exitCode, 1, result.stdout);
+        assert.include(result.stderr, "EADDRINUSE");
+        assert.isFalse(yield* fs.exists(`${stateDir}/pid`));
+        assert.isFalse(yield* fs.exists(`${stateDir}/port`));
+        assert.isFalse(yield* fs.exists(`${stateDir}/managed`));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    30_000,
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "replaces a managed server that dies while waiting to become ready",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const { launch, readManagedPid, runLaunch, launchManaged } = yield* prepareLaunch;
+        const { pid } = yield* launchManaged;
+
+        const script = yield* fs.readFileString(launch);
+        yield* fs.writeFileString(
+          launch,
+          script.replaceAll('wait_ready "60000"', 'wait_ready "15000"'),
+        );
+        process.kill(pid, "SIGSTOP");
+        yield* spawner.spawn(ChildProcess.make("sh", ["-c", `sleep 0.5; kill -KILL ${pid}`]));
+        const replaced = yield* runLaunch;
+        assert.equal(replaced.serverKind, "managed");
+        const replacementPid = yield* readManagedPid;
+        assert.notEqual(replacementPid, pid);
+        assert.isTrue(isAlive(replacementPid));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    30_000,
   );
 
   it.effect.skipIf(windowsHost)(

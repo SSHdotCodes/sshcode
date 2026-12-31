@@ -64,7 +64,7 @@ it("exports exact object result schemas for preview actions", () => {
   // A wait the user steered past returns only its notice; completed waits carry the page url.
   expect(Tool.getJsonSchemaFromSchema(tool.successSchema)).toEqual({
     type: "object",
-    properties: { url: expect.any(Object), notice: expect.any(Object) },
+    properties: { ok: expect.any(Object), url: expect.any(Object), notice: expect.any(Object) },
     additionalProperties: true,
   });
   const actionSchema = Tool.getJsonSchemaFromSchema(PreviewToolkit.tools.preview_act.successSchema);

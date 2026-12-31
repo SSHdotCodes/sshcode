@@ -1,5 +1,6 @@
 import {
   EnvironmentAuthorizationError,
+  GitCommandError,
   clientRpcRequiredScopes,
   authScopeRequiredResponse,
   type EnvironmentId,
@@ -26,6 +27,7 @@ import { RpcClient, RpcClientError, type Rpc, type RpcGroup } from "effect/rpc";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { ConnectionTimings } from "../connection/timings.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import { legacyEditChecks } from "./legacyEdits.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
 export class EnvironmentRpcUnavailableError extends Schema.TaggedError<EnvironmentRpcUnavailableError>()(
@@ -33,6 +35,8 @@ export class EnvironmentRpcUnavailableError extends Schema.TaggedError<Environme
   {
     environmentId: Schema.String,
     message: Schema.String,
+    /** Nothing left this device, so the request cannot have arrived. */
+    notSent: Schema.optionalKey(Schema.Literal(true)),
   },
 ) {}
 
@@ -176,6 +180,7 @@ const currentSession = Effect.fn("EnvironmentRpc.currentSession")(function* () {
             new EnvironmentRpcUnavailableError({
               environmentId: supervisor.target.environmentId,
               message: `${supervisor.target.label} is not connected.`,
+              notSent: true,
             }),
           ),
         onSome: Effect.succeed,
@@ -234,6 +239,7 @@ export const requestGuarded = Effect.fn("EnvironmentRpc.request")(function* <
   });
   const session = yield* currentSession();
   yield* authorizeRequest(tag, input);
+  const check = legacyEditChecks[tag];
   const observer = yield* EnvironmentRpcRequestObserver;
   const method = session.client[tag] as (
     input: EnvironmentRpcInput<TTag>,
@@ -247,7 +253,22 @@ export const requestGuarded = Effect.fn("EnvironmentRpc.request")(function* <
     tag === ORCHESTRATION_V2_WS_METHODS.dispatchCommand ||
     tag === WS_METHODS.sideChatOpen ||
     tag === WS_METHODS.sideChatSend;
-  const operation = method(input);
+  const operation = check
+    ? check(session, input).pipe(
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () =>
+            Effect.fail(
+              new EnvironmentRpcUnavailableError({
+                environmentId: supervisor.target.environmentId,
+                message: `${supervisor.target.label} did not answer in time.`,
+                notSent: true,
+              }),
+            ),
+        }),
+        Effect.andThen(() => method(input)),
+      )
+    : method(input);
   return yield* (
     replayable && timings.commandAckTimeout !== undefined
       ? operation.pipe(
@@ -302,6 +323,45 @@ export function runStreamGuarded<TTag extends EnvironmentStreamCommandRpcTag>(
   );
 }
 
+/**
+ * Only a newer server checks the tree Git actually stages. On older ones check the list
+ * again just before sending. Turning a whole commit into an explicit file selection would
+ * add a local copy back after git rm --cached and stop Git finishing a merge.
+ */
+const checkReviewedPaths = Effect.fnUntraced(function* (
+  session: RpcSession,
+  input: EnvironmentRpcInput<"git.runStackedAction">,
+) {
+  if (!input.reviewedPaths || input.filePaths || input.resume) return;
+  const capabilities = yield* session.initialConfig.pipe(
+    Effect.map((config) => config.environment.capabilities),
+    Effect.orElseSucceed(() => undefined),
+  );
+  if (capabilities?.gitReviewedPaths) return;
+  const refused = (detail: string) =>
+    new GitCommandError({ operation: "review", command: "git commit", cwd: input.cwd, detail });
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const observer = yield* EnvironmentRpcRequestObserver;
+  const finish = yield* observer.observe({
+    environmentId: supervisor.target.environmentId,
+    method: WS_METHODS.vcsRefreshStatus,
+  });
+  const status = yield* session.client[WS_METHODS.vcsRefreshStatus]({ cwd: input.cwd }).pipe(
+    Effect.ensuring(finish),
+  );
+  const reviewed = new Set(input.reviewedPaths);
+  if (status.workingTree.files.some((file) => !reviewed.has(file.path)))
+    return yield* refused(
+      "More files changed before Git started. Nothing was committed. Review the changes and try again.",
+    );
+  if (
+    !status.workingTree.files.length &&
+    status.unfinishedWork?.kind === "merge" &&
+    !capabilities?.gitEmptyMerge
+  )
+    return yield* refused("Update SSHCode on this computer to finish a merge with no changes.");
+});
+
 /** How long a dropped git action waits for the connection to come back. */
 const GIT_ACTION_RESUME_WAIT = "10 minutes";
 /** A closing connection fails its calls just before it reports itself closed. */
@@ -325,6 +385,7 @@ export function runGitActionGuarded(input: EnvironmentRpcInput<"git.runStackedAc
   const nextSession = Effect.fnUntraced(function* (
     lost: RpcSession,
     cause: Cause.Cause<Failure>,
+    phase: "review" | "action",
   ): Effect.fn.Return<RpcSession, Failure, EnvironmentSupervisor.EnvironmentSupervisor> {
     const mayBeDropped =
       Cause.hasInterruptsOnly(cause) ||
@@ -345,6 +406,8 @@ export function runGitActionGuarded(input: EnvironmentRpcInput<"git.runStackedAc
       Effect.map(Option.flatten),
     );
     if (Option.isNone(next)) return yield* Effect.failCause(cause);
+    // A dropped review has sent nothing. Even older computers can start from the review again.
+    if (phase === "review") return next.value;
     const resumes = yield* next.value.initialConfig.pipe(
       Effect.map((config) => config.environment.capabilities.gitActionResume === true),
       Effect.orElseSucceed(() => false),
@@ -356,13 +419,22 @@ export function runGitActionGuarded(input: EnvironmentRpcInput<"git.runStackedAc
       resume ? { ...input, resume: true } : input,
     ).pipe(
       Stream.catchCause((cause) =>
-        Stream.unwrap(nextSession(session, cause).pipe(Effect.map((next) => follow(next, true)))),
+        Stream.unwrap(
+          nextSession(session, cause, "action").pipe(Effect.map((next) => follow(next, true))),
+        ),
+      ),
+    );
+  const start = (session: RpcSession): ActionStream =>
+    Stream.unwrap(
+      checkReviewedPaths(session, input).pipe(
+        Effect.map(() => follow(session, false)),
+        Effect.catchCause((cause) => nextSession(session, cause, "review").pipe(Effect.map(start))),
       ),
     );
   return Stream.unwrap(
     authorizeRequest(WS_METHODS.gitRunStackedAction, input).pipe(
       Effect.andThen(currentSession()),
-      Effect.map((session) => follow(session, false)),
+      Effect.map(start),
     ),
   ).pipe(
     Stream.withSpan("EnvironmentRpc.runStream", {

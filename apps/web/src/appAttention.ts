@@ -92,9 +92,11 @@ function isEndless(animation: Animation): boolean {
 const WORKING_MOTION =
   /^(aura-(?!sheen|meteor|flash|strike)|row-glow-|working-strip|live-(status|activity)-|session-box-(dab|wet-paint)$)/;
 /** At this rate a step moves these loops two pixels at most, usually less than one. */
-const MOTION_STEP_MS = 1000 / 30;
-/** The spinner is a strip of pictures with steps of its own, and only shares the start. */
-const STEPPED_MOTION = "working-strip";
+export const MOTION_STEP_MS = 1000 / 30;
+
+export function motionStep(time: number) {
+  return Math.round(time / MOTION_STEP_MS) * MOTION_STEP_MS;
+}
 
 /**
  * Moves a working loop 30 times a second, on steps it shares with every other one. Left alone
@@ -111,8 +113,10 @@ function pace(animation: Animation) {
   if (effect === null || typeof startTime !== "number" || !isEndless(animation)) return;
   const { duration, easing } = effect.getTiming();
   const steps = `steps(${Math.max(1, Math.round(Number(duration) / MOTION_STEP_MS))})`;
-  if (name !== STEPPED_MOTION && easing !== steps) effect.updateTiming({ easing: steps });
-  const shared = Math.round(startTime / MOTION_STEP_MS) * MOTION_STEP_MS;
+  // Strips already step once per picture. Stepping twice can skip a picture on rounding.
+  if (name !== "working-strip" && name !== "session-box-wet-paint" && easing !== steps)
+    effect.updateTiming({ easing: steps });
+  const shared = motionStep(startTime);
   if (Math.abs(shared - startTime) > 0.1) animation.startTime = shared;
 }
 
@@ -140,6 +144,13 @@ export function installAppAttentionMotionPause(): () => void {
   if (typeof document.getAnimations !== "function") return () => {};
   const held = new Set<Animation>();
   const hold = (animation: Animation) => {
+    // CSS owns both window and row visibility for these loops. Calling play()
+    // once overrides later CSS pauses when a row finishes or scrolls away.
+    if (
+      "animationName" in animation &&
+      /^(aura-|row-glow-|live-(status|activity)-)/.test(String(animation.animationName))
+    )
+      return;
     if (animation.playState !== "running" || !isEndless(animation)) return;
     animation.pause();
     held.add(animation);
@@ -165,6 +176,7 @@ export function installAppAttentionMotionPause(): () => void {
     const next = appHasAttention();
     if (next === attended) return;
     attended = next;
+    document.documentElement.toggleAttribute("data-live-motion-paused", !next);
     if (!next) {
       for (const animation of document.getAnimations()) hold(animation);
       document.addEventListener("animationstart", holdStarted, true);
@@ -185,6 +197,7 @@ export function installAppAttentionMotionPause(): () => void {
   return () => {
     unsubscribe();
     stopWatchingInput();
+    document.documentElement.removeAttribute("data-live-motion-paused");
     document.removeEventListener("animationstart", paceStarted, true);
     settleMotion = undefined;
     clearTimeout(settleTimer);

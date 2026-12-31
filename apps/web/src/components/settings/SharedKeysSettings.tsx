@@ -1,3 +1,6 @@
+import { keyNameLabel } from "@t3tools/client-runtime/secret-request";
+import { useAccountName } from "../../hooks/useAccountName";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import {
   MODELSCOPE_SHARED_KEY_ID,
   type EnvironmentId,
@@ -41,10 +44,11 @@ export function sharedKeyIdForLabel(label: string, existing: Iterable<string>): 
 /** Display names of the provider instances whose variables link each key. */
 export function sharedKeyUsers(
   providerInstances: ServerSettings["providerInstances"],
+  accountName: ReturnType<typeof useAccountName> = (_, label) => label,
 ): ReadonlyMap<string, ReadonlyArray<string>> {
   const users = new Map<string, string[]>();
   for (const [instanceId, instance] of Object.entries(providerInstances)) {
-    const name = instance.displayName ?? instanceId;
+    const name = accountName(instanceId, instance.displayName ?? instanceId, instance.driver);
     for (const variable of instance.environment ?? []) {
       if (variable.sharedKey === undefined) continue;
       const list = users.get(variable.sharedKey) ?? [];
@@ -105,7 +109,8 @@ export function SharedKeysSettings({
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const [adding, setAdding] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const users = sharedKeyUsers(providerInstances);
+  const hidden = usePrivacyMode();
+  const users = sharedKeyUsers(providerInstances, useAccountName());
   const entries = visibleSharedKeyEntries(sharedKeys, users);
   // The stored value round-trips as redacted; only a typed value replaces it.
   const keep = (id: string) => {
@@ -154,12 +159,13 @@ export function SharedKeysSettings({
       {expanded &&
         entries.map(([id, key]) => {
           const usedBy = users.get(id) ?? [];
+          const shownLabel = keyNameLabel(hidden, key.label, id);
           return (
             <SettingsRow
               key={id}
               title={
-                readOnly ? (
-                  key.label
+                readOnly || hidden ? (
+                  shownLabel
                 ) : (
                   <DraftInput
                     size="sm"
@@ -183,7 +189,7 @@ export function SharedKeysSettings({
                     value={key.valueRedacted ? "" : key.value}
                     configured={key.valueRedacted === true}
                     placeholder="Paste the key"
-                    aria-label={`Value of shared key ${key.label}`}
+                    aria-label={`Value of shared key ${shownLabel}`}
                     disabled={readOnly}
                     onCommit={(value) =>
                       updateSettings({ sharedKeys: { [id]: { label: key.label, value } } })
@@ -191,7 +197,7 @@ export function SharedKeysSettings({
                   />
                   {!readOnly && id in sharedKeys ? (
                     <RemoveSharedKeyButton
-                      label={key.label}
+                      label={shownLabel}
                       usedBy={usedBy}
                       onConfirm={() => updateSettings({ sharedKeys: { [id]: null } })}
                     />

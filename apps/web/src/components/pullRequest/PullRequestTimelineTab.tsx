@@ -1,3 +1,5 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { usePullRequestPerson } from "./pullRequestNames";
 import { useAtomCommand } from "~/state/use-atom-command";
 import type {
   EnvironmentId,
@@ -99,7 +101,7 @@ function TimelineBody({
 }
 
 function ActorName({ actor }: { actor: PullRequestActor | null }) {
-  return <span className="font-semibold text-foreground">{actor?.login ?? "ghost"}</span>;
+  return <span className="font-semibold text-foreground">{usePullRequestPerson(actor).login}</span>;
 }
 
 function TimelineMarker({
@@ -201,6 +203,7 @@ function ConversationCard({
   onOpen: OpenOnHost;
   reactions: ReactionSurface;
 }) {
+  const privateLabel = usePrivacyLabel();
   const editKey = pullRequestEditKey(reactions.environmentId, reactions.reference, {
     commentId: editable?.id ?? "",
   });
@@ -251,7 +254,7 @@ function ConversationCard({
               {event.path ? (
                 <span className="inline-flex min-w-0 items-center gap-1">
                   <FileCode2Icon aria-hidden className="size-3 shrink-0" />
-                  <span className="truncate">{event.path}</span>
+                  <span className="truncate">{privateLabel("File", event.path, event.path)}</span>
                 </span>
               ) : null}
             </PullRequestMetaLine>
@@ -487,6 +490,7 @@ function ReviewVerdictEvent({
   onOpen: OpenOnHost;
   reactions: ReactionSurface;
 }) {
+  const privateLabel = usePrivacyLabel();
   return (
     <div className="group relative mb-5 pl-12 [contain-intrinsic-block-size:48px] [content-visibility:auto]">
       {/* Pinned rather than centred: this row grows with a body, and a
@@ -532,7 +536,7 @@ function ReviewVerdictEvent({
               {event.path ? (
                 <span className="inline-flex min-w-0 items-center gap-1">
                   <FileCode2Icon aria-hidden className="size-3 shrink-0" />
-                  <span className="truncate">{event.path}</span>
+                  <span className="truncate">{privateLabel("File", event.path, event.path)}</span>
                 </span>
               ) : null}
             </PullRequestMetaLine>

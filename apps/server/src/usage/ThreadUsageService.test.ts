@@ -364,6 +364,17 @@ it.effect(
         assert.deepEqual(fresh.subagents, [
           { model: "claude-unknown-model", runs: 1, tokens: 500 },
         ]);
+        // The rows go only to who asks for them, from the same read.
+        assert.isUndefined(fresh.perSubagent);
+        const rows = yield* threadUsage.read({
+          threadId: mainId,
+          timeZone: "UTC",
+          perSubagent: true,
+        });
+        assert.deepEqual(rows, {
+          ...fresh,
+          perSubagent: [{ threadId: childId, costUsd: 0, unpricedTokens: 500 }],
+        });
         assert.isNotNull(fresh.weeklyShare);
         assert.isTrue(fresh.weeklyShare!.chats.some((entry) => entry.title === "Other Chat"));
         assert.equal(fresh.weeklyShare!.startsAt, restartedAt);
@@ -394,6 +405,15 @@ it.effect(
           timeZone: "UTC",
         });
         assert.isTrue(staleWhileRefreshing.refreshing);
+        // The provisional value is the actual earlier reading. Recomputing it
+        // would charge for the whole family twice and give old figures a new date.
+        assert.equal(staleWhileRefreshing.readAt, fresh.readAt);
+        const team = yield* threadUsage.read({
+          threadId: mainId,
+          timeZone: "UTC",
+          perSubagent: true,
+        });
+        assert.deepEqual(team, { ...rows, refreshing: true });
         assert.equal(staleWhileRefreshing.allTime.tokens.uncachedInputTokens, 1_400);
 
         const afterChange = yield* threadUsage.read({

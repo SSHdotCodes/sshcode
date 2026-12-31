@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, useState } from "react";
+import { createStore } from "zustand";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -18,6 +19,7 @@ let container: HTMLDivElement;
 let root: Root;
 let room = 0;
 let bannerHeight = 0;
+const overflow = createStore(() => false);
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -36,13 +38,16 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-function Chat({ chat, overflows }: { readonly chat: string; readonly overflows: boolean }) {
+function Chat({ chat }: { readonly chat: string }) {
   const [lane, setLane] = useState<HTMLElement | null>(null);
-  room = useBannerRoom(lane, chat, () => overflows, overflows);
+  room = useBannerRoom(lane, chat, overflow);
   return <div ref={setLane} />;
 }
 const show = (chat: string, overflows: boolean) =>
-  act(() => root.render(<Chat chat={chat} overflows={overflows} />));
+  act(() => {
+    overflow.setState(overflows);
+    root.render(<Chat chat={chat} />);
+  });
 const banner = (height: number) =>
   act(() => {
     bannerHeight = height;
@@ -73,4 +78,12 @@ it("leaves a long chat where it is, and gives each chat its own room", async () 
   expect(room).toBe(90);
   await show("long", true);
   expect(room).toBe(0);
+});
+
+it("makes room when the messages start fitting under an open banner", async () => {
+  await show("long", true);
+  await banner(90);
+  expect(room).toBe(0);
+  await act(() => overflow.setState(false));
+  expect(room).toBe(90);
 });

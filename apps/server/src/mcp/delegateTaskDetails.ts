@@ -1,8 +1,9 @@
-import type {
-  OrchestrationV2ProviderFailure,
-  OrchestratorMcpDelegateTaskResult,
-  RunId,
-  ThreadId,
+import {
+  OrchestratorMcpFailure,
+  type OrchestrationV2ProviderFailure,
+  type OrchestratorMcpDelegateTaskResult,
+  type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 
 /** Long ids the server needs. MCP handlers strip them and the context transfer ids: no tool takes one. */
@@ -21,7 +22,13 @@ export const delegateAttemptKey = (key: string, attempt: number): string =>
 export const reusedTaskKey = (taskId: string): string =>
   `clientRequestId already started ${taskId} with another brief, so nothing was started. Use a new one.`;
 
-const MAX_SUMMARY_BYTES = 16384;
+export const changedTaskWorkspace = (taskId: string) =>
+  new OrchestratorMcpFailure({
+    code: "invalid_request",
+    message: `${taskId} used another workspace. Use a new clientRequestId.`,
+  });
+
+export const MAX_SUMMARY_BYTES = 16384;
 const encoder = new TextEncoder();
 
 /** One page of a subagent's report; `nextOffset` is where task_status reads on. */
@@ -29,11 +36,13 @@ export const clipSummary = (
   summary: string,
   offset = 0,
 ): { readonly text: string; readonly nextOffset?: number } => {
-  const text = summary.slice(offset);
+  // Match t3_thread_read when a supplied offset lands inside a surrogate pair.
+  const start = (summary.codePointAt(offset - 1) ?? 0) > 0xffff ? offset - 1 : offset;
+  const text = summary.slice(start);
   if (Buffer.byteLength(text) <= MAX_SUMMARY_BYTES) return { text };
   // encodeInto stops at a whole Unicode code point and reports the UTF-16 offset.
   const { read } = encoder.encodeInto(text, new Uint8Array(MAX_SUMMARY_BYTES));
-  return { text: text.slice(0, read), nextOffset: offset + read };
+  return { text: text.slice(0, read), nextOffset: start + read };
 };
 
 type TaskFailure = NonNullable<OrchestratorMcpDelegateTaskResult["failure"]>;
@@ -66,10 +75,14 @@ export const compactDelegateTaskResult = (
     latestTerminalResultContextTransferId: _latestTransferId,
     latestTerminalRunId: _latestRunId,
     latestTerminalStatus,
+    latestTerminalSummary,
     ...rest
   } = result;
   const compact = {
     ...rest,
+    ...(latestTerminalSummary === undefined || (summaryOffset > 0 && rest.summary !== undefined)
+      ? {}
+      : { latestTerminalSummary }),
     ...(latestTerminalStatus === undefined || latestTerminalStatus === rest.status
       ? {}
       : { latestTerminalStatus }),
@@ -84,6 +97,6 @@ export const compactDelegateTaskResult = (
   };
 };
 
-/** A worktree was asked for a folder that is not a Git checkout, with no repositoryPath to use instead. */
+/** A worktree needs a commit to start from. */
 export const noWorktreeRefusalMessage = (folder: string): string =>
-  `No worktree: "${folder}" is not a Git checkout with a commit. Pass repositoryPath, or isolation: "shared" to work in that folder.`;
+  `No Git commit in "${folder}". Set repositoryPath to a checkout with a commit or isolation: "shared" to work there directly.`;

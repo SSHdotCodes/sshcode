@@ -186,3 +186,33 @@ it("takes a kept chat's popover card off the chat that is now on screen", async 
     canvas.container = wide;
   }
 });
+
+it("builds details once when opened and updates them when their data changes", async () => {
+  const handle = PopoverCreateHandle();
+  const details = vi.fn((density: string) => <p>{density} · Build</p>);
+  const show = (render: (density: string) => ReactNode) =>
+    act(async () =>
+      root.render(
+        <ThreadDetailsCard
+          threadRef={threadRef}
+          anchor={{ current: null }}
+          handle={handle}
+          onPresentationChange={() => {}}
+          defaultInlineOpen={false}
+        >
+          {render}
+        </ThreadDetailsCard>,
+      ),
+    );
+  await show(details);
+  expect.soft(details).not.toHaveBeenCalled();
+  await act(async () =>
+    useRightPanelStore.getState().setThreadPanelOpen(threadRef, "inline", true),
+  );
+  expect(container.querySelector("aside")?.textContent).toBe("full · Build");
+  await show(details);
+  expect(details).toHaveBeenCalledTimes(1);
+
+  await show((density) => <p>{density} · Test</p>);
+  expect(container.querySelector("aside")?.textContent).toBe("full · Test");
+});

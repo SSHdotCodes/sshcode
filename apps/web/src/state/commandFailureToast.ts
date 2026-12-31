@@ -1,3 +1,4 @@
+import { CONNECTION_DROPPED_MESSAGE } from "@t3tools/client-runtime/errors";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -16,19 +17,26 @@ import { stackedThreadToast } from "../components/ui/toastHelpers";
 export function toastCommandFailure(
   result: AtomCommandResult<unknown, unknown>,
   title: string,
-  options: { readonly cutOffToo?: boolean } = {},
+  options: { readonly cutOffToo?: boolean; readonly hiddenTitle?: string } = {},
 ): void {
   if (result._tag !== "Failure") return;
-  if (isAtomCommandInterrupted(result)) {
-    if (options.cutOffToo) toastManager.add(stackedThreadToast({ type: "error", title }));
-    return;
-  }
-  const error = squashAtomCommandFailure(result);
+  const interrupted = isAtomCommandInterrupted(result);
+  if (interrupted && !options.cutOffToo) return;
+  const error = interrupted ? undefined : squashAtomCommandFailure(result);
+  const reason = error instanceof Error && error.message.trim() ? error.message : undefined;
+  // Server details can quote a path, account or ref. Keep them for Copy and leave
+  // the standard lost-reply warning intact.
+  const hideReason = reason !== undefined && reason !== CONNECTION_DROPPED_MESSAGE;
+  const whenNamesHidden = {
+    ...(options.hiddenTitle ? { title: options.hiddenTitle } : {}),
+    ...(hideReason ? { description: "Error details hidden." } : {}),
+  };
   toastManager.add(
     stackedThreadToast({
       type: "error",
       title,
-      ...(error instanceof Error && error.message.trim() ? { description: error.message } : {}),
+      description: reason,
+      ...(hideReason || options.hiddenTitle ? { data: { whenNamesHidden } } : {}),
     }),
   );
 }

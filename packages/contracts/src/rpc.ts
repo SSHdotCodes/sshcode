@@ -55,6 +55,8 @@ import {
 import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
 import {
   AgentMcpServers,
+  McpServerCheck,
+  McpServerCheckInput,
   AgentToolsList,
   AgentToolsListError,
   AgentToolsListInput,
@@ -207,6 +209,8 @@ import {
   GitActionProgressEvent,
   VcsSwitchRefInput,
   VcsSwitchRefResult,
+  VcsUndoCommitInput,
+  VcsUndoCommitResult,
   GitCommandError,
   VcsCreateRefInput,
   VcsCreateRefResult,
@@ -359,6 +363,9 @@ import {
   ProjectSearchEntriesResult,
   ProjectWriteFileError,
   ProjectSaveFileInput,
+  ProjectChangeEntryError,
+  ProjectChangeEntryInput,
+  ProjectChangeEntryResult,
   ProjectWriteFileResult,
 } from "./project.ts";
 import {
@@ -463,6 +470,7 @@ import {
 import { WrappedReadError, WrappedReadInput, WrappedYear } from "./wrapped.ts";
 import {
   StorageCleanupReport,
+  StorageUse,
   StorageCleanupInput,
   StorageMaintenanceError,
   ServerSettings,
@@ -525,6 +533,7 @@ export const WS_METHODS = {
   projectsSearchContents: "projects.searchContents",
   projectsSearchEntries: "projects.searchEntries",
   projectsWriteFile: "projects.writeFile",
+  projectsChangeEntry: "projects.changeEntry",
   projectsMutate: "projects.mutate",
   projectsEnsureScratch: "projects.ensureScratch",
   projectsCreateNew: "projects.createNew",
@@ -624,6 +633,7 @@ export const WS_METHODS = {
   vcsRemoveWorktree: "vcs.removeWorktree",
   vcsCreateRef: "vcs.createRef",
   vcsSwitchRef: "vcs.switchRef",
+  vcsUndoCommit: "vcs.undoCommit",
   vcsInit: "vcs.init",
 
   // Git workflow methods
@@ -684,6 +694,7 @@ export const WS_METHODS = {
   serverRefreshProviders: "server.refreshProviders",
   toolsList: "tools.list",
   toolsAgentMcpServers: "tools.agentMcpServers",
+  toolsCheckMcpServer: "tools.checkMcpServer",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
@@ -692,6 +703,7 @@ export const WS_METHODS = {
   serverRemoveKeybinding: "server.removeKeybinding",
   serverRunStorageCleanup: "server.runStorageCleanup",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
+  serverGetStorageUse: "server.getStorageUse",
   serverGetSettings: "server.getSettings",
   serverGetXPostPreview: "server.getXPostPreview",
   serverGetBenchmarkFeed: "server.getBenchmarkFeed",
@@ -1004,6 +1016,12 @@ const WsAgentMcpServersRpc = Rpc.make(WS_METHODS.toolsAgentMcpServers, {
   error: EnvironmentAuthorizationError,
 });
 
+const WsCheckMcpServerRpc = Rpc.make(WS_METHODS.toolsCheckMcpServer, {
+  payload: McpServerCheckInput,
+  success: McpServerCheck,
+  error: Schema.Union([AgentToolsListError, ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
 const WsToolsListRpc = Rpc.make(WS_METHODS.toolsList, {
   payload: AgentToolsListInput,
   success: AgentToolsList,
@@ -1018,6 +1036,12 @@ const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup
     StorageMaintenanceError,
     EnvironmentAuthorizationError,
   ]),
+});
+const WsServerGetStorageUseRpc = Rpc.make(WS_METHODS.serverGetStorageUse, {
+  /** `measure` also reads the size of every folder, which can take minutes. */
+  payload: Schema.Struct({ measure: Schema.optionalKey(Schema.Boolean) }),
+  success: StorageUse,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
 const WsServerGetStorageCleanupReportRpc = Rpc.make(WS_METHODS.serverGetStorageCleanupReport, {
   payload: Schema.Struct({}),
@@ -1059,7 +1083,7 @@ const WsServerPrepareAutoModelRpc = Rpc.make(WS_METHODS.serverPrepareAutoModel, 
 
 /** Null without a router. Only on servers with the `autoModelRouting` capability. */
 const WsServerGetAutoModelReportRpc = Rpc.make(WS_METHODS.serverGetAutoModelReport, {
-  payload: Schema.Struct({ since: IsoDateTime }),
+  payload: Schema.Struct({ since: IsoDateTime, forPicks: Schema.optionalKey(Schema.Boolean) }),
   success: Schema.NullOr(AutoModelReport),
   error: EnvironmentAuthorizationError,
 });
@@ -1631,6 +1655,12 @@ const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   error: Schema.Union([ProjectWriteFileError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectsChangeEntryRpc = Rpc.make(WS_METHODS.projectsChangeEntry, {
+  payload: ProjectChangeEntryInput,
+  success: ProjectChangeEntryResult,
+  error: Schema.Union([ProjectChangeEntryError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsMutateRpc = Rpc.make(WS_METHODS.projectsMutate, {
   payload: ProjectMutation,
   success: Project,
@@ -1848,7 +1878,7 @@ const WsDraftsWriteRpc = Rpc.make(WS_METHODS.draftsWrite, {
 });
 
 const WsComposerPersonalWordsRpc = Rpc.make(WS_METHODS.composerPersonalWords, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ preview: Schema.optionalKey(Schema.Boolean) }),
   success: ComposerPersonalWords,
   error: Schema.Union([DraftSyncError, EnvironmentAuthorizationError]),
 });
@@ -2066,6 +2096,12 @@ const WsVcsCreateRefRpc = Rpc.make(WS_METHODS.vcsCreateRef, {
 const WsVcsSwitchRefRpc = Rpc.make(WS_METHODS.vcsSwitchRef, {
   payload: VcsSwitchRefInput,
   success: VcsSwitchRefResult,
+  error: Schema.Union([GitCommandError, EnvironmentAuthorizationError]),
+});
+
+const WsVcsUndoCommitRpc = Rpc.make(WS_METHODS.vcsUndoCommit, {
+  payload: VcsUndoCommitInput,
+  success: VcsUndoCommitResult,
   error: Schema.Union([GitCommandError, EnvironmentAuthorizationError]),
 });
 
@@ -2742,6 +2778,7 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerRefreshProvidersRpc,
   WsToolsListRpc,
   WsAgentMcpServersRpc,
+  WsCheckMcpServerRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
@@ -2765,6 +2802,7 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerRemoveKeybindingRpc,
   WsServerRunStorageCleanupRpc,
   WsServerGetStorageCleanupReportRpc,
+  WsServerGetStorageUseRpc,
   WsServerGetSettingsRpc,
   WsServerGetXPostPreviewRpc,
   WsServerGetBenchmarkFeedRpc,
@@ -2881,6 +2919,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsProjectsEnsureScratchRpc,
   WsProjectsCreateNewRpc,
   WsProjectsWriteFileRpc,
+  WsProjectsChangeEntryRpc,
   WsProjectsMutateRpc,
   WsShellOpenInEditorRpc,
   WsShellMacAppStatusRpc,
@@ -2952,6 +2991,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsVcsRemoveWorktreeRpc,
   WsVcsCreateRefRpc,
   WsVcsSwitchRefRpc,
+  WsVcsUndoCommitRpc,
   WsVcsInitRpc,
   WsReviewGetDiffPreviewRpc,
   WsReviewGetDiffFileContentsRpc,

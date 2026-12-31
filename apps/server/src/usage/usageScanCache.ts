@@ -20,6 +20,8 @@ import type {
   UsageRecord,
   UsageSpeed,
 } from "@t3tools/provider-core/server/usage";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { GUARD_LENGTH, type TranscriptParsePosition } from "./usageTranscriptReader.ts";
@@ -35,17 +37,19 @@ import { UsageSessionDetail } from "./usageSessionDetails.ts";
 // v6: response timing and request/link reducer state; older live files re-read once.
 // v7: Grok keys include turn time. Re-read old Grok files to recover resumed turns.
 // v8: Claude records carry hour-long cache writes, which cost more. Re-read Claude files once.
-const USAGE_SCAN_CACHE_VERSION = 8 as const;
+// v9: Codex uses the running total to distinguish equal replies from replays.
+const USAGE_SCAN_CACHE_VERSION = 9 as const;
 const SPEED_COMPATIBLE_SINCE_VERSION = 4;
 
 /**
  * Each cache version writes its own file in the state directory. An older
  * server sharing that directory cannot read a newer cache and would replace
  * it, dropping saved usage for deleted transcripts. Separate files keep both.
- * A v8 server reads older history once, when its own file is missing.
+ * A v9 server reads older history once, when its own file is missing.
  */
-export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v8.json";
+export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v9.json";
 export const LEGACY_SCAN_CACHE_FILE_NAMES = [
+  "usage-scan-cache-v8.json",
   "usage-scan-cache-v7.json",
   "usage-scan-cache-v6.json",
   "usage-scan-cache-v5.json",
@@ -78,6 +82,24 @@ export interface CachedFile {
 }
 
 export type ScanCache = Map<string, CachedFile>;
+
+/** A transcript nobody wrote to for this long is taken for finished. */
+export const SETTLED_AFTER_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The entry without what only an active transcript needs to be read on, or the same entry. The
+ * parse positions of finished Claude transcripts took more memory than the usage read from them.
+ */
+export function settleEntry(
+  entry: CachedFile,
+  format: TranscriptUsageFormat<unknown> | undefined,
+  now: number,
+): CachedFile {
+  const saved = entry.position.state;
+  if (saved === null || now - entry.mtimeMs < SETTLED_AFTER_MS) return entry;
+  const state = format?.state?.settled?.(saved) ?? saved;
+  return state === saved ? entry : { ...entry, position: { ...entry.position, state } };
+}
 
 /** At the same modification time, prefer the larger read. */
 export function isLaterRead(a: Pick<CachedFile, "mtimeMs" | "size">, b: CachedFile): boolean {
@@ -225,47 +247,129 @@ export function encodeScanCache(cache: ScanCache): SerializedCache {
   };
 }
 
+// Newlines separate whole entries without changing the JSON document. JSON.stringify
+// escapes newlines in strings, so even unusual paths cannot introduce a boundary.
+const FILES_START = ',"files":{\n';
+const FILES_END = "\n}}";
+const FILE_SEPARATOR = ",\n";
+const CACHE_BATCH_CHARS = 256 * 1024;
+
+const toJsonBytes = (value: unknown) => Buffer.from(JSON.stringify(value));
+const NOTHING = Buffer.alloc(0);
+const SEPARATOR = Buffer.from(FILE_SEPARATOR);
+const COLON = Buffer.from(":");
+
+/** A saved document, and where each entry's JSON lies in it. */
+export interface ScanCacheDocument {
+  readonly bytes: Uint8Array;
+  readonly ranges: WeakMap<CachedFile, readonly [start: number, end: number]>;
+}
+
 /**
- * Returns a function that serialises the cache to JSON text, re-encoding only
- * the entries that changed since its last call. Call it once per persist.
+ * Returns a function that serialises the cache, re-encoding only the entries that changed since
+ * `previous`. Pass that only while the file still holds exactly those bytes.
  *
  * Writes the same document as `encodeScanCache`. Most entries never change
  * between scans, and encoding all of them made each persist cost close to a
  * second on a large cache. Entries are replaced, never mutated, when their file
- * changes, so an entry's JSON is memoised by identity. The intern tables only
- * grow, so a memoised entry's indexes stay valid; a pruned entry can leave an
+ * changes, so an entry found in `previous` by identity is copied from there: the
+ * file itself is the memo, which held as text was another 67 MB. The intern tables
+ * only grow, so a copied entry's indexes stay valid; a pruned entry can leave an
  * unused string behind until the next process start.
  */
-export function makeScanCacheWriter(): (
-  cache: ScanCache,
-  extra: Readonly<Record<string, unknown>>,
-) => string {
+export function makeScanCacheWriter() {
   const tables = makeInternTables();
-  const fragments = new WeakMap<CachedFile, string>();
-  return (cache, extra) => {
-    const files: string[] = [];
-    for (const [path, entry] of cache) {
-      let fragment = fragments.get(entry);
-      if (fragment === undefined) {
-        fragment = JSON.stringify(serializeFile(entry, tables));
-        fragments.set(entry, fragment);
-      }
-      files.push(`${JSON.stringify(path)}:${fragment}`);
+  return Effect.fnUntraced(function* (
+    cache: ScanCache,
+    extra: Readonly<Record<string, unknown>>,
+    previous?: ScanCacheDocument,
+  ) {
+    const files: Array<readonly [entry: CachedFile, key: Uint8Array, json: Uint8Array]> = [];
+    let size = 0;
+    let encoded = 0;
+    // A copy, because scans go on between the batches.
+    for (const [path, entry] of Array.from(cache)) {
+      const range = previous?.ranges.get(entry);
+      const fragment =
+        range === undefined
+          ? toJsonBytes(serializeFile(entry, tables))
+          : previous!.bytes.subarray(...range);
+      const key = Buffer.concat([
+        files.length === 0 ? NOTHING : SEPARATOR,
+        toJsonBytes(path),
+        COLON,
+      ]);
+      files.push([entry, key, fragment]);
+      size += key.length + fragment.length;
+      if (range !== undefined) continue;
+      encoded += fragment.length;
+      if (encoded < CACHE_BATCH_CHARS) continue;
+      encoded = 0;
+      yield* Effect.yieldNow;
     }
     // Encoded after the files, which may have added to the intern tables.
-    const head = JSON.stringify({
+    const head = toJsonBytes({
       ...extra,
       version: USAGE_SCAN_CACHE_VERSION,
       models: tables.models,
       sessions: tables.sessions,
     });
-    return `${head.slice(0, -1)},"files":{${files.join(",")}}}`;
-  };
+    const start = Buffer.concat([head.subarray(0, -1), Buffer.from(FILES_START)]);
+    const end = Buffer.from(FILES_END);
+    const bytes = Buffer.allocUnsafeSlow(start.length + size + end.length);
+    const ranges: ScanCacheDocument["ranges"] = new WeakMap();
+    let offset = start.copy(bytes);
+    for (const [entry, key, json] of files) {
+      bytes.set(key, offset);
+      offset += key.length;
+      bytes.set(json, offset);
+      ranges.set(entry, [offset, offset + json.length]);
+      offset += json.length;
+    }
+    end.copy(bytes, offset);
+    return { bytes, ranges } satisfies ScanCacheDocument;
+  });
 }
 
 function isRecordArray(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
 }
+
+const parseJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+export const readScanCache = Effect.fnUntraced(function* (
+  raw: string,
+  formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
+  options?: { readonly mergingInto: ReadonlyMap<string, CachedFile> },
+) {
+  const boundary = raw.indexOf(FILES_START);
+  if (boundary < 0 || !raw.endsWith(FILES_END)) {
+    // Older writers emitted a single compact line.
+    const header = yield* parseJson(raw);
+    return { header, cache: decodeScanCache(header, formats, options) };
+  }
+
+  // A large JSON.parse followed by validating every reducer state can stall
+  // chat streaming for a second. Yield between complete files, and only
+  // publish the result once even the last batch has parsed successfully.
+  const header = yield* parseJson(raw.slice(0, boundary) + "}");
+  const now = yield* Clock.currentTimeMillis;
+  const cache: ScanCache = new Map();
+  const end = raw.length - FILES_END.length;
+  let start = boundary + FILES_START.length;
+  while (start < end) {
+    const next = raw.indexOf(FILE_SEPARATOR, start + CACHE_BATCH_CHARS);
+    const files = yield* parseJson("{" + raw.slice(start, next < 0 ? end : next) + "}");
+    if (typeof header === "object" && header !== null) {
+      for (const [path, entry] of decodeScanCache({ ...header, files }, formats, options))
+        cache.set(path, settleEntry(entry, formats.get(entry.provider), now));
+    }
+    if (next < 0) break;
+    start = next + FILE_SEPARATOR.length;
+    yield* Effect.yieldNow;
+  }
+  return { header, cache };
+});
 
 /**
  * Rebuilds the cache from a parsed document.
@@ -421,10 +525,12 @@ export function decodeScanCache(
     ) {
       continue;
     }
-    // Keep deleted history. Invalidate live files missing timing, Grok files that may
-    // have collapsed turns, and Claude files without cache lifetimes; nothing else re-reads.
+    // Keep deleted history. Only re-read live files affected by each format change.
     const legacy =
-      version < 6 || (entry.p === "grok" && version < 7) || (entry.p === "claude" && version < 8);
+      version < 6 ||
+      (entry.p === "grok" && version < 7) ||
+      (entry.p === "claude" && version < 8) ||
+      (entry.p === "codex" && version < 9);
     // A corrupt state disqualifies the entry: resuming with it would attach
     // appended usage to the wrong model or replay fork-copied history.
     if (!legacy && !isValidState.get(entry.p)?.(entry.cs)) continue;

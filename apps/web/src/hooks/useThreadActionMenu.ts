@@ -1,3 +1,4 @@
+import { copyNavigationName } from "../components/copyNavigationName";
 import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
 import { settleAndAdvance } from "../settleAndAdvance";
 import { chatDeletionQuestion } from "../worktreeCleanup";
@@ -40,6 +41,7 @@ import { useCallback, useMemo } from "react";
 import { resolveSnoozePresets } from "../components/Sidebar.snooze";
 import {
   archiveActionLabel,
+  monitorsToStop,
   buildThreadActionMenuItems,
   threadActionRequiresOperate,
   type ThreadActionMenuId,
@@ -158,19 +160,6 @@ export function useThreadActionMenu(input: {
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
   const privateLabel = usePrivacyLabel();
-  const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
-    onCopy: ({ path }) => {
-      toastManager.add({ type: "success", title: "Path copied", description: path });
-    },
-    onError: (error) => failureToast("Could not copy path", error),
-  });
-  const { copyToClipboard: copyBranchToClipboard } = useCopyToClipboard<{ branch: string }>({
-    target: "branch name",
-    onCopy: ({ branch }) => {
-      toastManager.add({ type: "success", title: "Branch copied", description: branch });
-    },
-    onError: (error) => failureToast("Could not copy branch", error),
-  });
   const { copyToClipboard: copyThreadIdToClipboard } = useCopyToClipboard<{ threadId: ThreadId }>({
     onCopy: ({ threadId }) => {
       toastManager.add({ type: "success", title: "Chat ID copied", description: threadId });
@@ -212,7 +201,7 @@ export function useThreadActionMenu(input: {
           canExport: serverConfigs.get(threadRef.environmentId)?.saveFiles === true,
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
           operateRefusal: readOperateRefusal(threadRef.environmentId),
-          branch: thread.branch ?? null,
+          branch: thread.branch ? privateLabel("Branch", thread.branch, thread.branch) : null,
           projectFilter: null,
           hasProject:
             threadProject !== undefined &&
@@ -231,7 +220,8 @@ export function useThreadActionMenu(input: {
           canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
-          monitorCount: thread.longRunningWork?.monitorCount ?? 0,
+          longRunningWork: thread.longRunningWork,
+          pendingBackgroundTasks: thread.pendingBackgroundTasks,
           supports,
           snoozePresets,
         });
@@ -250,7 +240,7 @@ export function useThreadActionMenu(input: {
           botsView.active && botForThread(botsView, threadRef.threadId) === undefined
             ? botsView.list.map((bot) => ({
                 id: `${SEND_TO_BOT_PREFIX}${bot.id}`,
-                label: sendToBotLabel(bot.name),
+                label: sendToBotLabel(privateLabel("Bot", bot.id, bot.name)),
                 icon: "bots",
               }))
             : [];
@@ -502,12 +492,12 @@ export function useThreadActionMenu(input: {
               );
               return;
             }
-            copyPathToClipboard(workspacePath, { path: workspacePath });
+            void copyNavigationName("Path", workspacePath);
             return;
           }
           case "copy-branch":
             if (thread.branch) {
-              copyBranchToClipboard(thread.branch, { branch: thread.branch });
+              void copyNavigationName("Branch", thread.branch);
             }
             return;
           case "copy-thread-id":
@@ -522,7 +512,7 @@ export function useThreadActionMenu(input: {
                 api.dialogs.confirm(
                   archiveActionLabel(
                     `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"`,
-                    thread.longRunningWork?.monitorCount,
+                    thread,
                   ) + "?",
                 ),
               );
@@ -530,6 +520,7 @@ export function useThreadActionMenu(input: {
             }
             let didArchive = false;
             const result = await archiveThread(threadRef, {
+              stopsMonitors: monitorsToStop(thread),
               onArchived: () => {
                 didArchive = true;
               },
@@ -578,8 +569,6 @@ export function useThreadActionMenu(input: {
       confirmThreadArchive,
       confirmThreadDelete,
       confirmAndUnpinThread,
-      copyBranchToClipboard,
-      copyPathToClipboard,
       copyThreadIdToClipboard,
       deleteThread,
       handleNewThread,

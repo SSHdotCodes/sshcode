@@ -46,6 +46,56 @@ describe("fuzzy chat title search", () => {
       threadSearchItems: items,
     }).flatMap((group) => group.items);
 
+  it("reuses the visible chat ranking while rendering the next keystroke", () => {
+    const context = vi.fn(() => ["Export"]);
+    const notes = {
+      ...item("notes", "Release notes", 1),
+      get searchAboutTerms() {
+        return context();
+      },
+    };
+    const chats = [notes];
+    expect(search(chats, "exp")).toEqual([notes]);
+    expect(search(chats, "expr")).toEqual([]);
+    context.mockClear();
+    expect(search(chats, "exp")).toEqual([notes]);
+    expect(context).not.toHaveBeenCalled();
+    // A fresh set of results must be ranked even for the same text.
+    expect(search([{ ...notes, searchAboutTerms: ["Imports"] }], "exp")).toEqual([]);
+  });
+
+  it("finds a worktree after replacing a digit with its full-width form", () => {
+    const notes = { ...item("notes", "Release notes", 1), searchAboutTerms: ["v２"] };
+    const chats = [notes];
+    expect(search(chats, "v2")).toEqual([]);
+    expect(search(chats, "v２")).toEqual([notes]);
+    expect(search(chats, "v2")).toEqual([]);
+  });
+
+  it("keeps the whole word above newer fragments when a computer answers", () => {
+    const recent = { ...item("recent", "Compass on phones", 2), activityAt: "2026-11-20" };
+    const word = { ...item("word", "Pass comparison", 1), activityAt: "2026-10-20" };
+    const exact = { ...item("exact", "Pass", 0), activityAt: "2026-10-01" };
+    const remote = {
+      ...exact,
+      threadContentMatch: {
+        query: "pass",
+        source: "user" as const,
+        snippet: "",
+        about: true,
+        literal: true,
+        matchStrength: 3,
+      },
+    };
+    for (const last of [exact, remote]) {
+      expect(search([recent, word, last], "pass").map((row) => row.value)).toEqual([
+        "exact",
+        "word",
+        "recent",
+      ]);
+    }
+  });
+
   it("puts the whole title first even before the message search answers", () => {
     const recent = { ...item("recent", "Garden planner notes", 2), activityAt: "2026-11-20" };
     const exact = { ...item("exact", "Garden planner", 1), activityAt: "2026-10-20" };

@@ -3,12 +3,14 @@ export function makeThreadSearchContextMatcher(query: string): (field: string) =
   const fold = (text: string) =>
     text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim().replace(/\s+/g, " ");
   const phrase = fold(query);
+  if (!phrase) return () => false;
+  // With one word, every prefix match is already a substring. Keep punctuation literal too.
+  if (!phrase.includes(" ") || /[^\p{L}\p{N}\s]/u.test(phrase))
+    return (field) => fold(field).includes(phrase);
   const terms = phrase.match(/[\p{L}\p{N}]+/gu) ?? [];
   return (field) => {
-    if (!phrase) return false;
     const normalized = fold(field);
     if (normalized.includes(phrase)) return true;
-    if (terms.length === 0 || /[^\p{L}\p{N}\s]/u.test(phrase)) return false;
     const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
     return terms.every((term) => words.some((word) => word.startsWith(term)));
   };
@@ -130,7 +132,16 @@ function scanThreadSearchOccurrences(text: string, query: string, offsets?: numb
   return count;
 }
 
-export function countThreadSearchOccurrences(text: string, query: string): number {
+// The written path is another way to find a chip. If its visible label
+// already matches, the ordinary text search accounts for that occurrence.
+export type ThreadSearchSegment = string | { readonly filePath: string; readonly label: string };
+
+export function countThreadSearchOccurrences(text: ThreadSearchSegment, query: string): number {
+  if (typeof text !== "string")
+    return Number(
+      scanThreadSearchOccurrences(text.filePath, query) > 0 &&
+        !scanThreadSearchOccurrences(text.label, query),
+    );
   return scanThreadSearchOccurrences(text, query);
 }
 
@@ -259,4 +270,34 @@ export function focusThreadSearchSnippet(
   const code = snippet.charCodeAt(start);
   if (code >= 0xdc00 && code <= 0xdfff) start += 1;
   return `…${snippet.slice(start)}`;
+}
+
+/** The reason a chat matched. A model can supply one word and a message the rest. */
+export function threadSearchExcerpt(
+  match: {
+    readonly messageId?: string | null;
+    readonly matchedPullRequest?: string;
+    readonly matchedHarness?: string;
+    readonly matchedModel?: string;
+    readonly source: "user" | "assistant";
+    readonly snippet: string;
+    readonly titleCorrection?: string;
+  },
+  query: string,
+  compact = false,
+) {
+  const { matchedPullRequest, matchedHarness, matchedModel } = match;
+  if (matchedPullRequest) return { label: "PR", text: matchedPullRequest };
+  const context = [matchedHarness, matchedModel].filter(Boolean).join(" · ");
+  if (context && !match.messageId) {
+    return { label: matchedHarness ? "Harness:" : "Model:", text: context };
+  }
+  if (match.messageId === null) return null;
+  const text = focusThreadSearchSnippet(
+    match.snippet,
+    match.titleCorrection ?? query,
+    compact ? 6 : undefined,
+  );
+  if (context) return { label: null, text: `${context} · ${text}` };
+  return { label: match.source === "user" ? "You:" : compact ? null : "Agent:", text };
 }

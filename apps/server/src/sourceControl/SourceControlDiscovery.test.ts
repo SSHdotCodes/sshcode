@@ -568,6 +568,15 @@ it.effect(
           }),
         ),
       );
+      yield* fs.writeFileString(path.join(cwd, ".git/info/exclude"), "feature.txt\n");
+      yield* fs.writeFileString(path.join(cwd, "feature.txt"), "private settings\n");
+      const attempt = yield* Effect.exit(provider.checkoutChangeRequest({ cwd, reference: "42" }));
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(cwd, "feature.txt")),
+        "private settings\n",
+      );
+      assert.equal(attempt._tag, "Failure");
+      yield* fs.remove(path.join(cwd, "feature.txt"));
       yield* provider.checkoutChangeRequest({
         cwd,
         reference: "https://forgejo.test/reviewer/project/pulls/42",
@@ -642,7 +651,12 @@ it.effect(
         yield* fs.readFileString(path.join(cwd, "feature.txt")),
         "pull request change\n",
       );
-      assert.deepStrictEqual(fetched, [source, source, "git@forgejo.test:reviewer/project.git"]);
+      assert.deepStrictEqual(fetched, [
+        source,
+        source,
+        source,
+        "git@forgejo.test:reviewer/project.git",
+      ]);
     }).pipe(
       Effect.scoped,
       Effect.provide(

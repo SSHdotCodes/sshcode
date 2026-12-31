@@ -29,6 +29,5 @@ export function useUsageLimitsFocus(): string | null {
   );
 }
 
-/** The DOM id of a plan's section on the Limits tab. */
-export const usageLimitsPlanId = (plan: string) =>
-  `usage-limits-plan-${plan.replace(/[^a-zA-Z0-9]+/gu, "-")}`;
+/** Distinct instance slugs such as code_one and code-one must have distinct targets. */
+export const usageLimitsPlanId = (plan: string) => `usage-limits-plan-${encodeURIComponent(plan)}`;

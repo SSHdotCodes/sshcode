@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { type RunId } from "@t3tools/contracts";
 import { flushSync } from "react-dom";
 import {
@@ -186,6 +187,7 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
   const listRef = useRef<HTMLDivElement>(null);
   const shown = useRowsNearView(listRef, rows.length);
 
+  const privateLabel = usePrivacyLabel();
   const renderRow = ({ node, depth }: ShownRow) => {
     const leftPadding = 8 + depth * 14;
     if (node.kind === "directory") {
@@ -212,7 +214,7 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
             icon={isExpanded ? Folder : FolderClosed}
           />
           <span className="truncate font-mono text-2xs text-muted-foreground/90 group-hover:text-foreground/90">
-            {node.name}
+            {privateLabel("Folder", node.path, node.name)}
           </span>
           {hasNonZeroStat(node.stat) && (
             <span className="ml-auto shrink-0 font-mono text-3xs tabular-nums">
@@ -249,7 +251,7 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
           className="size-3.5 text-muted-foreground/70"
         />
         <span className="flex min-w-0 font-mono text-xs text-foreground/85 group-hover:text-foreground">
-          <MiddleTruncate value={node.name} />
+          <MiddleTruncate value={privateLabel("File", node.path, node.name)} />
         </span>
         {node.stat && (
           <span className="ml-auto shrink-0 font-mono text-3xs tabular-nums">

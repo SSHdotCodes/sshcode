@@ -1,7 +1,7 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { KnownTerminalSession } from "@t3tools/client-runtime/state/terminal";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -21,8 +21,19 @@ function Drawer({ listedIds }: { listedIds: string[] }) {
   return null;
 }
 
-function View({ listedIds }: { listedIds: string[] | null }) {
-  useForgetClosedTerminalIds(THREAD_REF, listedIds);
+function View({ listedIds, shellId }: { listedIds: string[] | null; shellId?: string }) {
+  const sessions = useMemo(
+    () =>
+      listedIds?.map(
+        (terminalId) =>
+          ({
+            target: { ...THREAD_REF, terminalId },
+            state: { summary: { terminalId, shellId: shellId && `${terminalId}/${shellId}` } },
+          }) as unknown as KnownTerminalSession,
+      ) ?? null,
+    [listedIds, shellId],
+  );
+  useForgetClosedTerminalIds(THREAD_REF, sessions);
   return listedIds === null ? null : <Drawer listedIds={listedIds} />;
 }
 
@@ -67,10 +78,11 @@ const server = (serverStart: string | null = null) => {
 };
 
 let renderer: ReactTestRenderer;
-const list = (listedIds: string[] | null) =>
+const list = (listedIds: string[] | null, shellId?: string) =>
   act(async () => {
-    if (renderer) renderer.update(<View listedIds={listedIds} />);
-    else renderer = create(<View listedIds={listedIds} />);
+    const view = <View listedIds={listedIds} {...(shellId ? { shellId } : {})} />;
+    if (renderer) renderer.update(view);
+    else renderer = create(view);
   });
 const tabs = () =>
   selectThreadTerminalUiState(
@@ -108,6 +120,16 @@ it("shows a terminal opened on another device under a number closed here", async
       scopedThreadKey(THREAD_REF)
     ],
   ).toBeUndefined();
+});
+
+it("shows the shell another device started in place of the one closed here", async () => {
+  await list(["term-1", "term-2"], "first");
+  await act(async () => useTerminalUiStateStore.getState().closeTerminal(THREAD_REF, "term-2"));
+  await list(["term-1", "term-2"], "first");
+  expect(tabs()).toEqual(["term-1"]);
+  // The server leaves it running, as the close named the shell before. It must not run unseen.
+  await list(["term-1", "term-2"], "second");
+  expect(tabs()).toEqual(["term-1", "term-2"]);
 });
 
 it("keeps a terminal hidden that was closed before the server listed it", async () => {

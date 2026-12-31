@@ -408,6 +408,7 @@ function ThreadPullRequestMiniListItem({
   onOpenPullRequest?: ((event: MouseEvent<HTMLAnchorElement>, url: string) => void) | undefined;
   children?: ReactNode;
 }) {
+  const privateLabel = usePrivacyLabel();
   const Icon = presentation?.Icon ?? PullRequestGlyph.pullRequest;
   const content = (
     <>
@@ -416,7 +417,7 @@ function ThreadPullRequestMiniListItem({
         className={cn("size-3 shrink-0", presentation?.toneClassName ?? "stroke-muted-foreground")}
       />
       <span className="shrink-0 font-mono tabular-nums">#{number}</span>
-      <span className="min-w-0 truncate text-foreground/75">{title}</span>
+      <span className="min-w-0 truncate text-foreground/75">{privateLabel("PR", url, title)}</span>
       {children}
     </>
   );
@@ -443,19 +444,21 @@ function ThreadPullRequestMiniListItem({
 export function prStatusIndicator(
   pr: ThreadPr,
   provider: VcsStatusResult["sourceControlProvider"] | null | undefined,
+  privateLabel: ReturnType<typeof usePrivacyLabel>,
 ): PrStatusIndicator | null {
   if (!pr) return null;
   const { shortLabel } = sourceControlClients.get(provider?.kind).changeRequest;
   const state = resolvePullRequestState({ state: pr.state, isDraft: pr.isDraft === true });
 
+  const title = privateLabel("PR", pr.url, pr.title);
   const tooltipLead = `${shortLabel} #${pr.number} - ${state.label}`;
   return {
     label: `${shortLabel} ${state.label.toLowerCase()}`,
     colorClass: state.toneClassName,
     Icon: state.Icon,
-    tooltip: `${tooltipLead}: ${pr.title}`,
+    tooltip: `${tooltipLead}: ${title}`,
     tooltipLead,
-    tooltipTitle: pr.title,
+    tooltipTitle: title,
     url: pr.url,
   };
 }
@@ -827,14 +830,19 @@ export function ThreadWorktreeIndicator({
 }: {
   thread: Pick<SidebarThreadSummary, "id" | "branch" | "worktreePath">;
 }) {
+  const privateLabel = usePrivacyLabel();
   const worktreePath = thread.worktreePath?.trim();
   if (!worktreePath) {
     return null;
   }
 
-  const displayPath = formatWorktreePathForDisplay(worktreePath);
+  const displayPath = privateLabel(
+    "Folder",
+    worktreePath,
+    formatWorktreePathForDisplay(worktreePath),
+  );
   const tooltip = thread.branch
-    ? `Worktree: ${displayPath} (${thread.branch})`
+    ? `Worktree: ${displayPath} (${privateLabel("Branch", thread.branch, thread.branch)})`
     : `Worktree: ${displayPath}`;
 
   return (
@@ -983,6 +991,7 @@ export function ThreadRowLeadingStatus({
     currentLink
       ? linkedPullRequest?.sourceControlProvider
       : resolveDisplayedThreadPrProvider(displayedPrInput),
+    usePrivacyLabel(),
   );
   const threadStatus = resolveThreadStatusPill({
     thread: {
@@ -1163,7 +1172,11 @@ export function ThreadSearchPullRequestNumber({
   );
   const reference = matchedLink ?? legacyReference;
   const linked = matchedLink ? linkedPullRequestSnapshotStatus(matchedLink) : legacyStatus;
-  const status = prStatusIndicator(linked?.pr ?? null, linked?.sourceControlProvider);
+  const status = prStatusIndicator(
+    linked?.pr ?? null,
+    linked?.sourceControlProvider,
+    usePrivacyLabel(),
+  );
   return reference ? (
     <ThreadPullRequestNumber
       number={reference.number}

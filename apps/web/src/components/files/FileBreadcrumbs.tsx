@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { Skeleton } from "~/components/ui/skeleton";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -89,6 +90,9 @@ function BreadcrumbMenuContent(props: {
   readonly rootPath: string;
   readonly workspaceMutationId: string | null;
 }) {
+  const label = usePrivacyLabel();
+  const entryLabel = (entry: { path: string; kind: string; label: string }, path = false) =>
+    label(entry.kind === "file" ? "File" : "Folder", entry.path, path ? entry.path : entry.label);
   const entriesQuery = useProjectEntriesQuery(props.environmentId, props.cwd, props.directoryPath);
   useWorkspaceMutationRefresh({
     mutationId: props.workspaceMutationId,
@@ -130,7 +134,12 @@ function BreadcrumbMenuContent(props: {
         <>
           <MenuItem closeOnClick={false} onClick={() => props.onDirectoryChange(parentPath)}>
             <ArrowLeftIcon />
-            <span className="truncate">Back to {pathLabel(parentPath, props.projectName)}</span>
+            <span className="truncate">
+              Back to{" "}
+              {parentPath
+                ? label("Folder", parentPath, pathLabel(parentPath, props.projectName))
+                : props.projectName}
+            </span>
           </MenuItem>
           <MenuSeparator />
         </>
@@ -191,9 +200,9 @@ function BreadcrumbMenuContent(props: {
                         />
                       }
                     >
-                      {entry.label}
+                      {entryLabel(entry)}
                     </TooltipTrigger>
-                    <TooltipPopup side="right">{entry.path}</TooltipPopup>
+                    <TooltipPopup side="right">{entryLabel(entry, true)}</TooltipPopup>
                   </Tooltip>
                 </>
               );
@@ -244,10 +253,10 @@ function BreadcrumbMenuContent(props: {
                           />
                         }
                       >
-                        {visibleChildren.currentEntryOutsideLimit.label}
+                        {entryLabel(visibleChildren.currentEntryOutsideLimit)}
                       </TooltipTrigger>
                       <TooltipPopup side="right">
-                        {visibleChildren.currentEntryOutsideLimit.path}
+                        {entryLabel(visibleChildren.currentEntryOutsideLimit, true)}
                       </TooltipPopup>
                     </Tooltip>
                   </span>
@@ -284,6 +293,7 @@ function BreadcrumbMenuContent(props: {
 
 function DirectoryBreadcrumb(props: FileBreadcrumbsProps & { readonly crumb: FileBreadcrumb }) {
   const [open, setOpen] = useState(false);
+  const label = usePrivacyLabel();
   const [directoryPath, setDirectoryPath] = useState(props.crumb.path);
 
   useEffect(() => {
@@ -314,7 +324,11 @@ function DirectoryBreadcrumb(props: FileBreadcrumbsProps & { readonly crumb: Fil
         >
           <span className="block truncate">{props.crumb.label}</span>
         </TooltipTrigger>
-        <TooltipPopup side="top">{props.crumb.path || props.projectName}</TooltipPopup>
+        <TooltipPopup side="top">
+          {props.crumb.path
+            ? label("Folder", props.crumb.path, props.crumb.path)
+            : props.projectName}
+        </TooltipPopup>
       </Tooltip>
       {open ? (
         <BreadcrumbMenuContent
@@ -335,26 +349,36 @@ function DirectoryBreadcrumb(props: FileBreadcrumbsProps & { readonly crumb: Fil
 }
 
 export function FileBreadcrumbs(props: FileBreadcrumbsProps) {
+  const label = usePrivacyLabel();
   const hostPath = isAbsolutePath(props.relativePath);
   const breadcrumbs = useMemo(
     () => fileBreadcrumbs(props.projectName, props.relativePath),
     [props.projectName, props.relativePath],
   );
 
-  return breadcrumbs.map((crumb, index) => (
-    <div key={crumb.path || "project"} className="flex min-w-0 shrink-0 items-center">
-      {index > 0 ? (
-        <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
-      ) : null}
-      {crumb.kind === "file" && !props.isDirectory ? (
-        <span aria-current="page" {...props.dragProps}>
-          <BreadcrumbLabel current label={crumb.label} pathLabel={crumb.path} />
-        </span>
-      ) : hostPath ? (
-        <BreadcrumbLabel label={crumb.label} pathLabel={crumb.path} />
-      ) : (
-        <DirectoryBreadcrumb {...props} crumb={crumb} />
-      )}
-    </div>
-  ));
+  return breadcrumbs.map((item, index) => {
+    const kind = item.kind === "file" && !props.isDirectory ? "File" : "Folder";
+    const crumb =
+      item.kind === "project" ? item : { ...item, label: label(kind, item.path, item.label) };
+    return (
+      <div key={crumb.path || "project"} className="flex min-w-0 shrink-0 items-center">
+        {index > 0 ? (
+          <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
+        ) : null}
+        {crumb.kind === "file" && !props.isDirectory ? (
+          <span aria-current="page" {...props.dragProps}>
+            <BreadcrumbLabel
+              current
+              label={crumb.label}
+              pathLabel={label(kind, crumb.path, crumb.path)}
+            />
+          </span>
+        ) : hostPath ? (
+          <BreadcrumbLabel label={crumb.label} pathLabel={label(kind, crumb.path, crumb.path)} />
+        ) : (
+          <DirectoryBreadcrumb {...props} crumb={crumb} />
+        )}
+      </div>
+    );
+  });
 }

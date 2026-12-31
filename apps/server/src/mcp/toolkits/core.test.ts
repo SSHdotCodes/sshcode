@@ -1,3 +1,4 @@
+import { ThreadReadAnswer } from "../agentAnswers.ts";
 import { DebugToolkit } from "./debug/tools.ts";
 import { ModelPreferencesToolkit } from "./modelPreferences/tools.ts";
 import * as UsageLimitSources from "../../usage/UsageLimitSources.ts";
@@ -17,7 +18,6 @@ import {
   MessageId,
   EnvironmentId,
   NodeId,
-  OrchestratorMcpThreadReadResult,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
@@ -117,7 +117,7 @@ import {
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 
 const decodeMcpAttachmentInput = Schema.decodeUnknownEffect(McpAttachmentInput);
-const decodeThreadReadResult = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
+const decodeThreadReadResult = Schema.decodeUnknownEffect(ThreadReadAnswer);
 
 // Registration asks for every service the thread tools declare; these cases call none that use them.
 const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
@@ -1188,6 +1188,8 @@ it.effect(
                   source: "user",
                   by: "user",
                   snippet: "My own title",
+                  ...(input.query === "#83" ? { matchedPullRequest: "#83" } : {}),
+                  ...(input.query === "muse title" ? { matchedModel: "muse-pro" } : {}),
                   messageCreatedAt: null,
                   messageId: null,
                   title: "My own title",
@@ -1237,6 +1239,14 @@ it.effect(
         more: true,
       });
       expect(calls).toEqual([{ query, limit: 10 }]);
+
+      expect((yield* search({ query: "#83" })).structuredContent).toMatchObject({
+        matches: [hit, told, { ...titleOnly, thisChat: true, snippet: "PR #83" }],
+      });
+
+      expect((yield* search({ query: "muse title" })).structuredContent).toMatchObject({
+        matches: [hit, told, { ...titleOnly, thisChat: true, model: "muse-pro" }],
+      });
 
       // A project narrows; a hit outside it never comes back.
       expect((yield* search({ query, projectId, limit: 5 })).structuredContent).toEqual({
@@ -1420,7 +1430,10 @@ it("list tools clamp an oversized limit instead of rejecting the call", () => {
   }
 });
 
-it.effect("run_scheduled_task_now reports why a started run failed to dispatch", () =>
+it.effect.each([
+  { status: "failed", error: "the provider is disabled", answer: "failed" },
+  { status: "succeeded", error: null, answer: "held until the bot resumes" },
+] as const)("run_scheduled_task_now reports $answer", ({ status, error, answer }) =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const result = yield* server
@@ -1435,8 +1448,8 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
     expect(result.isError).toBe(false);
     expect(result.structuredContent).toMatchObject({
       threadId: null,
-      lastRunStatus: "failed",
-      lastRunError: "the provider is disabled",
+      lastRunStatus: answer,
+      lastRunError: error,
     });
   }).pipe(
     Effect.provide(
@@ -1454,8 +1467,9 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
                 threadId: null,
                 task: {
                   ...(scheduledTask("task-full-access", "full-access") as object),
-                  lastRunStatus: "failed" as const,
-                  lastRunError: "the provider is disabled",
+                  lastRunStatus: status,
+                  lastRunError: error,
+                  ...(status === "succeeded" ? { lastRunHeldByBot: true } : {}),
                 },
               } as never),
           }),

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { __setClientSettingsForTests, persistClientSettingsPatch } from "../../hooks/useSettings";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -29,7 +31,7 @@ vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
 import { RemoteLinkInviteDialogHost } from "./RemoteLinkInviteDialog";
 
 const INVITE = "sshcode://link/peer.example.ts.net#v=1&s=SECRET123";
-const mac = EnvironmentId.make("mac");
+const desk = EnvironmentId.make("desk");
 const tower = EnvironmentId.make("tower");
 
 function computer(label: string, remoteLinks: boolean | undefined): Computer {
@@ -74,6 +76,7 @@ function button(name: string) {
 }
 
 beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.configs = new Map();
   state.shells = [];
@@ -97,8 +100,16 @@ it("says it is connecting, not that linking is unsupported, before computers loa
   expect(button("Link").disabled).toBe(true);
 });
 
+it("does not expose the invitation host when names are hidden", () => {
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+  state.configs = new Map([[desk, computer("Desk", true)]]);
+  render();
+  expect(text()).not.toContain("peer.example.ts.net");
+  expect(text()).toMatch(/Invite from Site \w+/);
+});
+
 it("says what approval opens instead of promising nothing is shared", () => {
-  state.configs = new Map([[mac, computer("Mac", true)]]);
+  state.configs = new Map([[desk, computer("Desk", true)]]);
   render();
   expect(text()).toContain(
     "Invite from peer.example.ts.net. Pick a chat here to link with theirs. Once they approve, their agent can message that chat and read files in its folder. Only link with people you trust.",
@@ -108,11 +119,11 @@ it("says what approval opens instead of promising nothing is shared", () => {
 
 it("offers linkable chats from every computer and links the pick on its own computer", async () => {
   state.configs = new Map([
-    [mac, computer("Mac", true)],
+    [desk, computer("Desk", true)],
     [tower, computer("Tower", false)],
   ]);
   state.shells = [
-    chat("mac-chat", mac, "2026-12-01T00:00:00Z"),
+    chat("desk-chat", desk, "2026-12-01T00:00:00Z"),
     chat("subagent", tower, "2026-12-03T00:00:00Z", true),
     chat("tower-chat", tower, "2026-12-02T00:00:00Z"),
   ];
@@ -125,7 +136,7 @@ it("offers linkable chats from every computer and links the pick on its own comp
   ];
   expect(radios.map((radio) => radio.closest("label")?.textContent)).toEqual([
     "tower-chatTower",
-    "mac-chatMac",
+    "desk-chatDesk",
   ]);
   expect(text()).not.toContain("subagent");
   expect(button("Link").disabled).toBe(true);
@@ -141,11 +152,20 @@ it("offers linkable chats from every computer and links the pick on its own comp
     }),
   });
   expect(text()).toContain("Waiting for approval");
+  expect(text()).toContain("peer.example.ts.net");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: true }, async () => {}),
+  );
+  expect(text()).not.toContain("peer.example.ts.net");
+  expect(text()).toContain("123");
+  await act(async () =>
+    persistClientSettingsPatch({ screenRecordingPrivacy: false }, async () => {}),
+  );
 });
 
 it("says none of the computers can link when no server supports it", () => {
   state.configs = new Map([
-    [mac, computer("Mac", undefined)],
+    [desk, computer("Desk", undefined)],
     [tower, computer("Tower", undefined)],
   ]);
   render();

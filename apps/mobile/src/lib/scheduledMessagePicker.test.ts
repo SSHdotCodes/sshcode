@@ -99,3 +99,13 @@ it("accepts a valid Android time on the transition day after native round trip",
   expect(merged && scheduledMessageLocalDateTime(merged.getTime())).toBe("2027-03-14T03:30");
   expect(merged?.toISOString()).toBe("2027-03-14T07:30:00.000Z");
 });
+
+it.each(["ios", "android"])("keeps a minute edit in the later repeated hour on %s", (platform) => {
+  vi.stubEnv("TZ", "America/New_York");
+  const previous = new Date("2027-11-07T06:30:00Z");
+  const picked =
+    platform === "android" ? new Date(2000, 0, 1, 1, 35) : new Date("2027-11-07T06:35:00Z");
+  expect(mergeScheduledMessagePickerValue(previous, picked, "time", platform)?.toISOString()).toBe(
+    "2027-11-07T06:35:00.000Z",
+  );
+});

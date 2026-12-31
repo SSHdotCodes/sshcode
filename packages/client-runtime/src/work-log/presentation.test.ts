@@ -8,6 +8,7 @@ import {
   contextCompactionLabel,
   latestThoughtParagraph,
   liveThoughtLine,
+  liveToolActivityLabel,
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
@@ -1352,14 +1353,14 @@ it("presents and groups Antigravity Run mcp_t3-code_computer_* calls under compu
 
 describe("isChatAttachmentImagePath", () => {
   it("matches images the server stored as chat attachments", () => {
-    const id = "fb61c48a-947a-470c-ba8e-1241c44ee162-34e2a8c1-bbc2-4774-8ba1-74624b45019f";
+    const id = "11111111-1111-4111-8111-111111111111-22222222-2222-4222-8222-222222222222";
     expect(isChatAttachmentImagePath(`/Users/me/.t3/userdata/attachments/${id}.png`)).toBe(true);
     expect(isChatAttachmentImagePath(`/Users/me/.t3/userdata/attachments/${id}.original.png`)).toBe(
       true,
     );
     expect(
       isChatAttachmentImagePath(
-        "C:\\Users\\me\\.t3\\userdata\\attachments\\import-claudeagent-00412df7-34e2a8c1-bbc2-4774-8ba1-74624b45019f-jpg.jpg",
+        "C:\\Users\\me\\.t3\\userdata\\attachments\\import-claudeagent-0123abcd-22222222-2222-4222-8222-222222222222-jpg.jpg",
       ),
     ).toBe(true);
   });
@@ -1368,7 +1369,68 @@ describe("isChatAttachmentImagePath", () => {
     expect(isChatAttachmentImagePath("/repo/screenshots/home.png")).toBe(false);
     expect(isChatAttachmentImagePath("/repo/attachments/photo.png")).toBe(false);
     expect(
-      isChatAttachmentImagePath("/repo/assets/thread-34e2a8c1-bbc2-4774-8ba1-74624b45019f.png"),
+      isChatAttachmentImagePath("/repo/assets/thread-22222222-2222-4222-8222-222222222222.png"),
     ).toBe(false);
+  });
+});
+
+describe("liveToolActivityLabel", () => {
+  it("does not claim a command has started while it waits for approval", () => {
+    const label = (status: "pending" | "running", command = "git status") =>
+      liveToolActivityLabel(
+        {
+          id: "command",
+          createdAt: "2026-09-08T00:00:00.000Z",
+          label: "Ran command",
+          tone: "tool",
+          itemType: "command_execution",
+          command,
+          toolLifecycleStatus: "inProgress",
+          structuredPayload: commandItem({ status, input: command }),
+        },
+        true,
+      );
+    expect(label("pending")).toBe("Waiting to run git");
+    expect(label("pending", "")).toBe("Waiting to run command");
+    expect(label("running")).toBe("Running git");
+  });
+
+  const { type: _type, input: _input, exitCode: _exitCode, ...item } = commandItem();
+  const entry = (
+    structuredPayload: OrchestrationV2TurnItem,
+    toolLifecycleStatus: WorkLogToolLifecycleStatus,
+  ): WorkLogPresentationEntry => ({
+    id: "search",
+    createdAt: "2026-09-08T00:00:00.000Z",
+    label: "Searched files",
+    tone: "tool",
+    itemType: structuredPayload.type === "dynamic_tool" ? "dynamic_tool" : "file_search",
+    toolLifecycleStatus,
+    structuredPayload,
+  });
+  const grep: OrchestrationV2TurnItem = {
+    ...item,
+    type: "dynamic_tool",
+    toolName: "Grep",
+    input: { pattern: "TODO", path: "apps/web" },
+  };
+
+  it.each([
+    [{ ...item, type: "file_search", title: "Searched index", pattern: "index" }, "index"],
+    [{ ...item, type: "file_search", pattern: "index" }, "index"],
+    [grep, "TODO in web"],
+  ] satisfies ReadonlyArray<readonly [OrchestrationV2TurnItem, string]>)(
+    "says a search is still running until it is done",
+    (payload, target) => {
+      expect(liveToolActivityLabel(entry(payload, "inProgress"), true)).toBe(`Searching ${target}`);
+      expect(liveToolActivityLabel(entry(payload, "completed"), true) ?? "").not.toMatch(
+        /^Searching/u,
+      );
+    },
+  );
+
+  it("leaves a program's own title alone", () => {
+    const own = { ...item, type: "file_search", title: "Look for callers", pattern: "x" } as const;
+    expect(liveToolActivityLabel(entry(own, "inProgress"), true)).toBe("Look for callers");
   });
 });

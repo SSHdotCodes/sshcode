@@ -21,7 +21,8 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
 } from "@t3tools/contracts";
 
-const [directory, port] = process.argv.slice(2);
+/** `server` is a built one to make the pairing with. Without it the checkout's own source does. */
+const [directory, port, server = "src/bin.ts"] = process.argv.slice(2);
 if (!directory || !port || !isSandboxSeedTarget(directory, port, process.env)) {
   throw new Error("QA seed requires its sandbox environment.");
 }
@@ -29,7 +30,7 @@ const origin = `http://127.0.0.1:${port}`;
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 await exec("/usr/bin/git", ["init", "-q", NodePath.join(directory, "project")]);
 const paired = await exec(process.execPath, [
-  "src/bin.ts",
+  server,
   "auth",
   "pairing",
   "create",

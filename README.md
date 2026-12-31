@@ -36,7 +36,7 @@ with [T3 Code on December 25, 2026](https://github.com/pingdotgg/t3code/tree/5c6
 ### Changes
 
 - **Chat list.** Give chats pictures. Filter by **Needs you** to find open questions. Amber means an agent needs you. Blue means it’s working.
-- **Team view.** See every subagent on one page, with requests for you first.
+- **Team view.** When an agent gives part of a task to other agents (subagents), see them all on one page, with requests for you first.
 - **Weekly limits.** Open a plan in **Usage → Limits** for estimates by chat and model, plus daily usage when available.
 - **Typing.** Autocorrect learns project terms and remembers words you restore with **Cmd+Z**.
 - **Product analytics.** Off by default in SSHCode. T3 Code defaults to [Minimal](https://github.com/pingdotgg/t3code/blob/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd/docs/user/telemetry.md) and offers an Off setting.
@@ -89,9 +89,13 @@ Each ad hoc signed build counts as a new app.
 
 ### Set up your agents
 
-You need at least one working agent. The first launch opens a short setup with your Mac already
-selected as **This computer**. Click **Continue** and choose Codex or Claude Code. **Finish** closes
-the setup. You can do this later under **Set up an agent** in a new chat or in **Settings → Providers**.
+Your Mac is already selected as **This computer**. Choose **Continue** and set up Codex
+or Claude Code. If a terminal opens, review the command and press **Enter** to run it.
+
+Choose **Continue** again, even if you skipped agent setup. If SSHCode finds projects,
+import the ones you want or choose **Do not import projects**. Otherwise choose **Finish**.
+You’ll need one working agent to send a message. You can set one up later in a new chat
+under **Set up an agent** or in **Settings → Providers**.
 
 SSHCode is free. Your provider’s subscription or usage fees still apply.
 
@@ -146,10 +150,10 @@ If a tool isn’t detected, check its **Binary path** in provider settings.
 
 ### First steps
 
-1. Press **Cmd+K** and choose **Add project** to open a folder or clone a repository. Use **New project** to start from scratch. You can also chat without a project.
-2. Pick an agent and model under the message box. Try “Find the slowest search in this project and explain what makes it slow.”
-3. Check **Needs you** for questions and approvals. Open the changed files to review edits before committing.
-4. To use another device, turn on **Settings → Connections → Network access**. This restarts the desktop app. Create a pairing link on a trusted network or Tailscale. Keep the link private. You can remove paired devices in Connections. See [remote access](docs/user/remote-access.md).
+1. Press **Cmd+K** and choose **Add project**. Open a **Local folder**, clone a repository, or choose **New project** to start from scratch. You can also chat without a project.
+2. Pick a model below the message box. For approval requests, choose [**Supervised**](docs/user/permission-modes.md). In a new project, try “Write a short README for a recipe app.” Check **Needs you** for questions and approvals.
+3. In a Git project, choose **Open diff** to review the agent’s edits. Switch to **Uncommitted** to check everything awaiting a commit. To write your own message, open the arrow beside the Git action (**Git action options**), choose **Commit** and fill in **Commit message**. Leaving it blank asks an agent to write it.
+4. To use your phone on the same trusted Wi-Fi, turn on **Settings → Connections → Network access** on the Mac. After the app restarts, return to **Connections** and choose **Create link**. Open the full one-time link in the phone’s browser. Keep it private. You can remove devices in **Connections**. See [remote access](docs/user/remote-access.md).
 
 ### Use the Mac app from Terminal
 
@@ -230,8 +234,7 @@ opens the server folder as a project. To try first-time setup, follow
 ### Mac disk image
 
 ```bash
-node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 \
-  --build-version 0.7.4 --output-dir release
+node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 --output-dir release
 ```
 
 Open the disk image in `release/` and drag SSHCode to Applications.

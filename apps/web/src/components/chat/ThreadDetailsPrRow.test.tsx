@@ -59,7 +59,7 @@ vi.mock("../ui/tooltip", () => ({
   Tooltip: ({ children }: { children: ReactNode }) => children,
   TooltipTrigger: ({ render, children }: { render: ReactElement; children: ReactNode }) =>
     cloneElement(render, undefined, children),
-  TooltipPopup: () => null,
+  TooltipPopup: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock("../ui/alert-dialog", () => ({
   AlertDialog: ({ open, children }: { open: boolean; children: ReactNode }) =>
@@ -72,6 +72,9 @@ vi.mock("../ui/alert-dialog", () => ({
   AlertDialogClose: () => null,
 }));
 
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { receiveWindowMessage } from "~/chatWindow/windowMessages";
 import { ThreadDetailsPrRow } from "./ThreadDetailsPrRow";
 
 let renderer: ReactTestRenderer;
@@ -155,4 +158,42 @@ it.each<[PullRequestCheck["status"], PullRequestCheck["status"], string]>([
     .findAllByType("span")
     .map((span) => span.children.filter((child) => typeof child === "string").join(""));
   expect(text.filter((value) => /^\d+\/\d+$/.test(value))).toEqual(count ? [count] : []);
+});
+
+it("hides the linked request in chat details, its tooltip and the row's accessible name", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  const open = vi.fn();
+  await act(async () => {
+    renderer = create(
+      <ThreadDetailsPrRow
+        environmentId={EnvironmentId.make("local")}
+        pr={null}
+        number={1}
+        status={null}
+        project={null}
+        label="Test PR"
+        openAriaLabel="https://zuqsite.invalid/owner/repo/pull/1"
+        onOpen={open}
+      />,
+    );
+  });
+  const shown = () => JSON.stringify(renderer.toJSON());
+  expect(shown()).toContain("Test PR");
+  expect(shown()).toContain("zuqsite");
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: true } }),
+  );
+  expect(shown()).not.toMatch(/Test PR|zuqsite|feature/);
+  await act(async () =>
+    renderer.root
+      .findAllByType("button")
+      .find((b) => b.props["aria-label"]?.includes("#1"))!
+      .props.onClick({}),
+  );
+  expect(open).toHaveBeenCalledOnce();
+  await act(async () =>
+    receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy: false } }),
+  );
+  expect(shown()).toContain("Test PR");
 });

@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off - Playwright fixtures run outside the Effect runtime.
-import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import {
@@ -30,21 +30,17 @@ const chromiumExecutable = resolveTestChromiumExecutable();
 const chromiumSkipReason = chromiumExecutable ? "" : MISSING_TEST_CHROMIUM_REASON;
 
 // Chromium can return the context before publishing its debugging endpoint.
-// Subscribe before reading, and require the newline that ends the port number.
+// Look again until the newline that ends the port number is there. A busy machine can
+// lose the notice of a changed file.
 async function desktopEndpoint(folder: string) {
   const file = NodePath.join(folder, "DevToolsActivePort");
-  const watcher = NodeFS.watch(folder);
   const signal = AbortSignal.timeout(10_000);
-  try {
-    for (;;) {
-      if (NodeFS.existsSync(file)) {
-        const port = /^(\d+)\r?\n/.exec(NodeFS.readFileSync(file, "utf8"))?.[1];
-        if (port) return `http://127.0.0.1:${port}`;
-      }
-      await NodeEvents.EventEmitter.once(watcher, "change", { signal });
+  for (;;) {
+    if (NodeFS.existsSync(file)) {
+      const port = /^(\d+)\r?\n/.exec(NodeFS.readFileSync(file, "utf8"))?.[1];
+      if (port) return `http://127.0.0.1:${port}`;
     }
-  } finally {
-    watcher.close();
+    await NodeTimersPromises.setTimeout(25, undefined, { signal });
   }
 }
 
@@ -257,6 +253,21 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect((await takeSnapshot()).accessibilityTree).toContain('"Saved"');
   });
 
+  it("does not deliver a click after its deadline while the cursor is moving", async () => {
+    await page.setContent(`<button onclick="this.textContent='paid'">Pay</button>`);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      await expect(
+        ServerBrowserPage.click(page, { locator: "button", timeoutMs: 1_000 }, async () => {
+          clock.mockReturnValue(1_100);
+        }),
+      ).rejects.toMatchObject({ tag: "PreviewAutomationTimeoutError", detail: { notRun: true } });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await page.locator("button").textContent()).toBe("Pay");
+  });
+
   it("returns from a click once it opens a dialog", async () => {
     await page.setContent(
       `<button onclick="document.body.dataset.answer = String(confirm('sure?'))">Confirm</button>`,
@@ -270,6 +281,139 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     });
     await (await dialog).accept();
     await expect.poll(() => page.locator("body").getAttribute("data-answer")).toBe("true");
+  });
+
+  it("acts on the one visible copy of controls shared by wide and narrow layouts", async () => {
+    const form = `<input><select><option>Red</option><option>Blue</option></select>
+      <button onclick="this.textContent+='!'">Save</button>`;
+    await page.setContent(`<aside hidden>${form}</aside><main>${form}</main>`);
+    await ServerBrowserPage.type(page, { selector: "input", text: "draft", clear: true });
+    await ServerBrowserPage.select(page, { locator: "select", values: ["Blue"] });
+    await ServerBrowserPage.click(page, { locator: "button" });
+    expect(await page.locator("main input").inputValue()).toBe("draft");
+    expect(await page.locator("aside input").inputValue()).toBe("");
+    expect(await page.locator("main select").inputValue()).toBe("Blue");
+    expect(await page.locator("aside select").inputValue()).toBe("Red");
+    expect(await page.locator("button").allTextContents()).toEqual(["Save", "Save!"]);
+  });
+
+  it("clicks a late-appearing visible copy even when a hidden responsive copy also exists", async () => {
+    await page.setContent(`
+      <div id="host"></div>
+      <script>
+        setTimeout(() => {
+          document.getElementById("host").innerHTML =
+            '<aside hidden><button onclick="window.hit=\\'hidden\\'">Go</button></aside>' +
+            '<main><button onclick="window.hit=\\'visible\\'">Go</button></main>';
+        }, 60);
+      </script>
+    `);
+    await ServerBrowserPage.click(page, { locator: "button", timeoutMs: 800 });
+    expect(await page.evaluate("window.hit")).toBe("visible");
+
+    await page.setContent(`
+      <aside hidden><button onclick="window.hit='hidden2'">Go</button></aside>
+      <main id="m"></main>
+      <script>
+        setTimeout(() => {
+          document.getElementById("m").innerHTML =
+            '<button onclick="window.hit=\\'visible2\\'">Go</button>';
+        }, 60);
+      </script>
+    `);
+    await ServerBrowserPage.click(page, { locator: "button", timeoutMs: 800 });
+    expect(await page.evaluate("window.hit")).toBe("visible2");
+  });
+
+  it("reports hidden rather than absent when every copy matching a selector is hidden", async () => {
+    await page.setContent(
+      '<button id="buy">Buy</button><button class="dup" hidden>A</button><button class="dup" hidden>B</button>',
+    );
+    const hiddenFailure = await ServerBrowserPage.click(page, {
+      locator: ".dup",
+      timeoutMs: 300,
+    }).catch(ServerBrowserPage.toOperationError);
+    expect(hiddenFailure).toMatchObject({
+      tag: "PreviewAutomationTimeoutError",
+      detail: { reason: "hidden", notRun: true },
+    });
+
+    const missingTarget = await ServerBrowserPage.drag(page, {
+      source: "#buy",
+      target: "#missing",
+      timeoutMs: 300,
+    }).catch(ServerBrowserPage.toOperationError);
+    expect(missingTarget).toMatchObject({
+      tag: "PreviewAutomationTimeoutError",
+      detail: { reason: "absent" },
+    });
+  });
+
+  it("shares one deadline across type and select steps so late input never runs", async () => {
+    await page.setContent(
+      '<input value=""><select><option>One</option><option>Two</option></select>',
+    );
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => {
+      now += 600;
+      return now;
+    });
+    try {
+      await expect(
+        ServerBrowserPage.type(page, {
+          locator: "input",
+          text: "late",
+          clear: false,
+          timeoutMs: 1_000,
+        }),
+      ).rejects.toMatchObject({
+        tag: "PreviewAutomationTimeoutError",
+        detail: { notRun: true },
+      });
+      now = 0;
+      await expect(
+        ServerBrowserPage.select(page, { locator: "select", values: ["Two"], timeoutMs: 1_000 }),
+      ).rejects.toMatchObject({
+        tag: "PreviewAutomationTimeoutError",
+        detail: { notRun: true },
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(await page.locator("input").inputValue()).toBe("");
+    expect(await page.locator("select").inputValue()).toBe("One");
+  });
+
+  it("still finds a hidden input when waiting for an element to exist", async () => {
+    await page.setContent("<input hidden>");
+    await ServerBrowserPage.waitFor(page, { locator: "input", timeoutMs: 300 });
+  });
+
+  it("rejects a detached snapshot ref before waiting for a replacement", async () => {
+    await page.setContent("<button>Original</button>");
+    const locator = buttonLocator((await takeSnapshot()).accessibilityTree, "Original");
+    await page.setContent("<button>Replacement</button>");
+    await expect(ServerBrowserPage.click(page, { locator, timeoutMs: 400 })).rejects.toMatchObject({
+      tag: "PreviewAutomationInvalidSelectorError",
+      detail: { staleRef: true },
+    });
+    await expect(
+      ServerBrowserPage.waitFor(page, { locator, timeoutMs: 400 }),
+    ).rejects.toMatchObject({
+      tag: "PreviewAutomationInvalidSelectorError",
+      detail: { staleRef: true },
+    });
+  });
+
+  it("stops waiting for a ref that disappeared while waiting for text", async () => {
+    await page.setContent("<button>Original</button>");
+    const locator = buttonLocator((await takeSnapshot()).accessibilityTree, "Original");
+    await expect(
+      ServerBrowserPage.waitFor(page, { locator, text: "Saved", timeoutMs: 500 }, async () => {
+        await page.setContent("<button>Saved</button>");
+        return true;
+      }),
+    ).rejects.toMatchObject({ detail: { staleRef: true } });
   });
 
   it("rejects ambiguous CSS controls without clicking any row", async () => {
@@ -1035,6 +1179,81 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     }
   });
 
+  it("masks one-time codes, card fields and revealed password inputs in trees, frames and screenshots", async () => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 400,
+      height: 360,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await page.setContent(`
+      <style>
+        body { margin: 0; background: #ffffff; }
+        input { position: fixed; left: 20px; width: 160px; height: 32px; border: 0; padding: 0; color: #00ff00; background: #00ff00; }
+        iframe { position: fixed; left: 20px; top: 220px; width: 200px; height: 100px; border: 0; }
+      </style>
+      <input id="otp" style="top: 10px" autocomplete="one-time-code" aria-label="Code">
+      <input id="card" style="top: 60px" autocomplete="section-pay cc-number" aria-label="Card">
+      <input id="csc" style="top: 110px" autocomplete="cc-csc" aria-label="CVC">
+      <input id="pw" style="top: 160px" type="password" aria-label="Password">
+      <iframe srcdoc='<style>body{margin:0;background:#fff}input{position:fixed;left:0;width:160px;height:32px;border:0;padding:0;color:#0000ff;background:#0000ff}</style><input id="fotp" style="top:0" autocomplete="one-time-code" aria-label="Frame code"><input id="fpw" style="top:48px" type="password" aria-label="Frame password">'></iframe>
+    `);
+    await page.frameLocator("iframe").locator("#fpw").waitFor();
+    // Initial snapshot observes the password inputs before their type changes, even while empty.
+    await takeSnapshot();
+    await page.fill("#otp", "739204");
+    await page.fill("#card", "4111222233334444");
+    await page.fill("#csc", "842");
+    await page.fill("#pw", "QXplainToggle");
+    await page.frameLocator("iframe").locator("#fotp").fill("551920");
+    await page.frameLocator("iframe").locator("#fpw").fill("QXframeToggle");
+    // Simulate a "show password" toggle with no autocomplete attribute, even after a takeover.
+    ServerBrowserPage.invalidateRefs(page);
+    await page.locator("#pw").evaluate((el) => {
+      (el as unknown as { type: string }).type = "text";
+    });
+    await page
+      .frameLocator("iframe")
+      .locator("#fpw")
+      .evaluate((el) => {
+        (el as unknown as { type: string }).type = "text";
+      });
+
+    const { accessibilityTree, screenshot } = await takeSnapshot();
+    const tree = String(accessibilityTree);
+    for (const secret of [
+      "739204",
+      "4111222233334444",
+      "842",
+      "QXplainToggle",
+      "551920",
+      "QXframeToggle",
+    ]) {
+      expect(tree).not.toContain(secret);
+    }
+    expect(tree.match(/••••••••/g)?.length).toBeGreaterThanOrEqual(6);
+
+    const probe = await browser.newPage();
+    try {
+      const unmasked = await probe.evaluate(`(async () => {
+        const image = new Image();
+        image.src = "data:image/png;base64,${screenshot.data}";
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(image, 0, 0);
+        const green = (y) => [...ctx.getImageData(100, y, 1, 1).data].join(",") === "0,255,0,255";
+        const blue = (y) => [...ctx.getImageData(100, y, 1, 1).data].join(",") === "0,0,255,255";
+        return [green(26), green(76), green(126), green(176), blue(236), blue(284)];
+      })()`);
+      expect(unmasked).toEqual([false, false, false, false, false, false]);
+    } finally {
+      await probe.close();
+    }
+  });
+
   it("shows a drawing that is opened by itself, which has no body", async () => {
     await page.goto(
       `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><title>Logo</title><a href="/shop"><text y="20">To the shop</text></a></svg>')}`,
@@ -1114,7 +1333,12 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
         frame.src = "http://127.0.0.1:${port}/";
         document.body.append(frame);
       })()`);
-        const tree = await observeTree({ target: page, session: cdp });
+        // This is also the observation after an action, which has a two-second deadline.
+        const tree = await ServerBrowserPage.withDeadline(
+          observeTree({ target: page, session: cdp }),
+          2_000,
+          () => new Error("An uncommitted frame held up the action result."),
+        );
         expect(tree).toContain('button "Near"');
         await ServerBrowserPage.click(page, { locator: buttonLocator(tree, "Save") });
         expect(await page.locator("button").textContent()).toBe("saved");
@@ -1124,6 +1348,59 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
       }
     },
   );
+
+  it("reports a painted change in a ready frame while another still has no document", async () => {
+    const pending = Promise.withResolvers<void>();
+    await page.route("https://store.test/unanswered", () => pending.resolve());
+    await page.route("https://store.test/home", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<iframe sandbox="allow-scripts" srcdoc='<button onclick="requestAnimationFrame(() => this.textContent = 123)">Save</button>'></iframe>
+          <iframe src="https://store.test/unanswered"></iframe>`,
+      }),
+    );
+    await page.goto("https://store.test/home", { waitUntil: "domcontentloaded" });
+    await pending.promise;
+    await page.frameLocator("iframe").first().getByRole("button").click();
+    await ServerBrowserPage.withDeadline(
+      ServerBrowserPage.waitForActionPaint(page),
+      300,
+      () => new Error("The uncommitted frame held up painting."),
+    );
+    await ServerBrowserPage.withDeadline(
+      ServerBrowserPage.waitFor(page, { text: "123", timeoutMs: 300 }),
+      300,
+      () => new Error("The uncommitted frame held up a match."),
+    );
+  });
+
+  it("rechecks a pending iframe that first loads a masked field during capture", async () => {
+    const pending = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    await page.route("https://store.test/form", async (route) => {
+      pending.resolve();
+      await resume.promise;
+      await route.fulfill({
+        contentType: "text/html",
+        body: '<input type="password" value="QXentered"><button>QXentered</button>',
+      });
+    });
+    await page.setContent('<iframe src="https://store.test/form"></iframe>', {
+      waitUntil: "domcontentloaded",
+    });
+    await pending.promise;
+    const original = page.ariaSnapshot.bind(page);
+    const snapshots = vi.spyOn(page, "ariaSnapshot").mockImplementationOnce(async (options) => {
+      resume.resolve();
+      await page.frameLocator("iframe").getByRole("button").waitFor();
+      return original(options);
+    });
+    const tree = await observeTree({ compact: true });
+    expect(snapshots).toHaveBeenCalledTimes(2);
+    expect(tree).toContain("button");
+    expect(tree).toContain("••••••••");
+    expect(tree).not.toContain("QXentered");
+  });
 
   waiting(
     "withholds the tree when it shows a frame that did not answer before",
@@ -1295,6 +1572,47 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await page.locator("input").inputValue()).toBe("AB");
   });
 
+  it("recognizes text kept by a rich editor despite its display formatting", async () => {
+    await page.setContent(`<div contenteditable style="text-transform: uppercase"
+      oninput="this.textContent=this.textContent.replaceAll('\u00a0',' ')"></div>`);
+    const editor = page.locator("[contenteditable]");
+    await ServerBrowserPage.type(page, {
+      locator: "[contenteditable]",
+      text: "New  post",
+      clear: true,
+    });
+    expect(await editor.innerText()).toBe("NEW POST");
+    expect(await editor.textContent()).toBe("New  post");
+  });
+
+  it("recognizes appended text in a rich editor despite display formatting, and rejects blocked edits", async () => {
+    await page.setContent(`<div contenteditable style="text-transform: uppercase">Hello </div>`);
+    const editor = page.locator("[contenteditable]");
+    await editor.click();
+    await page.keyboard.press("End");
+    await ServerBrowserPage.type(page, {
+      locator: "[contenteditable]",
+      text: "world",
+      clear: false,
+    });
+    expect(await editor.innerText()).toBe("HELLOWORLD");
+    expect(await editor.textContent()).toContain("world");
+
+    await page.setContent(
+      `<div contenteditable style="text-transform: uppercase" oninput="this.textContent='blocked'">Hello </div>`,
+    );
+    await expect(
+      ServerBrowserPage.type(page, { locator: "[contenteditable]", text: "world", clear: false }),
+    ).rejects.toThrow(/did not retain/);
+  });
+
+  it("does not accept text a rich editor split in two or replaced", async () => {
+    await page.setContent(`<div contenteditable oninput="this.innerHTML='One<br>Two'"></div>`);
+    await expect(
+      ServerBrowserPage.type(page, { locator: "[contenteditable]", text: "OneTwo", clear: true }),
+    ).rejects.toThrow(/did not retain/);
+  });
+
   it("detects contenteditable handlers replacing inserted text without clear", async () => {
     await page.setContent(
       '<div contenteditable="true" oninput="this.textContent=\'blocked\'">old</div>',
@@ -1425,10 +1743,39 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     for (const locator of [ref, `[ref=${ref}]`, `ref=${ref}`, `aria-ref="${ref}"`])
       await ServerBrowserPage.click(page, { locator });
     expect(await page.textContent("button")).toBe("Buy!!!!");
-    // One from another snapshot is stale, not a broken selector.
-    await expect(ServerBrowserPage.click(page, { locator: "zz99-e3" })).rejects.toMatchObject({
-      detail: { staleRef: true },
-    });
+    // One from another snapshot, or from before refs were numbers, is stale, not a broken selector.
+    for (const locator of ["zz99-e3", "zz99-f1e3", "e3", ref.replace(/\d$/, "")])
+      await expect(ServerBrowserPage.click(page, { locator })).rejects.toMatchObject({
+        detail: { staleRef: true },
+      });
+  });
+
+  it("numbers refs, one per element and none twice", async () => {
+    await page.setContent(
+      '<button id="a">Buy</button><button id="b">Sell</button><iframe srcdoc="<button>Ad</button>"></iframe>',
+    );
+    await page.frameLocator("iframe").getByRole("button").waitFor();
+    const first = String((await takeSnapshot()).accessibilityTree);
+    const all = locators(first);
+    // Short for a model to read and write, and never Playwright's own `e3`.
+    for (const locator of all) expect(locator).toMatch(/^aria-ref=e\d{6}$/);
+    expect(new Set(all).size).toBe(all.length);
+    // An element out of sight for a while comes back under its number.
+    const setHidden = (hidden: boolean) =>
+      page.locator("#a").evaluate((button, value) => {
+        (button as unknown as { hidden: boolean }).hidden = value;
+      }, hidden);
+    await setHidden(true);
+    const without = String((await takeSnapshot()).accessibilityTree);
+    expect(without).not.toContain('"Buy"');
+    await setHidden(false);
+    const again = String((await takeSnapshot()).accessibilityTree);
+    expect(buttonLocator(again, "Buy")).toBe(buttonLocator(first, "Buy"));
+    // Another document counts on, also where Playwright starts from one again.
+    await page.goto("data:text/html,<button>Buy</button>");
+    const next = locators((await takeSnapshot()).accessibilityTree);
+    expect(next.length).toBeGreaterThan(0);
+    for (const locator of next) expect(all).not.toContain(locator);
   });
 
   it("presses keys by the names agents use and holds none down after a failure", async () => {
@@ -1605,6 +1952,55 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     expect(await run("undefined")).toBeNull();
   });
 
+  it("runs a script once when the parser reaches a late control and skips a cancelled script", async () => {
+    const resume = Promise.withResolvers<void>();
+    await page.route("https://store.test/**", async (route) => {
+      if (route.request().url().endsWith("/hold.js")) {
+        await resume.promise;
+        await route.fulfill({ contentType: "application/javascript", body: "window.orders = 0" });
+      } else {
+        await route.fulfill({
+          contentType: "text/html",
+          body: '<script src="/hold.js"></script><button onclick="orders++">Buy</button>',
+        });
+      }
+    });
+    await page.goto("https://store.test/order", { waitUntil: "commit" });
+    const simulate = (signal: AbortSignal) =>
+      ServerBrowserPage.evaluate(
+        cdp,
+        { expression: "document.querySelector('button').click(); orders" },
+        4_000,
+        { page, signal },
+      );
+    const stopped = new AbortController();
+    const cancelled = expect(simulate(stopped.signal)).rejects.toThrow("cancelled");
+    const order = simulate(new AbortController().signal);
+    stopped.abort(new Error("cancelled"));
+    resume.resolve();
+    await cancelled;
+    expect(await order).toBe(1);
+    expect(await page.evaluate("orders")).toBe(1);
+  });
+
+  it("gives a single next step when an evaluation misses a control or navigates", async () => {
+    await page.route("https://store.test/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<button>Save</button>",
+      }),
+    );
+    await page.goto("https://store.test/order");
+    const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
+    await expect(run("document.querySelector('#missing').click()")).rejects.toThrow(
+      /^.*null.*click.*preview_wait_for.*$/,
+    );
+    await expect(run("location.href='/done'; new Promise(() => {})")).rejects.toThrow(
+      /^.*navigated.*preview_snapshot.*$/i,
+    );
+    expect(page.url()).toBe("https://store.test/done");
+  });
+
   it("never runs a script twice, and says what is wrong with it", async () => {
     const run = (expression: string) => ServerBrowserPage.evaluate(cdp, { expression }, 2_000);
     await expect(run("window.runs = (window.runs ?? 0) + 1; eval('return 1')")).rejects.toThrow(
@@ -1663,11 +2059,12 @@ describe("server browser drag", () => {
       locator: (selector: string) =>
         selector === "#card"
           ? {
+              count: async () => 1,
               scrollIntoViewIfNeeded: async () => {},
               boundingBox: async () => box,
               dragTo: () => Promise.reject(timedOut),
             }
-          : { boundingBox: () => targetBox.promise },
+          : { count: async () => 1, boundingBox: () => targetBox.promise },
     } as unknown as Page;
     const unobserved: Array<unknown> = [];
     const onUnhandled = (reason: unknown) => unobserved.push(reason);

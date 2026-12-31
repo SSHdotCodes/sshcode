@@ -7,6 +7,7 @@ import {
   formatWorktreePathForDisplay,
   getOrphanedWorktreePathForThread,
   chatDeletionQuestion,
+  chatsDeletionQuestion,
   worktreeDeletionQuestion,
 } from "./worktreeCleanup";
 
@@ -139,6 +140,30 @@ it("names the commits that are on no branch beside the uncommitted files", () =>
     "3 commits that are on no branch are lost with it.",
   ]);
   expect(question(0, 0)).toEqual(["Delete the worktree too?"]);
+});
+
+it("warns when deleting a chat will stop its agent or monitors", () => {
+  const chat = makeThread();
+  const active = makeThread({
+    runtime: {
+      status: "running",
+      activeRunId: null,
+      providerInstanceId: chat.modelSelection.instanceId,
+      providerName: null,
+      lastError: null,
+      updatedAt: chat.updatedAt,
+    },
+  });
+  expect(chatDeletionQuestion("Work", active)).toContain("The agent will stop.");
+  expect(chatDeletionQuestion("Work", chat)).not.toContain("stop");
+  expect(chatsDeletionQuestion(3, [active, active, chat])).toContain("2 agents will stop.");
+  expect(
+    chatDeletionQuestion("Work", {
+      source: {
+        longRunningWork: { monitorCount: 2, backgroundTaskCount: 0, runningSubagentCount: 0 },
+      },
+    }),
+  ).toContain("2 monitors will stop.");
 });
 
 it("says that unfinished subagents lose their work with the chat", () => {

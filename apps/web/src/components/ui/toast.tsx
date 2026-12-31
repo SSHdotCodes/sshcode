@@ -42,6 +42,12 @@ export type ThreadToastData = {
   onClose?: (() => void) | undefined;
   dismissAfterVisibleMs?: number;
   hideCopyButton?: boolean;
+  /** Display only. Copy error always uses the original description. */
+  whenNamesHidden?: {
+    title?: string;
+    description?: string;
+    actionProps?: ComponentPropsWithoutRef<"button">;
+  };
   additionalActions?: ReadonlyArray<{
     id: string;
     props: ComponentPropsWithoutRef<"button">;
@@ -453,6 +459,7 @@ type ToastPosition =
 
 interface ToastProviderProps extends Toast.Provider.Props {
   position?: ToastPosition;
+  hideNames?: boolean;
 }
 
 function useActiveThreadRefFromRoute(): ScopedThreadRef | null {
@@ -585,16 +592,21 @@ function ThreadToastVisibleAutoDismiss({
   return null;
 }
 
-function ToastProvider({ children, position = "top-right", ...props }: ToastProviderProps) {
+function ToastProvider({
+  children,
+  hideNames = true,
+  position = "top-right",
+  ...props
+}: ToastProviderProps) {
   return (
     <Toast.Provider limit={TOAST_LIMIT} toastManager={toastManager} {...props}>
       {children}
-      <Toasts position={position} />
+      <Toasts position={position} hidden={hideNames} />
     </Toast.Provider>
   );
 }
 
-function Toasts({ position }: { position: ToastPosition }) {
+function Toasts({ position, hidden }: { position: ToastPosition; hidden: boolean }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const isToastShown = useIsToastShown();
   const isTop = position.startsWith("top");
@@ -639,6 +651,10 @@ function Toasts({ position }: { position: ToastPosition }) {
             visibleToastLayout.items.length,
           );
           const bodyDescriptor = deriveToastBodyDescriptor(toast);
+          const display =
+            hidden && toast.data?.whenNamesHidden
+              ? { ...toast, ...toast.data.whenNamesHidden }
+              : toast;
           const { stackedActionLayout, inlineContentEndPad } = bodyDescriptor;
           // Base UI also counts the notices of chats that are not open, which nobody sees here.
           const limited =
@@ -717,7 +733,7 @@ function Toasts({ position }: { position: ToastPosition }) {
                     : ["right", isTop ? "up" : "down"]
               }
               onKeyDown={(event) => onToastKeyDown(event, toast.data?.onClose)}
-              toast={Boolean(toast.limited) === limited ? toast : { ...toast, limited }}
+              toast={Boolean(toast.limited) === limited ? display : { ...display, limited }}
             >
               <ThreadToastVisibleAutoDismiss
                 dismissAfterVisibleMs={toast.data?.dismissAfterVisibleMs}
@@ -744,9 +760,9 @@ function Toasts({ position }: { position: ToastPosition }) {
               >
                 <ToastBodyContent
                   {...bodyDescriptor}
-                  actionProps={toast.actionProps}
+                  actionProps={display.actionProps}
                   toastData={toast.data}
-                  toastDescription={toast.description}
+                  toastDescription={display.description}
                   toastType={toast.type}
                 />
               </Toast.Content>
@@ -758,16 +774,20 @@ function Toasts({ position }: { position: ToastPosition }) {
   );
 }
 
-function AnchoredToastProvider({ children, ...props }: Toast.Provider.Props) {
+function AnchoredToastProvider({
+  children,
+  hideNames = true,
+  ...props
+}: Toast.Provider.Props & { hideNames?: boolean }) {
   return (
     <Toast.Provider toastManager={anchoredToastManager} {...props}>
       {children}
-      <AnchoredToasts />
+      <AnchoredToasts hidden={hideNames} />
     </Toast.Provider>
   );
 }
 
-function AnchoredToasts() {
+function AnchoredToasts({ hidden }: { hidden: boolean }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const isToastShown = useIsToastShown();
 
@@ -783,6 +803,10 @@ function AnchoredToasts() {
           const tooltipStyle = toast.data?.tooltipStyle ?? false;
           const positionerProps = toast.positionerProps;
           const bodyDescriptor = deriveToastBodyDescriptor(toast);
+          const display =
+            hidden && toast.data?.whenNamesHidden
+              ? { ...toast, ...toast.data.whenNamesHidden }
+              : toast;
           const { stackedActionLayout, inlineContentEndPad } = bodyDescriptor;
 
           if (!positionerProps?.anchor) {
@@ -795,7 +819,7 @@ function AnchoredToasts() {
               data-slot="toast-positioner"
               key={toast.id}
               sideOffset={positionerProps.sideOffset ?? 4}
-              toast={toast}
+              toast={display}
             >
               <Toast.Root
                 className={cn(
@@ -804,7 +828,7 @@ function AnchoredToasts() {
                 )}
                 data-slot="toast-popup"
                 onKeyDown={(event) => onToastKeyDown(event, toast.data?.onClose)}
-                toast={toast}
+                toast={display}
               >
                 {tooltipStyle ? (
                   <Toast.Content className="pointer-events-auto px-2 py-1">
@@ -832,9 +856,9 @@ function AnchoredToasts() {
                     >
                       <ToastBodyContent
                         {...bodyDescriptor}
-                        actionProps={toast.actionProps}
+                        actionProps={display.actionProps}
                         toastData={toast.data}
-                        toastDescription={toast.description}
+                        toastDescription={display.description}
                         toastType={toast.type}
                       />
                     </Toast.Content>

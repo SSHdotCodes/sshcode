@@ -20,7 +20,9 @@ export function useKeptMessage(box: string) {
     return send(words, attempt);
   };
   const clearSent = () => {
-    if (draft === useComposerDraftStore.getState().getComposerDraft(target)) setKeptText(box, "");
+    if (draft !== useComposerDraftStore.getState().getComposerDraft(target)) return false;
+    setKeptText(box, "");
+    return true;
   };
   return {
     text: draft?.prompt ?? "",

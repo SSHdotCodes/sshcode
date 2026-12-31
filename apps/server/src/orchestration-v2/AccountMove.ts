@@ -634,9 +634,11 @@ export const makeAccountMove = Effect.gen(function* () {
       )
         return { events: [], inFlight: false, deferred };
     }
-    // A natural finish with no shell work only changes the next turn's selection.
+    // The provider can finish one commit before its run leaves "running".
+    // Even a first pick in that gap must not replay the finished turn.
+    const justFinished = providerFinished && source?.status === "running" && work.length === 0;
     if (
-      deferred &&
+      (deferred || justFinished) &&
       !working &&
       !shellRunning &&
       !pending &&

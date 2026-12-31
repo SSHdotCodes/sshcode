@@ -1,16 +1,18 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { Atom } from "effect/reactivity";
 import { RelativeTimeLabel } from "./RelativeTimeLabel";
-import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
+import { usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { type ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { ChevronRightIcon } from "lucide-react";
-import { type ComponentProps, type RefObject, useCallback, useState } from "react";
+import { type ComponentProps, type RefObject, memo, useCallback, useState } from "react";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { cn } from "~/lib/utils";
 import { shortcutLabelForCommand } from "../keybindings";
 import {
   paletteItemKey,
   presentCommandPaletteItem,
+  privatePaletteTitle,
   type CommandPaletteActionItem,
   type CommandPaletteGroup,
   type CommandPaletteItem,
@@ -100,6 +102,7 @@ interface CommandPaletteVirtualizedResultsProps extends Omit<
   "groups" | "highlightedItemValue"
 > {
   highlight: Atom.Atom<string | null>;
+  onPointAtChat?: ((key: string | null) => void) | undefined;
   rows: ReadonlyArray<CommandPaletteRow>;
   listRef: RefObject<LegendListRef | null>;
 }
@@ -111,6 +114,8 @@ interface CommandPaletteVirtualizedResultsProps extends Omit<
  */
 export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualizedResultsProps) {
   const { listRef } = props;
+  // The search can get a newer answer without changing a chat's row.
+  const executeItem = useStableCallback(props.onExecuteItem);
   const [scrollFade, setScrollFade] = useState({ top: false, bottom: false });
   const updateScrollFade = useCallback(() => {
     const scrollElement = listRef.current?.getScrollableNode?.();
@@ -128,7 +133,7 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
   }
 
   return (
-    <CommandListVirtualized>
+    <CommandListVirtualized onMouseLeave={() => props.onPointAtChat?.(null)}>
       <LegendList<CommandPaletteRow>
         ref={listRef}
         data={props.rows}
@@ -147,12 +152,14 @@ export function CommandPaletteVirtualizedResults(props: CommandPaletteVirtualize
               item={row.item}
               keybindings={props.keybindings}
               highlight={props.highlight}
-              onExecuteItem={props.onExecuteItem}
+              onExecuteItem={executeItem}
+              onPointAtChat={props.onPointAtChat}
             />
           )
         }
         estimatedItemSize={40}
-        drawDistance={400}
+        // Four rows ahead for a quick wheel. Every keystroke can replace the whole buffer.
+        drawDistance={160}
         onLayout={updateScrollFade}
         onScroll={updateScrollFade}
         contentContainerClassName="px-2"
@@ -175,20 +182,12 @@ const PRIVATE_ACTION_WORDS: Partial<
 };
 
 function usePrivatePaletteItem(item: CommandPaletteActionItem | CommandPaletteSubmenuItem) {
-  const privateLabel = usePrivacyLabel();
-  const privacy = usePrivacyMode();
-  const kind =
-    /^(thread|open-beside):/.test(item.value) || item.threadSearchKey !== undefined
-      ? "Chat"
-      : /^(project|new-thread-in):(?!no-project)/.test(item.value)
-        ? "Project"
-        : null;
-  if (!privacy) return presentCommandPaletteItem(item);
-  if (kind === null) return { ...item, ...PRIVATE_ACTION_WORDS[item.value] };
+  if (!usePrivacyMode()) return presentCommandPaletteItem(item);
+  const title = privatePaletteTitle(item);
+  if (title === null) return { ...item, ...PRIVATE_ACTION_WORDS[item.value] };
   return {
     ...item,
-    // The sidebar's name for the same chat, which it makes from the chat's ID.
-    title: privateLabel(kind, item.value.replace(/^(?:thread|open-beside:[^:]+):/, ""), ""),
+    title,
     description: null,
     threadContentMatch: undefined,
     titleLeadingContent: null,
@@ -237,7 +236,7 @@ function DisabledCommandPaletteResultRow(props: {
   );
 }
 
-function VirtualizedResultRow({
+const VirtualizedResultRow = memo(function VirtualizedResultRow({
   highlight,
   ...props
 }: Omit<ComponentProps<typeof CommandPaletteResultRow>, "isActive"> & {
@@ -245,10 +244,11 @@ function VirtualizedResultRow({
 }) {
   const isActive = useAtomValue(highlight, (value) => value === paletteItemKey(props.item));
   return <CommandPaletteResultRow {...props} isActive={isActive} />;
-}
+});
 
 function CommandPaletteResultRow(props: {
   index?: number;
+  onPointAtChat?: ((key: string | null) => void) | undefined;
   item: CommandPaletteActionItem | CommandPaletteSubmenuItem;
   isActive: boolean;
   keybindings: ResolvedKeybindingsConfig;
@@ -264,6 +264,7 @@ function CommandPaletteResultRow(props: {
       {...(props.index === undefined ? {} : { index: props.index })}
       value={paletteItemKey(props.item)}
       active={props.isActive}
+      onMouseMove={() => props.onPointAtChat?.(props.item.threadSearchKey ?? null)}
       onMouseDown={(event) => {
         event.preventDefault();
       }}

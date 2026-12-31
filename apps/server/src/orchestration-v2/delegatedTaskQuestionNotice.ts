@@ -2,9 +2,11 @@ import {
   CommandId,
   MessageId,
   OrchestrationV2UserInputQuestion,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2Subagent,
   userInputQuestionsForAgent,
   type OrchestrationV2RuntimeRequest,
+  RuntimeRequestId,
 } from "@t3tools/contracts";
 import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as Schema from "effect/Schema";
@@ -16,12 +18,30 @@ const encodeQuestionArray = Schema.encodeSync(Schema.Array(OrchestrationV2UserIn
 const encodeQuestions = (questions: ReadonlyArray<OrchestrationV2UserInputQuestion>) =>
   JSON.stringify(userInputQuestionsForAgent(encodeQuestionArray(questions)));
 
+export const DELEGATED_TASK_QUESTION_MESSAGE_ID_PREFIX = "message:delegated-task-question:";
+
 export const delegatedTaskQuestionIds = (threadId: string, requestId: string) => {
   const key = `${threadId}:${requestId}`;
   return {
     commandId: CommandId.make(`server:delegated-task-question:${key}`),
-    messageId: MessageId.make(`message:delegated-task-question:${key}`),
+    messageId: MessageId.make(`${DELEGATED_TASK_QUESTION_MESSAGE_ID_PREFIX}${key}`),
   };
+};
+
+/** The subagent's question `message` tells its lead of, or undefined for any other message. */
+export const delegatedTaskQuestionOf = (
+  message: Pick<OrchestrationV2ConversationMessage, "id" | "threadId" | "notification">,
+) => {
+  const prefix = `${DELEGATED_TASK_QUESTION_MESSAGE_ID_PREFIX}${message.threadId}:`;
+  const source = message.notification?.source;
+  return message.id.startsWith(prefix) &&
+    source?.kind === "delegated_task" &&
+    source.childThreadId !== undefined
+    ? {
+        childThreadId: source.childThreadId,
+        requestId: RuntimeRequestId.make(message.id.slice(prefix.length)),
+      }
+    : undefined;
 };
 
 export const delegatedTaskQuestionNotice = (

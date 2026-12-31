@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   type EnvironmentId,
   ThreadId,
@@ -59,10 +60,10 @@ export interface PlanWork {
 /** Below this a rounded counter is mostly rounding. */
 const MIN_SPLIT_PERCENT = 3;
 const DAY = 24 * 60 * 60_000;
-const weekday = new Intl.DateTimeFormat("en-US", { weekday: "short" });
+const weekday = localDateTimeFormatter("en-US", { weekday: "short" });
 const labelOf = (day: string) => weekday.format(Date.parse(`${day}T12:00:00`));
 /** `YYYY-MM-DD` in the reader's zone, as servers name their days. */
-const dayName = new Intl.DateTimeFormat("en-CA", {
+const dayName = localDateTimeFormatter("en-CA", {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",

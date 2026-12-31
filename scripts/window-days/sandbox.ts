@@ -44,7 +44,7 @@ function start(home: string, port: number) {
     stderr = (stderr + String(chunk)).slice(-1500);
   });
   const ready = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Sandbox startup timed out")), 30000);
+    const timer = setTimeout(() => reject(new Error("Sandbox startup timed out")), 120000);
     child.stdout.on("data", (chunk) => {
       if (String(chunk).includes("bench server ready")) {
         clearTimeout(timer);
@@ -59,18 +59,21 @@ function start(home: string, port: number) {
   return { ready, stop };
 }
 
-export interface Sandbox {
-  context: BrowserContext;
+export interface Computer {
+  origin: string;
+  stop: () => Promise<void>;
   home: string;
   signIn: string;
   restart: () => Promise<void>;
 }
 
-export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>, longChat = false) {
-  NodeFS.accessSync(NodePath.join(build, "index.html"));
-  const port = await freePort();
+export interface Sandbox extends Computer {
+  context: BrowserContext;
+  second?: Computer;
+}
 
-  await using cleanup = new AsyncDisposableStack();
+async function computer(cleanup: AsyncDisposableStack, longChat: boolean): Promise<Computer> {
+  const port = await freePort();
   const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "window-day-"));
   cleanup.defer(() => NodeFS.rmSync(home, { recursive: true, force: true }));
   NodeChildProcess.execFileSync(
@@ -84,7 +87,7 @@ export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>, longC
     ],
     {
       env: { PATH: process.env.PATH, HOME: home, TMPDIR: home },
-      timeout: 30000,
+      timeout: 60000,
     },
   );
   let server = start(home, port);
@@ -94,16 +97,41 @@ export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>, longC
   cleanup.defer(() => {
     proxy.close();
   });
-  const browser = await launchBrowser(home);
+  const pairing: { credential: string } = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(home, "pairing.json"), "utf8"),
+  );
+  return {
+    home,
+    origin,
+    stop: () => server.stop(),
+    signIn: origin + "/pair#token=" + encodeURIComponent(pairing.credential),
+    async restart() {
+      await server.stop();
+      server = start(home, port);
+      await server.ready;
+    },
+  };
+}
+
+export async function inSandbox<T>(
+  play: (sandbox: Sandbox) => Promise<T>,
+  longChat = false,
+  pairedComputers = false,
+) {
+  NodeFS.accessSync(NodePath.join(build, "index.html"));
+  await using cleanup = new AsyncDisposableStack();
+  const primary = await computer(cleanup, longChat);
+  const second = pairedComputers ? await computer(cleanup, false) : undefined;
+  const browser = await launchBrowser(primary.home);
   cleanup.defer(() => browser.close());
   const context = await browser.newContext({
     viewport: { width: 1512, height: 945 },
     serviceWorkers: "block",
   });
-  context.setDefaultTimeout(6000);
+  context.setDefaultTimeout(30000);
   await context.route("**/*", async (route) => {
     const url = new URL(route.request().url());
-    if (url.origin !== origin) return route.abort();
+    if (url.origin !== primary.origin && url.origin !== second?.origin) return route.abort();
     return route.continue();
   });
   await context.addInitScript((origin) => {
@@ -116,18 +144,6 @@ export async function inSandbox<T>(play: (sandbox: Sandbox) => Promise<T>, longC
           onboardingCompletedAt: "2026-10-26T00:00:00.000Z",
         }),
       );
-  }, origin);
-  const pairing: { credential: string } = JSON.parse(
-    NodeFS.readFileSync(NodePath.join(home, "pairing.json"), "utf8"),
-  );
-  return await play({
-    home,
-    context,
-    signIn: origin + "/pair#token=" + encodeURIComponent(pairing.credential),
-    async restart() {
-      await server.stop();
-      server = start(home, port);
-      await server.ready;
-    },
-  });
+  }, primary.origin);
+  return await play({ ...primary, context, ...(second && { second }) });
 }

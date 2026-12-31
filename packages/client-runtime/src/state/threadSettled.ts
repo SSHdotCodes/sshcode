@@ -1,6 +1,7 @@
 // @effect-diagnostics globalDate:off -- UI snooze presets use local calendar boundaries and Intl labels.
 import * as DateTime from "effect/DateTime";
 
+import { scheduledMessageInstant } from "../scheduledMessage.ts";
 import type { PendingSubagentRequest } from "./models.ts";
 
 interface SettlementRunLike {
@@ -277,18 +278,16 @@ export type CustomSnoozeInput =
 
 /** Resolve local calendar input or elapsed time, rejecting past and invalid dates. */
 export function resolveCustomSnooze(input: CustomSnoozeInput, now: Date): string | null {
-  let wake: Date;
-  if (input.mode === "duration") {
-    const amount = Number(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0) return null;
-    const unitMs = { minutes: 60_000, hours: HOUR_MS, days: 24 * HOUR_MS }[input.unit];
-    wake = new Date(now.getTime() + amount * unitMs);
-  } else {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date) || !/^\d{2}:\d{2}$/.test(input.time)) return null;
-    wake = new Date(`${input.date}T${input.time}:00`);
-    // Reject rolled-over dates and nonexistent local times during DST changes.
-    if (localSnoozeDate(wake) !== input.date || localSnoozeTime(wake) !== input.time) return null;
+  if (input.mode === "date") {
+    // A clock time can occur twice. Like a scheduled message, take the first one still ahead.
+    return Number.isFinite(now.getTime())
+      ? scheduledMessageInstant(`${input.date}T${input.time}`, now.getTime())
+      : null;
   }
+  const amount = Number(input.amount);
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const unitMs = { minutes: 60_000, hours: HOUR_MS, days: 24 * HOUR_MS }[input.unit];
+  const wake = new Date(now.getTime() + amount * unitMs);
   return Number.isFinite(wake.getTime()) && wake.getTime() > now.getTime()
     ? wake.toISOString()
     : null;

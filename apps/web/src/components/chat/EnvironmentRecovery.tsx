@@ -11,12 +11,14 @@ import type { ReactNode } from "react";
 import { cn } from "~/lib/utils";
 import { formatConnectionTime } from "../settings/settingsTime";
 import { Button } from "../ui/button";
-import { Spinner } from "../ui/spinner";
+import { ComposerBanner } from "./ComposerBanner";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 
 type RecoveryInput = {
   readonly label: string;
   readonly connection: EnvironmentConnectionPresentation;
+  /** Connections can update this computer even though it cannot open chats yet. */
+  readonly serverUpdateRequired?: boolean;
   readonly issue?: ConnectionIssue | null;
   readonly local?: boolean;
   readonly hideDetails?: boolean;
@@ -34,6 +36,15 @@ export function computerRecovery(input: RecoveryInput) {
     detail: input.hideDetails ? null : recovery.detail,
     onPress: onRetry,
   };
+  if (connection.phase === "unsupported" && input.serverUpdateRequired && onOpenConnections) {
+    return {
+      ...fallback,
+      title: `Update SSHCode on ${label}`,
+      detail: null,
+      action: "Open Connections",
+      onPress: onOpenConnections,
+    };
+  }
   if (connection.phase === "error" && onOpenConnections) {
     if (issue?.kind === "identity") {
       return {
@@ -83,6 +94,8 @@ export function computerRecovery(input: RecoveryInput) {
 
 /** Said under an offline notice: the timeline above still reads from the local cache. */
 export const SAVED_MESSAGES_NOTE = "Showing saved messages";
+/** Said instead when this chat was never opened here, so the timeline above is empty. */
+const MISSING_MESSAGES_NOTE = "Messages load once connected";
 
 /**
  * The composer notice for a chat whose environment is not live. A reconnect stays
@@ -96,6 +109,8 @@ export function environmentRecoveryBannerItem(
     readonly environmentId: EnvironmentId;
     readonly draftOnly?: boolean;
     readonly waitingToSend?: boolean;
+    /** The chat is known from the list, but none of its messages are saved here. */
+    readonly messagesMissing?: boolean;
     /** Further actions after the retry, such as disconnecting the server. */
     readonly extraActions?: ReactNode;
   },
@@ -108,12 +123,22 @@ export function environmentRecoveryBannerItem(
       ? "Waiting to send · Your draft stays here"
       : input.draftOnly || recovery.detail
         ? "Your draft stays here"
-        : "Read saved messages or write a draft.";
-  const description = input.issue
-    ? [`Since ${formatConnectionTime(input.issue.since)}`, saved, recovery.detail]
-        .filter(Boolean)
-        .join(" · ")
-    : (recovery.detail ?? (recovery.kind === "offline" ? SAVED_MESSAGES_NOTE : undefined));
+        : input.messagesMissing
+          ? `${MISSING_MESSAGES_NOTE}. You can write a draft.`
+          : "Read saved messages or write a draft.";
+  const description = [
+    input.issue && `Since ${formatConnectionTime(input.issue.since)}`,
+    input.issue || input.draftOnly || input.waitingToSend
+      ? saved
+      : recovery.kind === "offline" && !recovery.detail
+        ? input.messagesMissing
+          ? MISSING_MESSAGES_NOTE
+          : SAVED_MESSAGES_NOTE
+        : null,
+    recovery.detail,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const actions =
     recovery.action !== null || input.extraActions ? (
       <>
@@ -132,7 +157,7 @@ export function environmentRecoveryBannerItem(
     priority: "urgent",
     icon:
       recovery.kind === "reconnecting" ? (
-        <Spinner tone="muted" aria-hidden />
+        <ComposerBanner.Spinner />
       ) : recovery.kind === "failed" ? (
         <TriangleAlertIcon />
       ) : (
@@ -173,11 +198,15 @@ export function EnvironmentRecoveryScreen(props: RecoveryInput) {
   }
   // A refusal means the computer answered. Waiting for it to return won't fix the sign-in.
   const note =
-    recovery.kind === "failed" && (props.issue || recovery.action === null)
-      ? (recovery.detail ?? "Check this computer in Connections.")
-      : props.connection.phase === "offline"
-        ? "This chat opens when your network returns."
-        : `This chat opens once ${props.label} is back.`;
+    props.connection.phase === "unsupported" &&
+    props.serverUpdateRequired &&
+    props.onOpenConnections
+      ? MISSING_MESSAGES_NOTE
+      : recovery.kind === "failed" && (props.issue || recovery.action === null)
+        ? (recovery.detail ?? "Check this computer in Connections.")
+        : props.connection.phase === "offline"
+          ? "This chat opens when your network returns."
+          : `This chat opens once ${props.label} is back.`;
   return (
     <div
       role="status"

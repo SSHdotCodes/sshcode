@@ -6,7 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeTimers from "node:timers";
 import { jobUsageFilename } from "../secrets/ProjectKeyUsage.ts";
-import { destinationMatches } from "../secrets/ToolDestination.ts";
+import { destinationDifference } from "../secrets/ToolDestination.ts";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
@@ -28,17 +28,26 @@ export type ToolRequest = {
   readonly command: ReadonlyArray<string>;
 };
 
+/** Why a connected tool may not start. Names only what the owner saw or the caller typed. */
+export class ToolRefusal extends Error {
+  override readonly name = "ToolRefusal";
+}
+
 export function selectToolBindings(
   rows: readonly StoredKey[],
   input: Pick<ToolRequest, "kind" | "tool">,
   command: readonly string[],
   device: "Mac" | "Remote",
   now: number,
+  /** Where the typed program leads. */
+  real = command[0],
 ) {
   const matches = rows.flatMap((item) =>
     active(item) && item.scope === "all" && (item.expiresAt === null || item.expiresAt > now)
       ? (item.connections ?? []).flatMap((binding) =>
-          binding.device === device &&
+          // A key kept on one computer (no revision) can only be connected there, whatever
+          // name that computer goes by. A key two computers share runs where its connection says.
+          (binding.device === device || !item.revision) &&
           binding.kind === input.kind &&
           binding.tool === input.tool &&
           validateConnection(binding, item)
@@ -54,12 +63,24 @@ export function selectToolBindings(
     seenVars.add(binding.variable);
     if (binding.delivery === "stdin") stdinCount += 1;
   }
-  if (
-    !matches.length ||
-    stdinCount > 1 ||
-    !matches.every(({ binding, name }) => destinationMatches(binding, command, [], name))
-  )
-    throw new Error();
+  if (stdinCount > 1) throw new Error();
+  const again = "Call prepare_api_key with connect and exactly this command.";
+  if (!matches.length)
+    throw new ToolRefusal(`No ${input.kind} named ${input.tool} is connected here. ${again}`);
+  for (const { binding, name } of matches) {
+    const differs = destinationDifference(binding, command, [], name, real);
+    if (differs === "program")
+      throw new ToolRefusal(
+        binding.target === command[0]
+          ? `The program differs: ${binding.target} leads to ${real} now, not to what the owner approved. ${again}`
+          : `The program differs: ${input.tool} is approved as ${binding.target}. ${again}`,
+      );
+    if (differs === "arguments")
+      throw new ToolRefusal(
+        `The arguments differ from those the owner approved for ${input.tool}. ${again}`,
+      );
+    if (differs) throw new Error();
+  }
   return matches;
 }
 
@@ -94,7 +115,10 @@ export async function runConnectedTool(input: ToolRequest, platform: string) {
     !NodePath.isAbsolute(input.command[0]!)
   )
     throw new Error();
-  const command = [await NodeFSP.realpath(input.command[0]!), ...input.command.slice(1)];
+  const { command } = input;
+  const real = await NodeFSP.realpath(command[0]!).catch(() => {
+    throw new ToolRefusal(`There is no program at ${command[0]}.`);
+  });
   const mac = platform === "darwin";
   const root = installedStateDir(NodeOS.userInfo().homedir);
   const service = vaultServiceName(root);
@@ -125,6 +149,7 @@ export async function runConnectedTool(input: ToolRequest, platform: string) {
       command,
       mac ? "Mac" : "Remote",
       Effect.runSync(Clock.currentTimeMillis),
+      real,
     );
   const selected = await collect();
   const values = await Promise.all(

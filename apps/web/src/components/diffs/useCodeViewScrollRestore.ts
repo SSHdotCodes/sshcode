@@ -25,6 +25,8 @@ export function createCodeViewScrollRestore() {
   let settled = true;
   let loadMore: (() => void) | null = null;
   let viewer: Viewer | undefined;
+  // A new scope renders before the old viewer's ref detaches.
+  let viewerScopeKey: string | null = null;
   let handle: ScrollRestoreHandle | null = null;
   let pending: number | null = null;
   const flush = () => {
@@ -56,18 +58,19 @@ export function createCodeViewScrollRestore() {
     attach(next: ScrollRestoreHandle | null) {
       handle = next;
       const instance = next?.getInstance();
-      if (instance && instance !== viewer) {
+      if (instance && (instance !== viewer || scopeKey !== viewerScopeKey)) {
         viewer = instance;
+        viewerScopeKey = scopeKey;
         pending = scopeKey === null ? null : (scrollTopByScopeKey.get(scopeKey) ?? null);
       }
       flush();
     },
     onScroll(scrollTop: number, source: object) {
-      if (source !== viewer || scopeKey === null) return;
+      if (!handle || source !== viewer || viewerScopeKey === null) return;
       // The reader scrolled while files were still loading: that is the place now.
       if (pending !== null && scrollTop <= 0) return;
       pending = null;
-      scrollTopByScopeKey.set(scopeKey, scrollTop);
+      scrollTopByScopeKey.set(viewerScopeKey, scrollTop);
     },
     /** Something else positions the viewer, such as a file reveal or collapsing every file. */
     discard() {

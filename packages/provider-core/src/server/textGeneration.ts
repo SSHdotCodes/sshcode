@@ -170,6 +170,13 @@ export interface ProviderTextGeneration {
     modelSelection: ModelSelection;
   }) => Effect.Effect<{ output: string }, TextGenerationError>;
 
+  /** Pages the provider's own web search finds for the prompt, by link (Codex). */
+  readonly findLinks?: (input: {
+    cwd: string;
+    prompt: string;
+    modelSelection: ModelSelection;
+  }) => Effect.Effect<{ readonly links: ReadonlyArray<string> }, TextGenerationError>;
+
   /** Prose-only display rewrites, using the same tool-free utility runner as titles. */
   readonly rewriteProse?: (input: {
     cwd: string;

@@ -1,3 +1,4 @@
+import { useAccountName } from "../../hooks/useAccountName";
 import {
   modelRankingRunEvidence,
   modelRankingUsedFamilies,
@@ -165,6 +166,11 @@ function ModelRankingsEditor({
   };
   const position = (row: ModelRankingRow, tier: ModelRankingTier | null, index?: number) =>
     update(positionModelRankingEntry(category, row.entry, tier, index));
+  const accountName = useAccountName();
+  const rowLabel = ({ entry, provider }: ModelRankingRow) =>
+    provider && (entry.label === provider.displayName || entry.label === provider.instanceId)
+      ? accountName(provider.instanceId, entry.label, provider.driver)
+      : entry.label;
   const noteRow = rows.find((row) => row.entry.id === noteId);
   const sensors = useSensors(useSensor(PointerSensor));
 
@@ -175,6 +181,7 @@ function ModelRankingsEditor({
         <RankingChip
           key={row.entry.id}
           row={row}
+          label={rowLabel(row)}
           evidence={modelRankingRunEvidence(row.entry, evidence?.models ?? [])}
           providers={providers}
           disabled={
@@ -373,10 +380,10 @@ function ModelRankingsEditor({
         </DndContext>
         {noteRow ? (
           <div className="mt-4 max-w-lg px-3 sm:px-4">
-            <p className="mb-2 text-xs text-muted-foreground">Note for {noteRow.entry.label}</p>
+            <p className="mb-2 text-xs text-muted-foreground">Note for {rowLabel(noteRow)}</p>
             <ModelRankingNoteField
               key={`${category.id}:${noteRow.entry.id}:${draftVersion}`}
-              label={`Note for ${noteRow.entry.label}`}
+              label={`Note for ${rowLabel(noteRow)}`}
               initialText={noteRow.entry.note ?? ""}
               value={
                 baseRankings
@@ -472,6 +479,7 @@ function RankingTier({
 
 function RankingChip({
   row,
+  label,
   evidence,
   disabled,
   lastIndex,
@@ -480,6 +488,7 @@ function RankingChip({
   providers,
 }: {
   row: ModelRankingRow;
+  label: string;
   evidence: SubagentRankingsSnapshot["models"];
   providers: Parameters<typeof modelRankingRunName>[1];
   disabled: boolean;
@@ -488,6 +497,7 @@ function RankingChip({
   onEditNote: (() => void) | undefined;
 }) {
   const { entry, tier, tierIndex, provider } = row;
+  const accountName = useAccountName();
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, isDragging } =
     useSortable({ id: chipId(entry.id), disabled });
   return (
@@ -507,7 +517,7 @@ function RankingChip({
           {...attributes}
           {...listeners}
           disabled={disabled}
-          aria-label={`Drag ${entry.label}`}
+          aria-label={`Drag ${label}`}
           className="flex w-full min-w-0 touch-none items-center gap-2 rounded px-1.5 py-2 text-left text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring enabled:cursor-grab disabled:opacity-50"
         >
           <GripVerticalIcon className="size-3 shrink-0 text-muted-foreground" />
@@ -519,7 +529,11 @@ function RankingChip({
                   : entry.selection.model
               }
               driverKind={provider.driver}
-              displayName={provider.displayName ?? entry.label}
+              displayName={accountName(
+                provider.instanceId,
+                provider.displayName ?? entry.label,
+                provider.driver,
+              )}
               acpRegistryIconUrl={provider.iconUrl}
               showBadge={false}
               iconClassName="size-4"
@@ -527,7 +541,7 @@ function RankingChip({
           ) : null}
           <span className="min-w-0 wrap-anywhere">
             <span className={cn("font-medium", tier === null && "text-muted-foreground")}>
-              {entry.label}
+              {label}
             </span>
             {row.modelLabel !== entry.label ? (
               <span className="text-xs text-muted-foreground">
@@ -542,6 +556,7 @@ function RankingChip({
             {evidence.length > 1 ? <span className="block">From your runs</span> : null}
             {evidence.map((model) => {
               const name = modelRankingRunName(model, providers);
+              const account = accountName(model.instanceId, name.account);
               return (
                 <Tooltip key={`${model.instanceId}:${model.model}`}>
                   <TooltipTrigger
@@ -554,14 +569,14 @@ function RankingChip({
                   >
                     {evidence.length === 1 ? "From your runs · " : null}
                     <span className="text-foreground/85">
-                      {name.model} · {name.account}
+                      {name.model} · {account}
                     </span>
                     {" · "}
                     {model.yourRuns}
                   </TooltipTrigger>
                   <TooltipPopup>
                     <div className="max-w-sm whitespace-pre-line">
-                      {modelRankingRunDetails([model], providers)}
+                      {modelRankingRunDetails([model], providers, accountName)}
                     </div>
                   </TooltipPopup>
                 </Tooltip>
@@ -573,7 +588,7 @@ function RankingChip({
       <Menu>
         <MenuTrigger
           render={<Button size="icon-xs" variant="ghost-muted" />}
-          aria-label={`Options for ${entry.label}`}
+          aria-label={`Options for ${label}`}
           disabled={disabled}
         >
           <MoreHorizontalIcon className="size-3.5" />

@@ -59,13 +59,14 @@ export function modelRankingRunName(
 export function modelRankingRunDetails(
   models: SubagentRankingsSnapshot["models"],
   providers: Parameters<typeof modelRankingRunName>[1],
+  accountName?: (instanceId: string, name: string) => string,
 ) {
   if (models.length === 0) return "";
   const details = models
     .map((model) => {
       const name = modelRankingRunName(model, providers);
       return [
-        `${name.model} · ${name.account}: ${model.yourRuns}`,
+        `${name.model} · ${accountName?.(model.instanceId, name.account) ?? name.account}: ${model.yourRuns}`,
         ...model.byKind.map((item) => `  ${item.kind}: ${item.yourRuns}`),
       ].join("\n");
     })

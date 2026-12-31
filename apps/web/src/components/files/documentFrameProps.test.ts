@@ -17,3 +17,10 @@ it("keeps scripts disabled for a workspace file with scripts off", () => {
     documentFrameProps("blob:document", "html", { encrypted: true, scriptsAllowed: false }).sandbox,
   ).not.toContain("allow-scripts");
 });
+
+it("disables scripts by default for html document previews unless explicitly opted in", () => {
+  expect(documentFrameProps("blob:document", "html").sandbox).not.toContain("allow-scripts");
+  expect(documentFrameProps("blob:document", "html", { scriptsAllowed: true }).sandbox).toContain(
+    "allow-scripts",
+  );
+});

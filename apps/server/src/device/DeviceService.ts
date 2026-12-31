@@ -122,9 +122,12 @@ const SimctlDeviceList = Schema.Struct({
 });
 const decodeSimctlDeviceList = Schema.decodeUnknownOption(Schema.fromJsonString(SimctlDeviceList));
 
-function parseAvailableIosSimulators(stdout: string, hostId: DeviceHostId): Array<DeviceSummary> {
+function parseAvailableIosSimulators(
+  stdout: string,
+  hostId: DeviceHostId,
+): Array<DeviceSummary> | undefined {
   const decoded = decodeSimctlDeviceList(stdout);
-  if (Option.isNone(decoded)) return [];
+  if (Option.isNone(decoded)) return undefined;
   const simulators: Array<DeviceSummary> = [];
   for (const [runtimeIdentifier, entries] of Object.entries(decoded.value.devices)) {
     const runtimeName = runtimeIdentifier.replace("com.apple.CoreSimulator.SimRuntime.", "");
@@ -220,7 +223,10 @@ export class DeviceService extends Context.Service<
     /** `listSoon` for one host. */
     readonly listHostSoon: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
     /** Refreshes one host, without waiting for the others. */
-    readonly listHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
+    readonly listHost: (
+      hostId: DeviceHostId,
+      deviceId?: DeviceId,
+    ) => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly updateTool: (tool: "hub" | "agent") => Effect.Effect<DeviceServiceState, DeviceError>;
     readonly inspect: Effect.Effect<DeviceServiceState>;
     readonly retryHost: (hostId: DeviceHostId) => Effect.Effect<DeviceServiceState, DeviceError>;
@@ -534,7 +540,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       ),
     );
 
-  const fetchDevices = Effect.fn("DeviceService.fetchDevices")(function* (ready: DeviceReadiness) {
+  const fetchDevices = Effect.fn("DeviceService.fetchDevices")(function* (
+    ready: DeviceReadiness,
+    wanted?: DeviceId,
+  ) {
     const list = yield* hubJson(
       ready,
       HttpClientRequest.get(`${ready.hub.origin}/api/devices`),
@@ -556,14 +565,31 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     if ((yield* host.platformAvailability("ios")).available) {
       // expo-device-hub omits simulators with no lastUsedAt/lastBootedAt in device.plist,
       // which hides freshly created or cloned simulators until they have been booted once.
-      const simctl = yield* ready
-        .run("xcrun", ["simctl", "list", "devices", "available", "--json"])
-        .pipe(Effect.option);
-      if (Option.isSome(simctl) && simctl.value.code === 0) {
-        for (const simulator of parseAvailableIosSimulators(simctl.value.stdout, ready.hostId)) {
-          if (!devices.some((device) => device.platform === "ios" && device.id === simulator.id)) {
-            devices.push(simulator);
-          }
+      const read = () => ready.run("xcrun", ["simctl", "list", "devices", "available", "--json"]);
+      const parse = (result: { code: number; stdout: string }) =>
+        result.code === 0 ? parseAvailableIosSimulators(result.stdout, ready.hostId) : undefined;
+      let simulators = parse(yield* read());
+      // Immediately after simctl create the first list can still omit this UDID.
+      // Repeat only the lookup, never the boot or a request for a different device.
+      if (
+        wanted &&
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(wanted) &&
+        !findDevice({ devices }, ready.hostId, wanted) &&
+        !simulators?.some((device) => device.id === wanted)
+      ) {
+        const retry = yield* read();
+        simulators = parse(retry);
+        if (!simulators) {
+          return yield* new DeviceHostUnavailableError({
+            hostId: ready.hostId,
+            reason: "Could not list simulators.",
+            cause: retry,
+          });
+        }
+      }
+      for (const simulator of simulators ?? []) {
+        if (!devices.some((device) => device.platform === "ios" && device.id === simulator.id)) {
+          devices.push(simulator);
         }
       }
     }
@@ -619,7 +645,10 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       }),
     ).pipe(Effect.ignore);
 
-  const refresh = Effect.fn("DeviceService.refresh")(function* (ready: DeviceReadiness) {
+  const refresh = Effect.fn("DeviceService.refresh")(function* (
+    ready: DeviceReadiness,
+    wanted?: DeviceId,
+  ) {
     const host = hosts.get(ready.hostId);
     const busy = Effect.suspend(() => host?.platformAvailability("ios") ?? Effect.never).pipe(
       Effect.map(({ available }) => `The ${available ? "simulator" : "emulator"} service is busy.`),
@@ -631,7 +660,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           Effect.flatMap((reason) => noteStaleList(ready.hostId, host, "starting", reason)),
           Effect.forkScoped,
         );
-        return yield* fetchDevices(ready);
+        return yield* fetchDevices(ready, wanted);
       }),
     ).pipe(
       Effect.tapError((error) =>
@@ -640,7 +669,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           : Effect.succeed(
               error._tag === "DeviceOperationError" && error.reason === "request_failed"
                 ? "Could not communicate with device support."
-                : error.message,
+                : error._tag === "DeviceHostUnavailableError"
+                  ? error.reason
+                  : error.message,
             )
         ).pipe(Effect.flatMap((reason) => noteStaleList(ready.hostId, host, "failed", reason))),
       ),
@@ -686,10 +717,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   const refreshWhenReady = <E extends DeviceError>(
     hostId: DeviceHostId,
     readiness: Effect.Effect<DeviceReadiness | null, E>,
+    wanted?: DeviceId,
   ) =>
     readiness.pipe(
       Effect.matchEffect({
-        onSuccess: (ready) => (ready ? refresh(ready).pipe(Effect.ignore) : Effect.void),
+        onSuccess: (ready) => (ready ? refresh(ready, wanted).pipe(Effect.ignore) : Effect.void),
         onFailure: (error) => {
           const detail = error._tag === "DeviceHostUnavailableError" ? error.reason : error.message;
           return detail === TURNED_OFF.support || detail === TURNED_OFF.agent
@@ -710,8 +742,9 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
   }).pipe(Effect.withSpan("DeviceService.list"));
 
   const listHost: DeviceService["Service"]["listHost"] = Effect.fn("DeviceService.listHost")(
-    function* (hostId) {
-      if ((yield* readDeviceSettings).enabled && hosts.has(hostId)) yield* refreshHost(hostId);
+    function* (hostId, deviceId) {
+      if ((yield* readDeviceSettings).enabled && hosts.has(hostId))
+        yield* refreshWhenReady(hostId, readinessIfSupported(hostId), deviceId);
       return yield* currentState;
     },
   );
@@ -956,7 +989,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const known = findDevice(yield* currentState, ready.hostId, device.id);
     if (known?.booted) return known;
     const bootedId = yield* boot(ready, device);
-    const state = yield* refresh(ready);
+    const state = yield* refresh(ready, bootedId);
     const booted =
       findDevice(state, ready.hostId, bootedId) ?? findDevice(state, ready.hostId, device.id);
     return booted ?? (yield* new DeviceNotFoundError({ hostId: ready.hostId, deviceId: bootedId }));
@@ -976,7 +1009,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     const host = yield* resolveHost(input.hostId);
     yield* ensurePlatform(host, input.platform);
     const ready = yield* readiness(host.id);
-    let device = findDevice(yield* refresh(ready), host.id, input.deviceId);
+    let device = findDevice(yield* refresh(ready, input.deviceId), host.id, input.deviceId);
     if (!device) {
       return yield* new DeviceNotFoundError({ hostId: host.id, deviceId: input.deviceId });
     }
@@ -1117,7 +1150,29 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           (input.hostId === undefined || session.hostId === input.hostId) &&
           (input.deviceId === undefined || isSessionOf(state, session, input.deviceId)),
       );
-      if (closing.length === 0) return;
+      if (closing.length === 0) {
+        // Closing a panel twice, or retrying a completed shutdown, is harmless.
+        // A named device still running without a session here must be opened again first.
+        const { deviceId, hostId } = input;
+        if (
+          input.shutdown &&
+          deviceId !== undefined &&
+          state.devices.some(
+            (device) =>
+              device.booted &&
+              (hostId === undefined || device.hostId === hostId) &&
+              (device.id === deviceId ||
+                (device.platform === "android" && device.name === deviceId)),
+          )
+        ) {
+          return yield* new DeviceOperationError({
+            operation: "shutdown.lookupSession",
+            reason: "command_failed",
+            cause: { hostId, deviceId },
+          });
+        }
+        return;
+      }
       if (input.shutdown) {
         // shutdownDevice removes every viewer once the device is off. Keep each session
         // until then so a failed power-off can be tried again from the same panel.

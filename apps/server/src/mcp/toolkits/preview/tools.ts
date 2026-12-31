@@ -9,12 +9,9 @@ import {
   PreviewAutomationRecordingArtifact,
   PreviewAutomationRecordingStatus,
   PreviewAutomationResizeInput,
-  PreviewAutomationResizeResult,
   PreviewAutomationSelectResult,
   PreviewAutomationSetColorSchemeInput,
-  PreviewAutomationSetColorSchemeResult,
   PreviewAutomationSnapshot,
-  PreviewAutomationStatus,
   PreviewAutomationTabTargetInput,
   PreviewObservationOptions,
   PreviewAutomationWaitForInput,
@@ -22,6 +19,13 @@ import {
 import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import { Tool, Toolkit } from "effect/ai";
+
+import {
+  PreviewDoneAnswer,
+  PreviewResizeAnswer,
+  PreviewStatusAnswer,
+  PreviewTabAnswer,
+} from "./answers.ts";
 
 import * as QaSandbox from "../../../preview/QaSandbox.ts";
 
@@ -50,6 +54,7 @@ const pageUrlFields = {
 const PreviewActPageChange = Schema.Record(Schema.String, Schema.Unknown);
 
 const actFields = {
+  ok: PreviewDoneAnswer.fields.ok,
   page: Schema.optional(PreviewActPageChange),
   notice: Schema.optional(Schema.String),
 };
@@ -85,7 +90,7 @@ const PreviewStatusTool = Tool.make("preview_status", {
   description:
     "List browser tabs, owners, dialogs and profiles. Read any tab; act only on your own or unclaimed tabs.",
   parameters: PreviewAutomationTabTargetInput,
-  success: PreviewAutomationStatus,
+  success: PreviewStatusAnswer,
   failure: PreviewToolFailure,
   dependencies,
 })
@@ -99,7 +104,7 @@ const PreviewOpenTool = browserTool(
     description:
       "Open a collaborative tab. Parallel subagents: reuseExistingTab=false + own tabId; other sessions' tabs are read-only. For standalone charts use html_preview then html_render when available.",
     parameters: PreviewAutomationOpenInput,
-    success: PreviewAutomationStatus,
+    success: PreviewTabAnswer,
     failure: PreviewToolFailure,
     dependencies,
   })
@@ -110,9 +115,9 @@ const PreviewOpenTool = browserTool(
 const PreviewDialogTool = browserTool(
   Tool.make("preview_dialog", {
     description:
-      "Accept or dismiss a browser dialog from preview_status. Pass promptText for prompts; needs tab ownership or unclaimed tab.",
+      "Accept or dismiss a browser dialog from preview_status, on your own or an unclaimed tab.",
     parameters: PreviewAutomationDialogInput,
-    success: PreviewAutomationStatus,
+    success: PreviewTabAnswer,
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Resolve browser dialog"),
@@ -123,7 +128,7 @@ const PreviewNavigateTool = safeBrowserTool(
     description:
       "Navigate a tab. Pass exactly one of url for a website or target like {kind:'environment-port',port:5173} for a dev server.",
     parameters: PreviewAutomationNavigateInput,
-    success: PreviewAutomationStatus,
+    success: PreviewTabAnswer,
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Navigate browser preview"),
@@ -134,7 +139,7 @@ const PreviewResizeTool = safeBrowserTool(
     description:
       "Resize a tab with {mode:'fill'}, {mode:'freeform',width:1024,height:768}, or {mode:'preset',preset:'iphone-12-pro',orientation:'portrait'}. Changes layout with the desktop user agent.",
     parameters: PreviewAutomationResizeInput,
-    success: Schema.Struct({ ...PreviewAutomationResizeResult.fields, ...pageUrlFields }),
+    success: PreviewResizeAnswer,
     failure: PreviewToolFailure,
     dependencies,
   })
@@ -146,10 +151,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
   Tool.make("preview_set_appearance", {
     description: "Set a tab's prefers-color-scheme to light or dark. system clears the override.",
     parameters: PreviewAutomationSetColorSchemeInput,
-    success: Schema.Struct({
-      ...PreviewAutomationSetColorSchemeResult.fields,
-      ...pageUrlFields,
-    }),
+    success: PreviewDoneAnswer,
     failure: PreviewToolFailure,
     dependencies,
   })
@@ -161,7 +163,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
 export const PreviewSnapshotTool = safeBrowserTool(
   Tool.make("preview_snapshot", {
     description:
-      "Inspect a semantic tree. Use locator='aria-ref=<ref>' (frames included); since=snapshotId returns reverse-order line diffs (deleteCount at zero-based fromLine; expired gives full tree). Refresh after nav/takeover; embed screenshotPath as ![alt](path).",
+      "Inspect a semantic tree. Use locator='aria-ref=<ref>' (frames included); since=snapshotId returns new lines after `@line -removed` (zero-based, in that tree; expired gives full tree). Refresh after nav/takeover; embed screenshotPath as ![alt](path).",
     parameters: Schema.Struct({
       ...PreviewAutomationTabTargetInput.fields,
       ...PreviewObservationOptions.fields,
@@ -225,7 +227,7 @@ const PreviewWaitForTool = readonlyBrowserTool(
     description:
       "Wait until tabId or your current tab matches every supplied locator, selector, text and URL check.",
     parameters: PreviewAutomationWaitForInput,
-    success: Schema.Struct(pageUrlFields),
+    success: PreviewDoneAnswer,
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Wait for preview page condition"),

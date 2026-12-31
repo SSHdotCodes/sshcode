@@ -7,9 +7,10 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { latestUnheldRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Haptics from "expo-haptics";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Pressable } from "react-native";
 import Animated, { FadeInDown } from "react-native-reanimated";
 
@@ -42,22 +43,28 @@ import {
 /**
  * "Continue on <model>" under the latest failed run when its provider refused or hit a limit:
  * one tap sends "Continue." on another model, which gets the chat through the handoff. The
- * choices are the models the owner starts chats with.
+ * choices are the models the owner starts chats with. "Try again" beside it stays on the model.
  */
 export function ContinueOnModelButton(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
+  /** Whether the same model may get past this failure when asked again. */
+  readonly sameModel: boolean;
+  /** Whether another model may. */
+  readonly otherModels: boolean;
 }) {
   const ref = scopeThreadRef(props.environmentId, props.threadId);
   const thread = useAtomValue(
     environmentThreadDetails.threadAtom(ref),
     (detail) => detail?.projection.thread ?? null,
   );
-  const latestFailed = useAtomValue(environmentThreadDetails.threadAtom(ref), (detail) => {
-    const latest = detail?.projection.runs.at(-1);
-    return latest?.id === props.runId && latest.status === "failed";
+  const latestFailedRun = useAtomValue(environmentThreadDetails.threadAtom(ref), (detail) => {
+    const latest = detail ? latestUnheldRun(detail.projection.runs) : null;
+    return latest?.id === props.runId && latest.status === "failed" ? latest : null;
   });
+  const latestFailed = latestFailedRun !== null;
+  const automaticRetryScheduled = latestFailedRun?.automaticProviderRetry?.status === "scheduled";
   const allowsProviderSwitch = useAtomValue(environmentThreadDetails.threadAtom(ref), (detail) =>
     detail?.projection
       ? threadAllowsProviderSwitch({ thread: null, projection: detail.projection })
@@ -77,10 +84,10 @@ export function ContinueOnModelButton(props: {
   const failedModel = thread?.modelSelection.model ?? null;
   const failedOptions = thread?.modelSelection.options;
   const projectId = thread?.projectId ?? null;
-  const { environmentId } = props;
+  const { environmentId, otherModels } = props;
   const now = useCoarseNow();
   const candidates = useMemo(() => {
-    if (!config || !latestFailed || !allowsProviderSwitch) return [];
+    if (!config || !latestFailed || !allowsProviderSwitch || !otherModels) return [];
     // The chat list is read once a run has failed, not subscribed to: other chats' updates
     // must not re-render this row.
     const history = appAtomRegistry.get(environmentThreadShells.threadShellsAtom).flatMap((chat) =>
@@ -131,23 +138,28 @@ export function ContinueOnModelButton(props: {
     failedOptions,
     latestFailed,
     now,
+    otherModels,
     projectId,
   ]);
   const startTurn = useAtomCommand(threadEnvironment.startTurn, "continue on another model");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [first, ...others] = candidates;
-  if (!latestFailed || !canOperate || thread === null || first === undefined) return null;
+  const showSameModel = props.sameModel && !automaticRetryScheduled;
+  if (!latestFailed || !canOperate || thread === null) return null;
+  if (first === undefined && !showSameModel) return null;
 
-  const continueOn = (candidate: PhoneContinueCandidate) => {
-    if (busy) return;
+  /** Without a candidate the chat stays on its own model. */
+  const continueOn = (candidate?: PhoneContinueCandidate) => {
+    if (busy || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     void Haptics.selectionAsync();
-    const dispatch = resolvePhoneContinueDispatch({
-      config,
-      selection: candidate.selection,
-      interactionMode: thread.interactionMode,
-    });
-    const words = ["continue on", props.environmentId, props.runId, dispatch.modelSelection];
+    const { interactionMode } = thread;
+    const dispatch = candidate
+      ? resolvePhoneContinueDispatch({ config, selection: candidate.selection, interactionMode })
+      : { interactionMode };
+    const words = ["continue on", props.environmentId, props.runId, candidate?.selection ?? null];
     void sendOnce(words, (id) => {
       const { commandId, messageId } = sentMessageIds(id);
       return startTurn({
@@ -157,32 +169,47 @@ export function ContinueOnModelButton(props: {
           threadId: props.threadId,
           continueWorkOfRunId: props.runId,
           message: { messageId, role: "user", text: "Continue.", attachments: [] },
-          modelSelection: dispatch.modelSelection,
+          ...dispatch,
           runtimeMode: thread.runtimeMode,
-          interactionMode: dispatch.interactionMode,
           dispatchMode: "auto",
         },
       });
-    }).finally(() => setBusy(false));
+    }).finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
   };
 
   return (
     <Animated.View
-      className="mt-2 flex-row items-center gap-2"
+      className="mt-2 flex-row flex-wrap items-center gap-2"
       style={{ opacity: busy ? 0.5 : 1 }}
       {...(justFailed ? { entering: FadeInDown.duration(240) } : {})}
     >
-      <Pressable
-        accessibilityRole="button"
-        disabled={busy}
-        onPress={() => continueOn(first)}
-        className="min-h-11 flex-row items-center gap-1.5 self-start rounded-full border border-border px-4"
-      >
-        <SymbolView name="arrow.right" size={13} tintColorClassName="accent-icon" />
-        <Text className="font-t3-medium text-sm text-foreground">
-          {busy ? "Continuing…" : `Continue on ${first.label}`}
-        </Text>
-      </Pressable>
+      {showSameModel ? (
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy}
+          onPress={() => continueOn()}
+          className="min-h-11 flex-row items-center gap-1.5 self-start rounded-full border border-border px-4"
+        >
+          <SymbolView name="arrow.clockwise" size={13} tintColorClassName="accent-icon" />
+          <Text className="font-t3-medium text-sm text-foreground">Try again</Text>
+        </Pressable>
+      ) : null}
+      {first ? (
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy}
+          onPress={() => continueOn(first)}
+          className="min-h-11 flex-row items-center gap-1.5 self-start rounded-full border border-border px-4"
+        >
+          <SymbolView name="arrow.right" size={13} tintColorClassName="accent-icon" />
+          <Text className="font-t3-medium text-sm text-foreground">
+            {busy ? "Continuing…" : `Continue on ${first.label}`}
+          </Text>
+        </Pressable>
+      ) : null}
       {others.length > 0 ? (
         <ControlPillMenu
           accessibilityLabel="Continue on another model"

@@ -9,7 +9,7 @@ import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import { vi } from "vite-plus/test";
+import { afterEach, vi } from "vite-plus/test";
 
 import {
   databaseBackupBlocker,
@@ -29,6 +29,11 @@ import {
 } from "./cloud/serviceProtocol.ts";
 
 const spawnedChildren = vi.hoisted((): Array<NodeChildProcess.ChildProcess> => []);
+
+const onSpawn = vi.hoisted(() => vi.fn<(child: NodeChildProcess.ChildProcess) => void>());
+afterEach(() => {
+  onSpawn.mockReset();
+});
 
 const slowRm = vi.hoisted(() => ({
   path: undefined as string | undefined,
@@ -53,6 +58,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
     const child = actual.spawn(...args);
     spawnedChildren.push(child);
+    onSpawn(child);
     return child;
   };
   return { ...actual, spawn: spawn as typeof actual.spawn };
@@ -64,6 +70,38 @@ const makeLauncher = (...[root, state, options]: ConstructorParameters<typeof La
   new Launcher(root, state, {
     readStartFreeBytes: options?.readStartFreeBytes ?? ampleSpace,
     backupSpaceProbe: { readFreeBytes: ampleSpace, ...options?.backupSpaceProbe },
+  });
+
+// The active child requests its update over real IPC. Advance only the handoff
+// delay, once the launcher has accepted the request and armed its timer.
+const runUpdate = (launcher: Launcher) =>
+  Effect.promise(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const armed = Promise.withResolvers<number>();
+    const schedule = globalThis.setTimeout;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementationOnce((...args) => {
+      const handle = schedule.apply(globalThis, args);
+      armed.resolve(args[1] ?? 0);
+      return handle;
+    });
+    // The final active runtime exits on its own, which the launcher reports as a failure.
+    const running = launcher.run().then(
+      () => false,
+      () => true,
+    );
+    let advanced = false;
+    try {
+      assert.equal(await Promise.race([armed.promise, running]), 2_000);
+      vi.advanceTimersByTime(1_999);
+      assert.equal(vi.getTimerCount(), 1);
+      vi.advanceTimersByTime(1);
+      advanced = true;
+    } finally {
+      timer.mockRestore();
+      vi.useRealTimers();
+      if (!advanced) await launcher.stop("SIGTERM");
+    }
+    assert.isTrue(await running, "launcher unexpectedly completed");
   });
 
 const writeSparseFile = (filePath: string, size: number) =>
@@ -277,12 +315,14 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
         path.join(root, "runtime", "versions", "1.0.0"),
         `
 const { DatabaseSync } = require("node:sqlite");
+const owner = new DatabaseSync(${JSON.stringify(lockPath)});
 try {
-  new DatabaseSync(${JSON.stringify(lockPath)}).exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+  owner.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
 } catch {
   process.exit(${SERVER_EXIT_CODE_STATE_DIR_OWNED});
 }
-setInterval(() => {}, 1_000);
+process.send("locked");
+process.on("disconnect", () => owner.close());
 `,
       );
       yield* Effect.promise(() =>
@@ -291,12 +331,17 @@ setInterval(() => {}, 1_000);
           activeVersion: "1.0.0",
         }),
       );
-      const own = () => {
-        const lock = new NodeSqlite.DatabaseSync(lockPath);
-        lock.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
-        return lock;
-      };
-      const other = own();
+      const database = Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(lockPath)),
+        (db) =>
+          Effect.sync(() => {
+            if (db.isOpen) db.close();
+          }),
+      );
+      const own = (db: NodeSqlite.DatabaseSync) =>
+        db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;");
+      const other = yield* database;
+      own(other);
       const refused = Promise.withResolvers<void>();
       yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -317,6 +362,12 @@ setInterval(() => {}, 1_000);
       const spawnedBefore = spawnedChildren.length;
       const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await launcher.stop("SIGTERM");
+          await running;
+        }),
+      );
       yield* Effect.promise(() => refused.promise);
       const pass = (milliseconds: number) =>
         Effect.promise(() => vi.advanceTimersByTimeAsync(milliseconds));
@@ -326,19 +377,23 @@ setInterval(() => {}, 1_000);
       // It leaves for a moment, as the desktop app does when it updates itself.
       other.close();
       yield* pass(60_000);
-      const updated = own();
+      const updated = yield* database;
+      own(updated);
       yield* pass(10 * 60_000);
       assert.equal(spawnedChildren.length, spawnedBefore + 1);
 
+      // A probe before the child owns the database can take the lock itself.
+      const owner = Promise.withResolvers<unknown>();
+      onSpawn.mockImplementationOnce((child) => {
+        child.once("message", owner.resolve);
+        child.once("exit", owner.resolve);
+      });
       updated.close();
       yield* pass(2 * 60_000);
-      yield* Effect.promise(() =>
-        vi.waitFor(() => assert.equal(spawnedChildren.length, spawnedBefore + 2)),
-      );
-      yield* Effect.promise(() => vi.waitFor(() => assert.throws(own, /locked/)));
-
-      yield* Effect.promise(() => launcher.stop("SIGTERM"));
-      yield* Effect.promise(() => running);
+      assert.equal(yield* Effect.promise(() => owner.promise), "locked");
+      assert.equal(spawnedChildren.length, spawnedBefore + 2);
+      const probe = yield* database;
+      assert.throws(() => own(probe), /locked/);
     }),
   );
 
@@ -658,12 +713,7 @@ if (context.update?.status === "pending") {
       );
 
       const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
-      yield* Effect.promise(() =>
-        launcher.run().then(
-          () => Promise.reject(new Error("launcher unexpectedly completed")),
-          () => Promise.resolve(),
-        ),
-      );
+      yield* runUpdate(launcher);
 
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.1.0");
@@ -679,23 +729,19 @@ if (context.update?.status === "pending") {
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const backupPath = path.join(root, "runtime", "db-backup", "update-1");
-      const resultPath = path.join(root, "committed-backup-present");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
       yield* fs.writeFileString(databasePath, "before trial");
       const childSource = `
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
-let answered = false;
+let confirmed = false;
 process.on("message", (message) => {
-  if (message.type !== "committed" || answered) return;
-  answered = true;
-  writeFileSync(${JSON.stringify(resultPath)}, String(existsSync(${JSON.stringify(backupPath)})));
+  if (message.type === "committed" && message.updateId === context.update.id) {
+    confirmed = existsSync(${JSON.stringify(backupPath)});
+  }
+  if (message.type === "discard-started") process.send(confirmed);
 });
-setTimeout(() => {
-  if (!answered) writeFileSync(${JSON.stringify(resultPath)}, "false");
-}, 2_000);
 process.send({ type: "prepared", updateId: context.update.id });
-setInterval(() => {}, 1_000);
 `;
       for (const version of ["1.0.0", "1.1.0"]) {
         yield* writeFakeRuntime(
@@ -745,16 +791,14 @@ setInterval(() => {}, 1_000);
       );
 
       yield* Effect.promise(() => discardStarted.promise);
-      const backupPresentWhenCommitted = yield* Effect.promise(() =>
-        vi.waitFor(
-          async () => {
-            const { readFile } = await import("node:fs/promises");
-            return readFile(resultPath, "utf8");
-          },
-          { interval: 10, timeout: 4_000 },
-        ),
-      );
-      assert.equal(backupPresentWhenCommitted, "true");
+      // Messages on this channel arrive in order. Even a stalled trial can tell
+      // whether the launcher sent confirmation before it started discarding.
+      const trial = spawnedChildren.at(-1)!;
+      const confirmed = Promise.withResolvers<unknown>();
+      trial.once("message", confirmed.resolve);
+      trial.once("exit", confirmed.resolve);
+      trial.send({ type: "discard-started" });
+      assert.isTrue(yield* Effect.promise(() => confirmed.promise));
       releaseDiscard.resolve();
       yield* Effect.promise(() => launcher.stop("SIGTERM"));
       yield* Effect.promise(() => running);
@@ -799,12 +843,7 @@ if (context.update?.status === "pending") {
       );
 
       const launcher = makeLauncher(root, yield* Effect.promise(() => readServiceState(statePath)));
-      yield* Effect.promise(() =>
-        launcher.run().then(
-          () => Promise.reject(new Error("launcher unexpectedly completed")),
-          () => Promise.resolve(),
-        ),
-      );
+      yield* runUpdate(launcher);
 
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.0.0");
@@ -962,12 +1001,7 @@ if (context.update?.status === "pending") {
           root,
           yield* Effect.promise(() => readServiceState(statePath)),
         );
-        yield* Effect.promise(() =>
-          launcher.run().then(
-            () => Promise.reject(new Error("launcher unexpectedly completed")),
-            () => Promise.resolve(),
-          ),
-        );
+        yield* runUpdate(launcher);
 
         const state = yield* Effect.promise(() => readServiceState(statePath));
         assert.equal(state.activeVersion, "1.0.0");

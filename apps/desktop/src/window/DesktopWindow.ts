@@ -18,6 +18,8 @@ import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
+import { confirmWorkflowLoss, flushRendererStorage } from "../app/rendererStorage.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import { getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
@@ -279,14 +281,23 @@ export function concealPendingQuitWindow(
     Electron.BrowserWindow,
     "isDestroyed" | "isFullScreen" | "setFullScreen" | "setOpacity"
   >,
-): void {
+): DesktopState.PendingQuitWindow | undefined {
   if (window.isDestroyed()) return;
-  if (window.isFullScreen()) {
+  const wasFullScreen = window.isFullScreen();
+  if (wasFullScreen) {
     window.setFullScreen(false);
   }
   // Electron implements window opacity on macOS and Windows. Linux keeps the
   // release-gated quit behavior but cannot make the pending window disappear.
   window.setOpacity(0);
+  return {
+    show: () => {
+      if (!window.isDestroyed()) window.setOpacity(1);
+    },
+    restoreFullScreen: () => {
+      if (wasFullScreen && !window.isDestroyed()) window.setFullScreen(true);
+    },
+  };
 }
 
 function getWindowTitleBarOptions(
@@ -354,6 +365,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const assets = yield* DesktopAssets.DesktopAssets;
   const electronMenu = yield* ElectronMenu.ElectronMenu;
+  const dialog = yield* ElectronDialog.ElectronDialog;
   const electronShell = yield* ElectronShell.ElectronShell;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -635,6 +647,7 @@ export const make = Effect.gen(function* () {
     // Deliberate presses still flow through the renderer or native menu.
     // Intercept the quit accelerator before the native menu sees it and apply
     // the configured direct, hold, or double-press behavior.
+    let keptBeforeHold: number | null = null;
     const quitShortcutHandler = makeQuitShortcutHandler({
       platform: environment.platform,
       getMode: () =>
@@ -652,16 +665,52 @@ export const make = Effect.gen(function* () {
           window.webContents.send(QUIT_SHORTCUT_CHANNEL, hint);
         }
       },
+      quitQuestionOpen: () =>
+        Ref.getUnsafe(desktopState.quitting) && !!Ref.getUnsafe(desktopState.workflowQuestion),
       // Keep the transparent window focused until the physical shortcut is
       // released so its remaining repeats cannot reach the next app.
       concealWindow: () => {
-        concealPendingQuitWindow(window);
-        for (const other of openChatWindows()) concealPendingQuitWindow(other);
-        if (isChatWindow(window))
-          void runPromise(Effect.map(electronWindow.main, Option.map(concealPendingQuitWindow)));
+        keptBeforeHold = Ref.getUnsafe(desktopState.keptWorking);
+        const pending = desktopState.pendingQuitWindows;
+        if (
+          pending.size ||
+          Ref.getUnsafe(desktopState.quitting) ||
+          Ref.getUnsafe(desktopState.workflowQuestion)
+        )
+          return;
+        try {
+          const main = Effect.runSyncWith(context)(electronWindow.main);
+          for (const target of new Set([window, ...openChatWindows(), ...Option.toArray(main)])) {
+            const concealed = concealPendingQuitWindow(target);
+            if (concealed) pending.add(concealed);
+          }
+        } catch {
+          // Losing a window during the hold must not prevent the release timer.
+          DesktopState.restorePendingQuitWindows(desktopState);
+        }
       },
       quit: () => {
-        void runPromise(electronApp.quit);
+        const kept = keptBeforeHold;
+        keptBeforeHold = null;
+        // An update's question came up before the keys were let go, and the answer was to stay.
+        if (kept !== null && kept !== Ref.getUnsafe(desktopState.keptWorking))
+          return DesktopState.restorePendingQuitWindows(desktopState);
+        void runPromise(
+          electronApp.quit.pipe(
+            Effect.matchCauseEffect({
+              onFailure: (cause) => {
+                DesktopState.restorePendingQuitWindows(desktopState);
+                return logWindowWarning("failed to request quit", { cause });
+              },
+              onSuccess: () => {
+                // A veto before our before-quit listener leaves the app running.
+                if (!Ref.getUnsafe(desktopState.quitting))
+                  DesktopState.restorePendingQuitWindows(desktopState);
+                return Effect.void;
+              },
+            }),
+          ),
+        );
       },
     });
     window.webContents.on("before-input-event", (event, input) => {
@@ -1058,10 +1107,14 @@ export const make = Effect.gen(function* () {
       runFork(flushBoundsPersist);
       // On a Mac the app goes on without its window, and this window's page is what alerts the user
       // and fills the menu bar. Closing it puts it away, so the user still hears from their chats.
-      if (environment.platform !== "darwin" || Ref.getUnsafe(desktopState.quitting)) return;
+      // An update that stops the servers has yet to ask this page about its drawings.
+      const leaving =
+        Ref.getUnsafe(desktopState.quitting) && !Ref.getUnsafe(desktopState.preparingUpdate);
+      if (environment.platform !== "darwin" || leaving) return;
       event.preventDefault();
       const putAway = () => {
-        if (window.isDestroyed()) return;
+        // A question that came up while it left the full screen is on this window.
+        if (window.isDestroyed() || Ref.getUnsafe(desktopState.workflowQuestion)) return;
         window.hide();
         chatWindows.mainPutAway(true);
       };
@@ -1385,9 +1438,15 @@ export const make = Effect.gen(function* () {
       const window = Option.isSome(chat) ? chat : yield* electronWindow.main;
       if (Option.isNone(window) || window.value.isDestroyed()) return;
       const webContents = window.value.webContents;
+      if (command === "toggleDevTools") return webContents.toggleDevTools();
+      if (yield* Ref.get(desktopState.quitting)) return;
+      const unsaved = yield* flushRendererStorage(window.value);
+      if (window.value.isDestroyed() || (yield* Ref.get(desktopState.quitting))) return;
+      if (unsaved && !(yield* confirmWorkflowLoss(window.value, dialog, desktopState, "reload")))
+        return;
+      if (webContents.isDestroyed() || (yield* Ref.get(desktopState.quitting))) return;
       if (command === "reload") webContents.reload();
-      else if (command === "forceReload") webContents.reloadIgnoringCache();
-      else webContents.toggleDevTools();
+      else webContents.reloadIgnoringCache();
     }),
     runHistoryCommand: Effect.fn("desktop.window.runHistoryCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });

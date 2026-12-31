@@ -834,14 +834,22 @@ describe("buildBulkTitleRegenerationContextMenuItem", () => {
 });
 
 describe("buildMultiSelectThreadContextMenuItems", () => {
-  it("says how many monitors a bulk archive stops across the selected chats", () => {
+  it("says how many subagents and monitors a bulk archive stops across the selected chats", () => {
     expect(
       buildMultiSelectThreadContextMenuItems({
         count: 3,
         hasRunningThread: false,
-        monitorCount: 2,
+        threads: [
+          { longRunningWork: { monitorCount: 2, runningSubagentCount: 3 } },
+          {},
+          { longRunningWork: { monitorCount: 0, runningSubagentCount: 1 } },
+        ],
       }),
-    ).toContainEqual({ id: "archive", label: "Archive (3) and stop 2 monitors", disabled: false });
+    ).toContainEqual({
+      id: "archive",
+      label: "Archive (3) and stop 4 subagents and 2 monitors",
+      disabled: false,
+    });
   });
 
   it("offers bulk archive with the selected count", () => {
@@ -1361,12 +1369,25 @@ describe("isContextMenuPointerDown", () => {
 });
 
 describe("resolveSidebarThreadStatus", () => {
+  it("shows a connection check only in place of a live work status", () => {
+    expect(resolveSidebarDisplayStatus("working", "connected", true)).toBe("checking");
+    expect(resolveSidebarDisplayStatus("waiting", "connected", true)).toBe("checking");
+    expect(resolveSidebarDisplayStatus("approval", "connected", true)).toBe("approval");
+    expect(resolveSidebarDisplayStatus("failed", "connected", true)).toBe("failed");
+    expect(resolveSidebarDisplayStatus("working", "offline", true)).toBe("offline");
+  });
+
   it("shows connection state for cached work and preserves requests and failures", () => {
     expect(resolveSidebarDisplayStatus("working", "reconnecting")).toBe("reconnecting");
     expect(resolveSidebarDisplayStatus("waiting", "offline")).toBe("offline");
     expect(resolveSidebarDisplayStatus("working", "connected")).toBe("working");
     expect(resolveSidebarDisplayStatus("approval", "offline")).toBe("approval");
     expect(resolveSidebarDisplayStatus("failed", "offline")).toBe("failed");
+    // A lead whose subagents are paused by a usage limit reports away when its computer is offline.
+    expect(resolveSidebarDisplayStatus("ready", "offline", false, true)).toBe("offline");
+    expect(resolveSidebarDisplayStatus("ready", "reconnecting", false, true)).toBe("reconnecting");
+    expect(resolveSidebarDisplayStatus("ready", "connected", true, true)).toBe("checking");
+    expect(resolveSidebarDisplayStatus("ready", "connected", false, true)).toBe("ready");
   });
 
   const runtime = {
@@ -3803,7 +3824,7 @@ describe("sidebar overnight status labels and hover failure text", () => {
     },
   });
 
-  it("distinguishes API key and secret requests from general Needs you questions", () => {
+  it("tells a chat that asked for a key or another secret from one with a question", () => {
     expect(
       resolveSidebarInputStatusLabel({
         source: {
@@ -3814,7 +3835,7 @@ describe("sidebar overnight status labels and hover failure text", () => {
           },
         },
       }),
-    ).toBe("API key");
+    ).toBe("Needs a key");
 
     expect(
       resolveSidebarInputStatusLabel({
@@ -3826,7 +3847,7 @@ describe("sidebar overnight status labels and hover failure text", () => {
           },
         },
       }),
-    ).toBe("Secret");
+    ).toBe("Needs a key");
 
     expect(
       resolveSidebarInputStatusLabel({

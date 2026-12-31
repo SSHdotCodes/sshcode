@@ -12,6 +12,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
   OrchestrationV2RuntimeRequest,
+  type ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -109,7 +110,6 @@ import {
   isAwaitedWork,
   latestStartedRun,
   mergeRestartCancelledBackgroundWork,
-  rosterTaskWakesAgent,
   withDriverShellWake,
 } from "./RestartBackgroundNote.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -255,6 +255,16 @@ export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error
 
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
+  /** The agent programs running in a scope of their own, for what a planned restart can keep. */
+  readonly scopedAgents?: Effect.Effect<
+    ReadonlyArray<{
+      readonly unit: string;
+      readonly driver: ProviderDriverKind;
+      readonly keepsShellCommands?: boolean;
+      readonly instanceId: ProviderInstanceId;
+      readonly threadIds: ReadonlySet<ThreadId>;
+    }>
+  >;
   readonly open: (input: {
     readonly isSubagent?: boolean;
     readonly threadId: ThreadId;
@@ -1969,12 +1979,7 @@ export const layerWithOptions = (
           );
           const taskIds = new Set(roster.map((task) => task.taskId));
           const lost = [
-            ...roster.map((task) => {
-              const work = cancelledRosterTaskWork(task);
-              return work.kind === "shell" && rosterTaskWakesAgent(task, driver)
-                ? { ...work, wakesAgent: true }
-                : work;
-            }),
+            ...roster.map((task) => withDriverShellWake(cancelledRosterTaskWork(task), driver)),
             ...turnItems.flatMap((item) => {
               if (item.nativeItemRef?.nativeId && taskIds.has(item.nativeItemRef.nativeId))
                 return [];
@@ -2405,6 +2410,9 @@ export const layerWithOptions = (
                     let drained: Effect.Effect<void> = Effect.void;
                     if (input.reason === "server_shutdown") {
                       yield* interruptSubscribers(entry);
+                      const unit = yield* entry.runtime.scopeUnit ?? Effect.succeed(undefined);
+                      // Commands a planned restart keeps would end with an agent that is asked.
+                      if (unit) yield* agentScope.endLeaving?.(unit) ?? Effect.void;
                     } else {
                       const afterDrain = snapshot.pipe(
                         Effect.flatMap((threads) =>
@@ -4415,6 +4423,22 @@ export const layerWithOptions = (
 
       const service = ProviderSessionManagerV2.of({
         shutdown,
+        scopedAgents: Effect.gen(function* () {
+          const agents = [];
+          for (const { runtime, attachedThreadIds } of (yield* Ref.get(sessions)).values()) {
+            const unit = yield* runtime.scopeUnit ?? Effect.succeed(undefined);
+            const { driver, instanceId } = runtime;
+            if (unit)
+              agents.push({
+                unit,
+                driver,
+                instanceId,
+                threadIds: attachedThreadIds,
+                ...(runtime.keepsShellCommands ? { keepsShellCommands: true } : {}),
+              });
+          }
+          return agents;
+        }),
         open: Effect.fnUntraced(function* (input) {
           const { instanceId } = input.modelSelection;
           const openSession = Effect.fnUntraced(

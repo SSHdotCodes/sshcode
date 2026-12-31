@@ -10,10 +10,12 @@ import {
   type BrowserProfilePort,
   type ProfileCookie,
 } from "@t3tools/shared/browserPeer";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { chromium, type Page } from "playwright-core";
 import { expect, vi } from "vite-plus/test";
 
@@ -76,7 +78,7 @@ const tamperCiphertext = (rawEnvelope: string): string => {
   });
 };
 
-const resolveLocalChromiumExecutable = Effect.gen(function* () {
+const resolveLocalChromiumExecutables = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const candidates: Array<string> = [];
@@ -99,28 +101,35 @@ const resolveLocalChromiumExecutable = Effect.gen(function* () {
       }
     }
   }
+  const available: string[] = [];
   for (const candidate of candidates) {
-    if (yield* fs.exists(candidate)) return candidate;
+    if (yield* fs.exists(candidate)) {
+      available.push(candidate);
+      if (candidate.endsWith("chrome-headless-shell")) break;
+    }
   }
-  return null;
+  return available;
 });
 
-const requireChromiumExecutable = (ctx: { readonly skip: () => void }) =>
+const requireChromiumExecutables = (ctx: { readonly skip: () => void }) =>
   Effect.gen(function* () {
-    const executablePath = yield* resolveLocalChromiumExecutable;
-    if (!executablePath) {
-      if (process.env.PLAYWRIGHT_BROWSERS_PATH) {
+    const available = yield* resolveLocalChromiumExecutables;
+    if (available.length === 0) {
+      const browsersRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
+      if (browsersRoot) {
         return yield* Effect.die(
           new Error(
-            `PLAYWRIGHT_BROWSERS_PATH is set (${process.env.PLAYWRIGHT_BROWSERS_PATH}) but no Chromium binary was found.`,
+            `PLAYWRIGHT_BROWSERS_PATH is set (${browsersRoot}) but no Chromium binary was found.`,
           ),
         );
       }
       ctx.skip();
-      return "";
     }
-    return executablePath;
+    return available;
   });
+
+const requireChromiumExecutable = (ctx: { readonly skip: () => void }) =>
+  Effect.map(requireChromiumExecutables(ctx), (paths) => paths[0] ?? "");
 
 const makeMemoryKeyring = (): OwnerProfileKeyring & { readonly map: Map<string, string> } => {
   const map = new Map<string, string>();
@@ -255,6 +264,9 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "pw-profile-import-" });
+        // Chromium caps a distant expiry at 400 days from its own clock. The next
+        // peer scan would see that change as a local edit and save the import twice.
+        const now = yield* TestClock.withLive(Clock.currentTimeMillis);
         const mac = path.join(root, "desktop"),
           remote = path.join(root, "remote");
         for (const state of [mac, remote]) {
@@ -278,7 +290,7 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
             path: "/",
             secure: true,
             httpOnly: true,
-            expires: 2_500_000_000,
+            expires: Math.floor(now / 1_000) + 86_400,
             sameSite: "Lax",
             value: "fixture",
           };
@@ -352,6 +364,9 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
               });
               await page.goto("https://login.example.com/");
               expect(sent).toBe(true);
+              expect((await owner.cookies("https://login.example.com/"))[0]?.expires).toBe(
+                signedIn.expires,
+              );
               // Check Chromium's own send policy, since Playwright's URL filter
               // includes host-only cookies from a parent domain.
               const cdp = await owner.newCDPSession(page);
@@ -945,10 +960,8 @@ it.layer(NodeServices.layer)("ServerBrowserContexts sealed owner profiles (Playw
   );
 });
 
-it.effect("a page opens a window for a click, not by itself", (ctx) =>
+const checkPopupBlocking = (executablePath: string) =>
   Effect.gen(function* () {
-    const executablePath = yield* requireChromiumExecutable(ctx);
-    if (!executablePath) return;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pw-popups-" });
@@ -970,11 +983,24 @@ it.effect("a page opens a window for a click, not by itself", (ctx) =>
       const opened = page.waitForEvent("console");
       await page.goto("https://popups.example.test/");
       expect((await opened).text()).toBe("0");
-      await page.setContent(`<button onclick="window.open('about:blank')">Open</button>`);
+      expect(context.pages()).toHaveLength(1);
+      await page.setContent(
+        `<button onclick="window.open('about:blank'); console.log(window.open('about:blank', '_blank') === null)">Open</button>`,
+      );
       const popup = page.waitForEvent("popup");
+      const secondBlocked = page.waitForEvent("console");
       await page.click("button");
-      await popup;
+      const child = await popup;
+      expect(await child.opener()).toBe(page);
+      expect((await secondBlocked).text()).toBe("true");
       expect(context.pages()).toHaveLength(2);
     });
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  }).pipe(Effect.scoped);
+
+// Full Chrome and chrome-headless-shell have different native popup behavior.
+it.effect("a page opens a window for a click, not by itself", (ctx) =>
+  requireChromiumExecutables(ctx).pipe(
+    Effect.flatMap((paths) => Effect.forEach(paths, checkPopupBlocking, { discard: true })),
+    Effect.provide(NodeServices.layer),
+  ),
 );

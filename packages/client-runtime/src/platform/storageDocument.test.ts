@@ -29,9 +29,11 @@ import {
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   catalogRoutes,
   setRoutesInCatalog,
+  putRelayRefusalInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeConnectionFromCatalog,
+  removeRelayRefusalFromCatalog,
   salvageConnectionCatalog,
   setConnectionEnabledInCatalog,
 } from "./storageDocument.ts";
@@ -40,6 +42,9 @@ const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCat
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const decodeCatalogDocument = Schema.decodeUnknownSync(ConnectionCatalogDocument);
+const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
+const encodeCatalogDocumentJson = Schema.encodeSync(ConnectionCatalogDocumentJson);
+const decodeCatalogDocumentJson = Schema.decodeUnknownSync(ConnectionCatalogDocumentJson);
 
 const RELAY_TARGET = new RelayConnectionTarget({
   environmentId: ENVIRONMENT_ID,
@@ -501,5 +506,79 @@ describe("ConnectionCatalogDocument", () => {
     expect(salvaged!.credentials).toEqual([]);
     expect(salvaged!.remoteDpopTokens.map((t) => t.environmentId)).toEqual([ENVIRONMENT_ID]);
     expect(salvaged!.disabledEnvironmentIds).toEqual([ENVIRONMENT_ID]);
+  });
+
+  it("persists, salvages, and clears relay direct sign-in refusals with the relay route", () => {
+    const refusal = new TokenStore.RelayDirectSignInRefusal({
+      environmentId: ENVIRONMENT_ID,
+      accountId: "account-1",
+    });
+    const unregistered = putRelayRefusalInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, refusal);
+    expect(unregistered.relayDirectSignInRefusals).toBeUndefined();
+
+    const registered = registerConnectionInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, {
+      _tag: "RelayConnectionRegistration",
+      target: RELAY_TARGET,
+    });
+    const withRefusal = putRelayRefusalInCatalog(registered, refusal);
+    expect(withRefusal.relayDirectSignInRefusals).toEqual([refusal]);
+
+    const encoded = encodeCatalogDocumentJson(withRefusal);
+    const decoded = decodeCatalogDocumentJson(encoded);
+    expect(decoded.relayDirectSignInRefusals).toEqual([refusal]);
+
+    const salvaged = salvageConnectionCatalog(encoded);
+    expect(salvaged?.relayDirectSignInRefusals).toEqual([refusal]);
+
+    expect(
+      removeRelayRefusalFromCatalog(withRefusal, ENVIRONMENT_ID).relayDirectSignInRefusals,
+    ).toEqual([]);
+    expect(
+      removeConnectionFromCatalog(withRefusal, ENVIRONMENT_ID).relayDirectSignInRefusals,
+    ).toEqual([]);
+  });
+
+  it("one damaged entry costs only itself", () => {
+    const kept = { _tag: "RelayConnectionTarget", environmentId: ENVIRONMENT_ID, label: "Mac" };
+    const base = {
+      schemaVersion: 1,
+      targets: [kept],
+      profiles: [],
+      credentials: [],
+      remoteDpopTokens: [],
+      disabledEnvironmentIds: [ENVIRONMENT_ID],
+    };
+    const read = (changed: object) =>
+      salvageConnectionCatalog(JSON.stringify({ ...base, ...changed }));
+
+    for (const changed of [
+      { remoteDpopTokens: [{ broken: true }] },
+      { relayDirectSignInRefusals: [{ broken: true }] },
+      { credentials: [{ connectionId: "bearer:env-1", credential: {} }] },
+      { targets: [kept, { _tag: "BearerConnectionTarget", environmentId: 123 }] },
+      { profiles: undefined },
+    ]) {
+      const catalog = read(changed);
+      expect(catalog?.targets.map((target) => target.environmentId)).toEqual([ENVIRONMENT_ID]);
+      expect(catalog?.disabledEnvironmentIds).toEqual([ENVIRONMENT_ID]);
+      expect(catalog?.remoteDpopTokens).toEqual([]);
+      expect(catalog?.credentials).toEqual([]);
+    }
+    expect(read({ disabledEnvironmentIds: "broken" })?.targets).toHaveLength(1);
+  });
+
+  it("refuses a list in which no saved computer can be read", () => {
+    const empty = { profiles: [], credentials: [], remoteDpopTokens: [] };
+    expect(
+      salvageConnectionCatalog(
+        JSON.stringify({ schemaVersion: 1, targets: [{ broken: true }], ...empty }),
+      ),
+    ).toBeNull();
+    expect(
+      salvageConnectionCatalog(JSON.stringify({ schemaVersion: 1, targets: "broken", ...empty })),
+    ).toBeNull();
+    expect(
+      salvageConnectionCatalog(JSON.stringify({ schemaVersion: 2, targets: [], ...empty })),
+    ).toBeNull();
   });
 });

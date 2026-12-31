@@ -1,3 +1,4 @@
+import { themeToastTitle, toastThemeNames, useThemeName } from "./ThemeName";
 import {
   CheckIcon,
   CopyIcon,
@@ -445,6 +446,7 @@ function CustomThemeCollectionCard({
     const activeIndex = themes.findIndex((theme) => activeModesFor(theme.id).length > 0);
     return activeIndex < 0 ? 0 : activeIndex;
   });
+  const themeName = useThemeName();
   const safeIndex = Math.min(variantIndex, themes.length - 1);
   const theme = themes[safeIndex];
 
@@ -453,7 +455,7 @@ function CustomThemeCollectionCard({
   }, [safeIndex, variantIndex]);
 
   if (!theme) return null;
-  const collectionLabel = theme.collection?.label ?? theme.label;
+  const collectionLabel = themeName(theme.collection ?? theme);
   const variantLabels = collectionVariantLabels(themes);
   const defaultLightTheme = themes.find((candidate) => getThemeModes(candidate).includes("light"));
   const defaultDarkTheme = themes.find((candidate) => getThemeModes(candidate).includes("dark"));
@@ -477,7 +479,7 @@ function CustomThemeCollectionCard({
       onRemove={() => onRemove(theme)}
       onUse={selectCollectionDefaults}
       onUseMode={(mode) => onUseMode(theme, mode)}
-      theme={getThemeCardDefinition(theme)}
+      theme={{ ...getThemeCardDefinition(theme), label: themeName(theme) }}
       {...(themes.length > 1
         ? {
             variantNavigation: {
@@ -485,7 +487,7 @@ function CustomThemeCollectionCard({
               options: themes.flatMap((variant, themeIndex) =>
                 getThemeCardDefinition(variant).previews.map((preview) => ({
                   themeIndex,
-                  label: variantLabels[themeIndex] ?? variant.label,
+                  label: themeName(variant, variantLabels[themeIndex]),
                   activeModes: activeModesFor(variant.id),
                   preview,
                 })),
@@ -539,11 +541,12 @@ export function ThemeLibrary({
   const [isThemeRemovalOpen, setIsThemeRemovalOpen] = useState(false);
   const [themeIdsToRemove, setThemeIdsToRemove] = useState<ReadonlyArray<string>>([]);
   const themeIdsToRemoveSet = new Set(themeIdsToRemove);
+  const themeName = useThemeName();
   const removeDialogTheme = themeRemovalTarget?.theme;
   const removeDialogCollectionThemes = themeRemovalTarget?.collectionThemes ?? [];
   const canRemoveCollection = removeDialogCollectionThemes.length > 1;
   const removeDialogCollectionLabel =
-    removeDialogTheme?.collection?.label ?? removeDialogTheme?.label;
+    removeDialogTheme && themeName(removeDialogTheme.collection ?? removeDialogTheme);
 
   const notifyThemeSaveFailure = useCallback(() => {
     toastManager.add(
@@ -862,7 +865,10 @@ export function ThemeLibrary({
                 else assignHalf(half, environmentTheme.id);
               }}
               onUseMode={handlePairPick(environmentTheme.id)}
-              theme={getThemeCardDefinition(environmentTheme)}
+              theme={{
+                ...getThemeCardDefinition(environmentTheme),
+                label: themeName(environmentTheme),
+              }}
             />
           ))}
         {customThemeCollections.map(([collectionId, themes]) => (
@@ -946,9 +952,9 @@ export function ThemeLibrary({
               type: "success",
               title:
                 importedThemes.length === 1
-                  ? `${importedThemes[0]!.label} ${verb}`
+                  ? themeToastTitle(importedThemes[0]!, verb)
                   : `${importedThemes.length} themes ${verb}`,
-              description: importedThemes.map((imported) => imported.label).join(", "),
+              description: toastThemeNames(importedThemes),
             }),
           );
         }}
@@ -961,7 +967,7 @@ export function ThemeLibrary({
             toastManager.add(
               stackedThreadToast({
                 type: "success",
-                title: `${importedTheme.label} added`,
+                title: themeToastTitle(importedTheme, "added"),
                 description: `It’s now your ${modes[0]!} theme.`,
               }),
             );
@@ -971,7 +977,7 @@ export function ThemeLibrary({
           toastManager.add(
             stackedThreadToast({
               type: "success",
-              title: `${importedTheme.label} added`,
+              title: themeToastTitle(importedTheme, "added"),
               description: "It’s now active.",
             }),
           );
@@ -986,7 +992,7 @@ export function ThemeLibrary({
             <AlertDialogTitle>
               {canRemoveCollection
                 ? `Remove themes from “${removeDialogCollectionLabel}”?`
-                : `Remove “${removeDialogTheme?.label}”?`}
+                : `Remove “${removeDialogTheme && themeName(removeDialogTheme)}”?`}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {canRemoveCollection
@@ -1037,7 +1043,7 @@ export function ThemeLibrary({
                       ))}
                     </span>
                     <p className="max-w-full truncate text-center text-base font-medium text-foreground sm:text-sm">
-                      {customTheme.label}
+                      {themeName(customTheme)}
                     </p>
                   </label>
                 );

@@ -10,6 +10,12 @@ rebases, the files Git brought in are left out. A file stays in the list when th
 committed it, or fixed a conflict in it. Use the branch comparison to review everything that changed
 against your base branch. Restore still returns the complete saved workspace.
 
+On desktop and web, open **Diff** and choose **All turns** to review changes
+together. Marking a turn as reviewed also covers earlier turns. Choose
+**Since review** to see what changed afterward. If the chat changed folders,
+review one folder at a time. Windows in the same app or browser share the
+mark. The same menu has **Undo review mark** and **Clear review mark**.
+
 On desktop and web, open the file tree in **Changes** and choose **Copy paths**
 to copy all listed files or just the selection. Selecting a folder includes its
 files, and a search adds a choice for only the files it finds. Paths are relative
@@ -140,6 +146,17 @@ For a local Git repository without a remote, **Publish repository** creates a ho
 adds it as `origin`, and pushes your commits. If there are no commits yet, it creates the remote;
 make your first commit before pushing.
 
+## Review changes
+
+On web and desktop, a Jupyter notebook diff compares the text and code in each cell.
+Choose **Raw** to see outputs, metadata and line comments, then **Cells** to switch
+back. Large rewrites and notebooks that SSHCode can’t read show the raw diff.
+
+If the files or staging area change while you prepare a commit, check the list
+again before committing. **Review commit** reopens your unfinished message and
+file selection. After committing, choose **Push** to send the commit to the
+remote. Finish a merge or revert as a whole.
+
 ## Create a pull request
 
 Use a thread's Git actions to commit, push, and create a pull request. SSHCode can generate commit
@@ -147,7 +164,17 @@ messages, review titles, and descriptions from your changes. When no model can w
 text, for example at a usage limit, it is taken from the commits; you can edit it afterwards.
 
 When the branch got new commits elsewhere, **Commit & push** takes them first. If they change the
-same files as you did, your commit is made but not pushed, and the two need a merge or rebase.
+same files as you did, your commit is made but not pushed. **Sync branch** then merges both sides.
+Where Git cannot do that by itself, nothing changes and you can hand the task to the agent.
+
+During a merge or rebase that stopped at conflicts, **Resolve conflicts** writes the task into the
+message box, naming the files. Read it, add what the agent should know, and send it. Once a merge is
+settled, **Finish merge** commits it. Until then you cannot switch the branch, because Git would
+forget the merge.
+
+**Undo commit** in the Git action menu takes back the last local commit. If the branch has a
+remote, SSHCode checks it first, so you may need to reconnect or fetch before undoing. The changes
+stay staged. The next commit reuses the message unless you edit it or already had a draft.
 
 An existing fork PR can appear beside the branch even if you pushed without setting an upstream.
 If its badge is missing because several remotes hold that branch, set the branch's upstream to

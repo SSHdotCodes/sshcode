@@ -233,6 +233,19 @@ it("keeps a half-typed question while another page is open", async () => {
   expect(question()).toBe("What is left in ");
 });
 
+it("takes one question from two submits before the editor has redrawn", async () => {
+  const send = vi.fn();
+  await showOverview(send);
+  await type("How is it going?");
+  const form = container.querySelector("form")!;
+  await act(async () => {
+    form.requestSubmit();
+    form.requestSubmit();
+  });
+  expect(send).toHaveBeenCalledOnce();
+  expect(question()).toBe("");
+});
+
 it("gives a question that could not be sent back, but not over a new one", async () => {
   const onSend = vi.fn();
   await showOverview(onSend);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useComposerDraftStore } from "./composerDraftStore";
+import { pendingUserInputAnswersForSend, promptHoldsSentAnswer } from "./pendingUserInput";
 import { createMemoryStorage } from "./lib/storage";
 import {
   setPendingUserInputComposerAnswer,
@@ -57,6 +58,36 @@ describe("pending user input drafts", () => {
     expect(usePendingUserInputDraftStore.getState()).toBe(after);
   });
 });
+
+it.each(["before typing", "while typing"])(
+  "keeps a different draft that synced behind an open question %s",
+  (when) => {
+    const target = {
+      environmentId: EnvironmentId.make("env"),
+      threadId: ThreadId.make("thread-a"),
+    };
+    const composer = useComposerDraftStore.getState();
+    const question = {
+      id: "q1",
+      header: "Route",
+      question: "Which route?",
+      options: [],
+      multiSelect: false,
+    };
+    const write = (text: string) => setPendingUserInputComposerAnswer(target, key, question, text);
+    usePendingUserInputDraftStore.getState().setAnswersByRequestKey({ [key]: {} });
+    if (when === "while typing") write("South");
+    composer.setPrompt(target, "Northern trail");
+    write("Southern");
+    write("Southern trail");
+    const drafts = usePendingUserInputDraftStore.getState().answersByRequestKey[key]!;
+    const answers = pendingUserInputAnswersForSend([question], drafts, 0, drafts.q1!.customAnswer!);
+    expect(answers).toEqual({ q1: "Southern trail" });
+    const prompt = composer.getComposerDraft(target)!.prompt;
+    expect(prompt).toBe("Northern trail");
+    expect(promptHoldsSentAnswer(prompt, answers!)).toBe(false);
+  },
+);
 
 it.each(["answered elsewhere", "timed out", "turn ended", "cancelled"])(
   "keeps current composer text and normal attachments when the request is %s",

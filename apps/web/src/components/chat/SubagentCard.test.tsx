@@ -249,12 +249,19 @@ describe("a harness's own subagent", () => {
           status="failed"
           statusLabel="Failed"
           detail="model overloaded"
+          detailEntryId="overloaded"
           inline={{ prompt: "Research fresh preprints.", output: "model overloaded" }}
         />,
       );
     });
     expect(container.textContent).toContain("Error");
     expect(container.textContent).toContain("model overloaded");
+    expect(container.textContent?.match(/model overloaded/g)).toHaveLength(1);
+    expect(container.querySelector('[data-thread-find-entry="overloaded"]')?.textContent).toBe(
+      "model overloaded",
+    );
+    await act(async () => toggle.click());
+    expect(container.textContent?.match(/model overloaded/g)).toHaveLength(1);
   });
 
   it.each(["cancelled", "idle"] as const)(
@@ -298,6 +305,37 @@ describe("a harness's own subagent", () => {
     expect(container.textContent).toContain("Research fresh preprints.");
     await act(async () => toggle.click());
     expect(container.textContent).not.toContain("Research fresh preprints.");
+  });
+
+  it("shows a failed team's error once, including when its output is open", async () => {
+    const error = "Could not run the check.";
+    await act(async () => {
+      root.render(
+        <SubagentTeamRow
+          title="Inspect"
+          line={{ lead: "Failed", tone: "failed", detail: error }}
+          status="failed"
+          statusLabel="Failed"
+          model={null}
+          driver={ProviderDriverKind.make("claudeAgent")}
+          provider={undefined}
+          facts=""
+          elapsed="4s"
+          threadId={null}
+          onOpenThread={() => {}}
+          inline={{ prompt: "Check it.", output: error }}
+          trailing={null}
+        >
+          {null}
+        </SubagentTeamRow>,
+      );
+    });
+    const toggle = container.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    await act(async () => toggle.click());
+    expect(container.textContent).toContain("Failed");
+    expect(container.textContent?.split(error)).toHaveLength(2);
+    await act(async () => toggle.click());
+    expect(container.textContent).toContain(error);
   });
 
   it("is still open after its row scrolled away and came back", async () => {

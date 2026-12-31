@@ -13,6 +13,7 @@ import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { isStorageUnavailable } from "../persistence/retrySqliteFull.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   delegatedTaskQuestionIds,
@@ -109,8 +110,12 @@ const make = Effect.gen(function* () {
       });
     },
     Effect.retry({
-      times: 3,
-      schedule: Schedule.exponential("500 millis"),
+      // An open question can outlast a storage outage. Retry the whole check
+      // so a reply or a Stop during the outage still wins.
+      schedule: Schedule.min([
+        Schedule.exponential("500 millis"),
+        Schedule.spaced("5 seconds"),
+      ]).pipe(Schedule.while(({ attempt, input }) => attempt <= 3 || isStorageUnavailable(input))),
       while: (error) => error._tag !== "OrchestratorCommandPreviouslyRejectedError",
     }),
   );

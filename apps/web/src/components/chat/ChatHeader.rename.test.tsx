@@ -10,6 +10,10 @@ const updateMetadata = vi.hoisted(() => vi.fn());
 const menusOpenedFor = vi.hoisted(() => [] as Array<ScopedThreadRef | null>);
 const mode = vi.hoisted(() => ({ current: "default" }));
 
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useLocation: () => undefined,
+}));
 vi.mock("~/hooks/usePrivacyMode", () => ({
   usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
   usePrivacyMode: () => false,
@@ -158,6 +162,20 @@ it("renames to the title an earlier, abandoned rename started from", () => {
   });
 });
 
+it.each(["Enter", "Escape"])("returns to the chat menu button after rename with %s", (key) => {
+  render("Old");
+  startRename();
+  titleField()!.value = "Edited";
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+  act(() => {
+    titleField()!.dispatchEvent(event);
+  });
+  expect(event.defaultPrevented).toBe(true);
+  expect(titleField()).toBeNull();
+  expect(document.activeElement).toBe(host.querySelector('button[aria-haspopup="menu"]'));
+  expect(updateMetadata).toHaveBeenCalledTimes(key === "Enter" ? 1 : 0);
+});
+
 it("keeps the typed title when another button takes focus, not when a breadcrumb does", () => {
   const elsewhere = document.body.appendChild(document.createElement("button"));
   const leaveBy = (target: Element) => {
@@ -174,6 +192,7 @@ it("keeps the typed title when another button takes focus, not when a breadcrumb
   expect(updateMetadata).not.toHaveBeenCalled();
 
   leaveBy(elsewhere);
+  expect(document.activeElement).toBe(elsewhere);
   expect(updateMetadata).toHaveBeenCalledWith({
     environmentId,
     input: { threadId, title: "Typed" },

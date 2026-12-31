@@ -5,6 +5,9 @@ import { readFileAsDataUrl } from "../../lib/imageCompression";
 import { serializeComposerImages } from "./composerImagePersistence";
 
 vi.mock("../../lib/imageCompression", () => ({ readFileAsDataUrl: vi.fn() }));
+vi.mock("../../unsentAttachments", () => ({
+  isPictureKept: async (id: string) => id.startsWith("kept"),
+}));
 
 function image(id: string): ComposerImageAttachment {
   const file = new File([id], `${id}.png`, { type: "image/png" });
@@ -110,5 +113,13 @@ describe("serializeComposerImages", () => {
       },
     ]);
     expect(readFileAsDataUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it("only names a picture that is kept elsewhere", async () => {
+    const kept = image("kept");
+    const { id, name, mimeType, sizeBytes } = kept;
+    const saved = { id, name, mimeType, sizeBytes, dataUrl: "data:image/png;base64,YQ==" };
+    expect(await serializeComposerImages([kept], [saved])).toEqual([{ ...saved, dataUrl: "" }]);
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
   });
 });

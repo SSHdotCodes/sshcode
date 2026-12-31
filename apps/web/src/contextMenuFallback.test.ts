@@ -319,6 +319,35 @@ describe("showContextMenuFallback", () => {
     await expect(selectionPromise).resolves.toBe("rename:project-b");
   });
 
+  it("jumps to the first and last enabled choices in the current menu", async () => {
+    const doc = document as unknown as FakeDocument;
+    const selection = showContextMenuFallback([
+      { id: "start", label: "Start" },
+      {
+        id: "choices",
+        label: "Choices",
+        children: [
+          { id: "off", label: "Off", disabled: true },
+          { id: "a", label: "First" },
+          { id: "b", label: "Last" },
+          { id: "off-end", label: "Off too", disabled: true },
+        ],
+      },
+      { id: "unavailable", label: "Unavailable", disabled: true },
+    ]);
+    doc.press("End");
+    expect(doc.activeElement?.textContent).toBe("Choices");
+    doc.press("ArrowRight");
+    doc.press("End");
+    expect(doc.activeElement?.textContent).toBe("Last");
+    doc.press("Home");
+    expect(doc.activeElement?.textContent).toBe("First");
+    doc.press("ArrowLeft");
+    doc.press("Home");
+    doc.activeElement?.click();
+    await expect(selection).resolves.toBe("start");
+  });
+
   it("reaches either peer by keyboard and restores focus after selecting its action", async () => {
     const doc = document as unknown as FakeDocument;
     const invoker = doc.body.appendChild(doc.createElement("button"));

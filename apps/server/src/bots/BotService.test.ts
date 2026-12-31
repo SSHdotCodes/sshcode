@@ -748,6 +748,63 @@ describe("BotService", () => {
     ),
   );
 
+  it.effect("an old delete confirmation keeps a renamed bot and its chat", () =>
+    withBots({ enabled: true, list: [savedBot()] }, ({ bots, settings, commands }) =>
+      Effect.gen(function* () {
+        const bot = savedBot();
+        const remove = (expectedName: string) =>
+          bots.mutate(
+            decodeBotOperation({
+              type: "delete",
+              botId: bot.id,
+              expectedName,
+              expectedThreadId: bot.threadId,
+            }),
+          );
+        yield* bots.mutate({ type: "update", botId: bot.id, name: "Maple" });
+        expect((yield* Queue.take(commands)).type).toBe("thread.metadata.update");
+        const error = yield* remove(bot.name).pipe(Effect.flip);
+        expect(error.message).toContain("changed");
+        expect(yield* Queue.size(commands)).toBe(0);
+        expect((yield* SubscriptionRef.get(settings)).bots.list[0]?.name).toBe("Maple");
+        yield* remove("Maple");
+        expect((yield* Queue.take(commands)).type).toBe("thread.delete");
+      }),
+    ),
+  );
+
+  it.effect("bot edits can merge different fields and retry, but cannot replace newer words", () =>
+    withBots({ enabled: true, list: [savedBot()] }, ({ bots, settings }) =>
+      Effect.gen(function* () {
+        const edit = (change: object) =>
+          bots.mutate(decodeBotOperation({ type: "update", botId: savedBot().id, ...change }));
+        const rename = { name: "Birch", expectedName: "Pip" };
+        const describe = { personality: "Formal", expectedPersonality: "" };
+        yield* edit(rename);
+        yield* edit(describe);
+        yield* edit({ ...rename, ...describe });
+        for (const change of [
+          {
+            name: "Maple",
+            expectedName: "Pip",
+            personality: "Brief",
+            expectedPersonality: "Formal",
+          },
+          { name: "Rowan", expectedName: "Birch", personality: "Kind", expectedPersonality: "" },
+        ]) {
+          const error = yield* edit(change).pipe(Effect.flip);
+          expect(error.message).toContain("changed");
+          expect((yield* SubscriptionRef.get(settings)).bots.list[0]).toMatchObject({
+            name: "Birch",
+            personality: "Formal",
+          });
+        }
+        yield* edit({ personality: "", expectedPersonality: "Formal" });
+        expect((yield* SubscriptionRef.get(settings)).bots.list[0]?.personality).toBeUndefined();
+      }),
+    ),
+  );
+
   it.effect("a memory note keeps a Claude chat's process; a personality edit replaces it", () =>
     withBots({ enabled: true, list: [savedBot({ personality: "Dry humor." })] }, (harness) =>
       Effect.gen(function* () {
@@ -1407,6 +1464,40 @@ describe("BotService", () => {
                   )
                 : fs.readFileString(filePath, encoding),
             ),
+        }),
+      },
+    );
+  });
+
+  it.effect("a paused bot accepts only messages and routines it could save", () => {
+    let full = false;
+    const bot = savedBot();
+    return withBots(
+      { enabled: true, list: [bot] },
+      ({ bots, commands }) =>
+        Effect.gen(function* () {
+          yield* bots.mutate({ type: "pause", botId: bot.id, paused: true });
+          yield* holdBotRoutine(bot.threadId, "First")!;
+          full = true;
+          expect((yield* holdBotRoutine(bot.threadId, "Second")!.pipe(Effect.result))._tag).toBe(
+            "Failure",
+          );
+          const send = () => bots.messageBot(ThreadId.make("chat"), { text: "Ready" });
+          expect((yield* send().pipe(Effect.flip)).reason).toBe("write");
+          full = false;
+          yield* send();
+          yield* bots.mutate({ type: "pause", botId: bot.id, paused: false });
+          expect(parseBotWake(wakeText(yield* Queue.take(commands)))).toEqual([
+            { kind: "routine", text: "First" },
+            { kind: "message", threadId: "chat", title: "A chat", text: "Ready" },
+          ]);
+        }),
+      undefined,
+      {
+        fileSystem: (fs) => ({
+          ...fs,
+          writeFileString: (file, text, options) =>
+            full ? Effect.fail(ioError(file)) : fs.writeFileString(file, text, options),
         }),
       },
     );

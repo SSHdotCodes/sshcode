@@ -1,3 +1,4 @@
+import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   type ModelSelection,
   type OrchestrationV2Subagent,
@@ -10,13 +11,29 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { subagentWaitsOn } from "@t3tools/shared/agentAwareness";
+import {
+  quietTurnLabel,
+  quietTurnSince,
+  subagentBackgroundWaitLabel,
+  turnWait,
+} from "@t3tools/shared/chatControls";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { shownRunStatus } from "@t3tools/shared/orchestrationV2ThreadError";
 import { fileBasename } from "@t3tools/shared/path";
+import * as DateTime from "effect/DateTime";
 import { composerModelName, effortChoiceLabel } from "../composerModelDisplay.ts";
-import { reportedStepText } from "./sessionBoxes.ts";
+import {
+  connectionWorkLabel,
+  connectionWorkStatus,
+  type EnvironmentConnectionPhase,
+} from "../connection/presentation.ts";
+import { agentExit } from "./providerErrorPresentation.ts";
+import { providerRetryLabel, type ClockTimeFormatter } from "./providerErrorPresentation.ts";
+import { reportedStepText, silentStep } from "./sessionBoxes.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import { presentBackgroundWaitInThreadRow } from "./threadExecution.ts";
 
 export type SubagentSpeed = "fast" | "ultrafast";
 
@@ -47,14 +64,37 @@ export const ULTRAFAST_BOLTS = {
   front: "m11 2-10 12h7l-1 8 10-12h-7l1-8Z",
 } as const;
 
-const LOCAL_CLOCK = new Intl.DateTimeFormat(undefined, {
+const LOCAL_CLOCK = localDateTimeFormatter(undefined, {
   hour: "numeric",
   minute: "2-digit",
   hour12: true,
 });
 
+const resumeClock = (
+  pause: OrchestrationV2UsageLimitPause,
+  formatClockTime?: ClockTimeFormatter,
+) => {
+  const at = Date.parse(pause.resetAt);
+  return formatClockTime?.(at) ?? LOCAL_CLOCK.format(at);
+};
+
 export function subagentUsageLimitStatusLine(pause: OrchestrationV2UsageLimitPause): string {
-  return `Paused · ${pause.planName} limit · resumes ${LOCAL_CLOCK.format(Date.parse(pause.resetAt))}`;
+  return `Paused · ${pause.planName} limit · resumes ${resumeClock(pause)}`;
+}
+
+/** "4 paused until 5:35 AM": how many a usage limit holds, and when the first goes on. */
+export function pausedSubagentsLine(
+  pauses: ReadonlyArray<OrchestrationV2UsageLimitPause>,
+  noun = "",
+  formatClockTime?: ClockTimeFormatter,
+): string | null {
+  const [first, ...rest] = pauses;
+  if (first === undefined) return null;
+  const next = rest.reduce(
+    (a, b) => (Date.parse(b.resetAt) < Date.parse(a.resetAt) ? b : a),
+    first,
+  );
+  return `${pauses.length}${noun && ` ${noun}${rest.length > 0 ? "s" : ""}`} paused until ${resumeClock(next, formatClockTime)}`;
 }
 
 /** Sibling cards from one burst fold under one row from this many; fewer stay as cards. */
@@ -344,10 +384,12 @@ export function resolveSubagentMetadata(input: {
 
 /** A failed task's result ends with this next step for its lead agent; people never need it. */
 const withoutLeadInstruction = (detail: string) =>
-  detail.replace(
-    /\s*(?:Continue this subagent with|Fix access or switch before) t3_thread_send\.\s*$/u,
-    "",
-  );
+  detail
+    .replace(
+      /(?:Continue this subagent with|Fix access or switch before) t3_thread_send\.\s*$/u,
+      "",
+    )
+    .trimEnd();
 
 /** Live work leads with progress; settled work leads with its result. */
 export function subagentDetailPreview(input: {
@@ -358,29 +400,29 @@ export function subagentDetailPreview(input: {
   const terminal = isTerminalSubagentStatus(input.status);
   const preferred = terminal ? input.result : input.progress;
   const fallback = terminal ? input.progress : input.result;
-  const detail = withoutLeadInstruction(preferred?.trimStart() || fallback?.trimStart() || "");
+  const detail = preferred?.trimStart() || fallback?.trimStart() || "";
   if (NO_REPORT.test(detail)) return "Finished without a report";
-  if (detail.length <= 280) return detail.trimEnd().replace(/\s+/gu, " ") || null;
-  const whitespace = /\s+/uy;
-  let compact = "";
-  for (let index = 0; index < detail.length; index += 1) {
-    whitespace.lastIndex = index;
-    const gap = whitespace.exec(detail);
-    if (gap) {
-      index += gap[0].length;
-      if (index === detail.length) break;
-      if (compact.length > 0) compact += " ";
-    }
-    compact += detail[index];
-    if (compact.length > 280) return `${compact.slice(0, 280).trimEnd()}…`;
-  }
-  return compact || null;
+  // A report can be long; what a row or a hover card shows of it is near the top.
+  const text = subagentCardDetail(detail.slice(0, 4_000), input.status);
+  return text !== null && text.length > 280 ? `${text.slice(0, 280).trimEnd()}…` : text;
 }
 
-export function subagentCardDetail(detail: string | null | undefined): string | null {
+/** How its program ended, in plain words; what it said last can follow. */
+const withoutExitStatus = (detail: string) => {
+  const [reason = "", ...said] = detail.split("\n\n");
+  const exit = agentExit(reason.trim());
+  return exit === null ? detail : [exit, ...said].join("\n\n");
+};
+
+/** A finished subagent's report is its own words, also when they tell how another agent ended. */
+export function subagentCardDetail(
+  detail: string | null | undefined,
+  status?: OrchestrationV2TurnItemStatus,
+): string | null {
   if (!detail || /^Child task ended with status\b/i.test(detail)) return null;
+  const words = withoutLeadInstruction(detail);
   return (
-    withoutLeadInstruction(detail)
+    (status === "completed" ? words : withoutExitStatus(words))
       // Brackets that are no link are matched and kept whole: retrying from each `[` is quadratic.
       .replace(
         /!?\[([^\]]+)(?:$|\](\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\))?)/g,
@@ -404,11 +446,21 @@ const REPORT_LABEL_LINE = /^(?:#{1,6}\s.*|\*\*[^*]{1,60}\*\*:?|[\p{L}\d ]{1,40}:
 // The server's words for a run that ended without a reply (`EMPTY_CHILD_RESULT_TEXT`).
 const NO_REPORT = /^Child task completed without an assistant result\b/u;
 
+/** The saved report with its original line breaks, excluding the server's stand-ins. */
+export function subagentReportText(result: string | null): string | null {
+  if (!result || NO_REPORT.test(result) || /^Child task ended with status\b/i.test(result))
+    return null;
+  return withoutLeadInstruction(result) || null;
+}
+
 /**
  * What came of a finished subagent, in one plain line: the first sentence or two of its report,
  * past any heading, table or code above it. A failed one gives its reason.
  */
-export function subagentResultLine(result: string | null | undefined): string | null {
+export function subagentResultLine(
+  result: string | null | undefined,
+  status?: OrchestrationV2TurnItemStatus,
+): string | null {
   if (!result) return null;
   if (NO_REPORT.test(result)) return "Finished without a report";
   let fenced = false;
@@ -429,7 +481,7 @@ export function subagentResultLine(result: string | null | undefined): string | 
     if (opening.length === 0 && REPORT_LABEL_LINE.test(line)) continue;
     opening.push(line);
   }
-  const line = subagentCardDetail(opening.length > 0 ? opening.join("\n") : top);
+  const line = subagentCardDetail(opening.length > 0 ? opening.join("\n") : top, status);
   return line !== null && line.length > 280 ? `${line.slice(0, 280).trimEnd()}…` : line;
 }
 
@@ -440,7 +492,8 @@ export function subagentOutcome(input: {
   readonly result?: string | null | undefined;
 }): string | null {
   return isTerminalSubagentStatus(input.status)
-    ? (subagentResultLine(input.result?.trim()) ?? subagentCardDetail(input.progress?.trim()))
+    ? (subagentResultLine(input.result?.trim(), input.status) ??
+        subagentCardDetail(input.progress?.trim(), input.status))
     : null;
 }
 
@@ -455,6 +508,40 @@ export function subagentActivityLine(
   const words = shell?.replyPreview?.trim();
   if (words) return words;
   return shell?.currentStep ? reportedStepText(shell.currentStep) : null;
+}
+
+/**
+ * What an unfinished subagent waits on: its lead's answer, or after its own turn the work it left
+ * running ("Waiting on 2 subagents", "Waiting on a timer · 4:30 AM"). Null while it works.
+ */
+export function subagentWaitLine(
+  child: Pick<EnvironmentThreadShell, "source" | "runtime" | "longRunningWork">,
+): string | null {
+  if (subagentWaitsOn(child.source) === "lead") return SUBAGENT_WAITS_ON_LEAD;
+  const counted = subagentBackgroundWaitLabel({
+    runtimeStatus: child.runtime?.status ?? null,
+    longRunningWork: child.longRunningWork,
+  });
+  if (counted === null) return null;
+  return presentBackgroundWaitInThreadRow(child.source.pendingBackgroundTasks ?? []) ?? counted;
+}
+
+/**
+ * What a working subagent is at while its latest words are old: a long silent step, another try
+ * soon, or nothing at all ("Quiet 22m"). Null while its words still say enough.
+ */
+export function subagentSilence(
+  shell: OrchestrationV2ThreadShell | null | undefined,
+  now: number,
+  formatClockTime?: ClockTimeFormatter,
+): string | null {
+  if (!shell) return null;
+  if (shell.status === "failed" && shell.providerRetryAt !== undefined)
+    return providerRetryLabel(shell.providerRetryAt, now, formatClockTime, turnWait(shell));
+  if (shell.activityRunStatus !== "running") return null;
+  const words = shell.latestVisibleMessage;
+  const saidAt = words?.role === "assistant" ? DateTime.toEpochMillis(words.updatedAt) : 0;
+  return silentStep(shell, saidAt, now)?.text ?? quietTurnLabel(quietTurnSince(shell), now);
 }
 
 /** What a subagent needs from the owner, and the words for it. */
@@ -480,6 +567,18 @@ export function subagentNeedsYou(
     : "input";
 }
 
+/**
+ * "Reconnecting" or "Offline" while the computer a working subagent runs on can't be reached: what
+ * this app last heard of it, and its clock, say nothing about now. Null while it can be.
+ */
+export function subagentAwayLabel(
+  status: OrchestrationV2TurnItemStatus,
+  phase: EnvironmentConnectionPhase | undefined,
+): string | null {
+  const away = isActiveSubagentStatus(status) ? connectionWorkStatus(phase) : null;
+  return away === null ? null : connectionWorkLabel(away);
+}
+
 /** What a subagent's one-line row says after its name, in every state. */
 export interface SubagentLine {
   /** A state worth its own word before the detail; plain work and success need none. */
@@ -496,6 +595,8 @@ export function subagentLine(input: {
   readonly status: OrchestrationV2TurnItemStatus;
   readonly needsYou?: SubagentNeed | null | undefined;
   readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
+  /** Its `subagentAwayLabel`. */
+  readonly away?: string | null | undefined;
   /** What it waits on after its turn ended ("Waiting on 2 subagents"). */
   readonly waitLabel?: string | null | undefined;
   /** The step of getting it going on the other computer. */
@@ -514,7 +615,10 @@ export function subagentLine(input: {
   if (input.needsYou) {
     return { lead: SUBAGENT_NEEDS[input.needsYou], tone: "needs-you", detail: null };
   }
-  const came = subagentResultLine(input.result) ?? subagentCardDetail(input.progress);
+  if (input.away) return { lead: null, tone: "plain", detail: input.away };
+  const came =
+    subagentResultLine(input.result, input.status) ??
+    subagentCardDetail(input.progress, input.status);
   switch (input.status) {
     case "completed":
       return { lead: null, tone: "plain", detail: came ?? "Finished" };

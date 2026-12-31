@@ -569,12 +569,57 @@ it.effect("a turn start reads a few of a long chat's finished runs", () =>
             type: "run.created",
             threadId,
             occurredAt: t0,
-            payload: { ...run, id: RunId.make(`run:more:${ordinal}`), ordinal },
+            payload: {
+              ...run,
+              id: RunId.make(`run:more:${ordinal}`),
+              ordinal,
+              carriedTaskIds: [NodeId.make(`task:more:${ordinal}`)],
+            },
           }),
       ),
     );
     const { runs } = yield* store.getTurnStartContext(threadId, RunId.make("run:more:1299"));
     assert.isBelow(runs.length, 60);
+
+    // A turn carried one report, then other turns ran before the listener
+    // acknowledged it. Only the other pending report should still go out.
+    const fresh = NodeId.make("task:fresh");
+    for (const id of [NodeId.make("task:more:1200"), fresh]) {
+      yield* store.apply({
+        id: EventId.make(`event:${id}`),
+        type: "subagent.updated",
+        threadId,
+        occurredAt: t0,
+        payload: {
+          id,
+          threadId,
+          runId: run.id,
+          parentNodeId: run.rootNodeId!,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: antigravity,
+          providerInstanceId: run.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Review",
+          title: null,
+          model: null,
+          completionDelivery: { state: "pending", observedByRunId: null, withNextTurn: true },
+          status: "completed",
+          result: "Done",
+          startedAt: t0,
+          completedAt: t0,
+          updatedAt: t0,
+        },
+      });
+    }
+    const context = yield* store.getTurnStartContext(threadId, RunId.make("run:more:1299"));
+    assert.deepEqual(
+      resultsForNextTurn(context).map((task) => task.id),
+      [fresh],
+    );
+    assert.isBelow(context.runs.length, 60);
   }).pipe(
     Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
   ),

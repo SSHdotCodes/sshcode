@@ -562,6 +562,7 @@ const make = Effect.gen(function* () {
     let createdBranch: string | null = null;
     let createdFromSha: string | null = null;
     let warmLease: NonNullable<Effect.Success<ReturnType<typeof warmWorktrees.claim>>> | undefined;
+    let checkSnapshot: Effect.Effect<boolean> | undefined;
     let setupTerminalId: string | null = null;
     let missReason = "unavailable";
     let lastRefill: { readonly reason: string; readonly at: number } | undefined;
@@ -774,9 +775,10 @@ const make = Effect.gen(function* () {
         branch = worktree.worktree.refName;
         createdWorktreePath = worktreePath;
         if (input.workspaceStrategy.parentSnapshot !== undefined) {
-          yield* git
+          const commit = yield* git
             .applyParentEdits(input.workspaceStrategy.parentSnapshot, worktreePath)
             .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          checkSnapshot = warm?.reuseAfterSnapshot?.(commit);
         }
         yield* setupTracker.update(threadId, (snapshot) => ({ ...snapshot, worktreePath, branch }));
         yield* setupTracker.stageStatus(threadId, "checkout", "done");
@@ -931,6 +933,11 @@ const make = Effect.gen(function* () {
       // waits for setup and is told plainly when setup did not complete.
       const holdForSetup = input.holdForSetup === true && tracked;
       let setupNotice: string | undefined;
+      // Run setup only once the workspace is recorded, so cancellation during reuse
+      // follows the same cleanup path as a full install.
+      if (warmLease && checkSnapshot && (yield* checkSnapshot)) {
+        warmLease = { ...warmLease, setupReady: true };
+      }
       if (holdForSetup && warmLease?.setupReady !== true) {
         const gate = subagentSetupGate(input.projectId);
         // Only the wait for a free slot can be interrupted. Taking the slot and
@@ -972,6 +979,7 @@ const make = Effect.gen(function* () {
                 projectCwd: sourceCwd,
                 worktreePath: cwd,
                 useWorktreeProjectFile: tracked,
+                projectRoot: project.workspaceRoot,
                 ...(holdForSetup ? { subagentWorktree: true } : {}),
                 ...(tracked
                   ? {
@@ -1059,6 +1067,29 @@ const make = Effect.gen(function* () {
         } else {
           yield* setupTracker.stageStatus(threadId, "setup-script", "done");
         }
+      } else if (setup.status === "differs") {
+        const { terminalId } = setup;
+        if (terminalId !== null) {
+          setupTerminalId = terminalId;
+          yield* setupTracker.update(threadId, (snapshot) => ({
+            ...snapshot,
+            setupScript: { name: setup.scriptName, command: setup.scriptCommand, terminalId },
+          }));
+        }
+        yield* setupTracker.stageStatus(
+          threadId,
+          "setup-script",
+          "warning",
+          setup.otherRepository
+            ? "Not run: pull request from another repository"
+            : "Not run: not this project's own command",
+        );
+        if (holdForSetup)
+          setupNotice = setupFailureNotice(
+            setup.otherRepository
+              ? "did not run: this checkout holds a pull request from another repository"
+              : "did not run: this checkout's t3.json has another command than the project's own",
+          );
       } else {
         yield* setupTracker.stageStatus(
           threadId,
@@ -1467,6 +1498,9 @@ const make = Effect.gen(function* () {
                 threadId: candidateThreadId,
                 projectId: input.projectId,
                 title: input.title,
+                ...(input.initialMessage?.scheduledTaskId === undefined
+                  ? {}
+                  : { scheduledTaskId: input.initialMessage.scheduledTaskId }),
                 modelSelection: input.modelSelection,
                 ...(autoPick === undefined ? {} : { autoModel: autoPick.autoModel }),
                 runtimeMode: input.runtimeMode,

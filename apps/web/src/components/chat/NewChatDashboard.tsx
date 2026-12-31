@@ -50,6 +50,7 @@ import { useUiStateStore } from "../../uiStateStore";
 import styles from "./NewChatDashboard.module.css";
 import { ChatDither, type ChatDitherActivity, type ChatDitherMode } from "./ChatDither";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { useClockTimeFormatter } from "../../hooks/useClockTimeFormatter";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ensureLocalApi } from "../../localApi";
 import {
@@ -195,11 +196,7 @@ type DashboardUpcomingScheduledTaskEntry = UpcomingScheduledTaskEntry<
 function UpcomingScheduledTaskRow({ entry }: { entry: DashboardUpcomingScheduledTaskEntry }) {
   const privateLabel = usePrivacyLabel();
   const environmentId = entry.task.environmentId;
-  const title = privateLabel(
-    "Chat",
-    `scheduled-task:${environmentId}:${entry.task.id}`,
-    entry.task.title,
-  );
+  const title = privateLabel("Task", entry.task.id, entry.task.title);
   const starts = `starts ${entry.startsLabel}`;
   if (entry.task.threadId !== null) {
     const ref = scopeThreadRef(environmentId, entry.task.threadId);
@@ -253,12 +250,16 @@ function HappeningNow({
   const serverConfigs = useServerConfigs();
   const { presentationById } = useEnvironments();
   const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const formatClockTime = useClockTimeFormatter();
   const { entries, needsYou, working } = useMemo(
     () =>
       selectHappeningNow(threads, {
         now,
         visits,
         connectionPhase: (environmentId) => presentationById.get(environmentId)?.connection.phase,
+        connectionChecking: (environmentId) =>
+          presentationById.get(environmentId)?.connection.checking === true,
+        formatClockTime,
         snoozes: (environmentId) =>
           serverConfigs.get(environmentId)?.environment.capabilities.threadSnooze === true,
         isHidden: (thread) =>
@@ -266,7 +267,7 @@ function HappeningNow({
           (thread.source.creationSource === "workflows" ||
             hiddenWorkflowChats.has(`${thread.environmentId}:${thread.id}`)),
       }),
-    [threads, now, visits, presentationById, serverConfigs, hiddenWorkflowChats],
+    [threads, now, visits, presentationById, serverConfigs, hiddenWorkflowChats, formatClockTime],
   );
   const connectedEnvironmentIds = useMemo(
     () =>
@@ -350,11 +351,8 @@ const AGENT_SETUP_STATUS: Record<AgentSetupRow["state"], string> = {
 };
 
 /**
- * Shown on a new chat while no agent on this environment can run yet: one row per agent
- * harness with its status and the one step that moves it along. Codex and Claude open the
- * welcome steps. For the others, Install copies the official installer and opens its docs (or
- * opens SSHCode's own installer in Settings); Sign in opens that provider's setup. Gone once any
- * agent is ready; Settings › Providers adds the rest.
+ * Codex and Claude open the welcome steps. Other agents use their install
+ * guide or provider settings. Once an agent is ready the card disappears.
  */
 function AgentSetup({
   environmentId,
@@ -431,6 +429,12 @@ function AgentSetup({
             providerClients.get(provider.driver)?.label ??
             String(provider.driver);
           const copied = isCopied && copiedInstanceId === provider.instanceId;
+          const actionLabel =
+            action.kind !== "install"
+              ? `${action.label} ${name}`
+              : action.command === null
+                ? `${action.label} for ${name}`
+                : `${action.label} to install ${name} and open the guide`;
           return (
             <li key={provider.instanceId} className={styles["setup-row"]}>
               <HarnessMascot
@@ -449,10 +453,10 @@ function AgentSetup({
               <button
                 type="button"
                 className={styles["setup-action"]}
-                aria-label={`${action.kind === "install" ? "Install" : action.label} ${name}`}
+                aria-label={actionLabel}
                 onClick={() => runAction(row)}
               >
-                {action.kind === "install" ? "Install" : action.label}
+                {action.label}
               </button>
             </li>
           );

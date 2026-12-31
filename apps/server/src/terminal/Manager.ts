@@ -501,6 +501,7 @@ function summary(session: TerminalSessionState): TerminalSummary {
     worktreePath: session.worktreePath,
     status: session.status,
     pid: session.pid,
+    shellId: session.shellId,
     exitCode: session.exitCode,
     exitSignal: session.exitSignal,
     hasRunningSubprocess: session.hasRunningSubprocess,
@@ -1700,11 +1701,6 @@ function createTerminalSpawnEnv(
         home,
       );
     }
-  }
-  // launchd starts the background service with no locale; shells in the C locale mismeasure
-  // non-ASCII prompts.
-  if (platform === "darwin" && !spawnEnv.LC_ALL && !spawnEnv.LC_CTYPE && !spawnEnv.LANG) {
-    spawnEnv.LC_CTYPE = "en_US.UTF-8";
   }
   // An explicit empty override opts out for terminals started without a client.
   // Otherwise both PTY backends feed truecolor-capable terminal clients.
@@ -2961,6 +2957,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               platform,
               yield* HostProcess.HomeDirectory,
             );
+            // A service can start without a locale, so shells count bytes instead of
+            // characters. A missing Linux locale would warn on every shell launch.
+            if (!terminalEnv.LC_ALL && !terminalEnv.LC_CTYPE && !terminalEnv.LANG) {
+              if (platform === "darwin") terminalEnv.LC_CTYPE = "en_US.UTF-8";
+              else if (
+                platform === "linux" &&
+                (yield* fileSystem
+                  .exists("/usr/lib/locale/C.utf8/LC_CTYPE")
+                  .pipe(Effect.orElseSucceed(() => false)))
+              )
+                terminalEnv.LC_CTYPE = "C.UTF-8";
+            }
             // Append (never prepend) managed ACP agent install directories so
             // `kimi login` and friends resolve by name without shadowing any
             // system or user tool of the same name.
@@ -3103,9 +3111,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     threadId: string,
     terminalId: string,
     deleteHistoryOnClose: boolean,
+    expectedShellId?: string,
   ) {
     const key = toSessionKey(threadId, terminalId);
     const session = yield* getSession(threadId, terminalId);
+    // Another viewer may already have closed the shell and opened a new one in its place.
+    if (
+      expectedShellId !== undefined &&
+      (Option.isNone(session) || session.value.shellId !== expectedShellId)
+    )
+      return;
     const closedEventSequence = Option.isSome(session) ? session.value.eventSequence + 1 : 0;
 
     if (Option.isSome(session)) {
@@ -3773,6 +3788,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const write: TerminalManager["Service"]["write"] = Effect.fn("terminal.write")(function* (input) {
     const terminalId = input.terminalId;
     const session = yield* requireSession(input.threadId, terminalId);
+    if (input.expectedShellId !== undefined && input.expectedShellId !== session.shellId) {
+      return yield* new TerminalSessionLookupError({ threadId: input.threadId, terminalId });
+    }
     if (input.replyToShellId !== undefined && input.replyToShellId !== session.shellId) return;
     const process = session.process;
     if (!process || session.status !== "running") {
@@ -3930,10 +3948,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       input.threadId,
       Effect.gen(function* () {
         if (input.terminalId) {
-          yield* closeSession(input.threadId, input.terminalId, input.deleteHistory === true);
+          yield* closeSession(
+            input.threadId,
+            input.terminalId,
+            input.deleteHistory === true,
+            input.expectedShellId,
+          );
           return;
         }
 
+        if (input.expectedShellId !== undefined) return;
         const threadSessions = yield* sessionsForThread(input.threadId);
         yield* Effect.forEach(
           threadSessions,

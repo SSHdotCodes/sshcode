@@ -16,19 +16,19 @@ On an Apple silicon Mac running macOS 13 or later, download the disk image from
 Drag SSHCode onto Applications. The app is ad hoc signed and not notarized: the first
 time, open it, then choose **Open Anyway** in System Settings → Privacy & Security.
 
-When the app offers an update, download it there and restart when it suits you. You
-can also drag the SSHCode of a newer disk image onto Applications and choose Replace.
-Chats and settings are kept in `~/.sshcode` either way.
+On first launch, leave **This computer** selected and choose **Continue**.
+Set up Codex or Claude Code, or choose **Continue** again to skip this step.
+If SSHCode finds projects, select some to import or choose **Do not import projects**.
+If it finds none, choose **Finish**. You can [set up other agents](#providers) later.
 
-After an update, macOS may ask once for your Mac login password so SSHCode can
-use its "sshcode-shared Safe Storage" keychain item. Choose **Always Allow**. macOS
-treats each ad hoc signed build as a new app, so it asks again after the next update.
+See [Update SSHCode](./updating.md) to install an update or replace the app by hand.
+Both keep your chats and settings.
 
-When you install a downloaded update while an agent is working, the app waits
-for working chats to finish, up to 30 minutes, then restarts. Chats only
-waiting on background work count as finished. To restart sooner, click the
-update button again; **Cancel** on the notice or in **Settings → General →
-About** stops waiting.
+After an update, macOS may ask for your Mac login password so SSHCode can use its
+"sshcode-shared Safe Storage" keychain item. Choose **Always Allow**; with **Allow** it
+asks again and again. If you saved API keys, macOS also asks for each of them the first
+time an agent uses it. macOS treats each ad hoc signed build as a new app, so the
+questions return after the next update.
 
 ## Command line
 
@@ -63,15 +63,19 @@ For a phone or a browser on another computer, choose a connection method in
 
 1. Open the full **Pairing URL** in a browser. Keep the link private. For a fresh
    link, run `node apps/server/dist/bin.mjs pair` in a second terminal in the checkout.
-2. In [setup](./welcome-wizard.md), continue with **This computer**, set up an
-   agent and finish project import. You can skip both steps.
+2. In [setup](./welcome-wizard.md), **This computer** is the server. Choose
+   **Continue**. If **Install** or **Sign in** opens a terminal, review the
+   command and press **Enter** to run it. Choose **Continue** to reach project
+   import. You can skip both steps.
 3. Press **Ctrl+K** (**Cmd+K** on Mac), choose **Add project → Local folder** and
-   select a folder on the server. Or start a chat without a project. If you
-   skipped agent setup, choose **Set up an agent** before sending your message.
+   select a folder on the server. Choose **New project** for a new repository,
+   or start a chat without a project. If you skipped agent setup, choose
+   **Set up an agent** before sending your message.
 
 Use `node apps/server/dist/bin.mjs` in place of `sshcode` in the guides. Running
-it without `serve` also opens the current directory as a project, which can skip
-setup. SSHCode is not published on npm, so never use `npx sshcode`.
+it without `serve` also opens the current directory as a project. On a fresh
+install you still go through setup. SSHCode is not published on npm, so never
+use `npx sshcode`.
 
 Press **Ctrl+C** to stop the server. Run the same `serve` command again to return
 to your chats. To get new code, follow [Update a source checkout](./updating.md#update-a-source-checkout).
@@ -90,7 +94,7 @@ Use **Refresh provider status** after installing a command.
 
 | Provider                                  | How to get started                                                                       |
 | ----------------------------------------- | ---------------------------------------------------------------------------------------- |
-| [Codex](./providers-codex.md)             | Choose **Continue with ChatGPT** on desktop or run `codex login` on the computer.        |
+| [Codex](./providers-codex.md)             | Use **Continue with ChatGPT** if offered. Otherwise install Codex and run `codex login`. |
 | [Claude](./providers-claude.md)           | Install Claude Code and run `claude auth login`.                                         |
 | [Cursor](./cursor.md)                     | Choose **Sign in** or set `CURSOR_API_KEY`. A Cursor CLI login doesn't sign you in here. |
 | [Grok](./providers-grok.md)               | Install Grok Build and run `grok login`.                                                 |

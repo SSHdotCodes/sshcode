@@ -1099,6 +1099,7 @@ describe("OrchestratorMcpService", () => {
           ],
           messages: [
             {
+              id: MessageId.make("message:recovered"),
               role: "assistant",
               runId: childProjection.runs[1]!.id,
               text: "Recovered result",
@@ -3785,7 +3786,10 @@ describe("OrchestratorMcpService provider resolution", () => {
 
     it.effect("uses the same checkout to judge a named reviewer and to start Auto", () =>
       Effect.gen(function* () {
-        const repositoryPath = "/work/score-review-" + "ab".repeat(12);
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "review-" });
+        const repositoryPath = (yield* Path.Path).join(root, "score-review-" + "ab".repeat(12));
+        yield* fs.makeDirectory(repositoryPath);
         const { layer, commands } = harness({
           from: account(codexInstanceId, 10),
           sibling: claude,
@@ -3825,7 +3829,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         });
         const request = commands.find((c) => c.type === "delegated_task.request");
         assert.deepEqual([objection, request?.modelSelection.model], [undefined, model]);
-      }),
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     it.effect("asks a lead why only when it named another model than Auto would pick", () =>
@@ -9252,23 +9256,27 @@ describe("OrchestratorMcpService provider resolution", () => {
     { withEdits: true, fromParentWorktree: false },
     { withEdits: false, fromParentWorktree: true },
     { withEdits: false, fromParentWorktree: false, outOfCredit: true },
+    { withEdits: false, fromParentWorktree: false, workflow: true },
+    { withEdits: true, fromParentWorktree: false, workflow: true },
   ])(
     "delegates from an explicit repository or the parent's worktree %o",
-    ({ withEdits, fromParentWorktree, outOfCredit }) =>
+    ({ withEdits, fromParentWorktree, outOfCredit, workflow }) =>
       Effect.gen(function* () {
         const repositoryPath = fromParentWorktree
           ? "/worktrees/t3code-fork/t3-parent"
-          : "/work/actual-repository";
+          : import.meta.dirname;
         const attempted: string[] = [];
         const dispatched: unknown[] = [];
         const prepared: unknown[] = [];
+        const brief = "Review the repository.";
+        const plan = "Workflow plan.";
         const task = {
           id: taskId,
           threadId: parentThreadId,
           origin: "app_owned",
           childThreadId,
           providerInstanceId: codexInstanceId,
-          prompt: "Review the repository.",
+          prompt: workflow ? `${brief}\n\n${plan}` : brief,
           status: "running",
           result: null,
         };
@@ -9289,8 +9297,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         const statusCwds: string[] = [];
         const baseBranchCwds: string[] = [];
         const childRunId = RunId.make("run:mcp-repository-child");
+        let parentMoved = false;
         const withParentWorktree = (projection: OrchestrationV2ThreadProjection) =>
-          fromParentWorktree
+          fromParentWorktree && !parentMoved
             ? ({
                 ...projection,
                 thread: { ...projection.thread, worktreePath: repositoryPath },
@@ -9305,6 +9314,19 @@ describe("OrchestratorMcpService provider resolution", () => {
         const creditWarning = formatOutOfCredit(creditFailure, 0);
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
+          Layer.mock(WorkflowsService.WorkflowsService)({
+            // The box supplies the checkout at launch. Only the receipt and raw request
+            // remain when the lead asks again after a restart.
+            delegate: (_parent, _key, raw, _inherited, create) =>
+              workflow
+                ? create(
+                    accepted
+                      ? raw
+                      : { ...raw, isolation: "worktree", repositoryPath, task: task.prompt },
+                    { kind: "workflow", plan } as never,
+                  )
+                : create(raw),
+          }),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             prepareRun: (input) =>
               Effect.sync(() => {
@@ -9317,12 +9339,14 @@ describe("OrchestratorMcpService provider resolution", () => {
                 captures++;
                 attempted.push(cwd);
                 return {
-                  directory: "/snapshot",
+                  directory: captures === 1 ? "/snapshot" : "/racing-copy",
                   baseCommit: "local-commit",
-                  fingerprint: "fingerprint",
+                  fingerprint: captures === 1 ? "fingerprint" : "losing-copy",
                   skippedPaths: [".env"],
                 };
               }),
+            discardParentEdits: (directory) =>
+              Effect.sync(() => assert.equal(directory, "/racing-copy")),
             execute: (input) => {
               if (input.operation === "OrchestratorMcpService.delegateTask.checkout") {
                 return Effect.sync(() => {
@@ -9389,7 +9413,10 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
-                  ? withParentWorktree(parentProjection(accepted ? [task] : []))
+                  ? {
+                      ...withParentWorktree(parentProjection(accepted ? [task] : [])),
+                      messages: [],
+                    }
                   : childProjection,
               ),
             dispatch: (command) =>
@@ -9400,6 +9427,16 @@ describe("OrchestratorMcpService provider resolution", () => {
                   sequence: 1,
                   storedEvents: [
                     { event: { type: "subagent.updated", payload: task } },
+                    ...(workflow
+                      ? [
+                          {
+                            event: {
+                              type: "message.updated",
+                              payload: { context: { records: [{ kind: "workflow", plan }] } },
+                            },
+                          },
+                        ]
+                      : []),
                     {
                       event: {
                         type: "run.created",
@@ -9436,9 +9473,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const input = {
-            task: "Review the repository.",
-            ...(fromParentWorktree ? {} : { repositoryPath }),
-            isolation: "worktree" as const,
+            task: brief,
+            ...(workflow || fromParentWorktree ? {} : { repositoryPath }),
+            ...(workflow ? {} : { isolation: "worktree" as const }),
             target: { providerInstanceId: codexInstanceId, model: "test-model" },
             clientRequestId: "explicit-repository",
             teamBoard: true,
@@ -9457,7 +9494,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           } else {
             assert.equal(
               result.notice,
-              `${outOfCredit ? `${creditWarning} ` : ""}2 uncommitted files stayed behind; withEdits:true includes them.`,
+              `${outOfCredit ? `${creditWarning} ` : ""}Edits to 2 tracked files omitted. Use withEdits:true.`,
             );
           }
           assert.equal(captures, withEdits ? 1 : 0);
@@ -9477,11 +9514,49 @@ describe("OrchestratorMcpService provider resolution", () => {
             },
           ]);
           // Receipt replay must not inspect a repository that may since have moved.
-          yield* service.delegateTask(scope, input);
+          assert.equal((yield* service.delegateTask(scope, input)).taskId, result.taskId);
+          if (fromParentWorktree) {
+            parentMoved = true;
+            const retry = yield* service.delegateTask(scope, input);
+            assert.equal(retry.taskId, result.taskId);
+          }
           assert.deepEqual(attempted, checked);
           assert.equal(captures, withEdits ? 1 : 0);
           assert.equal(statusChecks, withEdits ? 0 : 1);
           assert.equal(baseBranchChecks, withEdits ? 1 : 0);
+
+          if (workflow) return;
+          for (const change of [
+            { withEdits: !withEdits },
+            { repositoryPath: "/work/another-folder" },
+            { isolation: "shared" as const, withEdits: false },
+          ]) {
+            const refused = yield* service
+              .delegateTask(scope, { ...input, ...change })
+              .pipe(Effect.flip);
+            assert.equal(refused.code, "invalid_request");
+            assert.include(refused.message, result.taskId);
+            assert.include(refused.message, "new clientRequestId");
+          }
+          assert.deepEqual(attempted, checked);
+          // The original checkout can also win the key after the caller looked for a receipt.
+          accepted = false;
+          const raced = yield* service
+            .delegateTask(scope, {
+              ...input,
+              isolation: "shared",
+              withEdits: false,
+            })
+            .pipe(Effect.flip);
+          assert.equal(raced.code, "invalid_request");
+          assert.include(raced.message, result.taskId);
+          if (withEdits) {
+            accepted = false;
+            const concurrent = yield* service.delegateTask(scope, input);
+            assert.equal(concurrent.taskId, result.taskId);
+            assert.include(concurrent.notice, "parent's edits");
+            assert.notInclude(concurrent.notice, "losing-copy");
+          }
         }).pipe(
           Effect.provide(layerOrchestratorMcpWithoutScratch.pipe(Layer.provide(layerDependencies))),
         );
@@ -9588,10 +9663,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             clientRequestId: `leftover-edits-${kind}`,
           });
           if (kind === "one-file") {
-            assert.equal(
-              result.notice,
-              "1 uncommitted file stayed behind; withEdits:true includes them.",
-            );
+            assert.equal(result.notice, "Edits to 1 tracked file omitted. Use withEdits:true.");
           } else {
             // Clean checkouts stay quiet, and a failed check never blocks the child.
             assert.isUndefined(result.notice);
@@ -9643,7 +9715,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
   });
 
-  it.effect("runs a shared child in the folder repositoryPath names", () => {
+  it.effect("rejects a bad repositoryPath and starts in the corrected folder", () => {
     const dispatched: unknown[] = [];
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
@@ -9666,23 +9738,40 @@ describe("OrchestratorMcpService provider resolution", () => {
         }),
       ]),
       adapterRegistryLayer([codexInstanceId]),
-      Layer.mock(ProjectService.ProjectService)({}),
+      Layer.mock(ProjectService.ProjectService)({
+        getById: () => Effect.succeed(Option.some({ workspaceRoot: import.meta.dirname } as never)),
+      }),
       Layer.mock(SecretRequests.SecretRequests)({}),
       Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
     );
     return Effect.gen(function* () {
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const target = { providerInstanceId: codexInstanceId, model: "test-model" };
+      for (const isolation of ["shared", "worktree"] as const) {
+        for (const repositoryPath of [
+          import.meta.filename,
+          `${import.meta.dirname}/does-not-exist`,
+        ]) {
+          const error = yield* service
+            .delegateTask(scope, { repositoryPath, isolation, task: "Review.", target })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+          assert.include(error.message, repositoryPath);
+          assert.notInclude(error.message, 'isolation: "shared"');
+          assert.isEmpty(dispatched);
+        }
+      }
       yield* service
         .delegateTask(scope, {
-          repositoryPath: "/work/repo",
+          repositoryPath: import.meta.dirname,
           isolation: "shared",
           task: "Review.",
-          target: { providerInstanceId: codexInstanceId, model: "test-model" },
+          target,
         })
         .pipe(Effect.flip);
       assert.deepEqual((dispatched[0] as { workspaceStrategy?: unknown }).workspaceStrategy, {
         type: "existing_worktree",
-        worktreePath: "/work/repo",
+        worktreePath: import.meta.dirname,
       });
     }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
   });
@@ -10831,12 +10920,16 @@ describe("OrchestratorMcpService provider resolution", () => {
           ),
           Effect.provide(
             service(
-              [task({ runtimeMode: "full-access" }), task({ id: supervised })],
+              [
+                task({ runtimeMode: "full-access" }),
+                task({ id: supervised, lastRunStatus: "succeeded", lastRunHeldByBot: true }),
+              ],
               null,
               upserted,
             ),
           ),
         );
+        assert.equal(one.tasks[0]?.lastRunStatus, "held until the bot resumes");
         // Even a caller allowed to run the task gets no bearer URL from a list.
         assert.deepEqual(
           listed.tasks.map((summary) => summary.webhookUrl),
@@ -11643,6 +11736,7 @@ it.effect(
       }) =>
         Effect.gen(function* () {
           const allMessages = [...userMessages, ...opts.assistantMessages];
+          const delegated = opts.runs.find((run) => run.delegatedTaskId === taskId) ?? run1;
           const task = {
             id: taskId,
             threadId: parentThreadId,
@@ -11655,9 +11749,9 @@ it.effect(
             model: modelSelection.model,
             title: "Child task",
             prompt: "Do work",
-            status: "completed" as const,
+            status: delegated.status,
             childThreadId,
-            childRunId: run1.id,
+            childRunId: delegated.id,
             result: opts.settledResult,
             ...(opts.seen === undefined
               ? {}
@@ -11691,7 +11785,14 @@ it.effect(
               deletedAt: null,
             },
             runs: [],
-            subagents: [task],
+            subagents: [
+              task,
+              ...opts.runs.flatMap((run) =>
+                run.delegatedTaskId === undefined || run.delegatedTaskId === taskId
+                  ? []
+                  : [{ ...task, id: run.delegatedTaskId, childRunId: run.id }],
+              ),
+            ],
             contextTransfers: [],
           };
           const childProj = {
@@ -11765,6 +11866,32 @@ it.effect(
           }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(deps))));
         });
 
+      // A queued task can be cancelled while an earlier task is still writing its reply.
+      const cancelled = {
+        ...run4,
+        status: "cancelled" as const,
+        startedAt: null,
+        delegatedTaskId: taskId,
+      };
+      const earlier = { ...run1, completedAt: at(9), delegatedTaskId: NodeId.make("earlier") };
+      for (const runs of [
+        [earlier, cancelled],
+        [earlier, cancelled, run6],
+      ]) {
+        const status = yield* runCase({
+          runs,
+          assistantMessages: [
+            makeAssistantMsg(earlier, "Earlier reply."),
+            makeAssistantMsg(run6, "Another task."),
+          ],
+          settledResult: null,
+        });
+        assert.equal(status.status, "cancelled");
+        assert.isUndefined(status.latestTerminalRunId);
+        assert.isUndefined(status.latestTerminalSummary);
+        assert.notEqual(status.latestTerminalStatus, "completed");
+      }
+
       // 1. Positive + negative (monitor-progress exclusion): run 8 is silent, run 7 is a
       // monitor-progress wake with text (must be skipped), run 6 is a real follow-up reply.
       const fallback = yield* runCase({
@@ -11804,6 +11931,23 @@ it.effect(
         settledResult: "Initial summary.",
       });
       assert.equal(directReply.latestTerminalSummary, "Final reply on run 8.");
+
+      const revision = { ...run8Silent, delegatedTaskId: NodeId.make("revision") };
+      const longReply = yield* runCase({
+        runs: [run1, revision],
+        assistantMessages: [makeAssistantMsg(revision, "🧭".repeat(15_360))],
+        settledResult: "Initial summary.",
+      });
+      assert.equal(longReply.summary, "Initial summary.");
+      assert.equal(longReply.latestTerminalSummary, 'Read task_status({taskId:"revision"}).');
+      const silent = makeRun(9, MessageId.make("msg-9"), 22);
+      const afterWake = yield* runCase({
+        runs: [run1, revision, silent],
+        assistantMessages: [makeAssistantMsg(revision, "🧭".repeat(15_360))],
+        settledResult: "Initial summary.",
+      });
+      assert.equal(afterWake.latestTerminalRunId, silent.id);
+      assert.equal(afterWake.latestTerminalSummary, 'Read task_status({taskId:"revision"}).');
 
       // 4. Negative: if the newest prior later run's text is already in summary (run 6), stop
       // there (break, not continue) rather than falling through to an even older run (run 4).

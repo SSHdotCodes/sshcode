@@ -583,6 +583,31 @@ function projectWireEvent(event: OrchestrationV2DomainEvent): OrchestrationV2Dom
 
 const LIVE_DEDUPE_MEMORY = 32;
 
+// Validate the prefix per subscription. Readers at the same offset can then share RPC encoding.
+const textAppends = new WeakMap<ThreadEventItem, ThreadEventItem>();
+function appendText(
+  item: ThreadEventItem,
+  previous: string | undefined,
+  text: string,
+  withText: (suffix: string) => OrchestrationV2DomainEvent,
+): ThreadEventItem {
+  if (
+    previous === undefined ||
+    previous.length < 512 ||
+    text.slice(0, previous.length) !== previous
+  )
+    return item;
+  const known = textAppends.get(item);
+  if (known?.textAppendFrom === previous.length) return known;
+  const appended = {
+    ...item,
+    textAppendFrom: previous.length,
+    event: withText(text.slice(previous.length)),
+  };
+  textAppends.set(item, appended);
+  return appended;
+}
+
 function remember<K, V>(memory: Map<K, V>, key: K, value: V): void {
   memory.delete(key);
   memory.set(key, value);
@@ -598,8 +623,12 @@ function remember<K, V>(memory: Map<K, V>, key: K, value: V): void {
  */
 export function makeLiveBodyDeduper(options?: {
   readonly textAppends?: boolean;
+  readonly turnItemTextAppends?: boolean;
 }): (item: OrchestrationV2ThreadStreamItem) => OrchestrationV2ThreadStreamItem {
   const messageText = new Map<MessageId, string>();
+  // Codex only publishes the conversation message at completion. Keep one open reply
+  // separately so interleaved items, edits and fresh subscriptions fall back to full text.
+  let reply: Extract<OrchestrationV2TurnItem, { type: "assistant_message" }> | undefined;
   const checkpointFiles = new Map<CheckpointId, OrchestrationV2Checkpoint["files"]>();
   const subagents = new Map<NodeId, Pick<OrchestrationV2Subagent, "prompt" | "result">>();
   const source = {
@@ -612,6 +641,7 @@ export function makeLiveBodyDeduper(options?: {
   return (item) => {
     if (item.kind === "snapshot") {
       messageText.clear();
+      reply = undefined;
       checkpointFiles.clear();
       subagents.clear();
       // The client now holds exactly these records; their bodies are never blanked.
@@ -628,22 +658,11 @@ export function makeLiveBodyDeduper(options?: {
       case "message.updated": {
         const previous = messageText.get(event.payload.id);
         remember(messageText, event.payload.id, event.payload.text);
-        if (
-          options?.textAppends === true &&
-          previous !== undefined &&
-          previous.length >= 512 &&
-          event.payload.text.startsWith(previous)
-        ) {
-          return {
-            ...item,
-            textAppendFrom: previous.length,
-            event: {
-              ...event,
-              payload: { ...event.payload, text: event.payload.text.slice(previous.length) },
-            },
-          };
-        }
-        return item;
+        if (!options?.textAppends) return item;
+        return appendText(item, previous, event.payload.text, (text) => ({
+          ...event,
+          payload: { ...event.payload, text },
+        }));
       }
       case "checkpoint.captured":
         remember(checkpointFiles, event.payload.id, event.payload.files);
@@ -658,6 +677,16 @@ export function makeLiveBodyDeduper(options?: {
         if (event.payload.type === "system_notice")
           for (const id of event.payload.movedSubagents?.taskIds ?? []) subagents.delete(id);
         const payload = dedupeTurnItemBodies(event.payload, source);
+        if (options?.turnItemTextAppends && payload.type === "assistant_message") {
+          const previous = reply;
+          reply = payload.streaming && !payload.textOmitted ? payload : undefined;
+          if (reply && previous?.id === payload.id && previous.threadId === payload.threadId) {
+            return appendText(item, previous.text, payload.text, (text) => ({
+              ...event,
+              payload: { ...payload, text },
+            }));
+          }
+        }
         return payload === event.payload ? item : { ...item, event: { ...event, payload } };
       }
       default:

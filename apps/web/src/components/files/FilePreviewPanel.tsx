@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { noPreviewText } from "@t3tools/client-runtime/file-save";
 import { filePreviewReadErrorMessage } from "@t3tools/client-runtime/file-read-error";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
@@ -11,6 +12,7 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { filePreviewDelimiter } from "@t3tools/shared/delimitedPreview";
+import { isNotebookFile } from "@t3tools/shared/notebookPreview";
 import { AuthFilesystemWriteScope } from "@t3tools/contracts";
 import {
   isWorkspaceAudioPreviewPath,
@@ -93,11 +95,13 @@ import { useWorkspaceHtmlScripts, WorkspaceHtmlScriptsBar } from "./WorkspaceHtm
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import type { WorkspaceDiffAction } from "~/fileContextMenu";
 import FileBrowserPanel from "./FileBrowserPanel";
+import { takeNewFile } from "./projectEntryChanges";
 import { observeResize } from "~/lib/observeResize";
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { findMarkdownHeading } from "~/components/ChatMarkdown";
 import { FileMarkdownPreview } from "./FileMarkdownPreview";
-import { markdownHeadingLine } from "./FileMarkdownPreview.logic";
+import { markdownHeadingLine, resolveFileMarkdownBaseDir } from "./FileMarkdownPreview.logic";
+import { NotebookPreview } from "./NotebookPreview";
 import {
   type FileCommentAnnotationEntry,
   type FileCommentAnnotationGroup,
@@ -109,7 +113,10 @@ import {
   fileCommentsInMessageBox,
   remapFileCommentAnnotations,
 } from "./fileCommentAnnotations";
+import { fileCommentDraftKey, useFileCommentDrafts } from "./fileCommentDrafts";
+import { keepEditHistory, resumeEditHistory } from "./fileEditHistory";
 import { installFileEditorDismissal } from "./fileEditorDismissal";
+import { fileLineCount } from "./fileLineReveal";
 import {
   FILE_LINK_REVEAL_UNSAFE_CSS,
   FILE_SURFACE_SUBHEADER_CLASS,
@@ -167,6 +174,7 @@ const FILE_EXPLORER_STORAGE_KEY = "t3code.fileExplorerOpen";
 const RENDER_MARKDOWN_STORAGE_KEY = "t3code.renderMarkdown";
 const RENDER_BROWSER_FILE_STORAGE_KEY = "t3code.renderBrowserFile";
 const RENDER_TABLE_STORAGE_KEY = "t3code.renderTable";
+const RENDER_NOTEBOOK_STORAGE_KEY = "t3code.renderNotebook";
 export function WorkspaceImagePreview(props: {
   readonly environmentId: EnvironmentId;
   readonly threadRef: ScopedThreadRef;
@@ -273,6 +281,10 @@ export function WorkspaceBrowserPreview(props: WorkspaceBrowserPreviewProps) {
 
 /** A document of one file. It loads again only when that file changed, so its reader keeps the page. */
 function SingleDocumentPreview(props: WorkspaceBrowserPreviewProps) {
+  const [scriptsAllowed, setScriptsAllowed] = useWorkspaceHtmlScripts(
+    props.environmentId,
+    props.absolutePath,
+  );
   const resource = useMemo(
     () =>
       workspaceAssetResource({
@@ -296,7 +308,20 @@ function SingleDocumentPreview(props: WorkspaceBrowserPreviewProps) {
   // An encrypted PDF is a button to download it, which needs an address that is still good.
   const src = pdf && latest !== null && isEncryptedEnvironmentUrl(latest) ? latest : shown;
   if (src === null) return <FileSurfaceLoading label="Loading file preview…" />;
-  return <BrowserDocumentFrame src={src} title={props.title} pdf={pdf} onRetry={again} />;
+  if (pdf) return <BrowserDocumentFrame src={src} title={props.title} pdf onRetry={again} />;
+  return (
+    <>
+      <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
+      <BrowserDocumentFrame
+        key={String(scriptsAllowed)}
+        src={src}
+        title={props.title}
+        pdf={false}
+        scriptsAllowed={scriptsAllowed}
+        onRetry={again}
+      />
+    </>
+  );
 }
 
 function FilePreviewFailed(props: { readonly onRetry: () => void }) {
@@ -474,16 +499,22 @@ const createFileEditor: EditorFactory<FileCommentAnnotationGroup, undefined> = (
   editStateKey,
 ) => new Editor(editorType, options, editStateKey);
 
+/**
+ * The editor takes a file only under another key than the one it was opened with. Edits that were
+ * dropped, or put back by an agent, lead to the very contents it was opened with.
+ */
 function editableFileContents(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string,
   contents: string,
+  replaced?: FileContents,
 ): FileContents {
+  const key = `editor:${environmentId}:${projectFileCacheKey(cwd, relativePath, contents)}`;
   return {
     name: relativePath,
     contents,
-    cacheKey: `editor:${environmentId}:${projectFileCacheKey(cwd, relativePath, contents)}`,
+    cacheKey: key === replaced?.cacheKey ? `${key}:again` : key,
   };
 }
 
@@ -548,12 +579,6 @@ interface FileSelectionOverride {
   range: SelectedLineRange | null;
 }
 
-/** The unfinished comment of each open file, kept while its tab or its chat is another. Session-only. */
-const unfinishedComments = new Map<
-  string,
-  { readonly entry: FileCommentAnnotationEntry; readonly contents: string }
->();
-
 function EditableFileSurface({
   environmentId,
   cwd,
@@ -572,18 +597,17 @@ function EditableFileSurface({
   const heldComments = useComposerDraftStore(
     (store) => store.getComposerDraft(composerDraftTarget)?.reviewComments,
   );
-  const commentKey = JSON.stringify([composerDraftTarget, environmentId, cwd, relativePath]);
+  const commentKey = fileCommentDraftKey(composerDraftTarget, environmentId, cwd, relativePath);
+  const [keptComment] = useState(() => useFileCommentDrafts.getState().byFile[commentKey]);
   const [lineAnnotations, setLineAnnotations] = useState<FileCommentLineAnnotation[]>(() => {
     const held = fileCommentsInMessageBox(heldComments ?? [], relativePath, contents);
-    const unfinished = unfinishedComments.get(commentKey);
-    if (!unfinished) return held;
-    const { entry } = unfinished;
+    if (!keptComment) return held;
+    const { entry } = keptComment;
     const annotation = { lineNumber: entry.endLine, metadata: { entries: [entry] } };
-    return [...held, ...fileCommentsAfterReload([annotation], unfinished.contents, contents)];
+    const before = keptComment.contents ?? contents;
+    return [...held, ...fileCommentsAfterReload([annotation], before, contents)];
   });
-  const [draftText, setDraftText] = useState(
-    () => unfinishedComments.get(commentKey)?.entry.text ?? "",
-  );
+  const [draftText, setDraftText] = useState(keptComment?.entry.text ?? "");
   // Coming back to an unfinished comment leaves the focus where it is.
   const [begunCommentId, setBegunCommentId] = useState<string | null>(null);
   // A comment lives in the message box. Once it was sent or taken out there it goes here too, or
@@ -608,6 +632,16 @@ function EditableFileSurface({
     [revealRequestId],
   );
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const fileLabel = usePrivacyLabel()("File", relativePath, relativePath);
+  // Pierre names its editable textbox from the file. Swapping the file just to rename
+  // that control would also replace the unsaved document and its undo history.
+  const labelEditor = useCallback(() => {
+    const editor = surfaceRef.current
+      ?.querySelector("diffs-container")
+      ?.shadowRoot?.querySelector<HTMLElement>('[role="textbox"]');
+    if (editor) editor.ariaLabel = fileLabel;
+  }, [fileLabel]);
+  useLayoutEffect(labelEditor, [labelEditor]);
   const selectionFrameRef = useRef<number | null>(null);
   const saveCoordinator = useFileSaveCoordinator({
     environmentId,
@@ -625,22 +659,53 @@ function EditableFileSurface({
   // While someone is at work in the editor, a change from elsewhere goes in as an edit. A new file
   // would take the caret away, and what they type next would land in the chat's message box.
   const [editorFocused, setEditorFocused] = useState(false);
+  // The editor is taken apart while the chat is kept behind another one. The next editor opens
+  // `externalFile`, which has to be what was typed by then: it would save the older text over it.
+  const [editorGone, setEditorGone] = useState(false);
+  if (editorGone) {
+    setEditorGone(false);
+    if (editedContents !== null) {
+      setExternalFile(
+        editableFileContents(environmentId, cwd, relativePath, editedContents, externalFile),
+      );
+      setEditedContents(null);
+    }
+  }
   if (contents !== editorContents && !editorFocused) {
-    setExternalFile(editableFileContents(environmentId, cwd, relativePath, contents));
+    setExternalFile(editableFileContents(environmentId, cwd, relativePath, contents, externalFile));
     setEditedContents(null);
     setLineAnnotations(fileCommentsAfterReload(lineAnnotations, editorContents, contents));
   }
   const { ready: editable, onPostRender: onEditablePostRender } =
     useEditableAfterHighlight(externalFile);
+  // Give new editor mounts the right accessible name on their first frame.
+  const displayedFile = useMemo(
+    () =>
+      fileLabel === relativePath
+        ? externalFile
+        : {
+            ...externalFile,
+            name: fileLabel,
+            lang: externalFile.lang ?? getFiletypeFromFileName(relativePath),
+          },
+    [externalFile, fileLabel, relativePath],
+  );
   const editorRef = useRef<Editor<"file", FileCommentAnnotationGroup, undefined> | null>(null);
+  const historyKey = JSON.stringify([environmentId, cwd, relativePath]);
   const editorOptions = useMemo<EditorOptions<"file", FileCommentAnnotationGroup, undefined>>(
     () => ({
       onAttach: (editor) => {
         editorRef.current = editor;
+        const document = editor.getEditState()?.document;
+        if (document) resumeEditHistory(historyKey, document);
+        if (takeNewFile(environmentId, cwd, relativePath)) editor.focus({ lineNumber: 1 });
       },
-      onComplete: () => {
+      onComplete: ({ editor }) => {
+        const document = editor.getEditState()?.document;
+        if (document) keepEditHistory(historyKey, document);
         editorRef.current = null;
         setEditorFocused(false);
+        setEditorGone(true);
       },
       onFocus: () => setEditorFocused(true),
       onBlur: () => {
@@ -648,7 +713,7 @@ function EditableFileSurface({
         if (!surfaceRef.current?.contains(document.activeElement)) setEditorFocused(false);
       },
     }),
-    [],
+    [cwd, environmentId, historyKey, relativePath],
   );
 
   useLayoutEffect(() => {
@@ -821,14 +886,19 @@ function EditableFileSurface({
     .flatMap((annotation) => annotation.metadata.entries)
     .find((entry) => entry.kind === "draft");
   const hasOpenCommentForm = unfinishedComment !== undefined;
+  const keptCommentRef = useRef<{ key: string; id: string }>(undefined);
   useEffect(() => {
-    if (!unfinishedComment) unfinishedComments.delete(commentKey);
-    else {
-      unfinishedComments.set(commentKey, {
+    const { setDraft, finishDraft } = useFileCommentDrafts.getState();
+    const before = keptCommentRef.current;
+    // Only the one written here. Another window may have begun one on this file.
+    if (before && (before.key !== commentKey || before.id !== unfinishedComment?.id))
+      finishDraft(before.key, before.id);
+    keptCommentRef.current = unfinishedComment && { key: commentKey, id: unfinishedComment.id };
+    if (unfinishedComment)
+      setDraft(commentKey, {
         entry: { ...unfinishedComment, text: draftText },
         contents: editorContents,
       });
-    }
   }, [commentKey, draftText, editorContents, unfinishedComment]);
   useEffect(() => {
     const root = surfaceRef.current;
@@ -854,6 +924,7 @@ function EditableFileSurface({
     (fileContainer, instance, phase) => {
       onPostRender(fileContainer, instance, phase);
       onEditablePostRender(instance.file, phase);
+      if (phase !== "unmount") labelEditor();
 
       if (selectionFrameRef.current !== null) {
         cancelAnimationFrame(selectionFrameRef.current);
@@ -867,7 +938,7 @@ function EditableFileSurface({
         instance.setSelectedLines(selectedRange, { notify: false });
       });
     },
-    [onEditablePostRender, onPostRender, selectedRange],
+    [onEditablePostRender, onPostRender, selectedRange, labelEditor],
   );
 
   return (
@@ -881,7 +952,7 @@ function EditableFileSurface({
           }}
         >
           <File<FileCommentAnnotationGroup>
-            file={externalFile}
+            file={displayedFile}
             edit={editable}
             editorOptions={editorOptions}
             onEditChange={handleEditChange}
@@ -998,10 +1069,25 @@ function RenderedMarkdownSurface({
   );
 }
 
-function renderedToggleLabel(mode: "markdown" | "html" | "table", rendered: boolean): string {
+function renderedToggleLabel(
+  mode: "markdown" | "html" | "table" | "notebook",
+  rendered: boolean,
+): string {
   if (mode === "markdown") return rendered ? "Show markdown source" : "Show rendered markdown";
   if (mode === "table") return rendered ? "Show source" : "Show table";
+  if (mode === "notebook") return rendered ? "Show source" : "Show notebook";
   return rendered ? "Show HTML source" : "Show rendered page";
+}
+
+/** Text in another encoding is shown, but saving it here would rewrite its special characters. */
+function fileEncodingNotice(encoding: string): string {
+  const why =
+    encoding === "UTF-16"
+      ? "This file is saved as UTF-16, not UTF-8."
+      : encoding === "damaged UTF-8"
+        ? "Some characters in this file are damaged and show as \uFFFD."
+        : `This file is not saved as UTF-8. It is shown as ${encoding}, so some letters may be wrong.`;
+  return `${why} You can read and copy it here, but not change it.`;
 }
 
 /** Why the contents on screen stay although the file could not be read again. */
@@ -1078,6 +1164,7 @@ export default function FilePreviewPanel({
   const relativePath =
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
   // A draft's composer target is its draft id; a thread the server knows is a ref.
+  const privateLabel = usePrivacyLabel();
   const draft = typeof composerDraftTarget === "string";
   const resolvedTheme = useResolvedTheme();
   const wordWrap = useClientSettings((settings) => settings.wordWrap);
@@ -1117,6 +1204,13 @@ export default function FilePreviewPanel({
     relativePath,
     attachment === undefined && relativePath !== null,
   );
+  // Saving part of a long file would drop the rest of it, and saving a file kept in another
+  // encoding would rewrite every special character in it.
+  const readOnlyText =
+    isHostFile ||
+    !canWriteFiles ||
+    file.data?.truncated === true ||
+    file.data?.encoding !== undefined;
   const attemptedPath = file.readError?.resolvedPath ?? file.readError?.operationPath;
   // A chat link cannot tell a folder from a file, so a folder arrives here as
   // a file surface and the read fails. Keep the breadcrumbs, drop the preview
@@ -1149,6 +1243,11 @@ export default function FilePreviewPanel({
     true,
     Schema.Boolean,
   );
+  const [renderNotebookPreferred, setRenderNotebookPreferred] = useLocalStorage(
+    RENDER_NOTEBOOK_STORAGE_KEY,
+    true,
+    Schema.Boolean,
+  );
   // Paired with the path on purpose: each file surface counts its reveals from
   // one, so a bare id would let a dismissed reveal on one file swallow the first
   // reveal on the next.
@@ -1159,6 +1258,8 @@ export default function FilePreviewPanel({
   const isMarkdown = previewPath ? isMarkdownPreviewFile(previewPath) : false;
   const tableDelimiter =
     previewPath && attachment === undefined ? filePreviewDelimiter({ name: previewPath }) : null;
+  const isNotebook =
+    previewPath !== null && attachment === undefined && isNotebookFile(previewPath);
   // A reveal still wins over the preference: the line only exists in the source.
   const revealHandled =
     revealLine === null ||
@@ -1166,13 +1267,16 @@ export default function FilePreviewPanel({
   const renderMarkdown = isMarkdown && renderMarkdownPreferred && revealHandled;
   const renderBrowserFile = isPdf || (isHtml && renderBrowserFilePreferred && revealHandled);
   const renderTable = tableDelimiter !== null && renderTablePreferred && revealHandled;
+  const renderNotebook = isNotebook && renderNotebookPreferred && revealHandled;
   const renderedMode = isMarkdown
     ? ("markdown" as const)
     : tableDelimiter
       ? ("table" as const)
-      : isHtml
-        ? ("html" as const)
-        : null;
+      : isNotebook
+        ? ("notebook" as const)
+        : isHtml
+          ? ("html" as const)
+          : null;
   // A failed read can retain the previous text even after the file became binary.
   const isBinary = file.readError?.failure === "binary_file";
   const canPreviewText = !isBinary && !isMedia && !isPdf;
@@ -1187,13 +1291,22 @@ export default function FilePreviewPanel({
     canPreviewText &&
     !(isMarkdown && renderMarkdown) &&
     !(tableDelimiter && renderTable) &&
+    !renderNotebook &&
     !renderBrowserFile;
-  const rendered = isMarkdown ? renderMarkdown : tableDelimiter ? renderTable : renderBrowserFile;
+  const rendered = isMarkdown
+    ? renderMarkdown
+    : tableDelimiter
+      ? renderTable
+      : isNotebook
+        ? renderNotebook
+        : renderBrowserFile;
   const setRenderedPreferred = isMarkdown
     ? setRenderMarkdownPreferred
     : tableDelimiter
       ? setRenderTablePreferred
-      : setRenderBrowserFilePreferred;
+      : isNotebook
+        ? setRenderNotebookPreferred
+        : setRenderBrowserFilePreferred;
   const copyableContents = copyableFilePreviewContents(file.data, canPreviewText);
   const encrypted =
     environmentHttpBaseUrl !== null && isEncryptedEnvironmentUrl(environmentHttpBaseUrl);
@@ -1222,6 +1335,11 @@ export default function FilePreviewPanel({
   const placeKey = JSON.stringify([environmentId, threadRef.threadId, cwd, relativePath]);
   // Shown as source, a heading is a line like any other.
   const contents = file.data?.contents;
+  const outsidePreview = useMemo(
+    () =>
+      file.data?.truncated && revealLine !== null && revealLine > fileLineCount(file.data.contents),
+    [file.data, revealLine],
+  );
   const headingLine = useMemo(
     () =>
       revealHeading === undefined || contents === undefined
@@ -1232,7 +1350,7 @@ export default function FilePreviewPanel({
   const onFilePostRender = useFileLineReveal(
     relativePath,
     placeKey,
-    revealLine ?? headingLine,
+    outsidePreview ? null : (revealLine ?? headingLine),
     revealRequestId,
   );
   // Media and PDFs never show their contents, so re-reading them on every
@@ -1339,6 +1457,33 @@ export default function FilePreviewPanel({
     );
   }
 
+  const sourceView =
+    relativePath === null || file.data === null ? null : readOnlyText ? (
+      <SourceFilePreview
+        name={relativePath}
+        text={file.data.contents}
+        cacheKey={projectFileCacheKey(cwd, relativePath, file.data.contents)}
+        onPostRender={onFilePostRender}
+      />
+    ) : (
+      <DiffWorkerPoolProvider>
+        <EditableFileSurface
+          key={relativePath}
+          environmentId={environmentId}
+          cwd={cwd}
+          relativePath={relativePath}
+          composerDraftTarget={composerDraftTarget}
+          contents={file.data.contents}
+          base={file.base}
+          resolvedTheme={resolvedTheme}
+          revealRequestId={revealRequestId}
+          wordWrap={wordWrap}
+          onPostRender={onFilePostRender}
+          onPendingChange={onPendingChange}
+        />
+      </DiffWorkerPoolProvider>
+    );
+
   return (
     <div className="@container/file-pane flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
       {relativePath && attachment === undefined ? (
@@ -1444,6 +1589,11 @@ export default function FilePreviewPanel({
             </FileSurfaceAction>
           ) : null}
         </div>
+      ) : previewPath === null && showExplorer ? (
+        // Where the file's path and actions will stand, so that opening one does not move the tree.
+        <div className={cn(FILE_SURFACE_SUBHEADER_CLASS, "px-2 text-xs")} data-surface-subheader>
+          <span className="truncate px-0.5 text-muted-foreground">{projectName}</span>
+        </div>
       ) : null}
       {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
         <div className="shrink-0 border-b border-border/60 bg-muted/30 px-3 py-1.5 text-2xs text-muted-foreground">
@@ -1456,8 +1606,14 @@ export default function FilePreviewPanel({
       !renderBrowserFile &&
       file.data?.truncated ? (
         <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground">
+          {outsidePreview &&
+            revealLine !== null &&
+            `Line ${revealLine.toLocaleString()} is beyond this preview. `}
           Preview limited to the first 1 MB of a {file.data.byteLength.toLocaleString()} byte file.
         </div>
+      ) : null}
+      {previewPath && canPreviewText && !renderBrowserFile && file.data?.encoding ? (
+        <FileSurfaceNotice>{fileEncodingNotice(file.data.encoding)}</FileSurfaceNotice>
       ) : null}
       {previewPath && file.data !== null && file.readError !== null && !noPreviewBinary ? (
         <div
@@ -1492,7 +1648,7 @@ export default function FilePreviewPanel({
               draft={draft}
               absolutePath={absolutePath}
               workspaceRoot={cwd}
-              name={relativePath}
+              name={privateLabel("File", relativePath, relativePath)}
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && isAudio && absolutePath ? (
@@ -1503,7 +1659,7 @@ export default function FilePreviewPanel({
               draft={draft}
               absolutePath={absolutePath}
               workspaceRoot={cwd}
-              name={relativePath}
+              name={privateLabel("File", relativePath, relativePath)}
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && isImage && absolutePath ? (
@@ -1515,7 +1671,7 @@ export default function FilePreviewPanel({
               draft={draft}
               absolutePath={absolutePath}
               workspaceRoot={cwd}
-              alt={relativePath}
+              alt={privateLabel("File", relativePath, relativePath)}
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && renderBrowserFile && absolutePath ? (
@@ -1526,12 +1682,12 @@ export default function FilePreviewPanel({
               draft={draft}
               absolutePath={absolutePath}
               workspaceRoot={cwd}
-              title={relativePath}
+              title={privateLabel("File", relativePath, relativePath)}
               workspaceMutationId={workspaceMutationId}
             />
           ) : relativePath && noPreviewBinary ? (
             <FileSurfaceNoPreview
-              name={relativePath}
+              name={privateLabel("File", relativePath, relativePath)}
               detail={
                 linkedFile
                   ? undefined
@@ -1578,7 +1734,7 @@ export default function FilePreviewPanel({
                   <p className="text-muted-foreground">
                     Attempted path
                     <code className="block break-all font-mono text-foreground select-all">
-                      {attemptedPath}
+                      {privateLabel("File", relativePath, attemptedPath)}
                     </code>
                   </p>
                 ) : null}
@@ -1586,7 +1742,11 @@ export default function FilePreviewPanel({
                   <p className="text-muted-foreground">
                     Workspace folder:{" "}
                     <code className="break-all font-mono select-all">
-                      {file.readError?.cwd ?? cwd}
+                      {privateLabel(
+                        "Folder",
+                        file.readError?.cwd ?? cwd,
+                        file.readError?.cwd ?? cwd,
+                      )}
                     </code>
                     . Check the link's path or locate the file in Files.
                   </p>
@@ -1617,8 +1777,7 @@ export default function FilePreviewPanel({
                 threadRef={threadRef}
                 contents={file.data.contents}
                 base={file.base}
-                // Saving a part of a long file would drop the rest of it.
-                readOnly={isHostFile || !canWriteFiles || file.data.truncated}
+                readOnly={readOnlyText}
                 placeKey={placeKey}
                 revealHeading={revealHeading}
                 revealRequestId={revealRequestId}
@@ -1632,35 +1791,24 @@ export default function FilePreviewPanel({
             ) : tableDelimiter && renderTable ? (
               <DelimitedTablePreview
                 key={relativePath}
-                name={relativePath}
+                name={privateLabel("File", relativePath, relativePath)}
                 text={file.data.contents}
                 delimiter={tableDelimiter}
                 placeKey={placeKey}
               />
-            ) : file.data.truncated || isHostFile || !canWriteFiles ? (
-              <SourceFilePreview
-                name={relativePath}
+            ) : renderNotebook ? (
+              <NotebookPreview
+                key={relativePath}
+                name={privateLabel("File", relativePath, relativePath)}
                 text={file.data.contents}
-                cacheKey={projectFileCacheKey(cwd, relativePath, file.data.contents)}
-                onPostRender={onFilePostRender}
+                placeKey={placeKey}
+                cwd={cwd}
+                imageBaseDir={resolveFileMarkdownBaseDir(relativePath, cwd)}
+                threadRef={threadRef}
+                source={sourceView}
               />
             ) : (
-              <DiffWorkerPoolProvider>
-                <EditableFileSurface
-                  key={relativePath}
-                  environmentId={environmentId}
-                  cwd={cwd}
-                  relativePath={relativePath}
-                  composerDraftTarget={composerDraftTarget}
-                  contents={file.data.contents}
-                  base={file.base}
-                  resolvedTheme={resolvedTheme}
-                  revealRequestId={revealRequestId}
-                  wordWrap={wordWrap}
-                  onPostRender={onFilePostRender}
-                  onPendingChange={onPendingChange}
-                />
-              </DiffWorkerPoolProvider>
+              sourceView
             )
           ) : null}
         </div>
@@ -1669,7 +1817,9 @@ export default function FilePreviewPanel({
             className={cn(
               "flex min-h-0 shrink-0 bg-background",
               previewPath
-                ? "border-border/60 @max-[40rem]/file-pane:h-[min(13rem,32%)] @max-[40rem]/file-pane:border-t @min-[40rem]/file-pane:w-[min(20rem,36%)] @min-[40rem]/file-pane:border-l"
+                ? // In a narrow panel the first file opens below the tree, so the tree's rows stay
+                  // under the pointer that opened it.
+                  "border-border/60 @max-[40rem]/file-pane:order-first @max-[40rem]/file-pane:h-[min(13rem,32%)] @max-[40rem]/file-pane:border-b @min-[40rem]/file-pane:w-[min(20rem,36%)] @min-[40rem]/file-pane:border-l"
                 : "min-w-0 flex-1",
             )}
           >

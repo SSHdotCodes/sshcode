@@ -27,6 +27,7 @@ const sameConnection = (a: ApiKeyConnection, b: ApiKeyConnection) =>
   a.tool === b.tool &&
   a.variable === b.variable &&
   a.target === b.target &&
+  a.resolved === b.resolved &&
   a.argsDigest === b.argsDigest &&
   a.optionsDigest === b.optionsDigest &&
   a.baseVariable === b.baseVariable &&
@@ -120,15 +121,13 @@ const approvedConnections = Effect.fn("ConnectedTools.approvedConnections")(func
   const hooks = bindings.filter(({ connection: c }) => c.tool === server.name);
   const t = server.transport;
   if (!hooks.length || (t.type !== "stdio" && t.oauth)) return undefined;
-  const command =
+  const command = t.type === "stdio" ? [t.command, ...t.args] : ["@sshcode-streamable-http", t.url];
+  const real =
     t.type === "stdio"
-      ? [
-          yield* Effect.tryPromise(() => NodeFSP.realpath(t.command)).pipe(
-            Effect.orElseSucceed(() => ""),
-          ),
-          ...t.args,
-        ]
-      : ["@sshcode-streamable-http", t.url];
+      ? yield* Effect.tryPromise(() => NodeFSP.realpath(t.command)).pipe(
+          Effect.orElseSucceed(() => ""),
+        )
+      : undefined;
   const variables = new Set(hooks.map(({ connection }) => connection.variable));
   const extra = (t.type === "stdio" ? t.env : t.headers).filter(
     (e) => !variables.has(e.name.toUpperCase().replaceAll("-", "_")),
@@ -136,10 +135,14 @@ const approvedConnections = Effect.fn("ConnectedTools.approvedConnections")(func
   if (
     variables.size !== hooks.length ||
     extra.some((e) => "sensitive" in e && e.sensitive) ||
-    !hooks.every(({ connection, name }) => destinationMatches(connection, command, extra, name))
+    !hooks.every(({ connection, name }) =>
+      destinationMatches(connection, command, extra, name, real),
+    )
   )
     return "changed" as const;
-  return { hooks, command, extra };
+  // Only a link has to run under its own name; everything else as the file the owner approved.
+  const link = real === undefined || hooks.some(({ connection }) => connection.resolved);
+  return { hooks, command: link ? command : [real, ...command.slice(1)], extra };
 });
 
 /**
@@ -186,6 +189,19 @@ export const missingKeyReasons = Effect.fn("ConnectedTools.missingKeyReasons")(f
     }
   }
   return reasons;
+});
+
+/** Whether a chat hands this server a saved key, which only a chat may do. Reads metadata only. */
+export const getsSavedKey = Effect.fn("ConnectedTools.getsSavedKey")(function* (
+  server: ResolvedMcpServer,
+  keys: Pick<Access, "peer" | "list"> | undefined,
+) {
+  if (environmentReferenceNames([server]).some((name) => name.startsWith("key:"))) return true;
+  if (!keys?.peer) return false;
+  const now = (yield* Clock.Clock).currentTimeMillisUnsafe();
+  return connectionsFor(yield* keys.list(), keys.peer.machine, "mcp", now).some(
+    ({ connection }) => connection.tool === server.name,
+  );
 });
 
 /** A provider receives a one-use stream handle. Only the owner-approved executable

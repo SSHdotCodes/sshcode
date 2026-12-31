@@ -76,6 +76,7 @@ describe("connection presentation", () => {
     expect(connectionWorkStatus("reconnecting")).toBe("reconnecting");
     expect(connectionWorkStatus("offline")).toBe("offline");
     expect(connectionWorkStatus("connected")).toBeNull();
+    expect(connectionWorkStatus("connected", true)).toBe("checking");
     expect(connectionWorkStatus(undefined)).toBeNull();
   });
 
@@ -299,6 +300,20 @@ describe("connection presentation", () => {
     });
   });
 
+  it("names a silence check without offering to reconnect a live session", () => {
+    const connection = presentConnectionState(
+      supervisorState({
+        phase: "connected",
+        checking: true,
+        generation: 1,
+        stage: null,
+      }),
+    );
+    expect(connectionStatusText(connection)).toBe("Checking connection…");
+    expect(connectionStatusTitle(connection)).toBe("Checking connection…");
+    expect(connectionRecovery(connection, "Studio")).toBeNull();
+  });
+
   it("presents a connected supervisor snapshot as connected", () => {
     expect(
       presentEnvironmentConnection(
@@ -508,6 +523,19 @@ describe("connection recovery notice", () => {
 
   it("has nothing to say for a live environment", () => {
     expect(recover({ phase: "connected" })).toBeNull();
+  });
+
+  it("names T3 Connect when the sign-in request fails before contacting the computer", () => {
+    const failure = { reason: "network", detail: "T3 Connect did not answer in time." } as const;
+    expect(
+      recover({
+        phase: "backoff",
+        lastFailure: new ConnectionTransientError({ ...failure, source: "cloud-session" }),
+      })?.title,
+    ).toBe(RELAY_UNAVAILABLE_TITLE);
+    expect(
+      recover({ phase: "backoff", lastFailure: new ConnectionTransientError(failure) })?.title,
+    ).toBe("Can't reach Mac mini. Retrying…");
   });
 
   it("says T3 Connect isn't answering with what still works when no direct address answers", () => {

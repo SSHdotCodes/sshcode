@@ -102,10 +102,14 @@ const open = () =>
       />,
       {
         createNodeMock: () => ({
+          ownerDocument: { activeElement: null },
           parentElement: { getBoundingClientRect: () => ({ width: 800, height: 600 }) },
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+          clientWidth: 800,
+          clientHeight: 600,
           addEventListener: () => undefined,
           removeEventListener: () => undefined,
-          getContext: () => null,
+          getContext: () => ({ drawImage() {} }),
           focus: () => undefined,
           blur: () => undefined,
           value: "",
@@ -135,6 +139,68 @@ it("connects again by itself once the environment is back after an outage", asyn
   await pass(1);
   expect(sockets).toHaveLength(attempts + 1);
   expect(refused()).toBe(false);
+});
+
+it.each(["replaced", "gone"])("clears a download notice when the stream is %s", async (end) => {
+  reachable = true;
+  await open();
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  const say = (message: object) =>
+    sockets
+      .at(-1)!
+      .dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(message) }));
+  const close = (code: number) =>
+    sockets.at(-1)!.dispatchEvent(Object.assign(new Event("close"), { code, reason: "" }));
+  const shown = () => JSON.stringify(renderer?.toJSON());
+  await act(async () => {
+    say({ type: "unavailable", message: "Still downloading", retrying: true });
+    close(1013);
+  });
+  expect(shown()).toContain("Still downloading");
+  if (end === "replaced") {
+    // A renewed ticket replaces the stream client while its retry is pending.
+    await act(async () => accessStore.renew());
+  }
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  expect(sockets).toHaveLength(2);
+  await act(async () => {
+    if (end === "gone") close(4404);
+    else say({ type: "viewport", width: 800, height: 600 });
+  });
+  expect(shown()).not.toContain("Still downloading");
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  expect(sockets).toHaveLength(2);
+});
+
+it("says why the browser did not start and connects again when asked", async () => {
+  reachable = true;
+  await open();
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  await act(async () => {
+    sockets[0]!.dispatchEvent(
+      Object.assign(new Event("message"), {
+        data: JSON.stringify({
+          type: "unavailable",
+          message: "SSHCode could not install its browser: The disk is full.",
+          retrying: false,
+        }),
+      }),
+    );
+    sockets[0]!.dispatchEvent(Object.assign(new Event("close"), { code: 1008, reason: "" }));
+  });
+  await act(async () => vi.advanceTimersByTimeAsync(30_000));
+  const shown = () => JSON.stringify(renderer?.toJSON());
+  expect(shown()).toContain("SSHCode could not install its browser: The disk is full.");
+  expect(shown()).not.toContain("refused");
+  expect(sockets).toHaveLength(1);
+
+  const again = renderer!.root.findAll(
+    (node) => node.type === "button" && node.props.children === "Try again",
+  )[0]!;
+  await act(async () => again.props.onClick({}));
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  expect(sockets).toHaveLength(2);
+  expect(shown()).not.toContain("The disk is full.");
 });
 
 it("sends and saves files with new access, however long the page has been open", async () => {
@@ -172,19 +238,35 @@ it("sends and saves files with new access, however long the page has been open",
   expect(ticketOf(uploadUrl)).not.toBe(connectedWith);
 
   const saved: string[] = [];
+  const names: string[] = [];
   vi.stubGlobal("document", {
     createElement: () => {
-      const anchor = { href: "", download: "", click: () => saved.push(anchor.href) };
+      const anchor = {
+        href: "",
+        download: "",
+        click: () => {
+          saved.push(anchor.href);
+          names.push(anchor.download);
+        },
+      };
       return anchor;
     },
   });
   await say({ type: "download", id: "report", fileName: "report.pdf", sizeBytes: 10 });
+  expect(toasts.at(-1)).toMatchObject({
+    title: "Downloaded report.pdf",
+    data: { whenNamesHidden: { title: expect.stringMatching(/^Downloaded File \w+$/) } },
+  });
   accessStore.mint.mockRejectedValueOnce(new Error("offline"));
   await act(async () => toasts.at(-1)!.actionProps!.onClick());
   expect(saved).toEqual([]);
   expect(toasts.at(-1)!.title).toBe("Could not save report.pdf");
+  expect(toasts.at(-1)).toMatchObject({
+    data: { whenNamesHidden: { title: expect.stringMatching(/^Could not save File \w+$/) } },
+  });
   await act(async () => toasts.at(-1)!.actionProps!.onClick());
   expect(saved).toHaveLength(1);
+  expect(names).toEqual(["report.pdf"]);
   expect(ticketOf(saved[0])).not.toBe(connectedWith);
   // Neither made the page connect again, which would have closed its file picker.
   expect(sockets).toHaveLength(1);
@@ -223,6 +305,70 @@ it("drops a file picker offered before the tab was hidden, which the server no l
   expect(sockets).toHaveLength(2);
   await say({ ...control, generation: 2 });
   expect(asks()).toBe(false);
+});
+
+it("clicks the visible row when Chrome sends only the top of the page", async () => {
+  reachable = true;
+  await open();
+  for (let step = 0; step < 2; step++) await act(async () => vi.advanceTimersByTimeAsync(10));
+  vi.stubGlobal("document", { activeElement: null });
+  const receive = (data: string | ArrayBuffer) =>
+    sockets[0]!.dispatchEvent(Object.assign(new Event("message"), { data }));
+  const control = (controller: "agent" | "you") =>
+    receive(
+      JSON.stringify({
+        type: "control",
+        canOperate: true,
+        controller,
+        generation: 1,
+        dialog: null,
+      }),
+    );
+  await act(async () => {
+    receive(JSON.stringify({ type: "viewport", width: 800, height: 600 }));
+    control("you");
+  });
+  const point = (clientY: number) => {
+    renderer!.root.findByType("canvas").props.onPointerDown({
+      type: "pointerdown",
+      pointerId: 1,
+      button: 0,
+      buttons: 1,
+      clientX: 200,
+      clientY,
+      currentTarget: { focus() {}, setPointerCapture() {} },
+    });
+  };
+  const paint = async (height: number) => {
+    vi.stubGlobal("createImageBitmap", async () => ({ width: 1600, height, close() {} }));
+    await act(async () => {
+      receive(new ArrayBuffer(1));
+    });
+  };
+  // A 2x image showing the first 512 CSS pixels, centered between two 44px bars.
+  await paint(1024);
+  const before = sent.length;
+  point(570);
+  expect(sent).toHaveLength(before);
+  point(444);
+  expect(JSON.parse(sent.at(-1)!)).toMatchObject({ type: "mouse", action: "down", x: 200, y: 400 });
+  // The next frame can be an uncropped still of the same page.
+  await paint(1200);
+  point(444);
+  expect(JSON.parse(sent.at(-1)!)).toMatchObject({ x: 200, y: 444 });
+
+  await paint(1024);
+  const agentMoves = (y: number) =>
+    act(async () => {
+      receive(JSON.stringify({ type: "pointer", phase: "move", x: 200, y, sequence: 1 }));
+    });
+  await act(async () => {
+    control("agent");
+  });
+  await agentMoves(400);
+  expect(JSON.stringify(renderer?.toJSON())).toContain("translate3d(200px, 444px, 0)");
+  await agentMoves(530);
+  expect(JSON.stringify(renderer?.toJSON())).not.toContain("data-agent-browser-cursor");
 });
 
 it("finds in the controlled page, ignores old replies and drops the search when control ends", async () => {
@@ -277,6 +423,28 @@ it("finds in the controlled page, ignores old replies and drops the search when 
   await say({ type: "find", sequence: requests[1].sequence, found: false });
   await say({ type: "find", sequence: requests[0].sequence, found: true });
   expect(JSON.stringify(renderer?.toJSON())).toContain("No match");
+  const navigate = (url: string) =>
+    act(async () =>
+      renderer!.update(
+        <ServerBrowserSurface
+          environmentId={EnvironmentId.make("local")}
+          threadId="thread"
+          tabId="tab"
+          visible
+          navStatus={{ _tag: "Success", url, title: "Notes" }}
+        />,
+      ),
+    );
+  await navigate("https://example.invalid/notes");
+  expect(field().props.value).toBe("Lift");
+  expect(JSON.stringify(renderer?.toJSON())).not.toContain("No match");
+  await submit(false);
+  const pending = JSON.parse(sent.at(-1)!);
+  expect(pending.type).toBe("find");
+  await navigate("https://example.invalid/other");
+  await say({ type: "find", sequence: pending.sequence, found: true });
+  expect(field().props.value).toBe("Lift");
+  expect(JSON.stringify(renderer?.toJSON())).not.toMatch(/Found|Searching/);
   await say({ ...control, generation: 2, controller: "agent" });
   expect(renderer!.root.findAllByType("input")).toHaveLength(0);
 });

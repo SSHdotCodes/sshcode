@@ -1,12 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off - resume coverage writes, appends
 // to, and truncates real transcript files byte-exactly, mirroring the reader's
 // own deliberate node:fs usage.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
 import { afterEach, assert, beforeEach, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { TEST_FORMATS } from "./usageTestFormats.ts";
 import {
@@ -368,4 +370,32 @@ describe("compressed transcripts", () => {
       .filter((index) => index >= 0);
     assert.strictEqual(Math.max(...aIndices) - Math.min(...aIndices), aIndices.length - 1);
   });
+});
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("non-regular files", () => {
+  it("skips FIFOs when listing transcripts", async () => {
+    const regular = NodePath.join(dir, "good.jsonl");
+    const fifo = NodePath.join(dir, "pipe.jsonl");
+    const zstFifo = NodePath.join(dir, "pipe.jsonl.zst");
+    await NodeFSP.writeFile(regular, claudeLine(1, 5));
+    NodeChildProcess.execFileSync("mkfifo", [fifo]);
+    NodeChildProcess.execFileSync("mkfifo", [zstFifo]);
+
+    const { files, failedPaths } = await listTranscriptFiles(dir, 0);
+    assert.deepStrictEqual(
+      files.map((file) => NodePath.basename(file.path)),
+      ["good.jsonl"],
+    );
+    assert.strictEqual(failedPaths, 0);
+  });
+
+  it("refuses a FIFO without waiting in readTranscriptRecords and readZstdContentSize", async () => {
+    const fifo = NodePath.join(dir, "pipe.jsonl");
+    const zstFifo = NodePath.join(dir, "pipe.jsonl.zst");
+    NodeChildProcess.execFileSync("mkfifo", [fifo]);
+    NodeChildProcess.execFileSync("mkfifo", [zstFifo]);
+
+    assert.isNull(await readTranscriptRecords(fifo, TEST_FORMATS.claude));
+    assert.isNull(await readZstdContentSize(zstFifo));
+  }, 3000);
 });

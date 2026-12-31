@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { receiveWindowMessage } from "../../chatWindow/windowMessages";
 import { EnvironmentId } from "@t3tools/contracts";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const queryState = vi.hoisted(() => ({
   entries: [] as Array<{ path: string; kind: "file" | "directory"; ignored?: boolean }>,
@@ -91,6 +94,44 @@ vi.mock("~/components/ui/menu", () => ({
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
 
 describe("FileBreadcrumbs", () => {
+  beforeEach(() => __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS));
+
+  it("changes an open folder menu, its tooltips and the file together when names are hidden", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    queryState.entries = [
+      { path: "pearl/gull.txt", kind: "file" },
+      { path: "pearl/moth.txt", kind: "file" },
+    ];
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    act(() =>
+      root.render(
+        <FileBreadcrumbs
+          cwd="/repo"
+          environmentId={EnvironmentId.make("local")}
+          onOpenFile={vi.fn()}
+          projectName="repo"
+          relativePath="pearl/gull.txt"
+          workspaceMutationId={null}
+        />,
+      ),
+    );
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Browse pearl"]')!.click());
+    expect(host.textContent).toContain("moth.txt");
+    const toggle = (screenRecordingPrivacy: boolean) =>
+      act(() => receiveWindowMessage({ type: "settings", patch: { screenRecordingPrivacy } }));
+    toggle(true);
+    expect(host.textContent).not.toMatch(/pearl|gull|moth/);
+    expect(host.querySelector("[aria-label^='Browse Folder ']")).not.toBeNull();
+    const current = host.querySelector('[aria-current="page"]:not([role])')!.textContent;
+    expect(current).toMatch(/File \w+/);
+    expect(host.querySelector('[role="menu"]')!.textContent).toContain(current);
+    toggle(false);
+    expect(host.textContent).toContain("moth.txt");
+    act(() => root.unmount());
+  });
+
   afterEach(() => {
     document.body.innerHTML = "";
     queryState.entries = [];

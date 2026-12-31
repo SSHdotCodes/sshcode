@@ -25,6 +25,7 @@ function use(ref: ScopedThreadRef) {
   useRightPanelStore.getState().closeSurface(ref, "terminal:term-1");
   useRightPanelStore.getState().openFile(ref, "a.ts");
   useDiffPanelStore.getState().selectBranchBaseRef(ref, "main");
+  useDiffPanelStore.getState().selectReview(ref, { runId: RunId.make("run"), turnCount: 3 });
   useTerminalUiStateStore.getState().newTerminal(ref, "term-1");
   useTerminalUiStateStore.getState().closeTerminal(ref, "term-2");
   usePreviewMiniPlayerStore.getState().open(ref, browserMiniPlayerSource("tab"));
@@ -80,7 +81,7 @@ it.effect("drops everything kept for a deleted chat, and nothing of another one"
     use(stays);
     use(onTower);
     const others = kept();
-    expect(Object.keys(others.records)).toHaveLength(12);
+    expect(Object.keys(others.records)).toHaveLength(13);
     expect(others.own).toHaveLength(6);
     use(gone);
     yield* forgetGone;

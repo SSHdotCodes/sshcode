@@ -33,6 +33,8 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
+import { confirmWorkflowLoss } from "../app/rendererStorage.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import { flushWindowStorage } from "../app/DesktopLifecycle.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -421,6 +423,7 @@ export const make = Effect.gen(function* () {
   const desktopWindow = yield* DesktopWindow.DesktopWindow;
   const electronUpdater = yield* ElectronUpdater.ElectronUpdater;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
+  const dialog = yield* ElectronDialog.ElectronDialog;
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
@@ -737,14 +740,20 @@ export const make = Effect.gen(function* () {
     [
       finishUpdateAction("install"),
       Ref.set(desktopState.quitting, false),
+      Ref.set(desktopState.preparingUpdate, false),
       removeUpdateRestartMarker,
       removeInstallRecord,
     ],
     { discard: true },
   );
 
+  // Only servers that ran: a computer without a local server doesn't get one from a failed update.
+  const stoppedForInstall = yield* Ref.make<
+    ReadonlyArray<DesktopBackendManager.DesktopBackendInstance>
+  >([]);
+
   const recoverFailedInstall = Effect.fn("desktop.updates.recoverFailedInstall")(function* (
-    message: string,
+    message: string | undefined,
     redownload = false,
   ) {
     const ownsRecovery = yield* Ref.modify(activeUpdateActionRef, (activeAction) =>
@@ -755,17 +764,21 @@ export const make = Effect.gen(function* () {
     if (!ownsRecovery) return;
 
     yield* Ref.set(desktopState.quitting, false);
+    yield* Ref.set(desktopState.preparingUpdate, false);
+    DesktopState.restorePendingQuitWindows(desktopState);
     yield* removeUpdateRestartMarker;
     yield* removeInstallRecord;
     yield* Effect.gen(function* () {
-      const instances = yield* pool.list;
-      const restartExit = yield* Effect.forEach(instances, (instance) => instance.start, {
+      const stopped = yield* Ref.getAndSet(stoppedForInstall, []);
+      const restartExit = yield* Effect.forEach(stopped, (instance) => instance.start, {
         concurrency: "unbounded",
         discard: true,
       }).pipe(Effect.exit);
-      yield* updateState((current) =>
-        reduceDesktopUpdateStateOnInstallFailure(current, message, redownload),
-      );
+      if (message !== undefined) {
+        yield* updateState((current) =>
+          reduceDesktopUpdateStateOnInstallFailure(current, message, redownload),
+        );
+      }
       if (Exit.isFailure(restartExit)) {
         yield* logUpdaterError("Desktop update install recovery could not restart every backend.");
       }
@@ -777,7 +790,18 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const installDownloadedUpdate = (expectedVersion?: string) =>
+  const saveWindows = (automatic: boolean) =>
+    flushWindowStorage(automatic).pipe(
+      Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
+    );
+  const confirmInstall = Effect.gen(function* () {
+    const main = yield* electronWindow.main;
+    if (Option.isNone(main)) return false;
+    yield* desktopWindow.activate.pipe(Effect.ignoreCause);
+    return yield* confirmWorkflowLoss(main.value, dialog, desktopState, "restart");
+  });
+
+  const installDownloadedUpdate = (expectedVersion?: string, automatic = false) =>
     Effect.scoped(
       Effect.gen(function* () {
         const actionCompletions = yield* PubSub.subscribe(finishedUpdateActions);
@@ -827,7 +851,29 @@ export const make = Effect.gen(function* () {
           return { accepted: false, completed: false, failed: false };
         }
 
+        // Project files and workflows still need the servers. Nothing has stopped yet.
+        const unsaved = yield* saveWindows(automatic).pipe(
+          Effect.interruptible,
+          Effect.onInterrupt(() => finishUpdateAction("install")),
+        );
+        const allowed =
+          !unsaved ||
+          (!automatic &&
+            (yield* confirmInstall.pipe(Effect.onInterrupt(() => finishUpdateAction("install")))));
+        if (!allowed || (yield* Ref.get(desktopState.quitting))) {
+          yield* finishUpdateAction("install");
+          return {
+            accepted: false,
+            completed: false,
+            failed: false,
+            waitingForWorkflow: automatic && unsaved,
+          };
+        }
         yield* Ref.set(desktopState.quitting, true);
+        yield* Ref.set(desktopState.preparingUpdate, true);
+        // The drawing may have finished saving while a reload question was open.
+        const open = yield* Ref.get(desktopState.workflowQuestion);
+        if (open?.leaving === "reload") open.dismiss();
 
         return yield* Effect.gen(function* () {
           yield* writeUpdateRestartMarker;
@@ -840,11 +886,10 @@ export const make = Effect.gen(function* () {
           // WSL child gets hard-killed by the OS instead of receiving
           // SIGTERM + grace. Stops run concurrently within one budget.
           const instances = yield* pool.list;
-          // Project file saves still need the local server.
-          const saveWindows = flushWindowStorage.pipe(
-            Effect.provideService(ElectronWindow.ElectronWindow, electronWindow),
+          const running = yield* Effect.filter(instances, (instance) =>
+            instance.snapshot.pipe(Effect.map((snapshot) => snapshot.desiredRunning)),
           );
-          if (instances.length > 0) yield* saveWindows;
+          yield* Ref.set(stoppedForInstall, running);
           yield* Effect.forEach(
             instances,
             (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_STOP_TIMEOUT }),
@@ -852,7 +897,21 @@ export const make = Effect.gen(function* () {
           );
           yield* desktopWindow.flushMainWindowBounds;
           // A draft can change while the servers stop. The updater may close windows without asking.
-          yield* saveWindows;
+          if (
+            (yield* saveWindows(automatic)) &&
+            !unsaved &&
+            (automatic || !(yield* confirmInstall))
+          ) {
+            yield* recoverFailedInstall(undefined);
+            return {
+              accepted: false,
+              completed: false,
+              failed: false,
+              waitingForWorkflow: automatic,
+            };
+          }
+          // From here on every quit goes through, also one the owner repeats.
+          yield* Ref.set(desktopState.preparingUpdate, false);
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,
@@ -950,32 +1009,37 @@ export const make = Effect.gen(function* () {
           counted = true;
           yield* Effect.sleep(IDLE_INSTALL_CONFIRM);
           working = yield* localActivity.workingChats;
-          if (Option.isSome(working) && working.value === 0) break;
         }
         if (Option.isSome(working)) {
           counted = true;
           unknown = 0;
           yield* showIdleWait(working.value);
-        } else if (!counted && ++unknown >= IDLE_INSTALL_UNKNOWN_POLLS) {
-          yield* logUpdaterInfo("installing the update: no backend said how many chats work", {});
-          break;
         }
+        const idle = Option.isSome(working) && working.value === 0;
+        const silent = !counted && ++unknown >= IDLE_INSTALL_UNKNOWN_POLLS;
         const waited = (yield* Clock.currentTimeMillis) - startedAt;
-        if (waited >= Duration.toMillis(IDLE_INSTALL_CAP)) {
-          yield* logUpdaterInfo("installing the update while chats still work", {
+        if (!idle && !silent && waited < Duration.toMillis(IDLE_INSTALL_CAP)) continue;
+
+        const { downloadedVersion } = yield* Ref.get(updateStateRef);
+        if (downloadedVersion === null) break;
+        if (yield* Ref.get(desktopState.quitting)) continue;
+        // A drawing has no idle deadline. Recheck the chats too while waiting for it.
+        // A Cancel still works until we start stopping servers.
+        const result = yield* Effect.uninterruptible(
+          installDownloadedUpdate(downloadedVersion, true),
+        );
+        if ("waitingForWorkflow" in result && result.waitingForWorkflow) {
+          // Without a chat count there was no wait to display or cancel yet.
+          if (!counted) yield* showIdleWait(0);
+          continue;
+        }
+        if (!idle)
+          yield* logUpdaterInfo("installing the update after waiting for chats", {
             working: Option.getOrElse(working, () => "unknown"),
           });
-          break;
-        }
+        break;
       }
       yield* clearIdleWait;
-      // With the version named, an install that meets a scheduled check waits it out.
-      // It stops the servers first: a Cancel that comes this late waits for it, since breaking
-      // it off would leave the app running without them.
-      const { downloadedVersion } = yield* Ref.get(updateStateRef);
-      if (downloadedVersion !== null) {
-        yield* Effect.uninterruptible(installWithExpectedVersion(downloadedVersion));
-      }
     }).pipe(Effect.withSpan("desktop.updates.waitForIdleThenInstall"));
 
   const installWhenIdle = Effect.gen(function* () {

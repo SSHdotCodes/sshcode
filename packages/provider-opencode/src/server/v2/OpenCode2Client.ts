@@ -1,5 +1,9 @@
 import { OpenCode, type OpenCodeClient } from "@opencode/client/effect";
+import { ServiceUnavailableError } from "@opencode/protocol/errors";
 import { OpenCodeEvent } from "@opencode/protocol/groups/event";
+import { LocationQuery } from "@opencode/protocol/groups/location";
+import { Location } from "@opencode/schema/location";
+import { Model } from "@opencode/schema/model";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -11,6 +15,7 @@ import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
+import { HttpApi, HttpApiClient, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -109,6 +114,22 @@ const SILENT_STREAM_TIMEOUT = "45 seconds";
 
 const decodeEvent = Schema.decodeUnknownResult(OpenCodeEvent);
 const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
+
+// The pinned client's Model.Info drops models.dev's experimental.defaultVariant.
+// Decode the same response with that extra field, tolerating changes to its shape.
+const catalogApi = HttpApi.make("catalog").add(
+  HttpApiGroup.make("model").add(
+    HttpApiEndpoint.get("list", "/api/model", {
+      query: LocationQuery,
+      success: Location.response(
+        Schema.Array(
+          Schema.Struct({ ...Model.Info.fields, experimental: Schema.optional(Schema.Unknown) }),
+        ),
+      ),
+      error: ServiceUnavailableError,
+    }),
+  ),
+);
 
 // Since 2.1 OpenCode no longer sends a compaction's `recent`, which this build's schema still
 // requires. Without it a compaction never shows, and one in the history makes all of it unreadable.
@@ -241,8 +262,20 @@ export const make = Effect.gen(function* () {
           HttpClient.HttpClient,
           HttpClient.transformResponse(authenticated, Effect.flatMap(readHistory)),
         ),
-        Effect.map((client) => ({
-          client,
+        Effect.bindTo("client"),
+        Effect.bind("listModels", () =>
+          HttpApiClient.endpoint(catalogApi, {
+            group: "model",
+            endpoint: "list",
+            baseUrl,
+            httpClient: authenticated,
+          }),
+        ),
+        Effect.map(({ client, listModels }) => ({
+          client: {
+            ...client,
+            model: { ...client.model, list: (query) => listModels({ query: query ?? {} }) },
+          },
           usageLimits: (directory) =>
             readServerUsageLimits(directory).pipe(
               Effect.provideService(

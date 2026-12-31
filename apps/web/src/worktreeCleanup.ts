@@ -1,5 +1,6 @@
 import type { ThreadId, OrchestrationV2WorktreeThreadIds } from "@t3tools/contracts";
 
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import type { ThreadShell } from "./types";
 
 function normalizeWorktreePath(path: string | null): string | null {
@@ -59,6 +60,7 @@ export function formatWorktreePathForDisplay(worktreePath: string): string {
 }
 
 type DeletedChat = {
+  readonly runtime?: ThreadShell["runtime"];
   readonly source: Pick<ThreadShell["source"], "longRunningWork">;
 };
 
@@ -67,22 +69,37 @@ export function chatDeletionQuestion(title: string, thread: DeletedChat | null):
   return [
     `Delete chat “${title}”?`,
     "The whole conversation is deleted. This can’t be undone.",
-    ...unfinishedSubagentsLoss(thread === null ? [] : [thread]),
+    ...unfinishedWorkLoss(thread === null ? [] : [thread]),
   ].join("\n");
 }
 
-/** Deleting a chat stops its subagents, and nothing of them comes back. */
-export function unfinishedSubagentsLoss(
-  threads: ReadonlyArray<DeletedChat>,
-): ReadonlyArray<string> {
-  let count = 0;
-  for (const { source } of threads) count += source.longRunningWork?.runningSubagentCount ?? 0;
-  if (count === 0) return [];
+export function chatsDeletionQuestion(count: number, threads: ReadonlyArray<DeletedChat>): string {
   return [
-    count === 1
-      ? "1 subagent is still working. It stops, and its work is lost."
-      : `${count} subagents are still working. They stop, and their work is lost.`,
-  ];
+    `Delete ${count} chat${count === 1 ? "" : "s"}?`,
+    "Their conversations are deleted. This can’t be undone.",
+    ...unfinishedWorkLoss(threads),
+  ].join("\n");
+}
+
+function unfinishedWorkLoss(threads: ReadonlyArray<DeletedChat>): ReadonlyArray<string> {
+  let agents = 0;
+  let monitors = 0;
+  let subagents = 0;
+  for (const { runtime, source } of threads) {
+    if (threadRuntimeIsActive(runtime)) agents++;
+    monitors += source.longRunningWork?.monitorCount ?? 0;
+    subagents += source.longRunningWork?.runningSubagentCount ?? 0;
+  }
+  const losses: string[] = [];
+  if (agents) losses.push(agents === 1 ? "The agent will stop." : `${agents} agents will stop.`);
+  if (monitors) losses.push(`${monitors} ${monitors === 1 ? "monitor" : "monitors"} will stop.`);
+  if (subagents)
+    losses.push(
+      subagents === 1
+        ? "1 subagent is still working. It stops, and its work is lost."
+        : `${subagents} subagents are still working. They stop, and their work is lost.`,
+    );
+  return losses;
 }
 
 /**

@@ -32,6 +32,7 @@ vi.mock("~/state/use-atom-command", () => ({
 vi.mock("../ChatMarkdown", () => ({ default: () => null }));
 
 import { useComposerDraftStore } from "../../composerDraftStore";
+import { forgetUnsentTextsOfChat } from "../../lib/forgetUnsentTexts";
 import { keptTextTarget } from "../../hooks/useKeptText";
 import { sideChatPromptAbout } from "./sideChat.logic";
 import { useSideChat } from "./SideChatPanel";
@@ -87,6 +88,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   registry.dispose();
+  forgetUnsentTextsOfChat(threadRef);
 });
 
 it("recovers a live exchange after reload without opening it", () => {
@@ -240,6 +242,31 @@ it("puts a first question that did not go out back in its box, with what it was 
   expect(current.quote).toBeNull();
 });
 
+it("keeps a new selection through a failed opening and its late confirmation", async () => {
+  mount();
+  act(() => {
+    void current.open({
+      environmentId: threadRef.environmentId,
+      threadRef,
+      kind: "btw",
+      prompt: sideChatPromptAbout("first passage", "Why?"),
+    });
+  });
+  act(() => current.askAbout("next passage"));
+  await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
+  expect(current.quote).toBe("next passage");
+  act(() =>
+    registry.set(
+      stateAtom,
+      AsyncResult.success({
+        ...complete,
+        messages: [{ ...complete.messages[0]!, id: harness.calls[0]!.input.messageId }],
+      }),
+    ),
+  );
+  expect(current.quote).toBe("next passage");
+});
+
 it("does not subscribe to sideChat.subscribe when disabled", () => {
   registry.set(stateAtom, AsyncResult.success(complete));
   mount(false);
@@ -247,24 +274,111 @@ it("does not subscribe to sideChat.subscribe when disabled", () => {
   expect(current.session).toBeNull();
 });
 
-it("keeps an unanswered first question's id when its error is dismissed before retry", async () => {
-  mount();
-  const input = {
-    environmentId: threadRef.environmentId,
-    threadRef,
-    kind: "btw" as const,
-    prompt: "Can you count the flowers?",
-  };
-  act(() => {
-    void current.open(input);
-  });
-  await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
-  act(() => current.setOpen(false));
-  act(() => current.setOpen(true));
-  expect(current.session).toBeNull();
-  act(() => {
-    void current.open(input);
-  });
-  expect(harness.calls[1]?.input.messageId).toBe(harness.calls[0]?.input.messageId);
-  await act(async () => harness.resolve!(AsyncResult.success(complete)));
-});
+it.each(["dismissed", "remounted"])(
+  "keeps an unanswered first question's id when %s before retry",
+  async (mode) => {
+    mount();
+    const input = {
+      environmentId: threadRef.environmentId,
+      threadRef,
+      kind: "btw" as const,
+      prompt: "Can you count the flowers?",
+    };
+    act(() => {
+      void current.open(input);
+    });
+    await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
+    act(() => current.setOpen(false));
+    if (mode === "remounted") {
+      act(() => root!.unmount());
+      mount();
+    }
+    act(() => current.setOpen(true));
+    expect(current.session).toBeNull();
+    act(() => {
+      void current.open(input);
+    });
+    expect(harness.calls[1]?.input.messageId).toBe(harness.calls[0]?.input.messageId);
+    await act(async () => harness.resolve!(AsyncResult.success(complete)));
+  },
+);
+
+it.each(["answered", "superseded", "deleted"] as const)(
+  "does not restore a side question from an earlier visit once it was %s",
+  async (outcome) => {
+    mount();
+    const ask = (prompt: string) =>
+      current.open({
+        environmentId: threadRef.environmentId,
+        threadRef,
+        kind: "btw",
+        prompt,
+      });
+    act(() => {
+      void ask("Earlier");
+    });
+    const first = harness.resolve!;
+    act(() => root!.unmount());
+    root = null;
+    if (outcome === "deleted") {
+      forgetUnsentTextsOfChat(threadRef);
+    } else {
+      mount();
+      if (outcome === "answered") {
+        act(() =>
+          registry.set(
+            stateAtom,
+            AsyncResult.success({
+              ...complete,
+              messages: [{ ...complete.messages[0]!, id: harness.calls[0]!.input.messageId }],
+            }),
+          ),
+        );
+      } else {
+        act(() => {
+          void ask("Later");
+        });
+        await act(async () => harness.resolve!(AsyncResult.success(complete)));
+      }
+    }
+    await act(async () => first(AsyncResult.failure(Cause.interrupt())));
+    const box = keptTextTarget(`side-chat:${scopedThreadKey(threadRef)}`);
+    expect(useComposerDraftStore.getState().getComposerDraft(box)?.prompt ?? "").toBe("");
+  },
+);
+
+it.each(["reopened", "retyped"] as const)(
+  "a late answer clears only the restored side question (%s)",
+  async (mode) => {
+    mount();
+    act(() => {
+      void current.open({
+        environmentId: threadRef.environmentId,
+        threadRef,
+        kind: "btw",
+        prompt: "Why?",
+      });
+    });
+    await act(async () => harness.resolve!(AsyncResult.failure(Cause.interrupt())));
+    const box = keptTextTarget(`side-chat:${scopedThreadKey(threadRef)}`);
+    const store = useComposerDraftStore.getState();
+    expect(store.getComposerDraft(box)?.prompt).toBe("Why?");
+    if (mode === "reopened") {
+      act(() => root!.unmount());
+      mount();
+    } else {
+      store.setPrompt(box, "");
+      store.setPrompt(box, "Why?");
+    }
+    act(() =>
+      registry.set(
+        stateAtom,
+        AsyncResult.success({
+          ...complete,
+          messages: [{ ...complete.messages[0]!, id: harness.calls[0]!.input.messageId }],
+        }),
+      ),
+    );
+    expect(store.getComposerDraft(box)?.prompt ?? "").toBe(mode === "reopened" ? "" : "Why?");
+  },
+);

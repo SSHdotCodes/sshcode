@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type { EnvironmentId, UnifiedSettings } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { PlusIcon } from "lucide-react";
@@ -47,6 +48,7 @@ export function UsageProviderSettings({
     .platform;
   const [adding, setAdding] = useState(false);
   const [updatingCursor, setUpdatingCursor] = useState(false);
+  const privateLabel = usePrivacyLabel();
   const entries = Object.entries(sources);
 
   const setCursorUsageEnabled = async (enabled: boolean) => {
@@ -100,7 +102,9 @@ export function UsageProviderSettings({
           />
         ) : (
           entries.map(([id, source]) => {
-            const label = source.label?.trim() || source.url;
+            const site = privateLabel("Site", source.url, source.url);
+            const name = source.label?.trim();
+            const label = name && name !== source.url ? privateLabel("Account", id, name) : site;
             return (
               <SettingsRow
                 key={id}
@@ -108,7 +112,7 @@ export function UsageProviderSettings({
                 description={
                   <span className="break-all">
                     CLI Proxy{source.enabled ? "" : " · Disabled"}
-                    {label !== source.url ? ` · ${source.url}` : ""}
+                    {label !== site ? ` · ${site}` : ""}
                   </span>
                 }
                 control={

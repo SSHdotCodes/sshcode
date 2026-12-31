@@ -40,6 +40,8 @@ export type WriteDraft = typeof WriteDraft.Type;
 
 /** Words the owner types, counted from their own sent messages, for composer autocorrect. */
 export const ComposerPersonalWords = Schema.Struct({
+  /** A quick count. Ask once without preview for the complete dictionary. */
+  refreshing: Schema.optionalKey(Schema.Literal(true)),
   words: Schema.Array(Schema.Struct({ word: Schema.String, count: Schema.Number })),
 });
 export type ComposerPersonalWords = typeof ComposerPersonalWords.Type;

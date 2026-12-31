@@ -14,7 +14,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { makeDevinUsageReader } from "./devinUsage.ts";
+import { makeDevinUsageReader, readDevinUsage } from "./devinUsage.ts";
+import { registryDatabaseUsage } from "./registryDatabaseUsage.ts";
 
 const decodeConfig = Schema.decodeUnknownSync(AcpRegistrySettings);
 const SECOND = 1795052675;
@@ -165,6 +166,139 @@ describe("devinUsageReader", () => {
       );
       expect(yield* scan(reader)).toEqual(yield* scan(makeDevinUsageReader()));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reads a database again only after Devin wrote to it, not after its own read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      makeDatabase(home);
+      // As a stopped Devin leaves it: the last writes still in the log, nobody has it open.
+      const file = NodePath.join(home, "devin", "cli", "sessions.db");
+      const db = new NodeSqlite.DatabaseSync(file);
+      db.exec("PRAGMA journal_mode = WAL; UPDATE message_nodes SET created_at = created_at + 1");
+      for (const part of [file, `${file}-wal`]) NodeFS.copyFileSync(part, `${part}.kept`);
+      db.close();
+      for (const part of [file, `${file}-wal`]) NodeFS.renameSync(`${part}.kept`, part);
+
+      const reader = makeDevinUsageReader();
+      if (reader.kind !== "scan") throw new Error("Expected Devin's database reader");
+      const scan = (awaitRefresh: boolean) =>
+        reader.scan({
+          instances: [instance("devin", home)],
+          settings: {} as never,
+          windowStartMs: 0,
+          retentionCutoffMs: 0,
+          awaitRefresh,
+        });
+      const [first] = yield* scan(true);
+      const [again] = yield* scan(false);
+      expect(again?.refreshing).toBeUndefined();
+      expect(again?.files).toEqual(first?.files);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("goes on where it stopped, with counts that land after a newer reply", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      makeDatabase(home);
+      const file = NodePath.join(home, "devin", "cli", "sessions.db");
+      const change = (...queries: string[]) => {
+        const db = new NodeSqlite.DatabaseSync(file);
+        for (const query of queries) db.exec(query);
+        db.close();
+      };
+      const rows = (from: number, count: number) => `INSERT INTO message_nodes
+        (session_id, node_id, chat_message, created_at)
+        WITH RECURSIVE n(i) AS (SELECT ${from} UNION ALL SELECT i + 1 FROM n WHERE i < ${from + count - 1})
+        SELECT 'many', i, '{"metadata":{"metrics":{"output_tokens":' || i || '}}}', ${SECOND} + i FROM n`;
+      const finish = (
+        row: number,
+      ) => `UPDATE message_nodes SET chat_message = json_set(chat_message,
+        '$.metadata.metrics.input_tokens', 5000) WHERE row_id = ${row}`;
+      const full = () => readDevinUsage(file, 0).pipe(Effect.map(({ records }) => records));
+
+      change(rows(100, 700));
+      let last = yield* readDevinUsage(file, 0);
+      for (const [count, late] of [
+        [1, 690],
+        [40, 700],
+        [600, 740],
+        [0, 1300],
+      ] as const) {
+        change(...(count ? [rows(5000 + late, count)] : []), finish(late));
+        const { cursor, records } = last;
+        if (cursor === null) throw new Error("Expected a place to go on from");
+        last = yield* readDevinUsage(file, 0, { cursor, records });
+        expect(last.records).toEqual(yield* full());
+      }
+      // It did go on: what it had read long before stays as it was.
+      change(finish(5));
+      last = yield* readDevinUsage(file, 0, { cursor: last.cursor!, records: last.records });
+      expect(last.records).toHaveLength((yield* full()).length);
+      expect(last.records).not.toEqual(yield* full());
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("remembers its place when something is written while it reads", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      makeDatabase(home);
+      const file = NodePath.join(home, "devin", "cli", "sessions.db");
+      const from: Array<number | undefined> = [];
+      const reader = registryDatabaseUsage<number>({
+        provider: "devin",
+        name: "Devin",
+        database: () => Effect.succeed({ dir: NodePath.dirname(file), database: file }),
+        read: (_database, previous) =>
+          Effect.sync(() => {
+            from.push(previous?.cursor);
+            NodeFS.appendFileSync(file, "x");
+            return { cursor: from.length, records: [] };
+          }),
+      });
+      if (reader.kind !== "scan") throw new Error("Expected a database reader");
+      const scan = reader.scan({
+        instances: [instance("devin", home)],
+        settings: {} as never,
+        windowStartMs: 0,
+        retentionCutoffMs: 0,
+        awaitRefresh: true,
+      });
+      yield* scan;
+      yield* scan;
+      yield* scan;
+      expect(from).toEqual([undefined, 1, 2]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a read that creates an empty WAL does not start another refresh", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      makeDatabase(home);
+      const db = new NodeSqlite.DatabaseSync(NodePath.join(home, "devin", "cli", "sessions.db"));
+      try {
+        db.exec("PRAGMA journal_mode = WAL");
+      } finally {
+        db.close();
+      }
+      const reader = makeDevinUsageReader();
+      if (reader.kind !== "scan") throw new Error("Expected Devin's database reader");
+      const input = {
+        instances: [instance("devin", home)],
+        settings: {} as never,
+        windowStartMs: 0,
+        retentionCutoffMs: 0,
+      };
+      const first = yield* reader.scan({ ...input, awaitRefresh: true });
+      expect(first[0]?.files?.[0]?.records).toHaveLength(3);
+      const next = yield* reader.scan({ ...input, awaitRefresh: false });
+      expect(next[0]?.refreshing).toBeUndefined();
+      expect(next[0]?.files).toEqual(first[0]?.files);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("reports a missing database as no source", () =>

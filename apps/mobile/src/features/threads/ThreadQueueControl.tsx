@@ -235,7 +235,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
           <Text className="text-sm text-foreground-muted">
-            {["Queue held", queueHoldExplanation(workflow)].filter(Boolean).join(" · ")}
+            {["Queue paused", queueHoldExplanation(workflow)].filter(Boolean).join(" · ")}
           </Text>
           <MaterialButton
             label="Send queued messages"

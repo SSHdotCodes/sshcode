@@ -35,7 +35,11 @@ import { useQuestComposer } from "../../questBridge";
 import { skillCommandLabel } from "~/skillCommandLabel";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
-import { runtimeModeConfig, runtimeModeOptions as runtimeModes } from "./runtimeModeConfig";
+import {
+  commonRuntimeModeNotice,
+  runtimeModeConfig,
+  runtimeModeOptions as runtimeModes,
+} from "./runtimeModeConfig";
 import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { toastCommandFailure } from "../../state/commandFailureToast";
@@ -89,6 +93,7 @@ import { parseSideChatCommand, sideChatKindForDriver } from "@t3tools/contracts"
 import {
   EnvironmentRequestInvalidError,
   AuthOrchestrationOperateScope,
+  attachmentsLeftOutMessage,
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -189,6 +194,7 @@ import {
   useComposerThreadDraft,
   useEffectiveComposerModelState,
 } from "../../composerDraftStore";
+import { startUnsentAttachments } from "../../unsentAttachments";
 import {
   MAX_STASH_ENTRIES,
   partitionStashAttachments,
@@ -237,6 +243,7 @@ import {
 } from "@t3tools/client-runtime/state/attachments";
 import {
   attachmentsToReleaseOnUploadCapabilityLoss,
+  composerFileMimeType,
   composerOtherFilesForPresentation,
   classifyComposerAttachmentFile,
   embeddedClipboardPictures,
@@ -360,7 +367,7 @@ import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
 import { useConnectedEnvironmentIds, useEnvironments } from "~/state/environments";
-import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import {
   pullRequestEnvironment,
   usePullRequestList,
@@ -1259,6 +1266,7 @@ import {
   HeadphonesIcon,
   BotIcon,
   CircleAlertIcon,
+  PaperclipIcon,
   PencilRulerIcon,
   PlayIcon,
   ShieldIcon,
@@ -1276,12 +1284,13 @@ import {
 } from "../../providerInstances";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
-import { isVideoAttachment, type SessionPhase, videoMimeType } from "../../types";
+import { isVideoAttachment, type SessionPhase } from "../../types";
 import {
   buildComposerPromptHistoryEntries,
   type ComposerPromptHistoryMentions,
   type ComposerPromptHistoryMessage,
   insertEarlierPrompt,
+  promptWithVisibleLabels,
   type ComposerPromptHistoryEntry,
   stepComposerPromptHistory,
   type ComposerPromptHistoryPosition,
@@ -1468,6 +1477,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
     props.runtimeModeOptions.find((option) => option.mode === props.runtimeMode) ??
     supervisedRuntimeModeOption;
   const RuntimeModeIcon = runtimeModeOption.icon;
+  const notice = commonRuntimeModeNotice(props.providerDriver);
   const differsFromDefault =
     props.defaultRuntimeMode !== undefined && runtimeModeOption.mode !== props.defaultRuntimeMode;
   const interactionModeTooltip =
@@ -1539,6 +1549,11 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
             <SelectValue className="sr-only">{runtimeModeOption.label}</SelectValue>
           </TooltipTrigger>
           <SelectPopup alignItemWithTrigger={false} {...composerFloatingLayerProps}>
+            {notice && (
+              <div aria-hidden className="px-2 py-1.5 font-medium text-muted-foreground text-xs">
+                {notice}
+              </div>
+            )}
             {props.runtimeModeOptions.map((option) => {
               const OptionIcon = option.icon;
               return (
@@ -1557,7 +1572,9 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
                       <span className="text-muted-foreground text-xs leading-4">
                         {option.description}
                       </span>
-                      <span className="text-muted-foreground text-xs leading-4">
+                      <span
+                        className={notice ? "sr-only" : "text-muted-foreground text-xs leading-4"}
+                      >
                         {runtimeModeEnforcementLabel(props.providerDriver, option.mode)}
                       </span>
                     </div>
@@ -1941,6 +1958,7 @@ export interface ChatComposerProps {
     submissionIntent?: ComposerSubmissionIntent,
   ) => void;
   onScheduleMessage: (runAt: string, commandId: CommandId) => Promise<void>;
+  onRepeatMessage: (timeOfDay: string) => void;
   onManageScheduledMessages: () => void;
   canScheduleMessage: boolean;
   scheduleUnavailableReason: string | null;
@@ -2024,6 +2042,17 @@ function showComposerBusyToast() {
     title: "Could not add to chat",
     description: "The composer is busy; try again once it is ready.",
   });
+}
+
+/** A starter chat can exist before the server knows which agents are ready. */
+function firstMessageSetupReason(provider: ServerProvider | undefined) {
+  if (provider?.status !== "error") return null;
+  if (provider.driver !== "codex" && provider.driver !== "claudeAgent") return null;
+  const name = provider.driver === "codex" ? "Codex" : "Claude Code";
+  if (!provider.installed) return `Choose another model or set up ${name} in Settings › Providers.`;
+  if (provider.auth.status === "unauthenticated")
+    return `Sign in to ${name} or choose another model.`;
+  return null;
 }
 
 export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps) {
@@ -2135,6 +2164,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onCompactContext,
     onSend,
     onScheduleMessage,
+    onRepeatMessage,
     onManageScheduledMessages,
     canScheduleMessage,
     scheduleUnavailableReason,
@@ -2211,9 +2241,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Live target key, for async flows that must notice a thread switch that
   // happened while they awaited.
   const composerDraftTargetKeyRef = useCommittedRef(composerDraftTargetKey);
-  const [scheduleMessageOpen, setScheduleMessageOpen] = useState(false);
-  const openScheduleMessageStable = useStableCallback(() => setScheduleMessageOpen(true));
-  const closeScheduleMessageStable = useStableCallback(() => setScheduleMessageOpen(false));
   const questionAttachmentTarget =
     pendingUserInputs[0] && activePendingProgress?.activeQuestion
       ? questionAttachmentDraftId(
@@ -2645,10 +2672,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     projectModelSelection: activeProjectDefaultModelSelection,
     settings,
   });
-  const providerSendBlockReason = getAntigravitySendBlockReason(
-    selectedProviderEntry?.snapshot,
-    selectedModel,
-  );
+  const providerSendBlockReason =
+    (threadStarted || threadShellStarted
+      ? null
+      : firstMessageSetupReason(selectedProviderEntry?.snapshot)) ??
+    getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel);
   const sendDisabledReason =
     externalSendDisabledReason ??
     (multipleModelSelections === null ? null : comparisonSelectionError(multipleModelSelections)) ??
@@ -3039,7 +3067,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     null,
   );
   const [composerMenuAnchor, setComposerMenuAnchor] = useState<HTMLDivElement | null>(null);
-  const hasWrappedPrompt = useComposerMultilinePrompt(composerMenuAnchor);
+  const canTrackComposerScrollGesture =
+    routeKind === "server" && activeThreadId !== null && !isMobileViewport;
+  // A desktop composer that never collapses has no need to measure every keystroke.
+  const collapseOnScroll = canTrackComposerScrollGesture && settings.composerCollapseOnScroll;
+  const hasWrappedPrompt = useComposerMultilinePrompt(
+    isMobileViewport || collapseOnScroll ? composerMenuAnchor : null,
+  );
   const hasMultilinePrompt = prompt.includes("\n") || hasWrappedPrompt;
   const [isStashMenuOpen, setIsStashMenuOpen] = useState(false);
   const [isTasksDrawerOpen, setIsTasksDrawerOpen] = useState(false);
@@ -3224,6 +3258,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Chats on the user's other machines can be mentioned too; they travel as transcripts.
   const { labels } = useEnvironments();
   const privateLabel = usePrivacyLabel();
+  const privacyMode = usePrivacyMode();
   const otherEnvironmentLabel = useCallback(
     (id: EnvironmentId) => {
       const label = labels.get(id);
@@ -4605,6 +4640,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       lastSyncedPendingInputRef.current?.requestId !== nextRequestId ||
       lastSyncedPendingInputRef.current?.questionId !== nextQuestionId;
     const textChangedExternally = promptRef.current !== nextCustomAnswer;
+    const words = questionDraftText(prompt);
+    // Another device or window may have written a message here while the question was out of sight.
+    const isOwnText =
+      !words.trim() || words === questionDraftText(lastSyncedPendingInputRef.current?.text ?? "");
 
     lastSyncedPendingInputRef.current = {
       requestId: nextRequestId,
@@ -4615,7 +4654,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // Mirror the visible answer into the normal draft so every way a question
     // disappears leaves the user's text intact. When adopting the draft's words,
     // keep its chips in their original positions in the chat.
-    if (questionChanged && questionDraftText(prompt) !== nextCustomAnswer) {
+    if (questionChanged && isOwnText && words !== nextCustomAnswer) {
       setComposerDraftPrompt(composerDraftTarget, nextCustomAnswer);
     }
     if (!textChangedExternally) return;
@@ -4724,6 +4763,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerApprovalState,
     isComposerCollapsedMobile,
   ]);
+
+  // Every window that shows a draft has a message box, also a chat's own window.
+  useEffect(() => void startUnsentAttachments(), []);
 
   // ------------------------------------------------------------------
   // Image persist effect
@@ -5410,7 +5452,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
       });
       if (applied) {
-        setComposerWorkflow(workflowTargetKey, { workflowId: item.workflowId, name: item.label });
+        setComposerWorkflow(workflowTargetKey, {
+          workflowId: item.workflowId,
+          name: item.label,
+          updatedAt: item.updatedAt,
+        });
         setComposerHighlightedItemId(null);
       }
       return;
@@ -5656,11 +5702,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerSubmissionError(submission.validationMessage);
     if (!submission.didDispatch) return;
     releaseRemovedBatches();
-    if (!prefersReducedMotion && outgoingPromptText.trim().length > 0) {
+    if (!prefersReducedMotion && !privacyMode && outgoingPromptText.trim().length > 0) {
       setSendClearGhost((current) => ({
         id: (current?.id ?? 0) + 1,
         scopeKey: composerTopDrawerScopeKey,
-        text: outgoingPromptText,
+        text: promptWithVisibleLabels(
+          outgoingPromptText,
+          composerThreadContexts,
+          false,
+          false,
+          gitCwd ?? undefined,
+        ),
       }));
     }
     onTypingGuardSend();
@@ -5777,14 +5829,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerHighlightedItemId(null);
   };
 
-  // The same history by pointer: "Earlier prompts…" in the add menu lists it, built once when
-  // the list opens. Null while closed.
-  const [earlierPrompts, setEarlierPrompts] =
-    useState<ReadonlyArray<ComposerPromptHistoryEntry> | null>(null);
-  const openEarlierPromptsStable = useStableCallback(() =>
-    setEarlierPrompts(buildComposerPromptHistoryEntries(readPromptHistoryMessages())),
+  // A queued edit or a question can disappear while the dialog is open. Never apply the
+  // choice to the draft underneath. Scheduling a new chat can itself create its thread.
+  const dialogTarget =
+    questionAttachmentTarget ??
+    (isEditingQueuedMessage ? composerDraftTargetKey : composerTopDrawerScopeKey);
+  const [composerDialog, setComposerDialog] = useState<
+    | { kind: "history"; target: string; entries: ReadonlyArray<ComposerPromptHistoryEntry> }
+    | { kind: "schedule"; target: string }
+    | null
+  >(null);
+  if (composerDialog && composerDialog.target !== dialogTarget) setComposerDialog(null);
+  // A schedule can finish after another dialog has opened.
+  const closeComposerDialog = () =>
+    setComposerDialog((open) => (open === composerDialog ? null : open));
+  const openScheduleMessageStable = useStableCallback(() =>
+    setComposerDialog({ kind: "schedule", target: dialogTarget }),
   );
-  const closeEarlierPromptsStable = useStableCallback(() => setEarlierPrompts(null));
+  const openEarlierPromptsStable = useStableCallback(() =>
+    setComposerDialog({
+      kind: "history",
+      target: dialogTarget,
+      entries: buildComposerPromptHistoryEntries(readPromptHistoryMessages()),
+    }),
+  );
+  const earlierPrompts = composerDialog?.kind === "history" ? composerDialog.entries : null;
   const useEarlierPromptStable = useStableCallback((picked: string) => {
     promptHistoryPositionRef.current = null;
     const mentions = earlierPrompts?.find((entry) => entry.prompt === picked)?.mentions ?? [];
@@ -6274,6 +6343,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         type: "warning",
         title: "Some attachments were not restored",
         description: missingImageReasons.join(" "),
+        data: { whenNamesHidden: { description: "Check the attachments before sending." } },
       });
     }
 
@@ -6663,6 +6733,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (event.detail > 0 && !isMobileViewport) composerEditorRef.current?.focus();
     onExpandImage(preview);
   };
+  const fileLabel = (name: string) => privateLabel("File", name, name);
   const collapsedComposerImagePreviews =
     restingComposerImages.length > 0 ? (
       <div
@@ -6674,7 +6745,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             key={image.id}
             type="button"
             className="relative size-7 shrink-0 cursor-zoom-in overflow-hidden rounded-md border border-border/70 bg-muted/60"
-            aria-label={`Preview ${image.name}`}
+            aria-label={`Preview ${fileLabel(image.name)}`}
             onPointerDown={(event) => event.preventDefault()}
             onClick={(event) => {
               const preview = buildExpandedImagePreview(composerImages, image.id);
@@ -6743,6 +6814,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : prompt;
   const activeSendClearGhost =
     !prefersReducedMotion &&
+    !privacyMode &&
     sendClearGhost !== null &&
     sendClearGhost.scopeKey === composerTopDrawerScopeKey &&
     editorPromptValue.length === 0
@@ -6834,14 +6906,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     panelAnimationsActive,
     panelAnimationDurationMs,
   );
-  const canTrackComposerScrollGesture =
-    routeKind === "server" && activeThreadId !== null && !isMobileViewport;
   const canScrollCollapseComposer =
-    canTrackComposerScrollGesture &&
-    settings.composerCollapseOnScroll &&
-    !hasMultilinePrompt &&
-    !composerHasExpandedChrome &&
-    !showInlineTasksBadge;
+    collapseOnScroll && !hasMultilinePrompt && !composerHasExpandedChrome && !showInlineTasksBadge;
   // Scrolling only has something to collapse while the composer is expanded,
   // focused or not, so the wheel handler keys off the resting state rather
   // than editor focus.
@@ -7586,7 +7652,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const order: Array<{ id: string } | { path: string; folder?: boolean }> = [];
     const canLinkLocalFiles = linksLocalFiles();
     // Finder may have skipped a file. Accepting the others must not clear that warning.
-    let error = options?.clipboardError ?? null;
+    const leftOut: string[] = options?.clipboardError ? [options.clipboardError] : [];
+    let overLimit = 0;
     for (const file of files) {
       if (!("name" in file)) {
         order.push(file);
@@ -7597,19 +7664,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ? resolveDroppedFolderPath(file, window.desktopBridge?.getPathForFile)
           : null;
         if (path) order.push({ path, folder: true });
-        else if (!error) {
-          error = canLinkLocalFiles
-            ? `Couldn't get the path of "${file.name}". Type the folder path with @ instead.`
-            : "Folders can only be pasted into chats on this computer in the desktop app.";
-        }
+        else
+          leftOut.push(
+            canLinkLocalFiles
+              ? `Couldn't get the path of "${file.name}". Type the folder path with @ instead.`
+              : "Folders can only be pasted into chats on this computer in the desktop app.",
+          );
         continue;
       }
       const attachmentKind = classifyComposerAttachmentFile(file);
-      const fileMimeType =
-        attachmentKind === "file"
-          ? (videoMimeType({ name: file.name, mimeType: file.type }) ??
-            (file.type || "application/octet-stream"))
-          : file.type;
+      const fileMimeType = attachmentKind === "file" ? composerFileMimeType(file) : file.type;
       const matchingReattachMarker =
         attachmentKind === "file"
           ? reattachMarkers.find(
@@ -7626,7 +7690,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         replacedReattachMarkerIds.add(matchingReattachMarker.id);
       }
       if (!matchingReattachMarker && reservedCount >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
-        error = `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`;
+        overLimit += 1;
         // Keep scanning: a later file in this batch can still replace a
         // needs-reattach marker without needing a free slot.
         continue;
@@ -7637,11 +7701,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         order.push(image);
       } else {
         if (fileStagingLimit === null) {
-          error = "This server does not accept file attachments right now.";
+          leftOut.push("This server does not accept file attachments right now.");
           continue;
         }
         if (file.size <= 0) {
-          error = `'${file.name}' is empty or could not be read.`;
+          leftOut.push(`'${file.name}' is empty or could not be read.`);
           continue;
         }
         // On this Mac a big file is linked where it is, even if it could be sent.
@@ -7654,7 +7718,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           continue;
         }
         if (file.size > fileStagingLimit) {
-          error = fileAttachmentTooLargeMessage(file.name, fileStagingLimit);
+          leftOut.push(fileAttachmentTooLargeMessage(file.name, fileStagingLimit));
           continue;
         }
         const attachmentFile =
@@ -7679,6 +7743,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         reservedCount += 1;
       }
     }
+    const error = attachmentsLeftOutMessage(leftOut, overLimit);
     setThreadError(threadId, error);
     if (error !== null) heldSendRef.current = null;
     // Linked files are text in the message, so images among them keep their place with a chip.
@@ -7886,9 +7951,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         ) {
           void persistQueuedEditImages(attachmentDraftTarget);
         }
-        const compressionError = [...errors].find(([id]) => activeIds.has(id))?.[1];
-        if (compressionError) {
-          setThreadError(threadId, compressionError);
+        const unusable = [...errors].flatMap(([id, reason]) => (activeIds.has(id) ? [reason] : []));
+        if (unusable.length > 0) {
+          setThreadError(
+            threadId,
+            attachmentsLeftOutMessage([...(error ? [error] : []), ...unusable], 0),
+          );
           heldSendRef.current = null;
         }
         releaseFiles?.();
@@ -8663,6 +8731,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               type: "error",
               title: `Couldn't get the path of "${folder.name}"`,
               description: "Type the folder path with @ instead.",
+              data: { whenNamesHidden: { title: "Could not get the folder path" } },
             });
             continue;
           }
@@ -9535,12 +9604,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           {attachment.type === "image" && url ? (
                             <img
                               src={url}
-                              alt={attachment.name}
+                              alt={fileLabel(attachment.name)}
                               className="h-full w-full object-cover"
                             />
                           ) : (
                             <div className="flex h-full w-full items-center justify-center px-1 text-center text-3xs text-secondary-label">
-                              {attachment.name}
+                              {fileLabel(attachment.name)}
                             </div>
                           )}
                           <Button
@@ -9548,7 +9617,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             size="icon-xs"
                             className="absolute right-1 top-1"
                             onClick={() => onRemoveEditingQueuedAttachment(attachment.id)}
-                            aria-label={`Remove ${attachment.name}`}
+                            aria-label={`Remove ${fileLabel(attachment.name)}`}
                           >
                             <XIcon />
                           </Button>
@@ -9579,11 +9648,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         >
                           <ComposerImageThumbnail
                             file={image.file}
-                            alt={image.name}
+                            alt={fileLabel(image.name)}
                             className="h-full w-full object-cover"
                             fallback={
                               <span className="flex h-full items-center justify-center px-1 text-center text-3xs text-secondary-label">
-                                {image.name}
+                                {fileLabel(image.name)}
                               </span>
                             }
                           />
@@ -9602,7 +9671,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 new Set([image.id]),
                               );
                             }}
-                            aria-label={`Cancel preparing ${image.name}`}
+                            aria-label={`Cancel preparing ${fileLabel(image.name)}`}
                           >
                             <XIcon />
                           </Button>
@@ -9645,7 +9714,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 <button
                                   type="button"
                                   className="h-full w-full cursor-zoom-in"
-                                  aria-label={`Preview ${image.name}`}
+                                  aria-label={`Preview ${fileLabel(image.name)}`}
                                   onClick={(event) => {
                                     const preview = buildExpandedImagePreview(
                                       composerImages,
@@ -9656,18 +9725,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 >
                                   <ComposerImageThumbnail
                                     file={image.file}
-                                    alt={image.name}
+                                    alt={fileLabel(image.name)}
                                     className="h-full w-full object-cover"
                                     fallback={
                                       <span className="flex h-full items-center justify-center px-1 text-3xs text-secondary-label">
-                                        {image.name}
+                                        {fileLabel(image.name)}
                                       </span>
                                     }
                                   />
                                 </button>
                               ) : (
                                 <div className="flex h-full w-full items-center justify-center px-1 text-center text-3xs text-secondary-label">
-                                  {image.name}
+                                  {fileLabel(image.name)}
                                 </div>
                               )}
                               {image.source?.kind === "snap-shot" ? (
@@ -9720,7 +9789,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                           })
                                         }
                                         disabled={!canOperateThread}
-                                        aria-label={`Try uploading ${image.name} again`}
+                                        aria-label={`Try uploading ${fileLabel(image.name)} again`}
                                       />
                                     }
                                   >
@@ -9741,7 +9810,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                   size="icon-xs"
                                   onPointerDown={(event) => event.preventDefault()}
                                   onClick={() => removeComposerImage(image.id)}
-                                  aria-label={`Remove ${image.name}`}
+                                  aria-label={`Remove ${fileLabel(image.name)}`}
                                 >
                                   <XIcon />
                                 </Button>
@@ -9781,7 +9850,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             <button
                               type="button"
                               className="flex h-full w-full cursor-zoom-in flex-col items-center justify-center gap-1 px-1 text-white"
-                              aria-label={`Play ${file.name}`}
+                              aria-label={`Play ${fileLabel(file.name)}`}
                               onClick={(event) => {
                                 if (file.file !== null) {
                                   const preview = buildExpandedImagePreview([file], file.id);
@@ -9822,7 +9891,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                         })
                                       }
                                       disabled={!canOperateThread}
-                                      aria-label={`Try uploading ${file.name} again`}
+                                      aria-label={`Try uploading ${fileLabel(file.name)} again`}
                                     />
                                   }
                                 >
@@ -9837,7 +9906,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               className="absolute right-1 top-1"
                               onPointerDown={(event) => event.preventDefault()}
                               onClick={() => removeComposerFileFromDraft(file.id)}
-                              aria-label={`Remove ${file.name}`}
+                              aria-label={`Remove ${fileLabel(file.name)}`}
                             >
                               <XIcon />
                             </Button>
@@ -9882,7 +9951,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               className="min-w-0 flex-1 truncate text-left hover:underline focus-visible:outline-2"
                               onClick={() => setPreviewFileId(file.id)}
                             >
-                              {file.name}
+                              {fileLabel(file.name)}
                             </button>
                             <span className="shrink-0 text-xs text-secondary-label">
                               {needsReattach
@@ -9909,7 +9978,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                         })
                                       }
                                       disabled={!canOperateThread}
-                                      aria-label={`Try uploading ${file.name} again`}
+                                      aria-label={`Try uploading ${fileLabel(file.name)} again`}
                                     />
                                   }
                                 >
@@ -9923,7 +9992,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               size="icon-xs"
                               onPointerDown={(event) => event.preventDefault()}
                               onClick={() => removeComposerFileFromDraft(file.id)}
-                              aria-label={`Remove ${file.name}`}
+                              aria-label={`Remove ${fileLabel(file.name)}`}
                             >
                               <XIcon />
                             </Button>
@@ -9971,7 +10040,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         className="h-[min(85vh,52rem)] max-w-4xl overflow-hidden"
                         showCloseButton={false}
                       >
-                        <DialogTitle className="sr-only">{previewFile.name}</DialogTitle>
+                        <DialogTitle className="sr-only">{fileLabel(previewFile.name)}</DialogTitle>
                         <AttachmentFilePreview
                           key={previewFile.id}
                           name={previewFile.name}
@@ -10096,8 +10165,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   {showMobilePendingAnswerActions ? (
                     <div
                       data-chat-composer-mobile-pending-actions="true"
-                      className="absolute bottom-0 right-0 flex items-center justify-end gap-1"
+                      className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end gap-1 [&>*]:pointer-events-auto"
                     >
+                      {showComposerAttachAction ? (
+                        <div className="mr-auto flex">
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label="Attach files"
+                            disabled={
+                              !canOperateThread || activePendingIsResponding || isConnecting
+                            }
+                            onPointerDown={(event) => event.preventDefault()}
+                            onClick={openAttachmentPickerStable}
+                          >
+                            <PaperclipIcon />
+                          </Button>
+                        </div>
+                      ) : null}
                       <ComposerPrimaryActions
                         compact
                         canOperateThread={canOperateThread}
@@ -10136,6 +10222,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 <p className="px-3 pb-1 text-xs text-muted-foreground sm:px-4" role="status">
                   {APPROVAL_REDIRECT_HINT}
                 </p>
+              ) : null}
+
+              {/* Keep the picker mounted while a narrow composer folds on blur. */}
+              {showComposerAttachAction && !isComposerApprovalBlocked ? (
+                <input
+                  // A picker can return after a question or a queued edit has gone away.
+                  key={attachmentTargetKey}
+                  ref={attachmentInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => {
+                    const files = Array.from(event.currentTarget.files ?? []);
+                    event.currentTarget.value = "";
+                    // Inserting a chip refocuses the editor after the draft renders;
+                    // focusing synchronously here would report the editor's stale text
+                    // over the prompt that was just written.
+                    void addComposerAttachments(files).then((inserted) => {
+                      if (!inserted) focusComposer();
+                    });
+                  }}
+                />
               ) : null}
 
               {/* Bottom toolbar */}
@@ -10216,24 +10324,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     }
                     className="pointer-events-auto flex shrink-0 flex-nowrap items-center justify-end gap-2"
                   >
-                    {showComposerAttachAction ? (
-                      <input
-                        ref={attachmentInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={(event) => {
-                          const files = Array.from(event.currentTarget.files ?? []);
-                          event.currentTarget.value = "";
-                          // Inserting a chip refocuses the editor after the draft renders;
-                          // focusing synchronously here would report the editor's stale text
-                          // over the prompt that was just written.
-                          void addComposerAttachments(files).then((inserted) => {
-                            if (!inserted) focusComposer();
-                          });
-                        }}
-                      />
-                    ) : null}
                     {subagentsOffConfirmOpen ? (
                       <SubagentsOffDialog
                         modelLabel={activeThreadModelDisplayName ?? ""}
@@ -10247,13 +10337,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     {earlierPrompts !== null ? (
                       <ComposerPromptHistoryDialog
                         entries={earlierPrompts}
-                        onClose={closeEarlierPromptsStable}
+                        onClose={closeComposerDialog}
                         onSelect={useEarlierPromptStable}
                       />
                     ) : null}
-                    {scheduleMessageOpen ? (
+                    {composerDialog?.kind === "schedule" ? (
                       <ScheduleMessageDialog
                         prompt={prompt}
+                        cwd={gitCwd ?? undefined}
+                        editingQueuedMessage={isEditingQueuedMessage}
                         threadContexts={composerThreadContexts}
                         computer={privateLabel(
                           "Computer",
@@ -10270,7 +10362,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                   ? "Wait for the chat to be ready or finish any pending request before scheduling."
                                   : schedulingContentReason))
                         }
-                        onClose={closeScheduleMessageStable}
+                        onClose={closeComposerDialog}
                         onSchedule={async (runAt, commandId) => {
                           const warning = composerEditorRef.current?.pendingInputWarning();
                           if (warning) throw new Error(warning);
@@ -10280,6 +10372,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           }
                           await onScheduleMessage(runAt, commandId);
                         }}
+                        onRepeat={onRepeatMessage}
                       />
                     ) : null}
                     <ComposerFooterPrimaryActions

@@ -2,10 +2,16 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vite-plus/test";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { providerClients } from "./providerDriverMeta";
 import { ProviderSettingsForm } from "./ProviderSettingsForm";
+
+beforeEach(() => {
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+});
 
 it("does not save a compaction limit the server cannot read, which would turn the account off", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -129,6 +135,38 @@ it("keeps refused text with the field that refused it across computer switches",
     await show("first");
     expect(input().value).toBe("relative");
     expect(refused).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("never submits a stand-in for a saved account folder", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onChange = vi.fn();
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  try {
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: true });
+    await act(async () =>
+      root.render(
+        <ProviderSettingsForm
+          definition={providerClients.get(ProviderDriverKind.make("codex"))!}
+          value={{ homePath: "/tmp/example-account" }}
+          idPrefix="codex"
+          variant="settings"
+          onChange={onChange}
+        />,
+      ),
+    );
+    const folder = container.querySelector<HTMLInputElement>("#codex-homePath")!;
+    expect(folder.value).toMatch(/^Folder /);
+    await act(async () => {
+      folder.focus();
+      folder.blur();
+    });
+    expect(onChange).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
     container.remove();

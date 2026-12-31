@@ -8,7 +8,7 @@ describe("presentApprovalCard", () => {
       'Working directory: "/work"\n\nRequested permissions:\n{\n  "read": ["/work/a"],\n  "network": true\n}';
     expect(presentApprovalCard({ requestKind: "file-read", detail }).detail).toBe(detail);
   });
-  it("names a command approval once and offers Allow and Deny", () => {
+  it("names a command approval once and offers Approve and Decline, the words of the list and the Mac", () => {
     const card = presentApprovalCard({
       requestKind: "command",
       detail: "rm -rf /tmp/build",
@@ -17,8 +17,8 @@ describe("presentApprovalCard", () => {
     expect(card.title).toBe("Command approval");
     expect(card.detail).toBe("rm -rf /tmp/build");
     expect(card.appName).toBeNull();
-    expect(card.allow?.label).toBe("Allow");
-    expect(card.deny?.label).toBe("Deny");
+    expect(card.allow?.label).toBe("Approve");
+    expect(card.deny?.label).toBe("Decline");
     expect(card.secondary.map((option) => option.label)).toEqual([
       "Allow until the agent restarts",
     ]);
@@ -47,7 +47,7 @@ describe("presentApprovalCard", () => {
     expect(card.detail).toBe("Allow ChatGPT to use Safari?");
   });
 
-  it("keeps provider option labels and puts only Allow and Deny in the primary pair", () => {
+  it("keeps provider option labels and puts only accept and decline in the primary pair", () => {
     const card = presentApprovalCard({
       requestKind: "permission",
       options: [

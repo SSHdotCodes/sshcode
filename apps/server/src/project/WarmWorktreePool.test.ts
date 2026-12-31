@@ -37,6 +37,7 @@ import {
   WARM_WORKTREES_DIRECTORY,
   warmWorktreeRecordName,
 } from "../worktreesDirectory.ts";
+import { OTHER_REPOSITORY_SETTING } from "./ownSetupCommand.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
@@ -189,6 +190,8 @@ const fixture = Effect.gen(function* () {
     capacity?: { readonly setting: () => number | undefined; readonly env: string | undefined },
     /** Leaves one lookup out, as a server wired without it would. */
     omit?: "pins" | "terminals",
+    /** More of the environment the server was started with. */
+    startedWith?: NodeJS.ProcessEnv,
   ) =>
     Effect.gen(function* () {
       const pins = yield* Effect.serviceOption(ExecutionResources.ExecutionResources);
@@ -271,6 +274,7 @@ const fixture = Effect.gen(function* () {
       ),
       Effect.provideService(HostProcess.Environment, {
         ...env,
+        ...startedWith,
         SHELL: "/bin/sh",
         T3CODE_WARM_WORKTREES_PER_REPO: capacity === undefined ? perRepo : capacity.env,
       }),
@@ -595,6 +599,38 @@ testOnly("compares the same two commits once when several spares share a base", 
     assert.deepEqual({ maintenance, claim: comparisons }, { maintenance: 1, claim: 1 });
   }).pipe(Effect.provide(layer)),
 );
+
+for (const scenario of ["source", "lockfile", "project file", "refused reuse"] as const) {
+  testOnly(`a spare checks setup inputs after the parent's edits are committed (${scenario})`, () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const pool = yield* f.makePool();
+      yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      yield* pool.maintain;
+      const claim = yield* pool.claim({ ...f.userRequest("with-edits"), requiresSetup: true });
+      assert.isDefined(claim?.reuseAfterSnapshot);
+      const slot = claim!.path;
+      assert.isFalse(claim!.setupReady);
+      assert.isFalse(yield* f.fs.exists(f.path.join(slot, "configured")));
+      yield* f.write(f.repo, "README.md", "edited");
+      if (scenario === "lockfile") yield* f.write(f.repo, "pnpm-lock.yaml", "edited lock");
+      if (scenario === "project file") yield* f.write(f.repo, "t3.json", "{}");
+      if (scenario === "refused reuse") yield* f.write(f.repo, "reject-reuse", "");
+      const snapshot = yield* Effect.acquireRelease(
+        f.git.captureParentEdits(f.repo),
+        ({ directory }) =>
+          f.fs.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore),
+      );
+      const commit = yield* f.git.applyParentEdits(snapshot.directory, slot);
+      const ready = yield* claim!.reuseAfterSnapshot!(commit);
+      assert.equal(ready, scenario === "source");
+      assert.equal(yield* f.fs.exists(f.path.join(slot, "configured")), ready);
+      assert.equal(yield* f.commit(slot), commit);
+      assert.equal(yield* f.read(slot, "README.md"), "edited");
+      yield* claim!.publish;
+    }).pipe(Effect.provide(layer)),
+  );
+}
 
 testOnly(
   "keeps dependencies across source changes and requests foreground setup for changed inputs",
@@ -1137,7 +1173,12 @@ testOnly("a slow reuse phase under load still claims the prepared spare", () =>
     const [slot] = yield* f.slots();
     assert.isDefined(slot);
     // The setup process connects once it is in reuse and waits for the test to release it.
-    const socketPath = f.path.join(yield* f.fs.makeTempDirectoryScoped(), "reuse.sock");
+    const socketDir = yield* f.fs.makeTempDirectoryScoped({
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Socket paths need a short folder on this computer.
+      ...(process.platform === "win32" ? {} : { directory: "/tmp" }),
+      prefix: "t3-warm-",
+    });
+    const socketPath = f.path.join(socketDir, "reuse.sock");
     const started = yield* Deferred.make<NodeNet.Socket>();
     yield* Effect.acquireRelease(
       Effect.callback<NodeNet.Server>((resume) => {
@@ -1703,31 +1744,49 @@ testOnly("rechecks capacity after preparing a spare without waiting for the minu
 testOnly("two concurrent starts claim both ready spares when spareWorktrees is two", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
-    const pool = yield* f.makePool("2");
+    let activeConfigWrites = 0;
+    let maxConcurrentConfigWrites = 0;
+    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) => {
+        const isConfigWrite =
+          input.args[0] === "config" &&
+          !input.args.includes("--get") &&
+          !input.args.includes("--get-regexp");
+        if (!isConfigWrite) return f.git.execute(input);
+        return Effect.acquireUseRelease(
+          Effect.sync(() => {
+            activeConfigWrites += 1;
+            maxConcurrentConfigWrites = Math.max(maxConcurrentConfigWrites, activeConfigWrites);
+          }),
+          () => f.git.execute(input),
+          () =>
+            Effect.sync(() => {
+              activeConfigWrites -= 1;
+            }),
+        );
+      },
+    });
+    const pool = yield* f
+      .makePool("2")
+      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
     yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
     yield* pool.maintain;
     yield* pool.maintain;
     assert.lengthOf(yield* f.slots(), 2);
 
-    const claims = yield* Effect.all(
+    // Concurrent claims on the same repository serialize their own Git config writes,
+    // so they never collide on .git/config.lock or wait on backoff timers.
+    const [first, second] = yield* Effect.all(
       [pool.claim(f.userRequest("concurrent-a")), pool.claim(f.userRequest("concurrent-b"))],
       { concurrency: 2 },
-    ).pipe(Effect.forkChild);
-    // Claims that collide on Git's config lock back off on the test clock: keep it near real time.
-    const [first, second] = yield* Fiber.join(claims).pipe(
-      Effect.raceFirst(
-        Effect.forever(
-          TestClock.adjust("50 millis").pipe(
-            Effect.andThen(TestClock.withLive(Effect.sleep("50 millis"))),
-          ),
-        ),
-      ),
     );
     if (first !== null) yield* first.publish;
     if (second !== null) yield* second.publish;
     assert.isNotNull(first);
     assert.isNotNull(second);
     assert.notEqual(first!.path, second!.path);
+    assert.equal(maxConcurrentConfigWrites, 1);
   }).pipe(Effect.provide(layer)),
 );
 
@@ -3396,3 +3455,55 @@ for (const why of ["its reuse step fails halfway", "the start is cancelled"] as 
       assert.isTrue(yield* f.fs.exists(other.path));
     }).pipe(Effect.provide(layer)),
   );
+
+testOnly(
+  "gives a spare's setup command the login environment without the server's own settings",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      const names =
+        "T3CODE_HOME|T3CODE_PORT|T3CODE_DEV_AUTH_TOKEN|T3_SERVICE_LAUNCHER_CONTEXT|OWN_SETTING";
+      yield* f.write(
+        f.repo,
+        "setup.mjs",
+        `${setupScript}
+      const seen = Object.keys(process.env).filter((name) => /^(${names})$/.test(name)).sort();
+      fs.writeFileSync(path.join(root, "seen-" + phase), seen.join(","));`,
+      );
+      yield* f.runGit(f.repo, ["commit", "-qam", "setup shows what it was started with"]);
+      const pool = yield* f.makePool("1", undefined, undefined, undefined, {
+        T3CODE_HOME: "/the/servers/own/data",
+        T3CODE_PORT: "3773",
+        T3CODE_DEV_AUTH_TOKEN: "made-up-token",
+        T3_SERVICE_LAUNCHER_CONTEXT: "made-up",
+        OWN_SETTING: "kept",
+      });
+      yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      yield* pool.maintain;
+      assert.equal(yield* f.read(f.repo, "seen-prepare"), "OWN_SETTING");
+    }).pipe(Effect.provide(layer)),
+);
+
+for (const fromOtherRepository of [true, false]) {
+  testOnly(
+    `prepares ${fromOtherRepository ? "no" : "a"} spare on a branch that ${fromOtherRepository ? "came with a pull request from another repository" : "is the owner's own"}`,
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        // The branch leaves the setup command alone and changes a file.
+        yield* f.runGit(f.repo, ["checkout", "-qb", "t3code/pr-7/fix"]);
+        yield* f.write(f.repo, "README.md", "changed");
+        yield* f.runGit(f.repo, ["commit", "-qam", "helpful change"]);
+        if (fromOtherRepository)
+          yield* f.runGit(f.repo, [
+            "config",
+            `branch.t3code/pr-7/fix.${OTHER_REPOSITORY_SETTING}`,
+            "stranger/project",
+          ]);
+        const pool = yield* f.makePool();
+        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+        yield* pool.maintain;
+        assert.lengthOf(yield* f.slots(), fromOtherRepository ? 0 : 1);
+      }).pipe(Effect.provide(layer)),
+  );
+}

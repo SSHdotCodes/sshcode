@@ -718,12 +718,40 @@ const claudeBackgroundWait = {
   driver: ProviderDriverKind.make("claudeAgent"),
 };
 
+const waitingCommand = {
+  turnItem: { ...devServer.turnItem, input: "run-benchmark", wakesAgent: true },
+  work: { ...devServer.work, label: "run-benchmark", wakesAgent: true },
+  driver: ProviderDriverKind.make("antigravity"),
+};
+const waitingRoster = {
+  task: { taskId: "bench", kind: "command", description: "Run benchmark", wakesAgent: true },
+  work: {
+    kind: "shell" as const,
+    label: "Run benchmark (id bench)",
+    id: "bench",
+    wakesAgent: true,
+  },
+  driver: ProviderDriverKind.make("antigravity"),
+};
+
 it.effect.each([
   ["completed", scratchProjectId, backgroundSubagent, true],
   ["waiting", ProjectId.make("restart-project"), backgroundSubagent, true],
   ["completed", ProjectId.make("restart-project"), devServer, false],
   ["waiting", scratchProjectId, devServer, false],
   ["completed", scratchProjectId, claudeBackgroundWait, true],
+  ["completed", scratchProjectId, waitingCommand, true],
+  ["completed", scratchProjectId, waitingRoster, true],
+  [
+    "completed",
+    scratchProjectId,
+    {
+      ...waitingRoster,
+      turnItem: { ...devServer.turnItem, nativeItemRef: { nativeId: waitingRoster.task.taskId } },
+      work: { ...devServer.work, wakesAgent: true },
+    },
+    true,
+  ],
 ] as const)(
   "cleans up background work of a %s run in project %s and wakes it only for awaited work",
   ([status, projectId, background, wakes]) =>
@@ -734,12 +762,13 @@ it.effect.each([
         thread: { ...base.thread, projectId },
         runs: [{ ...base.runs[0]!, status }],
         providerTurns: [{ ...base.providerTurns[0]!, status: "completed" }],
-        turnItems: [background.turnItem],
+        turnItems: "turnItem" in background ? [background.turnItem] : [],
         providerThreads:
           "driver" in background
             ? base.providerThreads.map((thread) => ({
                 ...thread,
                 driver: background.driver,
+                ...("task" in background ? { pendingBackgroundTasks: [background.task] } : {}),
                 nativeThreadRef: { ...thread.nativeThreadRef, driver: background.driver },
               }))
             : base.providerThreads,
@@ -808,11 +837,18 @@ it.effect.each([
         );
         assert.lengthOf(commits, 1);
         const events = commits[0]!.events;
-        assert.isTrue(
-          events.some(
-            (event) => event.type === "turn-item.updated" && event.payload.status === "cancelled",
-          ),
-        );
+        if ("turnItem" in background)
+          assert.isTrue(
+            events.some(
+              (event) => event.type === "turn-item.updated" && event.payload.status === "cancelled",
+            ),
+          );
+        else
+          assert.deepEqual(
+            events.find((event) => event.type === "provider-thread.updated")?.payload
+              .pendingBackgroundTasks,
+            [],
+          );
         const note = events.find((event) => event.type === "run.background-work-cancelled");
         assert.equal(note?.runId, runId);
         assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [background.work]);

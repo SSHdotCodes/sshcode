@@ -210,7 +210,7 @@ export function withLoadedMoves(
 }
 
 /** A whole title outranks a newer, longer title with the same words, in either order. */
-export function makeChatTitleStrength(query: string) {
+export function makeChatTitleStrength(query: string, includeWholeTitle = true) {
   const strength = makeThreadSearchTitleStrength(query);
   const words = (text: string): string[] =>
     text
@@ -219,13 +219,19 @@ export function makeChatTitleStrength(query: string) {
       .toLowerCase()
       .match(/[\p{L}\p{N}]+/gu) ?? [];
   const terms = [...new Set(words(query))];
+  const single = /^[\p{L}\p{N}]+$/u.test(query) ? terms[0] : undefined;
   return (title: string) => {
     const parts = words(title);
     const whole =
+      includeWholeTitle &&
       terms.length > 0 &&
       parts.length === terms.length &&
       terms.every((term) => parts.includes(term));
-    return strength(title) + Number(whole);
+    // Like the index, keep opening prompts level with whole title words. Only a title
+    // containing the letters inside another word ranks below them.
+    const fragment =
+      single && !parts.includes(single) && parts.some((part) => part.includes(single));
+    return strength(title) + Number(whole) + Number(Boolean(single) && !fragment);
   };
 }
 

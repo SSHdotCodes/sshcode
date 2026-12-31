@@ -4,18 +4,29 @@ Check **Settings → General → About** for the app version. **Settings → Con
 shows the version on each connected computer. If you see an update notice,
 check which computer it names.
 
-- **Mac app.** Check the [SSHCode releases](https://github.com/SSHdotCodes/sshcode/releases).
-  If your app offers an update, let working chats finish before restarting.
-  To update by hand, quit the app and replace it in Applications.
-- **Server built from source.** Stop the server, [rebuild](./install.md#server-only)
-  from the matching release and start it with the same options, including
-  any `--base-dir` and network settings.
+- **Mac app.** In **Settings → General → About**, choose **Check for Updates**.
+  When an update is available, choose **Download**, then **Install** when
+  you're ready to restart. To update by hand, quit the app and replace it in
+  Applications with the copy from [Releases](https://github.com/SSHdotCodes/sshcode/releases).
+- **Server built from source.** [Update the checkout](#update-a-source-checkout)
+  on the computer that runs the server.
 - **Browser.** Reload after the server restarts.
+
+When you confirm **Install** on the Mac, SSHCode waits up to 30 minutes for
+working chats to finish, then restarts. Chats waiting only on background work
+count as finished. While the app waits, choose **Cancel** to postpone the
+restart or **Restart Now** to interrupt the remaining work. Both are in **About**.
+If a workflow drawing is still saving, the automatic restart waits for it
+even after the 30 minutes. Open **Workflows** to check for unsaved edits.
 
 ## Before you update
 
-Server updates restart the connection and can interrupt active agents and
-terminal commands. Saved chats, settings, and project files remain.
+Server updates restart the connection and interrupt active agents and most of
+their commands. Saved chats, settings, and project files remain.
+
+An agent can start a long command as a durable job so it can keep running
+through an update. A job that uses a temporary API address still needs the
+server. Wait for it to finish before you update.
 
 **Settings → General → Continue chats after restarts** is on by default.
 At the top of General, choose the computers to change. All selected computers
@@ -72,9 +83,10 @@ vp run --filter ./apps/server build
 node apps/server/dist/bin.mjs serve
 ```
 
-If you need the exact version in an update notice, use **Copy update command**
-in place of the first three commands. It selects a release tag, so use another
-tag to update that checkout next time. Restart with the same options as before,
+If the notice offers **Copy update command**, copy it before stopping the server.
+Run it in the checkout in place of the first three commands. It selects the
+release tag in the notice, so use another tag to update that checkout next time.
+Restart with the same options as before,
 including any `--base-dir`, `--port` or `--host`. Your chats and settings stay
 in the server’s data folder.
 

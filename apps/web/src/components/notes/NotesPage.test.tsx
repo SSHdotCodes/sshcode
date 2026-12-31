@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { Route } from "../../routes/_chat.notes";
+import { toastManager } from "../ui/toast";
 
 const { confirm, mutate } = vi.hoisted(() => ({
   confirm: vi.fn(() => Promise.resolve(false)),
@@ -71,6 +72,7 @@ vi.mock("../ui/sidebar", () => ({
 
 let root: Root;
 let container: HTMLDivElement;
+const ideaField = () => container.querySelector<HTMLTextAreaElement>('[aria-label="Idea text"]');
 const button = (label: string) =>
   [...container.querySelectorAll("button")].find(
     (candidate) =>
@@ -119,7 +121,7 @@ it("keeps a failed read distinct from an empty list and can load the ideas again
   expect(container.textContent).not.toContain("A little space for your next idea.");
   await click("Try again");
   expect(container.querySelector('[role="alert"]')).toBeNull();
-  expect(container.querySelector("textarea")!.value).toBe("Ship the thing\nwith details");
+  expect(ideaField()!.value).toBe("Ship the thing\nwith details");
 });
 
 it("keeps the keyboard on the idea moving to and from Done, or its collapsed heading", async () => {
@@ -132,7 +134,7 @@ it("keeps the keyboard on the idea moving to and from Done, or its collapsed hea
   };
   const original = items[0]!;
   try {
-    const field = container.querySelector("textarea")!;
+    const field = ideaField()!;
     const description = button("Start a chat").getAttribute("aria-describedby");
     expect(document.getElementById(description ?? "")).toBe(field);
     toggle().focus();
@@ -169,10 +171,10 @@ it("deletes an idea only after the question is answered", async () => {
 });
 
 it("adds an idea under one id until an answer comes", async () => {
-  const field = container.querySelector<HTMLInputElement>("[aria-label='Add an idea']")!;
+  const field = container.querySelector<HTMLTextAreaElement>("[aria-label='Add an idea']")!;
   const add = async () => {
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
         field,
         "Buy milk",
       );
@@ -191,6 +193,135 @@ it("adds an idea under one id until an answer comes", async () => {
   expect(first).toBeTruthy();
   expect(again).toBe(first);
   expect(anew).not.toBe(first);
+});
+
+const addField = () => container.querySelector<HTMLTextAreaElement>("[aria-label='Add an idea']")!;
+const typeIdea = (text: string) =>
+  act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+      addField(),
+      text,
+    );
+    addField().dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+async function submitIdea(text: string) {
+  await typeIdea(text);
+  await act(async () => addField().form!.requestSubmit());
+}
+
+it("refuses a paste that would lose its end, counting the selection and line breaks", async () => {
+  const notice = vi.spyOn(toastManager, "add").mockReturnValue("paste-error");
+  try {
+    await typeIdea("Keep word here");
+    for (const field of [addField(), ideaField()!]) {
+      field.setSelectionRange(5, 9);
+      const paste = (text: string) => {
+        const event = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+        return field.dispatchEvent(event);
+      };
+      const fits = "x".repeat(10_000 - field.value.length + 3) + "\r\n";
+      expect(paste(fits)).toBe(true);
+      expect(paste(fits + "y")).toBe(false);
+    }
+    expect(notice).toHaveBeenCalledTimes(2);
+    expect(notice).toHaveBeenCalledWith(
+      expect.objectContaining({ description: expect.stringContaining((10_000).toLocaleString()) }),
+    );
+  } finally {
+    notice.mockRestore();
+  }
+});
+
+it("keeps pasted code on separate lines when adding a note", async () => {
+  const text = "function read() {\n  // No fallback\n  return value;\n}";
+  await submitIdea(text);
+  expect(mutate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ type: "add", text }),
+    }),
+  );
+});
+
+async function pendingAdd(text: string) {
+  let lose!: () => void;
+  mutate.mockReturnValueOnce(
+    new Promise((resolve) => {
+      lose = () => resolve(AsyncResult.failure(Cause.interrupt()) as never);
+    }),
+  );
+  await submitIdea(text);
+  const [{ input }] = mutate.mock.calls.at(-1) as unknown as [{ input: { id: string } }];
+  return { item: { ...items[0]!, id: input.id, text }, lose: () => act(async () => lose()) };
+}
+
+it.each(["retry", "list", "late list"])(
+  "does not bring back an idea the %s confirmed",
+  async (proof) => {
+    const { item, lose } = await pendingAdd("Check the gate");
+    const NotesPage = Route.options.component!;
+    await act(async () => root.render(null));
+    if (proof === "late list") await lose();
+    if (proof !== "retry") items.push(item);
+    try {
+      await act(async () => root.render(<NotesPage />));
+      if (proof === "retry") await submitIdea(item.text);
+      if (proof !== "late list") {
+        await typeIdea("Next idea");
+        await lose();
+      }
+      expect(addField().value).toBe(proof === "late list" ? "" : "Next idea");
+    } finally {
+      if (proof !== "retry") items.pop();
+      await typeIdea("");
+    }
+  },
+);
+
+it("removes only the confirmed idea when two adds came back to the same box", async () => {
+  const blue = await pendingAdd("Blue");
+  const green = await pendingAdd("Green");
+  await blue.lose();
+  await green.lose();
+  expect(addField().value).toBe("Green Blue");
+  const NotesPage = Route.options.component!;
+  items.push(blue.item);
+  try {
+    await act(async () => root.render(<NotesPage />));
+    expect(addField().value).toBe("Green");
+  } finally {
+    items.pop();
+    await typeIdea("");
+  }
+});
+
+const dropReply = () =>
+  mutate.mockResolvedValueOnce(
+    AsyncResult.failure(
+      Cause.fail(new Error("The connection dropped before an answer came.")),
+    ) as never,
+  );
+
+it("dismisses a lost reply only when the list confirms that particular add", async () => {
+  const NotesPage = Route.options.component!;
+  dropReply();
+  await submitIdea("Check the water");
+  const [{ input }] = mutate.mock.calls.at(-1) as unknown as [{ input: { id: string } }];
+  const other = { ...items[0]!, id: "other", text: "Check the water" };
+  items.push(other);
+  try {
+    await act(async () => root.render(<NotesPage />));
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    expect(addField().value).toBe(other.text);
+    items[items.length - 1] = { ...other, id: input.id };
+    await act(async () => root.render(<NotesPage />));
+    expect(addField().value).toBe("");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    items.pop();
+    await typeIdea("");
+  }
 });
 
 it("asks before clearing every done idea", async () => {
@@ -240,13 +371,13 @@ it("shows no other computer's notes, and asks for none, before this computer is 
   const NotesPage = Route.options.component!;
   Object.assign(computers, { primary: null, saved: ["other"] });
   await act(async () => root.render(<NotesPage key="starting" />));
-  expect(container.querySelector("textarea")).toBeNull();
+  expect(ideaField()).toBeNull();
   expect(container.textContent).not.toContain("Connect to a computer");
 
   computers.primary = "environment";
   await act(async () => root.render(<NotesPage key="started" />));
   expect(container.querySelector("select")!.value).toBe("environment");
-  expect(container.querySelector("textarea")!.value).toBe("Ship the thing\nwith details");
+  expect(ideaField()!.value).toBe("Ship the thing\nwith details");
 });
 
 it("still shows the computer you picked when you come back to the page", async () => {
@@ -268,7 +399,7 @@ it("still shows the computer you picked when you come back to the page", async (
 });
 
 async function editIdea(text: string) {
-  const field = container.querySelector("textarea")!;
+  const field = ideaField()!;
   await act(async () => {
     field.focus();
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text);
@@ -346,7 +477,7 @@ it("keeps a disconnected edit without writing it over a newer idea when leaving"
     expect(mutate).not.toHaveBeenCalled();
 
     await act(async () => root.render(<NotesPage />));
-    const returned = container.querySelector("textarea")!;
+    const returned = ideaField()!;
     expect(returned.value).toBe("My draft");
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("changed");
     await act(async () => {
@@ -368,19 +499,19 @@ it("keeps a local edit available to copy when another window deletes the idea", 
   items.shift();
   try {
     await act(async () => root.render(<NotesPage />));
-    expect(container.querySelector("textarea")?.value).toBe(edit);
+    expect(ideaField()?.value).toBe(edit);
     expect(document.activeElement).toBe(field);
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("deleted");
     await act(async () => root.render(null));
     expect(canReload()).toBe(false);
     await act(async () => root.render(<NotesPage />));
-    const returned = container.querySelector("textarea")!;
+    const returned = ideaField()!;
     expect(returned.value).toBe(edit);
     await act(async () => {
       returned.focus();
       returned.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
-    expect(container.querySelector("textarea")).toBeNull();
+    expect(ideaField()).toBeNull();
     expect(canReload()).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
   } finally {
@@ -396,7 +527,7 @@ it("does not offer an undone edit as a deleted idea", async () => {
   items.shift();
   try {
     await act(async () => root.render(<NotesPage />));
-    expect(container.querySelector("textarea")).toBeNull();
+    expect(ideaField()).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
   } finally {
     items.unshift(original);
@@ -416,6 +547,53 @@ it("saves the idea being changed when a shortcut leads to another page", async (
       expectedText: "Ship the thing\nwith details",
     },
   });
+});
+
+it("lets the next edit build on a save confirmed by the list after a restart", async () => {
+  const NotesPage = Route.options.component!;
+  const original = items[0]!;
+  mutate.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()) as never);
+  try {
+    const field = await editIdea("Check the trail");
+    await act(async () => field.blur());
+    expect(canReload()).toBe(false);
+    items[0] = { ...original, text: "Check the trail" };
+    await act(async () => root.render(<NotesPage />));
+    expect(canReload()).toBe(true);
+
+    await editIdea("Check the trail tomorrow");
+    await act(async () => field.blur());
+    expect(mutate).toHaveBeenLastCalledWith({
+      environmentId: "environment",
+      input: {
+        type: "updateText",
+        id: "open",
+        text: "Check the trail tomorrow",
+        expectedText: "Check the trail",
+      },
+    });
+  } finally {
+    items[0] = original;
+    await act(async () => {
+      ideaField()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  }
+});
+
+it("stops warning about a lost reply when the list shows the saved edit", async () => {
+  const NotesPage = Route.options.component!;
+  const original = items[0]!;
+  dropReply();
+  try {
+    const field = await editIdea("After lunch");
+    await act(async () => field.blur());
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    items[0] = { ...original, text: "After lunch" };
+    await act(async () => root.render(<NotesPage />));
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    items[0] = original;
+  }
 });
 
 it("accepts the first save while typing a second edit of the same idea", async () => {
@@ -450,7 +628,7 @@ it("accepts the first save while typing a second edit of the same idea", async (
 
 it("keeps the list in its place and the words being typed while the line is down", async () => {
   const NotesPage = Route.options.component!;
-  const field = () => container.querySelector<HTMLInputElement>("[aria-label='Add an idea']")!;
+  const field = () => container.querySelector<HTMLTextAreaElement>("[aria-label='Add an idea']")!;
   const blocksAbove = () => field().closest("form")!.parentElement!.childElementCount;
   const before = blocksAbove();
   field().focus();
@@ -461,7 +639,7 @@ it("keeps the list in its place and the words being typed while the line is down
   expect(blocksAbove()).toBe(before);
   expect(document.activeElement).toBe(field());
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
       field(),
       "Half an idea",
     );

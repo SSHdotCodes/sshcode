@@ -339,3 +339,14 @@ it("shows terminal-only notices and disconnected state with a way back", async (
   await act(async () => button("Back to Terminal sessions").click());
   expect(fixture.goBack).toHaveBeenCalledOnce();
 });
+
+it("keeps the same words typed afresh before the terminal reply is confirmed", async () => {
+  await render();
+  act(() => fixture.changeText("Yes"));
+  await act(async () => {
+    button("Send").click();
+    fixture.changeText("");
+    fixture.changeText("Yes");
+  });
+  expect(host.querySelector("textarea")?.value).toBe("Yes");
+});

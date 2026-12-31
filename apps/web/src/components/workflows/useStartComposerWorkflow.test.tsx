@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProjectId, ThreadId, WorkflowId, WorkflowRunId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  WorkflowId,
+  WorkflowRunId,
+} from "@t3tools/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -25,6 +32,7 @@ import { setComposerWorkflow, useStartComposerWorkflow } from "./ComposerWorkflo
 
 const mac = EnvironmentId.make("mac");
 const draft = DraftId.make("one");
+const updatedAt = "2026-12-23T00:00:00.000Z";
 let send: ReturnType<typeof useStartComposerWorkflow>;
 let answer: (value: unknown) => void;
 let root: Root;
@@ -44,7 +52,7 @@ beforeEach(() => {
     threadId: ThreadId.make("draft-thread"),
   });
   drafts.setPrompt(draft, "Ship it");
-  setComposerWorkflow("box", { workflowId: WorkflowId.make("wf_team"), name: "Team" });
+  setComposerWorkflow("box", { workflowId: WorkflowId.make("wf_team"), name: "Team", updatedAt });
   root = createRoot(document.createElement("div"));
   act(() => root.render(<Composer />));
 });
@@ -73,4 +81,38 @@ it("leaves you in the chat you opened while the run was starting", async () => {
   });
   expect(start).toHaveBeenCalledOnce();
   expect(router.navigate).not.toHaveBeenCalled();
+});
+
+it("keeps a different workflow and a freshly typed task when the previous start finishes", async () => {
+  await startRun(() => {
+    setComposerWorkflow("box", { workflowId: WorkflowId.make("wf_next"), name: "Next", updatedAt });
+    useComposerDraftStore.getState().setPrompt(draft, "Review");
+  });
+  await send({ targetKey: "box", target: draft, chatThreadId: null });
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(start).toHaveBeenLastCalledWith(
+    expect.objectContaining({ workflowId: "wf_next", task: "Review" }),
+  );
+  expect(router.navigate).toHaveBeenCalledOnce();
+});
+
+it("keeps the next task even if someone retyped the same words", async () => {
+  await startRun(() => {
+    useComposerDraftStore.getState().setPrompt(draft, "");
+    useComposerDraftStore.getState().setPrompt(draft, "Ship it");
+  });
+  expect(useComposerDraftStore.getState().getComposerDraft(draft)?.prompt).toBe("Ship it");
+  expect(router.navigate).not.toHaveBeenCalled();
+});
+
+it("takes the sent task out of the box when the app moved the draft to another account", async () => {
+  await startRun(() => {
+    // ChatView does this by itself when another account has more room.
+    useComposerDraftStore.getState().setModelSelection(draft, {
+      instanceId: ProviderInstanceId.make("codex-second"),
+      model: "gpt-6.1-sol",
+    });
+  });
+  expect(useComposerDraftStore.getState().getComposerDraft(draft)?.prompt ?? "").toBe("");
+  expect(router.navigate).toHaveBeenCalledOnce();
 });

@@ -128,6 +128,7 @@ import * as ThreadHistoryController from "./threadHistoryController.ts";
 export type LoadEarlierThreadHistoryInput = {
   readonly threadId: ThreadId;
   readonly throughEntryId?: string;
+  readonly position?: ThreadHistoryController.ThreadHistoryPosition;
 };
 
 export type {
@@ -573,6 +574,7 @@ export function createThreadEnvironmentAtoms<R, E>(
             supervisor.target.environmentId,
             input.threadId,
             input.throughEntryId,
+            input.position,
           );
         }),
       // Paginating a transcript may await two HTTP pages. Serialize pagination

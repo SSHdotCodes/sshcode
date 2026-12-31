@@ -16,6 +16,7 @@ const h = vi.hoisted(() => ({
   settings: [] as Array<Record<string, unknown>>,
   update: vi.fn(),
   unavailable: null as string | null,
+  unavailableOn: null as string | null,
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn(), Link: () => null }));
@@ -92,7 +93,11 @@ vi.mock("./useScopedModelAvailability", async (importOriginal) => {
   return {
     useScopedModelDisabledReason: (...input: Parameters<typeof useScopedModelDisabledReason>) => {
       const reason = useScopedModelDisabledReason(...input);
-      return (...args: Parameters<typeof reason>) => h.unavailable ?? reason(...args);
+      return (...args: Parameters<typeof reason>) =>
+        h.unavailable ??
+        (args[2] !== undefined && args[2].environmentId === h.unavailableOn
+          ? "This model is unavailable on Cellar."
+          : reason(...args));
     },
   };
 });
@@ -167,6 +172,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   h.update.mockReset();
   h.unavailable = null;
+  h.unavailableOn = null;
   root = createRoot(document.body.appendChild(document.createElement("div")));
 });
 afterEach(async () => {
@@ -375,4 +381,28 @@ it.each<[string, () => ReactNode]>([
   await show(page(), {}, {});
   await act(async () => switchNamed(name).click());
   expect(h.update).not.toHaveBeenCalled();
+});
+
+it("turns a separate writer on where a model is ready, and off again from there", async () => {
+  h.unavailableOn = "computer-1";
+  const off = { sourceControlWriterModelSelection: null };
+  await show(<SourceControlWritingSettingsSection />, off, off);
+  await act(async () => switchNamed(writer).click());
+  const change = h.update.mock.lastCall?.[0] as (
+    settings: unknown,
+    target: { environmentId: string; projectId: null },
+  ) => object;
+  const saved = (environmentId: string) => change({}, { environmentId, projectId: null });
+  expect(saved("computer-0")).toMatchObject({
+    sourceControlWriterModelSelection: { instanceId: "codex" },
+  });
+  expect(saved("computer-1")).toEqual({});
+
+  await show(
+    <SourceControlWritingSettingsSection key="mixed" />,
+    { sourceControlWriterModelSelection: selection },
+    off,
+  );
+  await act(async () => switchNamed(writer).click());
+  expect(h.update).toHaveBeenLastCalledWith({ sourceControlWriterModelSelection: null });
 });

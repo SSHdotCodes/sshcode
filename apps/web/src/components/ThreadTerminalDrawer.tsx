@@ -123,6 +123,13 @@ const MIN_DRAWER_HEIGHT = 180;
 const COMPACT_MIN_DRAWER_HEIGHT = 96;
 /** Keeps the chat header and composer visible above the terminal in short or stacked panes. */
 const MIN_CHAT_ABOVE_DRAWER = 240;
+/**
+ * A short pane, such as a window at 200% zoom, keeps a few lines of the chat too, and its
+ * terminal can be dragged smaller for more of them. A tall one leaves that to the person.
+ */
+const CHAT_LINES_HEIGHT = 100;
+const SHORT_PANE_HEIGHT = 600;
+const TALL_PANE_HEIGHT = 800;
 const MAX_DRAWER_HEIGHT_RATIO = 0.75;
 /** Long enough for a program to notice; two sizes at once look to it like none. */
 const SMALLER_SIZE_MS = 100;
@@ -144,12 +151,18 @@ export function resolveDrawerHeightBounds(containerHeight?: number): DrawerHeigh
   if (available === null) {
     return { minHeight: MIN_DRAWER_HEIGHT, maxHeight: DEFAULT_THREAD_TERMINAL_HEIGHT * 2 };
   }
+  const shortness = (TALL_PANE_HEIGHT - available) / (TALL_PANE_HEIGHT - SHORT_PANE_HEIGHT);
+  const chatLines = Math.round(CHAT_LINES_HEIGHT * Math.min(1, Math.max(0, shortness)));
   const maxHeight = Math.max(
     COMPACT_MIN_DRAWER_HEIGHT,
-    Math.min(Math.floor(available * MAX_DRAWER_HEIGHT_RATIO), available - MIN_CHAT_ABOVE_DRAWER),
+    Math.min(
+      Math.floor(available * MAX_DRAWER_HEIGHT_RATIO),
+      available - MIN_CHAT_ABOVE_DRAWER - chatLines,
+    ),
   );
+  const minHeight = available < TALL_PANE_HEIGHT ? COMPACT_MIN_DRAWER_HEIGHT : MIN_DRAWER_HEIGHT;
   return {
-    minHeight: Math.min(MIN_DRAWER_HEIGHT, maxHeight),
+    minHeight: Math.min(minHeight, maxHeight),
     maxHeight,
   };
 }
@@ -470,6 +483,11 @@ export function shouldHandleTerminalExit(
   );
 }
 
+export interface TerminalSessionEnd {
+  readonly status: "closed" | "exited";
+  readonly shellId: string | undefined;
+}
+
 interface TerminalViewportProps {
   advancedTypography: boolean;
   threadRef: ScopedThreadRef;
@@ -481,7 +499,7 @@ interface TerminalViewportProps {
   worktreePath?: string | null;
   runtimeEnv?: Record<string, string>;
   providerInstanceId?: ProviderInstanceId;
-  onSessionExited: () => void;
+  onSessionExited: (end: TerminalSessionEnd) => void;
   onAddTerminalContext?: (selection: TerminalChatInput) => void;
   focusRequestId: number;
   autoFocus: boolean;
@@ -611,19 +629,6 @@ export function TerminalViewport({
   const canResizeTerminal =
     canOperateTerminal && terminalSession.version > 0 && terminalSession.status === "running";
   const resizeSessionGeneration = canResizeTerminal ? terminalSession.output.generation : null;
-  const writeTerminal = useEffectEvent((data: string, source: "input" | "reply" = "input") =>
-    runTerminalWrite({
-      environmentId,
-      input: {
-        threadId,
-        terminalId,
-        data,
-        ...(source === "reply" && terminalSession.shellId
-          ? { replyToShellId: terminalSession.shellId }
-          : {}),
-      },
-    }),
-  );
   const resizeTerminal = useEffectEvent((cols: number, rows: number) => {
     if (!canResizeTerminal || !hasTerminalWriteAccess()) return;
     return runTerminalResize({
@@ -669,18 +674,62 @@ export function TerminalViewport({
         `stream/${sessionOutput.generation}/${terminalSession.lifecycleVersion}`);
   const [attached, setAttached] = useState(() => ({
     id,
+    shellId: terminalSession.shellId,
     shell: { environmentId, threadId, terminalId },
   }));
-  const { shell } = attached;
+  const { shell, shellId } = attached;
   if (
     environmentId !== shell.environmentId ||
     threadId !== shell.threadId ||
     terminalId !== shell.terminalId
   ) {
-    setAttached({ id, shell: { environmentId, threadId, terminalId } });
+    setAttached({
+      id,
+      shellId: terminalSession.shellId,
+      shell: { environmentId, threadId, terminalId },
+    });
   } else if (id !== null && id !== attached.id) {
-    setAttached({ id, shell: attached.id === null ? shell : { ...shell } });
+    setAttached({
+      id,
+      shellId: terminalSession.shellId,
+      shell: attached.id === null ? shell : { ...shell },
+    });
   }
+  // During a reconnect the screen still shows the last shell, even while the stream has no ID.
+  const writeTerminal = useEffectEvent((data: string, source: "input" | "reply" = "input") =>
+    runTerminalWrite({
+      environmentId,
+      input: {
+        threadId,
+        terminalId,
+        data,
+        ...(shellId
+          ? source === "reply"
+            ? { replyToShellId: shellId }
+            : { expectedShellId: shellId }
+          : {}),
+      },
+    }),
+  );
+  // A message in the old shell's screen goes with that screen, and an answer can come after it.
+  const lostInputRef = useRef<typeof shell | null>(null);
+  const reportLostInput = useEffectEvent(() => {
+    const lost = lostInputRef.current;
+    if (lost === null || lost === shell) return;
+    lostInputRef.current = null;
+    if (
+      lost.environmentId !== environmentId ||
+      lost.threadId !== threadId ||
+      lost.terminalId !== terminalId
+    )
+      return;
+    toastManager.add({
+      id: "terminal-input-lost",
+      type: "warning",
+      title: "The terminal restarted",
+      description: "What you typed meanwhile was not sent.",
+    });
+  });
   // `exit` ends a shell with the code of its last command, so a code tells of a failure only
   // where nobody typed.
   const [enteredCommand, setEnteredCommand] = useState<typeof shell | null>(null);
@@ -700,7 +749,15 @@ export function TerminalViewport({
     handled: boolean;
   }>({ shell, status: "closed", handled: false });
   const handleSessionExited = useEffectEvent((exiting: typeof shell) => {
-    if (shell === exiting && exitRef.current.handled && hasTerminalWriteAccess()) onSessionExited();
+    const { status, handled } = exitRef.current;
+    if (
+      shell === exiting &&
+      handled &&
+      (status === "closed" || status === "exited") &&
+      hasTerminalWriteAccess()
+    ) {
+      onSessionExited({ status, shellId });
+    }
   });
   const synchronizeTerminalStatus = useEffectEvent(
     (terminal: GhosttyTerminalSurface, status: TerminalSessionState["status"], version: number) => {
@@ -779,6 +836,7 @@ export function TerminalViewport({
   // Retire the old surface during commit, before an input, clipboard read or
   // pending fit can reach the next shell through the effect events.
   useLayoutEffect(() => {
+    reportLostInput();
     const mount = containerRef.current;
     if (!mount) return;
 
@@ -1087,15 +1145,24 @@ export function TerminalViewport({
         if (cancelled || !canSendInput()) return;
         const activeTerminal = terminalRef.current;
         if (!activeTerminal) return;
-        const result = await writeTerminal(data);
-        if (!cancelled && result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          writeSystemMessage(
-            activeTerminal,
-            error instanceof Error ? error.message : fallbackError,
-          );
-        }
+        reportWriteFailure(activeTerminal, await writeTerminal(data), fallbackError);
       };
+
+      function reportWriteFailure(
+        terminal: GhosttyTerminalSurface,
+        result: Awaited<ReturnType<typeof writeTerminal>>,
+        fallbackError: string,
+        source: "input" | "reply" = "input",
+      ) {
+        if (source === "input") {
+          if (result._tag === "Failure") lostInputRef.current = shell;
+          else if (lostInputRef.current === shell) lostInputRef.current = null;
+          reportLostInput();
+        }
+        if (cancelled || result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        writeSystemMessage(terminal, error instanceof Error ? error.message : fallbackError);
+      }
 
       function handleBeforeKey(event: KeyboardEvent): boolean {
         const currentKeybindings = keybindingsRef.current;
@@ -1215,15 +1282,9 @@ export function TerminalViewport({
         // Return or Ctrl+D.
         if (source === "input" && (data.includes("\r") || data.includes("\x04")))
           setEnteredCommand(shell);
-        void (async () => {
-          const result = await writeTerminal(data, source);
-          if (cancelled || result._tag === "Success" || isAtomCommandInterrupted(result)) return;
-          const error = squashAtomCommandFailure(result);
-          writeSystemMessage(
-            terminal,
-            error instanceof Error ? error.message : "Terminal write failed",
-          );
-        })();
+        void writeTerminal(data, source).then((result) =>
+          reportWriteFailure(terminal, result, "Terminal write failed", source),
+        );
       }
 
       function handleSelectionChange(): void {
@@ -1350,6 +1411,8 @@ export function TerminalViewport({
 }
 
 export interface ThreadTerminalDrawerProps {
+  /** The loading shell may already have handed the keyboard back to another field. */
+  autoFocus?: boolean;
   mode?: "drawer" | "panel";
   threadRef: ScopedThreadRef;
   threadId: ThreadId;
@@ -1372,7 +1435,7 @@ export interface ThreadTerminalDrawerProps {
   newShortcutLabel?: string | undefined;
   closeShortcutLabel?: string | undefined;
   onActiveTerminalChange: (terminalId: string) => void;
-  onCloseTerminal: (terminalId: string) => void;
+  onCloseTerminal: (terminalId: string, end?: TerminalSessionEnd) => void;
   onHeightChange: (height: number) => void;
   onAddTerminalContext: (selection: TerminalChatInput) => void;
   keybindings: ResolvedKeybindingsConfig;
@@ -1418,6 +1481,7 @@ export function TerminalActionButton({
 }
 
 export default function ThreadTerminalDrawer({
+  autoFocus = true,
   mode = "drawer",
   threadRef,
   threadId,
@@ -1976,10 +2040,10 @@ export default function ThreadTerminalDrawer({
                       {...(terminalLaunchLocation.runtimeEnv
                         ? { runtimeEnv: terminalLaunchLocation.runtimeEnv }
                         : {})}
-                      onSessionExited={() => onCloseTerminal(terminalId)}
+                      onSessionExited={(end) => onCloseTerminal(terminalId, end)}
                       onAddTerminalContext={onAddTerminalContext}
                       focusRequestId={focusRequestId}
-                      autoFocus={terminalId === resolvedActiveTerminalId}
+                      autoFocus={autoFocus && terminalId === resolvedActiveTerminalId}
                       visible={visible}
                       resizeEpoch={resizeEpoch}
                       drawerHeight={drawerHeight}

@@ -49,15 +49,18 @@ export const fetchEnvironmentShellSnapshot = Effect.fn(
       RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]
     >;
     readonly timeoutMs?: number;
+    readonly itemCountLimit?: 1;
   } & ShellSnapshotSelection,
 ) {
   const endpoint = {
-    query:
-      input.omitIdleAppOwnedSubagents === true
+    query: {
+      ...(input.itemCountLimit === 1 ? { itemCountLimit: "1" } : {}),
+      ...(input.omitIdleAppOwnedSubagents === true
         ? { omitIdleSubagents: "2" }
         : input.omitIdleSubagents === true
           ? { omitIdleSubagents: "1" }
-          : {},
+          : {}),
+    },
   };
   return yield* executeAuthenticatedEnvironmentHttpRequest({
     ...input,
@@ -120,6 +123,8 @@ export const layerWithOptions = (options: { readonly resumeCachedSnapshot?: bool
             prepared,
             signer,
             remoteAuthorization,
+            // Navigation and the new-chat dashboard only distinguish empty from nonempty.
+            itemCountLimit: 1,
             ...snapshotOptions,
           }).pipe(
             Effect.map(Option.some<DeferredShellSnapshot>),

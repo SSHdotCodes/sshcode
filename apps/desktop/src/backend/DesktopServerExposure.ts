@@ -272,6 +272,10 @@ export interface DesktopServerExposureChange {
   readonly requiresRelaunch: boolean;
 }
 
+type Restart<R> = (
+  restore: Effect.Effect<void, DesktopAppSettings.DesktopSettingsWriteError>,
+) => Effect.Effect<void, never, R>;
+
 export class DesktopServerExposure extends Context.Service<
   DesktopServerExposure,
   {
@@ -280,13 +284,14 @@ export class DesktopServerExposure extends Context.Service<
     readonly configureFromSettings: (input: {
       readonly port: number;
     }) => Effect.Effect<DesktopServerExposureState>;
-    readonly setMode: (
+    readonly setMode: <R = never>(
       mode: DesktopServerExposureMode,
-    ) => Effect.Effect<DesktopServerExposureChange, DesktopServerExposureSetModeError>;
-    readonly setTailscaleServeEnabled: (input: {
-      readonly enabled: boolean;
-      readonly port?: number;
-    }) => Effect.Effect<DesktopServerExposureChange, DesktopTailscaleServePersistenceError>;
+      restart?: Restart<R>,
+    ) => Effect.Effect<DesktopServerExposureChange, DesktopServerExposureSetModeError, R>;
+    readonly setTailscaleServeEnabled: <R = never>(
+      input: { readonly enabled: boolean; readonly port?: number },
+      restart?: Restart<R>,
+    ) => Effect.Effect<DesktopServerExposureChange, DesktopTailscaleServePersistenceError, R>;
     readonly getAdvertisedEndpoints: Effect.Effect<readonly AdvertisedEndpoint[]>;
   }
 >()("@t3tools/desktop/backend/DesktopServerExposure") {}
@@ -486,8 +491,9 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const setMode = Effect.fn("desktop.serverExposure.setMode")(function* (
+  const setMode = Effect.fn("desktop.serverExposure.setMode")(function* <R = never>(
     mode: DesktopServerExposureMode,
+    restart?: Restart<R>,
   ) {
     yield* Effect.annotateCurrentSpan({ mode });
     const previous = yield* Ref.get(stateRef);
@@ -519,19 +525,30 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+    const requiresRelaunch = change.changed || requiresBackendRelaunch(previous, resolved.state);
+    if (requiresRelaunch && restart) {
+      // The listening address stays put. Only the next process can publish the new mode.
+      yield* restart(
+        desktopSettings
+          .setServerExposureMode(currentSettings.serverExposureMode)
+          .pipe(Effect.asVoid),
+      );
+      return { state: yield* getState, requiresRelaunch };
+    }
     yield* Ref.set(stateRef, resolved.state);
-    return {
-      state: toContractState(resolved.state),
-      requiresRelaunch: change.changed || requiresBackendRelaunch(previous, resolved.state),
-    };
+    return { state: toContractState(resolved.state), requiresRelaunch };
   }, changePermit.withPermit);
 
   const setTailscaleServeEnabled = Effect.fn("desktop.serverExposure.setTailscaleServeEnabled")(
-    function* (input: { readonly enabled: boolean; readonly port?: number }) {
+    function* <R = never>(
+      input: { readonly enabled: boolean; readonly port?: number },
+      restart?: Restart<R>,
+    ) {
       yield* Effect.annotateCurrentSpan({
         enabled: input.enabled,
         ...(input.port === undefined ? {} : { port: input.port }),
       });
+      const before = yield* desktopSettings.get;
       const result = yield* desktopSettings
         .setTailscaleServe({
           enabled: input.enabled,
@@ -548,6 +565,18 @@ export const make = Effect.gen(function* () {
           ),
         );
 
+      if (result.changed && restart) {
+        // As with the listening address, the running server keeps serving until it ends.
+        yield* restart(
+          desktopSettings
+            .setTailscaleServe({
+              enabled: before.tailscaleServeEnabled,
+              port: Option.some(before.tailscaleServePort),
+            })
+            .pipe(Effect.asVoid),
+        );
+        return { state: yield* getState, requiresRelaunch: true };
+      }
       const nextState = yield* Ref.updateAndGet(stateRef, (current) => ({
         ...current,
         tailscaleServeEnabled: result.settings.tailscaleServeEnabled,

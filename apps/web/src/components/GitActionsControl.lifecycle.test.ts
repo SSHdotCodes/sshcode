@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ThreadId,
 } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -24,17 +25,34 @@ const state = vi.hoisted(() => ({
   closedToasts: [] as string[],
   fails: false,
   files: [] as string[],
+  renames: 0,
   /** Of every file. */
   insertions: 1,
   branchChanges: undefined as object | undefined,
+  hidden: false,
+  progress: false,
+  pushed: false,
   published: true,
   hasUpstream: true,
+  aheadCount: 2,
+  behindCount: 0,
+  unfinishedWork: undefined as { kind: string; branch?: string } | undefined,
+  conflicted: false,
+  /** What stands in the chat's message box. */
+  draft: "",
+  pulls: [] as unknown[],
+  /** Whether the server is new enough to undo a commit. */
+  canUndo: true,
   refName: "main" as string | null,
   isDefaultRef: false,
   /** "checking" until the computer has said which hosts are signed in. */
   hosts: "ready" as "ready" | "checking" | "signed-out",
   opened: [] as unknown[],
   hasChanges: true,
+  skippedCommit: false,
+  workingFolder: null as string | null,
+  confirmed: false,
+  asked: [] as string[],
   createdRefs: [] as unknown[],
   createRef: async (request: unknown): Promise<unknown> => request,
   threadBranches: [] as unknown[],
@@ -44,9 +62,51 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@effect/atom-react", () => ({
-  useAtomValue: (atom: unknown) => (atom === "vcs-state" ? { isRunning: false } : null),
+  useAtomValue: (atom: unknown) =>
+    atom === "vcs-state"
+      ? state.progress
+        ? {
+            isRunning: true,
+            operation: "run_change_request",
+            currentLabel: "Running marble-hook...",
+            lastOutputLine: "Checking marble/index.ts",
+            phaseStartedAtMs: null,
+            hookStartedAtMs: null,
+          }
+        : { isRunning: false }
+      : atom === "config"
+        ? { environment: { capabilities: { vcsUndoCommit: state.canUndo } } }
+        : null,
+}));
+vi.mock("~/localApi", () => ({
+  readLocalApi: () => ({
+    dialogs: {
+      confirm: async (question: string) => {
+        state.asked.push(question);
+        return state.confirmed;
+      },
+    },
+  }),
+}));
+vi.mock("~/hooks/usePrivacyMode", () => ({
+  usePrivacyMode: () => state.hidden,
+  usePrivacyLabel: () => privacyLabel.bind(null, state.hidden),
+  privateNameNow: (_kind: string, _id: string, name: string) => name,
 }));
 vi.mock("~/state/entities", () => ({
+  readThreadShell: () => null,
+  readThreadShells: () =>
+    state.workingFolder
+      ? [
+          {
+            environmentId: "environment",
+            worktreePath: state.workingFolder,
+            title: "Working agent",
+            id: "busy",
+            runtime: { status: "running" },
+          },
+        ]
+      : [],
   useThreadProjectionPart: () => null,
   useThreadShellPart: (ref: { threadId: string }, select: (shell: unknown) => unknown) =>
     select({ branch: "main", id: ref.threadId }),
@@ -58,7 +118,7 @@ vi.mock("~/state/session", () => ({
     (environmentId === "environment" ? state.scopes : state.primaryScopes).has(scope),
 }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: (command: unknown) => command }));
-vi.mock("~/state/server", () => ({ serverEnvironment: { configValueAtom: () => null } }));
+vi.mock("~/state/server", () => ({ serverEnvironment: { configValueAtom: () => "config" } }));
 vi.mock("~/state/sourceControl", () => ({
   sourceControlEnvironment: { discovery: () => "hosts" },
 }));
@@ -84,7 +144,12 @@ const changedFiles = (() => {
   return () => {
     if (last?.from !== state.files || last.insertions !== state.insertions) {
       const { insertions } = state;
-      const files = state.files.map((path) => ({ path, insertions, deletions: 0 }));
+      const files = state.files.map((path) => ({
+        path,
+        insertions: path.endsWith("/") ? 0 : insertions,
+        deletions: 0,
+        ...(state.conflicted ? { conflicted: true } : {}),
+      }));
       last = { from: state.files, insertions, files };
     }
     return last.files;
@@ -116,11 +181,13 @@ vi.mock("~/state/query", () => ({
             hasPrimaryRemote: state.published,
             hasWorkingTreeChanges: state.hasChanges,
             hasUpstream: state.hasUpstream,
-            aheadCount: 2,
-            behindCount: 0,
+            aheadCount: state.aheadCount,
+            behindCount: state.behindCount,
+            ...(state.unfinishedWork ? { unfinishedWork: state.unfinishedWork } : {}),
             refs: [{ name: "feature/update", isRemote: false }],
             workingTree: {
               files: changedFiles(),
+              renames: state.renames,
               insertions: state.insertions * state.files.length,
               deletions: 0,
             },
@@ -133,23 +200,41 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => (target: unknown) => state.opened.push(target),
 }));
 vi.mock("~/composerDraftStore", () => ({
-  useComposerDraftStore: (
-    select: (store: {
-      getDraftSession: () => null;
-      getDraftThreadByRef: () => null;
-      setDraftThreadContext: () => void;
-    }) => unknown,
-  ) =>
-    select({
-      getDraftSession: () => null,
-      getDraftThreadByRef: () => null,
-      setDraftThreadContext: () => {},
-    }),
+  useComposerDraftStore: Object.assign(
+    (
+      select: (store: {
+        getDraftSession: () => null;
+        getDraftThreadByRef: () => null;
+        setDraftThreadContext: () => void;
+      }) => unknown,
+    ) =>
+      select({
+        getDraftSession: () => null,
+        getDraftThreadByRef: () => null,
+        setDraftThreadContext: () => {},
+      }),
+    {
+      getState: () => ({
+        getComposerDraft: () => ({ prompt: state.draft }),
+        setPrompt: (_target: unknown, prompt: string) => {
+          state.draft = prompt;
+        },
+      }),
+    },
+  ),
 }));
 vi.mock("~/lib/sourceControlActions", () => ({
   useSourceControlActionRunning: () => false,
   useVcsInitAction: () => ({}),
-  useVcsPullAction: () => ({}),
+  useVcsPullAction: () => ({
+    run: async (options: unknown) => {
+      state.pulls.push(options);
+      return AsyncResult.failure(Cause.fail(new Error("Both sides changed a.ts.")));
+    },
+  }),
+  useVcsUndoCommitAction: () => ({
+    run: async () => AsyncResult.success({ message: "Fix the login" }),
+  }),
   useSourceControlPublishRepositoryAction: () => ({
     isAllowed: true,
     isPending: false,
@@ -163,9 +248,10 @@ vi.mock("~/lib/sourceControlActions", () => ({
         _tag: "Success",
         value: {
           branch: { status: "skipped_not_requested" },
+          commit: { status: state.skippedCommit ? "skipped_no_changes" : "created" },
           toast: {
-            title: "Committed",
-            description: "Committed",
+            title: state.pushed ? "Pushed 1fb3 to marble-plan" : "Committed",
+            description: state.pushed ? "Add marble/package.ts" : "Committed",
             cta: {
               kind: "run_action",
               label: "Push & create PR",
@@ -222,7 +308,9 @@ vi.mock("~/components/ui/popover", () => ({
 vi.mock("~/components/ui/tooltip", () => ({
   Tooltip: "Tooltip",
   TooltipPopup: "TooltipPopup",
-  TooltipTrigger: "TooltipTrigger",
+  // A trigger without words of its own is the control it is put on.
+  TooltipTrigger: (props: { render?: ReactNode; children?: ReactNode }) =>
+    createElement("TooltipTrigger", props as object, props.children ?? props.render),
 }));
 vi.mock("~/components/ui/button", () => ({ Button: "button" }));
 vi.mock("~/components/ui/checkbox", () => ({ Checkbox: "Checkbox" }));
@@ -236,7 +324,7 @@ vi.mock("./AnimatedHeight", () => ({ AnimatedHeight: "AnimatedHeight" }));
 
 import GitActionsControl from "./GitActionsControl";
 
-import { createElement, memo } from "react";
+import { createElement, memo, type ReactNode } from "react";
 import { act, create } from "react-test-renderer";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -277,17 +365,31 @@ beforeEach(() => {
   state.actions = [];
   state.toasts = [];
   state.closedToasts = [];
+  state.hidden = false;
+  state.progress = false;
+  state.pushed = false;
   state.fails = false;
   state.files = ["file.ts"];
+  state.renames = 0;
   state.insertions = 1;
   state.branchChanges = undefined;
   state.published = true;
   state.hasUpstream = true;
+  state.aheadCount = 2;
+  state.behindCount = 0;
+  state.unfinishedWork = undefined;
+  state.conflicted = false;
+  state.draft = "";
+  state.pulls = [];
   state.refName = "main";
   state.isDefaultRef = false;
   state.hosts = "ready";
   state.opened = [];
   state.hasChanges = true;
+  state.skippedCommit = false;
+  state.workingFolder = null;
+  state.confirmed = false;
+  state.asked = [];
   state.createdRefs = [];
   state.threadBranches = [];
   state.createRef = async (request) => {
@@ -311,6 +413,39 @@ const words = (renderer: ReturnType<typeof create>) =>
     .filter((text) => text !== "");
 
 describe("Git action targets across thread navigation", () => {
+  it.each([false, true])(
+    "handles hook output and the live status with privacy %s",
+    async (hidden) => {
+      state.hidden = hidden;
+      state.progress = true;
+      const renderer = await renderActions("first", "/progress");
+      const visible = [
+        ...words(renderer),
+        ...renderer.root
+          .findAll((node) => node.props["aria-label"])
+          .map((node) => node.props["aria-label"]),
+      ].join(" ");
+      if (hidden) {
+        expect(visible).not.toContain("marble");
+        expect(visible).toContain("Running");
+      } else {
+        expect(visible).toContain("Running marble-hook");
+        expect(visible).toContain("Checking marble/index.ts");
+      }
+    },
+  );
+
+  it("keeps the branch and subject out of a retained push notice", async () => {
+    state.pushed = true;
+    const renderer = await renderActions("first", "/push");
+    await clickQuickAction(renderer);
+    expect(state.toasts.at(-1)).toMatchObject({
+      title: "Pushed 1fb3 to marble-plan",
+      description: "Add marble/package.ts",
+      data: { whenNamesHidden: { title: "Pushed", description: "" } },
+    });
+  });
+
   it("runs a retained PR toast in the thread that produced it", async () => {
     const renderer = await renderActions("first", "/first");
     await clickQuickAction(renderer);
@@ -349,14 +484,25 @@ describe("what a failed action said", () => {
     const renderer = await renderActions("first", "/failing");
     state.fails = true;
     await clickQuickAction(renderer);
-    await clickQuickAction(renderer);
-    expect(state.toasts.map((toast) => toast.type)).toEqual(["error", "error"]);
+    expect(state.toasts.map((toast) => toast.type)).toEqual(["error"]);
 
     state.fails = false;
     await clickQuickAction(await renderActions("second", "/other"));
     expect(state.closedToasts).toEqual([]);
 
     await clickQuickAction(renderer);
+    expect(state.closedToasts).toEqual(["toast-1"]);
+  });
+
+  it("is said once however often the same fails, each time with the newest reason", async () => {
+    const renderer = await renderActions("first", "/failing-again");
+    state.fails = true;
+    await clickQuickAction(renderer);
+    expect(state.closedToasts).toEqual([]);
+    await clickQuickAction(renderer);
+    expect(state.closedToasts).toEqual(["toast-1"]);
+    await clickQuickAction(renderer);
+    expect(state.toasts).toHaveLength(3);
     expect(state.closedToasts).toEqual(["toast-1", "toast-2"]);
   });
 });
@@ -383,6 +529,62 @@ describe("the commit dialog", () => {
         .find((button) => button.props.children === label)!
         .props.onClick(),
     );
+
+  it("keeps branch, folder and file names out of a private commit and sends the real selection", async () => {
+    state.hidden = true;
+    state.refName = "marble-plan";
+    state.files = ["marble/package.ts", "marble/assets/"];
+    const renderer = await renderActions("first", "/private-commit");
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    const visible = [
+      ...words(renderer),
+      ...renderer.root
+        .findAll((node) => node.props["aria-label"])
+        .map((node) => node.props["aria-label"]),
+    ].join(" ");
+    expect(visible).not.toMatch(/marble|package\.ts|assets/);
+    expect(visible).toMatch(/Branch \w+/);
+    expect(visible).toMatch(/Open File \w+ in editor/);
+    expect(visible).toContain("1 file · 1 folder");
+    await act(async () =>
+      renderer.root
+        .find((node) => node.props["aria-label"]?.startsWith("Folder "))
+        .props.onCheckedChange(),
+    );
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({
+      expectedBranch: "marble-plan",
+      filePaths: ["marble/package.ts"],
+    });
+  });
+
+  it("keeps the draft and the checkout until the person confirms Commit on new branch", async () => {
+    state.scopes.add(AuthOrchestrationOperateScope);
+    state.workingFolder = "/active";
+    const renderer = await renderActions("first", "/active");
+    await openDialog(renderer);
+    await type(renderer, "My draft");
+    await press(renderer, "Commit on new branch");
+    expect(state.actions).toEqual([]);
+    expect(state.asked[0]).toContain("Working agent");
+    expect(isOpen(renderer)).toBe(true);
+    expect(field(renderer).props.value).toBe("My draft");
+    state.confirmed = true;
+    await press(renderer, "Commit on new branch");
+    expect(state.actions).toMatchObject([
+      { input: { commitMessage: "My draft", featureBranch: true } },
+    ]);
+  });
+
+  it("does not move a detached checkout out from under another chat", async () => {
+    state.scopes.add(AuthOrchestrationOperateScope);
+    state.workingFolder = "/detached";
+    state.refName = null;
+    await clickQuickAction(await renderActions("first", "/detached"));
+    expect(state.actions).toEqual([]);
+    expect(state.asked[0]).toContain("Working agent");
+  });
 
   it("keeps an overlong message open for editing and commits the corrected text", async () => {
     state.scopes.add(AuthOrchestrationOperateScope);
@@ -422,6 +624,20 @@ describe("the commit dialog", () => {
     ]);
   });
 
+  it("keeps the message when another agent already committed the files", async () => {
+    const renderer = await renderActions("first", "/skipped");
+    await openDialog(renderer);
+    await type(renderer, "Keep the review notes");
+    state.skippedCommit = true;
+    await press(renderer, "Commit");
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("Keep the review notes");
+    state.skippedCommit = false;
+    await press(renderer, "Commit");
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("");
+  });
+
   it("still has the message after a hook refused the commit", async () => {
     const renderer = await renderActions("first", "/first");
     await openDialog(renderer);
@@ -438,6 +654,45 @@ describe("the commit dialog", () => {
     await openDialog(renderer);
     expect(field(renderer).props.value).toBe("");
   });
+
+  it.each(["message", "selection"])(
+    "the quick action reopens a refused commit with its %s before running Git",
+    async (draft) => {
+      state.files = ["first.ts", "other.ts"];
+      state.published = draft === "selection";
+      state.hasUpstream = state.published;
+      const renderer = await renderActions("first", `/refused-${draft}`);
+      await openDialog(renderer);
+      if (draft === "message") {
+        await type(renderer, "Keep my words");
+      } else {
+        await press(renderer, "Edit");
+        await act(async () =>
+          renderer.root
+            .find(
+              (node) =>
+                (node.type as unknown) === "Checkbox" && node.props["aria-label"] === "other.ts",
+            )
+            .props.onCheckedChange(),
+        );
+      }
+      state.fails = true;
+      await press(renderer, "Commit");
+      state.fails = false;
+      await clickQuickAction(renderer);
+      expect(state.actions).toHaveLength(1);
+      expect(isOpen(renderer)).toBe(true);
+      if (draft === "message") expect(field(renderer).props.value).toBe("Keep my words");
+      else expect(words(renderer)).toContain("Excluded");
+      await press(renderer, "Commit");
+      expect(state.actions[1]?.input).toMatchObject({
+        action: "commit",
+        ...(draft === "message" ? { commitMessage: "Keep my words" } : { filePaths: ["first.ts"] }),
+      });
+      await clickQuickAction(renderer);
+      expect(state.actions).toHaveLength(3);
+    },
+  );
 
   it("still has the message after the details it sits in were closed", async () => {
     const renderer = await renderActions("first", "/first");
@@ -507,11 +762,40 @@ describe("the commit dialog", () => {
     expect(words(renderer)).toContain("2 of 3 selected");
   });
 
+  it("counts a rename once and keeps both paths selectable", async () => {
+    state.files = ["old.ts", "new.ts"];
+    state.renames = 1;
+    const renderer = await renderActions("first", "/rename");
+    await openDialog(renderer);
+    expect(words(renderer)).toContain("1 file · 1 renamed");
+    await press(renderer, "Edit");
+    await act(async () =>
+      renderer.root.findByProps({ "aria-label": "old.ts" }).props.onCheckedChange(),
+    );
+    expect(words(renderer)).toContain("1 of 2 selected");
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["new.ts"] });
+  });
+
   it("does not count a whole new folder as one file", async () => {
     state.files = ["docs/"];
     const renderer = await renderActions("first", "/only-folder");
     await openDialog(renderer);
     expect(words(renderer)).toContain("1 folder");
+  });
+
+  it("labels a partial line total while a new folder is included in a commit", async () => {
+    state.files = ["new/", "tracked.ts"];
+    const renderer = await renderActions("first", "/mixed");
+    await openDialog(renderer);
+    expect(words(renderer)).toContain("Tracked lines");
+    expect(words(renderer)).toContain("+1");
+    await press(renderer, "Edit");
+    await act(async () =>
+      renderer.root.findByProps({ "aria-label": "new/" }).props.onCheckedChange(),
+    );
+    expect(words(renderer)).not.toContain("Tracked lines");
+    expect(words(renderer)).toContain("+1");
   });
 
   it("leaves the list of files alone while the message is typed", async () => {
@@ -678,6 +962,18 @@ describe("the Changes row", () => {
 });
 
 describe("the publish dialog", () => {
+  it("copies the actual repository owner but keeps the prefill read-only and masked", async () => {
+    state.hidden = true;
+    state.published = false;
+    const renderer = await renderActions("first", "/private-publish");
+    const repository = renderer.root.findByProps({ id: "publish-repository-path" });
+    expect(repository.props.value).toMatch(/^Project \w+$/);
+    expect(repository.props.readOnly).toBe(true);
+    const setData = vi.fn();
+    repository.props.onCopy({ preventDefault: vi.fn(), clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledWith("text/plain", "me/");
+  });
+
   it("says that a repository was published also when the dialog was closed meanwhile", async () => {
     state.published = false;
     let finish!: (result: unknown) => void;
@@ -712,7 +1008,12 @@ describe("the publish dialog", () => {
     await act(async () => openDialog()!.props.onOpenChange(false));
     await act(async () => finish(published));
     expect(state.toasts).toMatchObject([
-      { type: "success", title: "Repository published", description: "me/repo" },
+      {
+        type: "success",
+        title: "Repository published",
+        description: "me/repo",
+        data: { whenNamesHidden: { description: "" } },
+      },
     ]);
 
     // Open, the dialog says it itself.
@@ -839,6 +1140,32 @@ describe("commits already made on the default branch", () => {
     expect(words(renderer).join(" ")).toContain("no remote to push to");
   });
 
+  it("does not widen a commit while waiting for confirmation on the default branch", async () => {
+    state.files = ["reviewed.ts", "folder/"];
+    const renderer = await renderActions("thread", "/repo");
+    await clickQuickAction(renderer);
+    state.files = [...state.files, "late.txt"];
+    await act(async () => {
+      renderer.update(createElement(MemoGitActionsControl, props("thread", "/repo")));
+    });
+    const confirm = renderer.root
+      .findAllByType("button")
+      .find((node) => node.props.children === "Commit & push to main")!;
+    await act(async () => confirm.props.onClick({}));
+    expect(state.actions).toMatchObject([
+      { input: { action: "commit_push", reviewedPaths: ["reviewed.ts", "folder/"] } },
+    ]);
+  });
+
+  it.each([true, false])("asks before Use a new branch with changes %s", async (hasChanges) => {
+    state.hasChanges = hasChanges;
+    state.workingFolder = "/active";
+    await toFeatureBranch(await renderActions("thread", "/active"));
+    expect(state.actions).toEqual([]);
+    expect(state.createdRefs).toEqual([]);
+    expect(state.asked[0]).toContain("Working agent");
+  });
+
   it("go to a new branch, which the server only makes itself when there is something to commit", async () => {
     state.hasChanges = false;
     const renderer = await renderActions("thread", "/repo");
@@ -892,5 +1219,128 @@ describe("commits already made on the default branch", () => {
       .find((node) => words({ root: node } as never).includes("Cancel"))!;
     await act(async () => abort.props.onClick());
     expect(title()).toEqual(["Commit & push to default branch?"]);
+  });
+});
+
+describe("what comes after a finished action", () => {
+  const panel = async () => {
+    let renderer!: ReturnType<typeof create>;
+    await act(async () => {
+      renderer = create(
+        createElement(MemoGitActionsControl, { ...props("next", "/next"), displayMode: "panel" }),
+      );
+    });
+    renderers.push(renderer);
+    return renderer;
+  };
+
+  const again = (renderer: ReturnType<typeof create>) =>
+    act(async () => {
+      const element = { ...props("next", "/next"), displayMode: "panel" as const, compact: false };
+      renderer.update(createElement(MemoGitActionsControl, element));
+    });
+
+  it("can be clicked at once, with what was done below it", async () => {
+    state.hasUpstream = false;
+    const renderer = await panel();
+    await clickQuickAction(renderer);
+    state.hasChanges = false;
+    await again(renderer);
+    expect(words(renderer)).toContain("Push & create PR");
+    expect(words(renderer)).toContain("Committed · Committed");
+    await clickQuickAction(renderer);
+    expect(state.actions.map(({ input }) => input.action)).toEqual(["commit_push_pr", "create_pr"]);
+  });
+
+  it("is only what was done when nothing is left to do", async () => {
+    const renderer = await panel();
+    await clickQuickAction(renderer);
+    state.hasChanges = false;
+    state.aheadCount = 0;
+    await again(renderer);
+    expect(words(renderer)).toContain("Committed");
+    expect(words(renderer)).not.toContain("Committed · Committed");
+  });
+});
+
+describe("undoing the last commit", () => {
+  const undo = async (renderer: ReturnType<typeof create>) => {
+    const item = renderer.root
+      .findAll((node) => (node.type as unknown) === "MenuItem")
+      .find((node) => words({ root: node } as never).includes("Undo commit"));
+    await act(async () => item!.props.onClick());
+  };
+  const messages = () =>
+    state.actions.map(({ input }) => (input as { commitMessage?: string }).commitMessage);
+
+  it("gives its message to the next commit, and to that one only", async () => {
+    const renderer = await renderActions("undone", "/undone");
+    await undo(renderer);
+    expect(state.toasts.at(-1)).toMatchObject({ type: "success", title: "Commit undone" });
+    // A refused commit gives nothing away.
+    state.fails = true;
+    await clickQuickAction(renderer);
+    state.fails = false;
+    await clickQuickAction(renderer);
+    await clickQuickAction(renderer);
+    expect(messages()).toEqual(["Fix the login", "Fix the login", undefined]);
+  });
+
+  it("is not offered by a computer that cannot do it yet", async () => {
+    state.canUndo = false;
+    const renderer = await renderActions("undone", "/undone");
+    state.canUndo = true;
+    expect(words(renderer)).toContain("Commit");
+    expect(words(renderer)).not.toContain("Undo commit");
+  });
+});
+
+describe("Git work the window cannot finish by itself", () => {
+  beforeEach(() => {
+    // Writing into the message box needs only what sending a message needs.
+    state.scopes = new Set([AuthOrchestrationOperateScope, AuthSourceControlWriteScope]);
+  });
+
+  it("goes after what already stands in the message box, once, and nothing is committed", async () => {
+    state.unfinishedWork = { kind: "merge", branch: "sort-orders" };
+    state.conflicted = true;
+    state.files = ["src/orders.ts"];
+    state.draft = "And fix the title.\n";
+    const renderer = await renderActions("thread", "/repo");
+    expect(words(renderer)).toContain("Resolve conflicts");
+    await clickQuickAction(renderer);
+    expect(state.draft).toMatch(/^And fix the title\.\n\nThe merge of `sort-orders` /);
+    const asked = state.draft;
+    await clickQuickAction(renderer);
+    expect(state.draft).toBe(asked);
+    expect(state.actions).toEqual([]);
+  });
+
+  it("takes the remote's commits in also while there are changes to commit", async () => {
+    state.behindCount = 3;
+    state.aheadCount = 0;
+    const renderer = await renderActions("thread", "/repo");
+    const item = renderer.root
+      .findAll((node) => (node.type as unknown) === "MenuItem")
+      .find((node) => words({ root: node } as never).includes("Pull 3 commits"));
+    await act(async () => item!.props.onClick());
+    expect(state.pulls).toEqual([{ joinDiverged: false }]);
+    expect(state.actions).toEqual([]);
+  });
+
+  it("joins a branch with its remote, and offers the agent where Git cannot", async () => {
+    state.hasChanges = false;
+    state.behindCount = 1;
+    await clickQuickAction(await renderActions("thread", "/repo"));
+    expect(state.pulls).toEqual([{ joinDiverged: true }]);
+    const toast = state.toasts.at(-1)!;
+    expect(toast).toMatchObject({
+      title: "Could not sync the branch",
+      description: "Both sides changed a.ts.",
+      data: { whenNamesHidden: { description: "Error details hidden." } },
+    });
+    expect(state.draft).toBe("");
+    await act(async () => toast.actionProps!.onClick());
+    expect(state.draft).toContain("Do not force-push");
   });
 });

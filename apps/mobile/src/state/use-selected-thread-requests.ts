@@ -527,6 +527,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       await pendingSends.enqueue({
         ...pendingSendMetadata(),
         kind: "user-input",
+        ...(selectedThreadShell.archivedAt === null ? { requireUnarchived: true as const } : {}),
         environmentId: selectedThreadShell.environmentId,
         threadId: selectedThreadShell.id,
         requestId: activePendingUserInput.requestId,

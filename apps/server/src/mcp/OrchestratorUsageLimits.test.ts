@@ -309,6 +309,7 @@ describe("usage limits report", () => {
                 recentPercentPerHour: 13,
                 resetsAt: "2026-11-11T12:00:00.000Z",
                 runOutInMinutes: 60,
+                recentPace: "+13/h, runs out 11-10 13:00Z",
               },
             ],
             pace: {
@@ -420,6 +421,32 @@ describe("usage limits report", () => {
     expect(row?.stale).toBe(true);
     expect(row?.windows[0]?.runOutInMinutes).toBeUndefined();
     expect(row?.pace).toEqual({ note: "Stale reading; pace is not current." });
+  });
+
+  it("puts each limit's own pace in a few words, and none on a reading that is not current", () => {
+    const words = (changes: Record<string, unknown>, limits: Record<string, unknown> = {}) =>
+      collectUsageLimits(
+        [
+          {
+            ...provider,
+            usageLimits: { checkedAt, windows: [{ ...window, ...changes }], ...limits },
+          } as ServerProvider,
+        ],
+        [],
+        now,
+        {},
+      ).providers[0]?.windows[0]?.recentPace;
+    expect(words({})).toBe("+13/h, runs out 11-10 13:00Z");
+    // One that lasts to its reset has only a pace, however small.
+    expect(words({ usedPercent: 10, recentPercentPerHour: 0.0432 })).toBe("+0.043/h");
+    expect(words({ usedPercent: 10, recentPaceComparison: { previous: 4, latest: 16 } })).toBe(
+      "+13/h, last hour +4/h then +16/h, runs out 11-10 18:55Z",
+    );
+    const reset = { resetsAt: "2026-11-10T14:00:00.000Z", recentPercentPerHour: undefined };
+    expect(words({ ...reset, recentUsageFlat: true })).toBe("no rise in 30 min");
+    expect(words({ ...reset })).toBeUndefined();
+    expect(words({}, { refreshing: true })).toBeUndefined();
+    expect(words({}, { checkedAt: "2026-11-10T01:00:00.000Z" })).toBeUndefined();
   });
 
   it("names session and weekly pace separately", () => {

@@ -1,4 +1,6 @@
 import type { ClientSettings } from "@t3tools/contracts/settings";
+import { MESSAGE_PREVIEW_MAX_CHARS } from "@t3tools/shared/messagePreview";
+import { titleFromText } from "@t3tools/shared/secretText";
 
 import completionUrl from "./assets/notification-completion.mp3";
 import inputUrl from "./assets/notification-input.mp3";
@@ -33,6 +35,17 @@ export function notificationSoundPlays(
 
 export function hasDesktopNotifications(mode: NotificationMode) {
   return mode === "notifications" || mode === "notifications-and-sound";
+}
+
+/**
+ * How a chat's reply opens, for an alert. The server cuts the line first, and the half of a key or
+ * of an address with its password left at the end no longer reads as one: that word goes.
+ */
+export function replyStart(preview: string | null | undefined): string {
+  if (!preview) return "";
+  const whole =
+    preview.length < MESSAGE_PREVIEW_MAX_CHARS ? preview : preview.replace(/\s*[!-~]+…$/, "…");
+  return whole === "…" ? "" : titleFromText(whole, MESSAGE_PREVIEW_MAX_CHARS);
 }
 
 let originalFavicon: HTMLLinkElement | undefined;
@@ -103,14 +116,6 @@ export async function playNotificationSound(
     await audioContext.resume().catch(() => undefined);
   }
   if (!audioContext || audioContext.state !== "running") return;
-  const at = performance.now();
-  if (
-    lastSound !== undefined &&
-    at - lastSound.at < SOUND_GAP_MS &&
-    (lastSound.kind === kind || kind === "completion")
-  )
-    return;
-  lastSound = { kind, at };
   const context = audioContext;
   const url = kind === "completion" ? completionUrl : inputUrl;
   try {
@@ -123,10 +128,19 @@ export async function playNotificationSound(
     }
     const decoded = await buffer;
     if (!shouldPlay() || context.state !== "running") return;
+    // An alert withdrawn while loading must not silence another one in the same burst.
+    const at = performance.now();
+    if (
+      lastSound !== undefined &&
+      at - lastSound.at < SOUND_GAP_MS &&
+      (lastSound.kind === kind || kind === "completion")
+    )
+      return;
     const source = context.createBufferSource();
     source.buffer = decoded;
     source.connect(context.destination);
     source.start();
+    lastSound = { kind, at };
   } catch {
     buffers.delete(url);
   }

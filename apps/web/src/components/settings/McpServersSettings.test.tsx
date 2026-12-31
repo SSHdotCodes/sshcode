@@ -8,11 +8,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const h = vi.hoisted(() => ({
   settings: null as unknown,
-  skills: [] as Array<{ name: string; settingsEnabled: boolean }>,
   update: vi.fn(),
   confirm: vi.fn(),
   scope: { kind: "all" } as object,
   hideNames: false,
+  environment: null as unknown,
 }));
 vi.mock("../../hooks/useSettings", async (original) => ({
   ...(await original<typeof import("../../hooks/useSettings")>()),
@@ -34,9 +34,10 @@ vi.mock("../../state/server", () => ({
 }));
 vi.mock("../../confirmDialog", () => ({ requestConfirmDialog: h.confirm }));
 vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: () => ({ data: h.skills.length ? { skills: h.skills } : null }),
+  useEnvironmentQuery: () => ({ data: null }),
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => h.update }));
+vi.mock("../../state/environments", () => ({ useEnvironment: () => h.environment }));
 vi.mock("./SettingsScopeContext", () => ({
   useSettingsScope: () => ({ scope: h.scope }),
 }));
@@ -47,10 +48,15 @@ vi.mock("./settingsLayout", () => ({
       {props.children}
     </section>
   ),
-  SettingsRow: (props: { control?: ReactNode }) => <div>{props.control}</div>,
+  SettingsRow: (props: { control?: ReactNode; status?: ReactNode }) => (
+    <div>
+      {props.status}
+      {props.control}
+    </div>
+  ),
 }));
 
-import { McpServersSettings, SkillDefaultsSettings } from "./McpServersSettings";
+import { McpServersSettings } from "./McpServersSettings";
 
 const server = (enabled: boolean) => ({
   enabled,
@@ -78,7 +84,7 @@ const write = (label: string, value: string) =>
   });
 
 beforeEach(() => {
-  h.skills = [];
+  h.environment = null;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   h.update.mockReset().mockResolvedValue({ _tag: "Success" });
   root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -87,20 +93,6 @@ afterEach(async () => {
   await act(async () => root.unmount());
   document.body.replaceChildren();
   vi.unstubAllGlobals();
-});
-
-it("switching one skill leaves another window's skill choice alone", async () => {
-  h.settings = settings({ disabledSkills: [] });
-  h.skills = [{ name: "Indigo", settingsEnabled: true }];
-  await act(async () =>
-    root.render(<SkillDefaultsSettings environmentId={EnvironmentId.make("computer")} />),
-  );
-  await act(async () =>
-    document.querySelector<HTMLElement>('[aria-label="Start agents with Indigo"]')!.click(),
-  );
-  const latest = settings({ disabledSkills: ["Violet"] });
-  const saved = applyServerSettingsPatch(latest, h.update.mock.lastCall?.[0].input.patch);
-  expect(saved.disabledSkills).toEqual(["Violet", "Indigo"]);
 });
 
 it("holds the submitted server fields until the reply, then lets a failed save be corrected", async () => {
@@ -115,6 +107,8 @@ it("holds the submitted server fields until the reply, then lets a failed save b
   await press("Add server");
   await write("Server name", "orchid");
   await write("Server configuration", '{"command":"example"}');
+  // The click on Save takes the cursor out of the name, as in a browser.
+  [...document.querySelectorAll("button")].find((b) => b.textContent === "Save")!.focus();
   await press("Save");
   const name = document.querySelector<HTMLInputElement>('[aria-label="Server name"]')!;
   const config = document.querySelector<HTMLTextAreaElement>(
@@ -356,4 +350,119 @@ it("names neither the project nor its computer while names are hidden", async ()
     h.scope = { kind: "all" };
     h.hideNames = false;
   }
+});
+
+it("opens a new server's form above the servers, with the cursor in it", async () => {
+  h.settings = settings({ mcpServers: { calendar: server(true), notes: server(true) } });
+  h.scope = {
+    kind: "project",
+    members: [{ id: "sample", title: "Sample", environmentId: "computer" }],
+  };
+  try {
+    await render();
+    for (const add of ["Add server", "Add for this project"]) {
+      await press(add);
+      const name = document.querySelector<HTMLInputElement>('[aria-label="Server name"]')!;
+      const first = name.closest("section")!.querySelector('[aria-label*="calendar"]')!;
+      expect(document.activeElement).toBe(name);
+      expect(
+        name.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING,
+        `${add}: the form stands above the first server`,
+      ).toBeTruthy();
+      await press("Cancel");
+    }
+  } finally {
+    h.scope = { kind: "all" };
+  }
+});
+
+it("says which servers work, and forgets it when one is changed", async () => {
+  h.environment = { serverConfig: { environment: { capabilities: { mcpServerCheck: true } } } };
+  h.settings = settings({
+    mcpServers: { calendar: server(true), notes: server(true), off: server(false) },
+  });
+  const answers = {
+    calendar: { works: true, text: "Works. 3 tools." },
+    notes: { works: false, text: "It asks for a sign-in." },
+  };
+  h.update.mockImplementation(async ({ input }: { input: { name: "calendar" | "notes" } }) => ({
+    _tag: "Success",
+    value: answers[input.name],
+  }));
+  await render();
+  await press("Check servers");
+  expect(h.update.mock.calls.map(([{ input }]) => input.name)).toEqual(["calendar", "notes"]);
+  expect(document.body.textContent).toContain("Works. 3 tools.");
+  expect(document.querySelector("[role=status]")?.textContent).toBe("Not working: notes.");
+
+  answers.notes = { works: true, text: "Works. 1 tool." };
+  await press("Check again");
+  expect(h.update.mock.lastCall?.[0].input).toEqual({
+    name: "notes",
+    signal: expect.any(AbortSignal),
+  });
+  expect(document.body.textContent).toContain("Works. 1 tool.");
+
+  h.settings = settings({ mcpServers: { calendar: server(true), notes: changed } });
+  await render();
+  expect(document.body.textContent).toContain("Works. 3 tools.");
+  expect(document.body.textContent).not.toContain("Works. 1 tool.");
+});
+
+it("checks a server right after it was added", async () => {
+  h.environment = { serverConfig: { environment: { capabilities: { mcpServerCheck: true } } } };
+  h.settings = settings({});
+  await render();
+  await press("Add server");
+  await write("Server name", "orchid");
+  await write("Server configuration", '{"command":"example"}');
+  await press("Save");
+  expect(h.update.mock.lastCall?.[0]).toEqual({
+    environmentId: "computer",
+    input: { name: "orchid", signal: expect.any(AbortSignal) },
+  });
+});
+
+function holdChecks() {
+  let finish!: () => void;
+  h.update.mockReturnValue(
+    new Promise((resolve) => {
+      finish = () => resolve({ _tag: "Success", value: { works: true, text: "Works." } });
+    }),
+  );
+  return () => act(async () => finish());
+}
+
+it("does not start the remaining commands after leaving Settings", async () => {
+  h.environment = { serverConfig: { environment: { capabilities: { mcpServerCheck: true } } } };
+  h.settings = settings({
+    mcpServers: Object.fromEntries(
+      Array.from({ length: 40 }, (_, i) => [`shop-${i}`, server(true)]),
+    ),
+  });
+  const finish = holdChecks();
+  await render();
+  await press("Check servers");
+  await press("Checking…");
+  expect(h.update).toHaveBeenCalledTimes(4);
+  await act(async () => root.render(null));
+  for (const [{ input }] of h.update.mock.calls) expect(input.signal.aborted).toBe(true);
+  await finish();
+  expect(h.update).toHaveBeenCalledTimes(4);
+});
+
+it("skips a queued command switched off or replaced in another window", async () => {
+  h.environment = { serverConfig: { environment: { capabilities: { mcpServerCheck: true } } } };
+  const finish = holdChecks();
+  const others = { a: server(true), b: server(true), c: server(true), d: server(true) };
+  h.settings = settings({ mcpServers: { ...others, notes: server(true), diary: server(true) } });
+  await render();
+  await press("Check servers");
+  h.settings = settings({ mcpServers: { ...others, notes: server(false), diary: changed } });
+  await render();
+  await finish();
+  expect(h.update.mock.calls.map(([{ input }]) => input.name)).toEqual(["a", "b", "c", "d"]);
+  h.settings = settings({ mcpServers: { ...others, notes: server(true), diary: changed } });
+  await render();
+  expect(document.body.textContent).toContain("Check servers");
 });

@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useContext, useEffect, useRef, useState, type MouseEvent } from "react";
 import {
   ArrowUpRightIcon,
@@ -80,6 +81,7 @@ export function ImageMarkupEditor(props: {
   /** Reports whether leaving now would lose marks. */
   onUnsavedChange: (unsaved: boolean) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   const composer = useContext(ImageMarkupContext);
   const [replacingDraft] = useState(() => composer?.isDraft(props.item) ?? false);
   const { decodableUrl } = useMediaActions(props.source);
@@ -427,7 +429,7 @@ export function ImageMarkupEditor(props: {
         >
           <img
             src={result?.url ?? image.src}
-            alt={props.item.name}
+            alt={privateLabel("File", props.item.name, props.item.name)}
             draggable={false}
             className="block h-auto w-full rounded-lg"
           />

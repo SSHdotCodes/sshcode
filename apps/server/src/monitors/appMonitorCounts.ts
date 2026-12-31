@@ -3,7 +3,14 @@ import { announceBoxChange } from "../sessionBoxes/boxNamerCache.ts";
 
 type MonitorSummary = Pick<
   MonitorInfo,
-  "monitorId" | "description" | "lastEventAt" | "lastEventSummary"
+  | "monitorId"
+  | "description"
+  | "lastEventAt"
+  | "lastEventSummary"
+  | "state"
+  | "durable"
+  | "logPath"
+  | "adoptedFrom"
 > & {
   readonly threadId: string;
 };
@@ -23,8 +30,14 @@ export const appMonitorTasks = (threadId: string) => byThread.get(threadId) ?? [
 export const appMonitorCount = (threadId: string) => appMonitorTasks(threadId).length;
 export const appMonitorThreadIds = (): ReadonlyArray<string> => [...byThread.keys()];
 
+let jobs: ReadonlyArray<MonitorSummary> = [];
+/** The durable jobs of a chat that run or are being taken back, for what a restarted agent is told. */
+export const appDurableJobs = (threadId: string) =>
+  jobs.filter((job) => job.threadId === threadId && job.state !== "stopping");
+
 /** Output is streamed separately. Only roster changes and notifications invalidate chat rows. */
 export function publishAppMonitors(monitors: ReadonlyArray<MonitorSummary>): void {
+  jobs = monitors.filter((monitor) => monitor.durable);
   const previous = byThread;
   byThread = new Map();
   for (const monitor of monitors) {

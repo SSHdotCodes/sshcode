@@ -981,8 +981,17 @@ function LazyTooltipPopupOpen({
       open
       disableHoverablePopup={lazy.disableHoverablePopup}
       trackCursorAxis={lazy.trackCursorAxis}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) lazy.controller.close(false);
+      onOpenChange={(nextOpen, details) => {
+        if (nextOpen) return;
+        // Base UI does not know the trigger, so a press on it reads as one outside. The trigger
+        // closes the tooltip itself, unless it is `closeOnClick={false}`.
+        if (
+          details.reason === "outside-press" &&
+          details.event.target instanceof Node &&
+          openState.anchor.contains(details.event.target)
+        )
+          return;
+        lazy.controller.close(false);
       }}
     >
       <TooltipPopupContent

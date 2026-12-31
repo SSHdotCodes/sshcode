@@ -1,9 +1,15 @@
+import { copyNavigationName } from "./copyNavigationName";
 import { isChatOnSettledShelf } from "@t3tools/client-runtime/state/chat-order";
 import { chatReadTargets, useMarkChatsRead } from "../hooks/useMarkChatsRead";
-import { archiveActionLabel, markReadMenuItem, markUnreadMenuItem } from "./threadActionMenu.logic";
+import {
+  archiveActionLabel,
+  markReadMenuItem,
+  markUnreadMenuItem,
+  monitorsToStop,
+} from "./threadActionMenu.logic";
 import { chatNotificationMenu } from "./chatNotificationMenu";
 import { ThreadMutedMark } from "./ThreadMutedMark";
-import { chatDeletionQuestion } from "../worktreeCleanup";
+import { chatDeletionQuestion, chatsDeletionQuestion } from "../worktreeCleanup";
 import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
 import { isSplittableChat, useOpenChatBeside } from "../hooks/useOpenChatBeside";
 import { useSplitChatStore } from "../splitChatStore";
@@ -53,6 +59,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { autoAnimate } from "@formkit/auto-animate";
 import React, { useCallback, useEffect, memo, useMemo, useRef, useState } from "react";
 import { cn } from "~/lib/utils";
+import { selectFromStart } from "../lib/selectFromStart";
 import { useShallow } from "zustand/react/shallow";
 import {
   DndContext,
@@ -115,6 +122,7 @@ import { isTerminalFocused } from "../lib/terminalFocus";
 import { isMacPlatform } from "../lib/utils";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { makeWorkspaceFileDropHandlers } from "./chat/workspaceFileDrop";
+import { openMessageToChats } from "../state/broadcast";
 import {
   readThreadShell,
   useSidebarProjects,
@@ -414,7 +422,10 @@ interface SidebarThreadRowProps {
     originalTitle: string,
   ) => Promise<void>;
   cancelRename: () => void;
-  attemptArchiveThread: (threadRef: ScopedThreadRef) => Promise<void>;
+  attemptArchiveThread: (
+    threadRef: ScopedThreadRef,
+    stopsMonitors: ReadonlyArray<string>,
+  ) => Promise<void>;
   openPrLink: (
     event: React.MouseEvent<HTMLElement>,
     prUrl: string,
@@ -553,7 +564,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     [canOperatePreview, discoveredPorts, navigateToThread, openPreview, threadRef],
   );
   const isThreadRunning = !threadRuntimeCanArchive(thread.runtime);
-  const monitorCount = thread.longRunningWork?.monitorCount;
   const threadStatus = resolveThreadStatusPill({
     thread: {
       ...thread,
@@ -572,7 +582,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const currentLinkedPr = supportsMultiplePullRequests
     ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
     : null;
-  const prStatus = prStatusIndicator(pr, linkedPullRequestStatus?.sourceControlProvider);
+  const prStatus = prStatusIndicator(
+    pr,
+    linkedPullRequestStatus?.sourceControlProvider,
+    privateLabel,
+  );
   const isConfirmingArchive =
     canOperateThread && confirmingArchiveThreadKey === threadKey && !isThreadRunning;
   const threadMetaClassName = isConfirmingArchive
@@ -719,7 +733,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       if (element && renamingInputRef.current !== element) {
         renamingInputRef.current = element;
         element.focus();
-        element.select();
+        selectFromStart(element);
       }
     },
     [renamingInputRef],
@@ -778,9 +792,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       event.preventDefault();
       event.stopPropagation();
       clearConfirmingArchive();
-      void attemptArchiveThread(threadRef);
+      void attemptArchiveThread(threadRef, monitorsToStop(thread));
     },
-    [attemptArchiveThread, clearConfirmingArchive, threadRef],
+    [attemptArchiveThread, clearConfirmingArchive, thread, threadRef],
   );
   const handleStartArchiveConfirmation = useCallback(
     (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -798,9 +812,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     (event: React.MouseEvent<HTMLButtonElement>) => {
       event.preventDefault();
       event.stopPropagation();
-      void attemptArchiveThread(threadRef);
+      void attemptArchiveThread(threadRef, monitorsToStop(thread));
     },
-    [attemptArchiveThread, threadRef],
+    [attemptArchiveThread, thread, threadRef],
   );
 
   return (
@@ -959,13 +973,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 data-testid={`thread-archive-confirm-${thread.id}`}
                 aria-label={archiveActionLabel(
                   `Confirm archive ${privateLabel("Chat", thread.id, thread.title)}`,
-                  monitorCount,
+                  thread,
                 )}
                 className="absolute top-1/2 right-1 inline-flex h-5 -translate-y-1/2 cursor-pointer items-center rounded-md bg-destructive/12 px-2 text-3xs font-medium text-destructive transition-colors hover:bg-destructive/18 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-destructive/40"
                 onPointerDown={stopPropagationOnPointerDown}
                 onClick={handleConfirmArchiveClick}
               >
-                {archiveActionLabel("Confirm", monitorCount)}
+                {archiveActionLabel("Confirm", thread)}
               </button>
             ) : canOperateThread && !isThreadRunning ? (
               appSettingsConfirmThreadArchive ? (
@@ -976,7 +990,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     data-testid={`thread-archive-${thread.id}`}
                     aria-label={archiveActionLabel(
                       `Archive ${privateLabel("Chat", thread.id, thread.title)}`,
-                      monitorCount,
+                      thread,
                     )}
                     className={SIDEBAR_ICON_ACTION_BUTTON_CLASS}
                     onPointerDown={stopPropagationOnPointerDown}
@@ -996,7 +1010,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                           data-testid={`thread-archive-${thread.id}`}
                           aria-label={archiveActionLabel(
                             `Archive ${privateLabel("Chat", thread.id, thread.title)}`,
-                            monitorCount,
+                            thread,
                           )}
                           className={SIDEBAR_ICON_ACTION_BUTTON_CLASS}
                           onPointerDown={stopPropagationOnPointerDown}
@@ -1007,9 +1021,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       </div>
                     }
                   />
-                  <TooltipPopup side="top">
-                    {archiveActionLabel("Archive", monitorCount)}
-                  </TooltipPopup>
+                  <TooltipPopup side="top">{archiveActionLabel("Archive", thread)}</TooltipPopup>
                 </Tooltip>
               )
             ) : null}
@@ -1118,7 +1130,10 @@ interface SidebarProjectThreadListProps {
     originalTitle: string,
   ) => Promise<void>;
   cancelRename: () => void;
-  attemptArchiveThread: (threadRef: ScopedThreadRef) => Promise<void>;
+  attemptArchiveThread: (
+    threadRef: ScopedThreadRef,
+    stopsMonitors: ReadonlyArray<string>,
+  ) => Promise<void>;
   openPrLink: (
     event: React.MouseEvent<HTMLElement>,
     prUrl: string,
@@ -1360,26 +1375,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         stackedThreadToast({
           type: "error",
           title: "Could not copy chat ID",
-          description: error instanceof Error ? error.message : "An error occurred.",
-        }),
-      );
-    },
-  });
-  const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{
-    path: string;
-  }>({
-    onCopy: (ctx) => {
-      toastManager.add({
-        type: "success",
-        title: "Path copied",
-        description: ctx.path,
-      });
-    },
-    onError: (error) => {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Could not copy path",
           description: error instanceof Error ? error.message : "An error occurred.",
         }),
       );
@@ -1850,7 +1845,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
                 openProjectGroupingDialog(member);
                 return;
               case "copy-path":
-                copyPathToClipboard(member.workspaceRoot, { path: member.workspaceRoot });
+                void copyNavigationName("Path", member.workspaceRoot);
                 return;
               case "delete":
                 return handleRemoveProject(member);
@@ -1935,7 +1930,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       })();
     },
     [
-      copyPathToClipboard,
       handleRemoveProject,
       isMobile,
       openProjectGroupingDialog,
@@ -2060,13 +2054,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         const thread = threadRef ? readThreadShell(threadRef) : null;
         return threadRef && thread ? [{ threadKey, threadRef, thread }] : [];
       });
-      const { unread, canMarkUnread } = chatReadTargets(
-        selectedThreadEntries.map(({ thread }) => thread),
-      );
-      const monitorCount = selectedThreadEntries.reduce(
-        (count, { thread }) => count + (thread.longRunningWork?.monitorCount ?? 0),
-        0,
-      );
+      const threads = selectedThreadEntries.map(({ thread }) => thread);
+      const { unread, canMarkUnread } = chatReadTargets(threads);
       const hasRunningThread = selectedThreadEntries.some(
         ({ thread }) => !threadRuntimeCanArchive(thread.runtime),
       );
@@ -2074,10 +2063,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
       );
 
-      const muteChoices = chatNotificationMenu(
-        selectedThreadEntries.map(({ thread }) => thread),
-        updateThreadMetadata,
-      );
+      const muteChoices = chatNotificationMenu(threads, updateThreadMetadata);
       const clicked = await api.contextMenu.show(
         [
           ...muteChoices.map(({ item }) => item),
@@ -2086,10 +2072,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             count,
             copyCount: selectedThreadEntries.length,
             hasRunningThread,
-            monitorCount,
+            threads,
             markUnreadCount: canMarkUnread.length,
           }).map((item) =>
-            item.id === "archive" || item.id === "delete"
+            item.id === "message" || item.id === "archive" || item.id === "delete"
               ? { ...item, disabled: item.disabled || !canOperateSelection }
               : item,
           ),
@@ -2105,6 +2091,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (clicked === "mark-read") {
         clearSelection();
         await markChatsRead(unread);
+        return;
+      }
+      if (clicked === "message") {
+        openMessageToChats(selectedThreadEntries.map(({ threadRef }) => threadRef));
         return;
       }
       if (clicked === "copy-chat-ids") {
@@ -2134,8 +2124,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       if (clicked === "archive") {
         if (appSettingsConfirmThreadArchive) {
           const confirmed = await api.dialogs.confirm(
-            archiveActionLabel(`Archive ${count} chat${count === 1 ? "" : "s"}`, monitorCount) +
-              "?",
+            archiveActionLabel(`Archive ${count} chat${count === 1 ? "" : "s"}`, ...threads) + "?",
           );
           if (!confirmed) return;
         }
@@ -2149,7 +2138,8 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
         const archiveOutcome = await archiveSelectedThreadEntries({
           entries: selectedThreadEntries,
-          archive: ({ threadRef }, onArchived) => archiveThread(threadRef, { onArchived }),
+          archive: ({ threadRef, thread }, onArchived) =>
+            archiveThread(threadRef, { onArchived, stopsMonitors: monitorsToStop(thread) }),
         });
         for (const failure of archiveOutcome.followupFailures) {
           if (isAtomCommandInterrupted(failure)) continue;
@@ -2184,10 +2174,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
       if (appSettingsConfirmThreadDelete) {
         const confirmed = await api.dialogs.confirm(
-          [
-            `Delete ${count} chat${count === 1 ? "" : "s"}?`,
-            "Their conversations are deleted. This can’t be undone.",
-          ].join("\n"),
+          chatsDeletionQuestion(
+            count,
+            selectedThreadEntries.map(({ thread }) => thread),
+          ),
           { variant: "destructive" },
         );
         if (!confirmed) return;
@@ -2318,9 +2308,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   );
 
   const attemptArchiveThread = useCallback(
-    async (threadRef: ScopedThreadRef) => {
+    async (threadRef: ScopedThreadRef, stopsMonitors: ReadonlyArray<string>) => {
       if (!checkTaskPermission(threadRef.environmentId)) return;
-      const result = await archiveThread(threadRef);
+      const result = await archiveThread(threadRef, { stopsMonitors });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
         toastManager.add(
@@ -2488,7 +2478,12 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           ...chatWindowMenuItems(),
           ...linkItems,
           ...(thread.branch
-            ? [{ id: "new-thread-on-branch", label: `New chat on ${thread.branch}` }]
+            ? [
+                {
+                  id: "new-thread-on-branch",
+                  label: `New chat on ${privateLabel("Branch", thread.branch, thread.branch)}`,
+                },
+              ]
             : []),
           { id: "rename", label: "Rename chat", disabled: !canOperateThread },
           ...muteChoices.map(({ item }) => item),
@@ -2608,7 +2603,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           );
           return;
         }
-        copyPathToClipboard(threadWorkspacePath, { path: threadWorkspacePath });
+        void copyNavigationName("Path", threadWorkspacePath);
         return;
       }
       if (clicked === "copy-thread-id") {
@@ -2642,7 +2637,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     [
       appSettingsConfirmThreadDelete,
       privateLabel,
-      copyPathToClipboard,
       copyThreadIdToClipboard,
       openBeside,
       navigateToThread,

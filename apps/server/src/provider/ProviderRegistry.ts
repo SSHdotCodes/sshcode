@@ -38,6 +38,7 @@ import {
   type ModelSelection,
   type ServerProvider,
   type ServerProviderAccountLoad,
+  type ServerSettings as ServerSettingsType,
   type ServerProviderIncident,
   type ServerProviderRecentFailure,
   type ServerProviderUpdateState,
@@ -65,6 +66,7 @@ import * as HarnessDefaultsService from "../harnessDefaults/HarnessDefaultsServi
 import * as ProjectionStoreV2 from "../orchestration-v2/ProjectionStore.ts";
 import { applyHarnessDefaults, resolveTurnModelSelection } from "./harnessDefaults.ts";
 import { usageWindowsForModel } from "@t3tools/shared/accountBalance";
+import { withAnnouncedReset } from "@t3tools/shared/usageLimits";
 import { parseSemver } from "@t3tools/shared/semver";
 import { markSupersededModelsLegacy } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -80,6 +82,7 @@ import {
 } from "./unavailableModels.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import {
@@ -124,6 +127,7 @@ export class ProviderRegistry extends Context.Service<
      * instances of the same driver) and disambiguate via `instanceId`.
      */
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    readonly setAnnouncedResetCheckFailure?: (at: string | undefined) => Effect.Effect<void>;
     /** Fail closed when activity can't be determined. */
     /** Invalidate a single account's model discovery without touching a live chat. */
     readonly refreshModelMetadata?: Effect.Effect<void>;
@@ -2465,6 +2469,8 @@ export const layer = Layer.effect(
       );
     });
 
+    let announcedResetCheckFailedAt: string | undefined;
+    let announcedResets: ServerSettingsType["announcedResets"] = {};
     // Everything the last presented list was made from. With dozens of agents working it is read
     // several times a second, and making it walks every model of every account.
     let lastPresented:
@@ -2487,6 +2493,8 @@ export const layer = Layer.effect(
           defaults,
           unavailable,
           releasesRevision,
+          announcedResets,
+          announcedResetCheckFailedAt,
           // A refusal ends with time alone.
           Math.floor(now / PRESENTED_FOR_MS),
         ];
@@ -2495,7 +2503,15 @@ export const layer = Layer.effect(
         const presented = markSupersededModelsLegacy(
           markUnavailableModels(applyHarnessDefaults(providers, defaults), unavailable, now),
         );
-        const presentedProviders = presentReleases(presented);
+        const presentedProviders = presentReleases(presented).map((provider) => {
+          const usageLimits =
+            provider.usageLimits &&
+            withAnnouncedReset(provider.usageLimits, announcedResets[provider.driver], now);
+          if (announcedResetCheckFailedAt && provider.driver === "codex" && usageLimits) {
+            return { ...provider, usageLimits: { ...usageLimits, announcedResetCheckFailedAt } };
+          }
+          return usageLimits === provider.usageLimits ? provider : { ...provider, usageLimits };
+        });
         lastPresented = { from, providers: presentedProviders };
         return presentedProviders;
       });
@@ -2599,6 +2615,18 @@ export const layer = Layer.effect(
         );
         return [...running, ...started];
       });
+    const publicSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    if (Option.isSome(publicSettings)) {
+      const heard = (settings: Pick<ServerSettingsType, "announcedResets">) =>
+        Effect.gen(function* () {
+          if (Equal.equals(settings.announcedResets, announcedResets)) return;
+          announcedResets = settings.announcedResets;
+          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+        });
+      const changes = yield* publicSettings.value.subscribeChanges;
+      yield* publicSettings.value.getProviderPolicy.pipe(Effect.flatMap(heard), Effect.ignore);
+      yield* changes.pipe(Stream.runForEach(heard), Effect.forkScoped);
+    }
     yield* startProviderIncidentPolling({
       getProviders: Ref.get(providersRef),
       setProviderIncidents,
@@ -2606,6 +2634,12 @@ export const layer = Layer.effect(
 
     return {
       getProviders: getPresentedProviders,
+      setAnnouncedResetCheckFailure: (at) =>
+        Effect.gen(function* () {
+          if (announcedResetCheckFailedAt === at) return;
+          announcedResetCheckFailedAt = at;
+          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+        }),
       refreshModelMetadata: Effect.void,
       noteRelease,
       refreshHarnessModels: (id: ProviderInstanceId) =>

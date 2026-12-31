@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { subagentActivityLine } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveThreadRelationshipGraph } from "@t3tools/client-runtime/state/thread-relationships";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { createRelatedThreadShellsSelector } from "./relatedThreadShells";
@@ -30,6 +31,28 @@ describe("createRelatedThreadShellsSelector", () => {
     const pick = select();
     const before = pick([shell({ replyPreview: "Reading" })]);
     expect(pick([shell({ replyPreview: "Writing" })])).toBe(before);
+  });
+
+  it("updates a team search when the last of 100 chats changes its activity", () => {
+    const children = Array.from({ length: 100 }, (_, index) =>
+      shell({ id: ThreadId.make(`child-${index}`), replyPreview: "Reading" }),
+    );
+    const pick = createRelatedThreadShellsSelector(
+      { environmentId, threadId },
+      new Set(children.map((child) => child.id)),
+      (child) => subagentActivityLine(child.source),
+    );
+    const before = pick(children);
+    const changeLast = (replyPreview: string) => [
+      ...children.slice(0, -1),
+      shell({ id: children.at(-1)!.id, replyPreview }),
+    ];
+    expect(pick(changeLast("Reading "))).toBe(before);
+    const matches = pick(changeLast("Testing")).filter((child) =>
+      subagentActivityLine(child.source)?.includes("Testing"),
+    );
+    expect(matches.map((child) => child.id)).toEqual(["child-99"]);
+    expect(pick(children)).toEqual(before);
   });
 
   it("drops every expired retry from the running count after a fresh shell snapshot", () => {

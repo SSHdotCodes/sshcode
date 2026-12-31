@@ -687,7 +687,7 @@ export type OrchestratorMcpThreadReadInput = typeof OrchestratorMcpThreadReadInp
 /**
  * Services, other computers and outside MCP clients always fill every required-looking field. A
  * chat's agent gets defaults and ids left out unless it asks for `includeDetails`, and only the
- * chat's id, title and status past the first page.
+ * chat's status past the first page.
  */
 export const OrchestratorMcpThreadDetail = Schema.Struct({
   ...ThreadBackgroundFields,
@@ -800,11 +800,13 @@ export type OrchestratorMcpThreadSearchInput = typeof OrchestratorMcpThreadSearc
 export const OrchestratorMcpThreadSearchMatch = Schema.Struct({
   threadId: ThreadId,
   title: Schema.String,
+  /** Present when part of the query matched the chat's model. */
+  model: Schema.optionalKey(Schema.String),
   /** When the message was written, else the chat's last activity. */
   at: Schema.optionalKey(IsoDateTime),
   /**
    * `assistant` is the chat's own agent, `agent` another one that wrote into the chat. Omitted,
-   * with the two below, when the title or workspace matched and no message did.
+   * with itemId when only chat metadata matched. A short snippet can explain the match.
    */
   by: Schema.optionalKey(Schema.Literals(["user", "assistant", "agent", "system"])),
   snippet: Schema.optionalKey(Schema.String),
@@ -1031,6 +1033,12 @@ export const OrchestratorMcpSaveScheduledTaskInput = Schema.Struct({
 export type OrchestratorMcpSaveScheduledTaskInput =
   typeof OrchestratorMcpSaveScheduledTaskInput.Type;
 
+export const SCHEDULED_TASK_HELD = "held until the bot resumes";
+export const ScheduledTaskMcpRunStatus = Schema.Literals([
+  ...ScheduledTaskRunStatus.literals,
+  SCHEDULED_TASK_HELD,
+]);
+
 /** Summary of a scheduled task returned by the schedule/list/update tools. */
 export const OrchestratorMcpScheduledTask = Schema.Struct({
   scheduledTaskId: ScheduledTaskId,
@@ -1042,7 +1050,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   boundThreadId: Schema.NullOr(ThreadId),
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
-  lastRunStatus: ScheduledTaskRunStatus,
+  lastRunStatus: ScheduledTaskMcpRunStatus,
   /** Legacy field. New replies point to the owner-only task view. */
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
@@ -1195,7 +1203,7 @@ const OrchestratorMcpAskUserQuestion = Schema.Struct({
   }),
   options: Schema.optional(Schema.Array(OrchestratorMcpAskUserOption)).annotate({
     description:
-      'Choices to pick from; the user can always write their own answer instead. Put the one you recommend first, ending its label with "(Recommended)". Omit for a free-text question.',
+      'Choices; the user can always write their own answer. Put the one you recommend first, its label ending in "(Recommended)". Omit for a free-text question.',
   }),
   multiSelect: Schema.optional(Schema.Boolean).annotate({
     description: "Let the user pick more than one option.",
@@ -1215,7 +1223,7 @@ export const OrchestratorMcpAskUserInput = Schema.Struct({
     Schema.isMaxLength(4),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId).annotate({
-    description: "Reuse when retrying a call that lost its result, so the user sees one card.",
+    description: "Reuse to retry a call that lost its result: one card is shown.",
   }),
 });
 export type OrchestratorMcpAskUserInput = typeof OrchestratorMcpAskUserInput.Type;

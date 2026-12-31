@@ -14,7 +14,8 @@ import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 
-import type { ConnectionRegistration } from "../connection/catalog.ts";
+import type { ConnectionProfile, ConnectionRegistration } from "../connection/catalog.ts";
+import type { ConnectionProfileStore } from "../connection/profileStore.ts";
 import type { DeferredShellSnapshot } from "../state/shellPullRequests.ts";
 import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
 
@@ -80,6 +81,12 @@ export class ConnectionRegistrationStore extends Context.Service<
       environmentId: EnvironmentId,
       routes: ReadonlyArray<PersistedConnectionTarget>,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    /** Saves the reported addresses and the routes that name them in one write. */
+    readonly setLearnedRoutes?: (
+      environmentId: EnvironmentId,
+      routes: ReadonlyArray<PersistedConnectionTarget>,
+      changedProfiles: ReadonlyArray<ConnectionProfile>,
+    ) => Effect.Effect<void, ConnectionPersistenceError>;
     /** Forgets the environment and every route it had. */
     readonly remove: (
       environmentId: EnvironmentId,
@@ -90,6 +97,20 @@ export class ConnectionRegistrationStore extends Context.Service<
     ) => Effect.Effect<void, ConnectionPersistenceError>;
   }
 >()("@t3tools/client-runtime/platform/persistence/ConnectionRegistrationStore") {}
+
+export const saveLearnedRoutes = Effect.fnUntraced(function* (
+  registrations: ConnectionRegistrationStore["Service"],
+  profiles: ConnectionProfileStore["Service"],
+  environmentId: EnvironmentId,
+  routes: ReadonlyArray<PersistedConnectionTarget>,
+  changedProfiles: ReadonlyArray<ConnectionProfile>,
+) {
+  if (registrations.setLearnedRoutes)
+    return yield* registrations.setLearnedRoutes(environmentId, routes, changedProfiles);
+  // With separate stores, a route should only become visible once its address is saved.
+  for (const profile of changedProfiles) yield* profiles.put(profile);
+  yield* registrations.setRoutes(environmentId, routes);
+});
 
 export interface ShellPreviewCounts {
   readonly visibleChats: number;
@@ -170,6 +191,8 @@ export class EnvironmentCacheStore extends Context.Service<
     readonly removeThread: (
       environmentId: EnvironmentId,
       threadId: ThreadId,
+      /** A lookup miss clears the cache but cannot discard local edits. */
+      cause?: "event" | "miss",
     ) => Effect.Effect<void, ConnectionPersistenceError>;
     /**
      * The last complete server configuration. This deliberately includes provider

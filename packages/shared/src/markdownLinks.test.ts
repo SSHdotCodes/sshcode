@@ -13,9 +13,11 @@ import { startCpuTimer } from "./testing/cpuTime.ts";
 
 import {
   inlineCodeFilePathCandidate,
+  findFileLocations,
   repositoryRootHref,
   inlineCodeUrlHref,
   linkInlineCodeUrls,
+  markdownWithSpacedFileLinks,
   isMarkdownFileLinkLabel,
   parseMarkdownFileLink,
 } from "./markdownLinks.ts";
@@ -61,6 +63,14 @@ describe("inlineCodeFilePathCandidate", () => {
     ["Dockerfile:3–9", "Dockerfile:3–9"],
     ["127.0.0.1:80-90", null],
     ["src/a.ts:12-", null],
+    ["src/a b/file.ts:12:4", "src/a b/file.ts:12:4"],
+    ["./src/test file.ts:12", "./src/test file.ts:12"],
+    ["src/a b/file.ts:12-20", "src/a b/file.ts:12-20"],
+    ["read src/a.ts:12:4", null],
+    ["./bin/check src/a.ts:12", null],
+    ["tools/check --file src/a.ts:12", null],
+    ["node src/a.ts:12", null],
+    ["tools/run src/a.ts", null],
     ["node.meta", null],
     ["Recorded evidence here: /tmp/image.png", null],
     ["origin/main", null],
@@ -639,5 +649,138 @@ describe("linkInlineCodeUrls", () => {
     expect(linkInlineCodeUrls("`en.wikipedia.org/wiki/Foo_(bar)`")).toBe(
       "[`en.wikipedia.org/wiki/Foo_(bar)`](https://en.wikipedia.org/wiki/Foo_%28bar%29)",
     );
+  });
+});
+
+describe("markdownWithSpacedFileLinks", () => {
+  it("writes paths with spaces as Markdown reads them", () => {
+    const markdown =
+      "[a](/Users/me/My Project/a.md:4) and ![b](docs/My Charts (new)/b.png), [c](c.md)";
+    expect(markdownWithSpacedFileLinks(markdown)).toBe(
+      "[a](</Users/me/My Project/a.md:4>) and ![b](<docs/My Charts (new)/b.png>), [c](c.md)",
+    );
+    expect(extractMarkdownLinkHrefs(markdown)).toEqual([
+      "/Users/me/My Project/a.md:4",
+      "docs/My Charts (new)/b.png",
+      "c.md",
+    ]);
+  });
+
+  it("keeps consecutive spaces in file names", () => {
+    const markdown = "[plan](docs/My  Notes/plan.md)";
+    expect(markdownWithSpacedFileLinks(markdown)).toBe("[plan](<docs/My  Notes/plan.md>)");
+    expect(extractMarkdownLinkHrefs(markdown)).toEqual(["docs/My  Notes/plan.md"]);
+  });
+
+  it("keeps a valid Markdown title out of a file path", () => {
+    const markdown = "[plan](./docs/plan.md 'Title') ![picture](./a.png (version 2))";
+    expect(markdownWithSpacedFileLinks(markdown)).toBe(markdown);
+    expect(extractMarkdownLinkHrefs(markdown)).toEqual(["./docs/plan.md", "./a.png"]);
+  });
+
+  it("leaves code, prose, web addresses and what already works alone", () => {
+    for (const markdown of [
+      "`[a](/x y/a.md)`",
+      "```\n[a](/x y/a.md)\n```",
+      "[1](see section 3.2), [a](yes and/or no)",
+      "[w](https://example.com/a b/c.md)",
+      "[t](</x y/a.md>) and [t](/x/a.md 'A title')",
+      "[open](/x y/a.md\nand more)",
+      "f](/x y/a.md)",
+    ])
+      expect(markdownWithSpacedFileLinks(markdown)).toBe(markdown);
+  });
+});
+
+describe("commands and sentences that end in a file location", () => {
+  it.each([
+    "./node_modules/.bin/vitest src/foo.test.ts:12",
+    "node_modules/.bin/vp test run src/a.test.ts:88",
+    "./gradlew test src/a.kt:12",
+    "../tools/check src/a.ts:12",
+    "tools/run -p src/a.ts:12",
+    "node_modules/test src/a.ts:12",
+    "/work/runner.sh src/a.ts:12",
+    "library/node.js:18",
+    "mysql/db.internal:3306",
+    "Mt/St.Luke:12",
+    "scripts/check.sh src/a.ts:12",
+    "src/a.ts and src/b.ts:12",
+  ])("leaves %s as written", (text) => {
+    expect(inlineCodeFilePathCandidate(text)).toBeNull();
+  });
+});
+
+describe("file locations in answers", () => {
+  it("keeps balanced route segments inside an unquoted file location", () => {
+    const paths = ["app/[slug]/page.tsx:12", "docs/[[...id]]/index.ts:6"];
+    expect(findFileLocations(paths.join(" and ")).map(({ path }) => path)).toEqual(paths);
+    expect(findFileLocations("[src/other.ts:12](docs/readme.md) src/[broken/file.ts:3")).toEqual(
+      [],
+    );
+  });
+
+  it("gives the exact offsets inside prose, quotes and backticks", () => {
+    const text =
+      'Read src/a.ts:12: then `src/b.test.ts:7:3-10:2`, "/work/My Cool Project/src/a.ts:12" and **lib/c.kt:12-20**。';
+    const places = findFileLocations(text);
+    expect(places.map(({ path }) => path)).toEqual([
+      "src/a.ts:12",
+      "src/b.test.ts:7:3-10:2",
+      "/work/My Cool Project/src/a.ts:12",
+      "lib/c.kt:12-20",
+    ]);
+    for (const { start, end, path } of places) expect(text.slice(start, end)).toBe(path);
+  });
+  it.each([
+    "See /work/My Cool Project/src/a.ts:12 first.",
+    "Ambiguous src/a b/file.ts:12.",
+    "Run ./gradlew test src/a.kt:12",
+    "Try scripts/check.sh src/a.ts:12",
+    "./src/a.ts:12 --update",
+    'See "src/one.ts and src/two.ts:4"',
+    "`./node_modules/.bin/vitest src/foo.test.ts:12`",
+    "a.ts:12 src/a.ts src/a:14 src/a.ts:0",
+    "library/node.js:18, Mt/St.Luke:12 and mysql/db.internal:3306",
+    "www.example.com/src/x.ts:3 https://docs.test/src/a.ts:12",
+    "~~~ts\nsrc/file.ts:12\n~~~",
+    "```ts\nsrc/file.ts:12\n```",
+  ])("ignores ambiguous or literal text %s", (text) => expect(findFileLocations(text)).toEqual([]));
+
+  it("reads the cells of a table row on their own", () => {
+    expect(findFileLocations("| lib/tool | src/a.ts:12 |").map(({ path }) => path)).toEqual([
+      "src/a.ts:12",
+    ]);
+  });
+
+  it.each([
+    ['| " | src/middle.ts:7 | " |', ["src/middle.ts:7"]],
+    ["'left | src/middle.ts:7 | right'", ["src/middle.ts:7"]],
+    ['| "src/a | b/file.ts:12" | src/real.ts:2 |', ["src/real.ts:2"]],
+    ["| src/ | file.ts:12 | src/a.ts:2 | --flag |", ["src/a.ts:2"]],
+    ["| ./tool \\| src/skip.ts:1 | src/real.ts:2 |", ["src/real.ts:2"]],
+    ["| ./tool \\\\| src/real.ts:2 |", ["src/real.ts:2"]],
+    ["| prefix\\|src/skip.ts:1 | src/real.ts:2 |", ["src/real.ts:2"]],
+    ["| `echo foo | src/skip.ts:2 now` | src/real.ts:2 |", ["src/real.ts:2"]],
+    ["| ``a ` | src/skip.ts:1 now`` | src/real.ts:2 |", ["src/real.ts:2"]],
+    ['| "`a|b`src/skip.ts:1" | src/real.ts:2 |', ["src/real.ts:2"]],
+    ["```md\n| src/skip.ts:1 |\n```\n| src/real.ts:2 |", ["src/real.ts:2"]],
+  ] as const)("keeps file locations in their own cell in %s", (row, expected) => {
+    const locations = findFileLocations(row);
+    expect(locations.map(({ path }) => path)).toEqual(expected);
+    for (const { start, end, path } of locations) expect(row.slice(start, end)).toBe(path);
+  });
+  it("knows data, schema and shader files too", () => {
+    const text = "Compare db/schema.prisma:4, data/runs.csv:7 and gpu/blur.metal:31.";
+    expect(findFileLocations(text).map(({ path }) => path)).toEqual([
+      "db/schema.prisma:4",
+      "data/runs.csv:7",
+      "gpu/blur.metal:31",
+    ]);
+  });
+  it("keeps adjacent paths separate with CJK punctuation", () => {
+    expect(
+      findFileLocations("（src/a.ts:12）、src/b.py:13，src/c.go:14。").map(({ path }) => path),
+    ).toEqual(["src/a.ts:12", "src/b.py:13", "src/c.go:14"]);
   });
 });

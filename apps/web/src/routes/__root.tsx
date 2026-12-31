@@ -26,6 +26,7 @@ import {
   RelayClientInstallDialog,
   RemoteLinkInviteDialogHost,
   UseInAnotherAppDialogHost,
+  UnsavedFileSaves,
 } from "../components/LazyRootDialogs";
 import { ChatSurfaceHost } from "../components/chat/ChatSurfaceHost";
 import { CommandPalette } from "../components/CommandPaletteHost";
@@ -43,6 +44,7 @@ import { markServerReached } from "../lib/serverRetry";
 import { DesktopEarlyLaunchReconnect } from "../components/desktop/DesktopEarlyLaunchReconnect";
 import { OutsideAgentPrompt } from "../components/OutsideAgentPrompt";
 import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
+import { ExpiringAllowanceNotice } from "../components/ExpiringAllowanceNotice";
 import { LimitPaceWarning } from "../components/LimitPaceWarning";
 import { ModelManagerNotice } from "../components/ModelManagerNotice";
 import { DesktopUpdateLaunchNotice } from "../components/sidebar/updateEverythingRun";
@@ -71,8 +73,10 @@ import {
   ToastProvider,
   toastManager,
 } from "../components/ui/toast";
+import { toastPositionForPath } from "../components/ui/toast.logic";
 import { isElectron } from "../env";
 import { ChatWindowsCoordinator } from "../chatWindow/ChatWindowsCoordinator";
+import { usePrivacyMode } from "../hooks/usePrivacyMode";
 import { useClientSettings } from "../hooks/useSettings";
 import { migrateFollowUpBehaviorToSteer } from "../forkMigrations";
 import {
@@ -107,6 +111,7 @@ import {
 import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { installDesktopEditHistory } from "../lib/desktopEditHistory";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
+import { installFullscreenVideoFocus } from "../lib/fullscreenVideoFocus";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
 export const Route = createRootRoute({
@@ -178,8 +183,10 @@ function RootRouteNotFoundView() {
 }
 
 function RootRouteView() {
+  const hideNames = usePrivacyMode();
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
   useEffect(() => installDesktopEditHistory(window.desktopBridge), []);
+  useEffect(installFullscreenVideoFocus, []);
   useEffect(() => markServerReached(), []);
   useEffect(() => {
     void migrateFollowUpBehaviorToSteer().catch((error: unknown) => {
@@ -231,8 +238,8 @@ function RootRouteView() {
   // and other startup dialogs suspended until setup finishes.
   if (pathname === "/welcome") {
     return (
-      <ToastProvider>
-        <AnchoredToastProvider>
+      <ToastProvider hideNames={hideNames}>
+        <AnchoredToastProvider hideNames={hideNames}>
           <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
           <AppearanceSync />
           <EnvironmentThemeSync />
@@ -277,8 +284,8 @@ function RootRouteView() {
   // decision is known, so a fresh install renders nothing (not the shell,
   // not a flash of threads) before landing on the welcome wizard.
   return (
-    <ToastProvider>
-      <AnchoredToastProvider>
+    <ToastProvider hideNames={hideNames} position={toastPositionForPath(pathname)}>
+      <AnchoredToastProvider hideNames={hideNames}>
         <DocumentTitleSync readPrimaryServerConfig={primaryEnvironmentAuthenticated} />
         <AppearanceSync />
         <EnvironmentThemeSync />
@@ -306,6 +313,7 @@ function RootRouteView() {
           <AutoModelSwitchSeed />
           <SharedChoicesSync />
           <DraftSyncCoordinator />
+          <UnsavedFileSaves />
           <MenuBarStatusCoordinator />
           <KeepAwakeCoordinator />
           <ReopenClosedViewShortcut />
@@ -323,9 +331,10 @@ function RootRouteView() {
           ) : null}
           {primaryEnvironmentAuthenticated ? <ProviderUpdateLaunchNotification /> : null}
           {primaryEnvironmentAuthenticated ? <LimitPaceWarning /> : null}
+          {primaryEnvironmentAuthenticated ? <ExpiringAllowanceNotice /> : null}
           {primaryEnvironmentAuthenticated ? <ModelManagerNotice /> : null}
           {isElectron ? <DesktopUpdateLaunchNotice /> : null}
-          {isElectron ? <SettingsRepairNotice /> : null}
+          <SettingsRepairNotice />
           {appShell}
           {/* Above the router: a theme draft is judged by walking the app, so the
               editor has to survive navigation away from settings. */}

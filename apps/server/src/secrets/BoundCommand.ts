@@ -53,8 +53,10 @@ def secret_variants(value):
 def verify_destination(command,item):
     if not command or item.get('kind') not in ('command','job','service','mcp') or item.get('device') not in ('Mac','Remote'): raise ValueError()
     if any('\0' in a for a in command) or not os.path.isabs(command[0]): raise ValueError()
-    if os.path.realpath(command[0])!=item['target']: raise ValueError()
-    if any(re.search(r'(?:^|[^\w-])(?:claude(?:agent|-code)?|codex)(?=$|[^\w-])',a,re.I) for a in command): raise ValueError()
+    # An approved link runs under its own name while it leads where it did when it was approved.
+    real,resolved=os.path.realpath(command[0]),item.get('resolved')
+    if real!=(resolved or item['target']) or (resolved and command[0]!=item['target']): raise ValueError()
+    if any(re.search(r'(?:^|[^\w-])(?:claude(?:agent|-code)?|codex)(?=$|[^\w-])',a,re.I) for a in [real,*command]): raise ValueError()
     if item.get('fileTemplate') is not None and item.get('delivery')!='file': raise ValueError()
     if item.get('optionsDigest') is not None and item['kind']!='mcp': raise ValueError()
     digest=hashlib.sha256()
@@ -73,7 +75,7 @@ def private_exec(command,bindings):
         verify_destination(command,item)
         if item['variable'] in bound_vars: raise ValueError()
         bound_vars.add(item['variable'])
-    command=[bindings[0]['target'],*command[1:]]
+    command=[next((b['target'] for b in bindings if b.get('resolved')),bindings[0]['target']),*command[1:]]
     # No caller-selected working directory, executable search path, package
     # registry, proxy, startup hook or interpreter configuration.
     home=pwd.getpwuid(os.getuid()).pw_dir

@@ -59,11 +59,16 @@ export const EMPTY_TERMINAL_OUTPUT: TerminalOutputState = {
 /** The default tail kept for one running command, in UTF-16 code units. */
 export const TERMINAL_OUTPUT_TAIL_CHARS = 64 * 1024;
 
+export const TERMINAL_OUTPUT_MAX_SPANS = 2_000;
+
 /** Lines that cursor movement can still reach; older output is fixed. */
 const LIVE_LINES = 64;
 
 // Longest fragment we will hold waiting for an escape sequence to finish.
 const MAX_PENDING_ESCAPE = 64;
+
+// Redrawing a line reads all of it for every tab. In a longer one a tab stays one plain character.
+const MAX_TABBED_REDRAW = 4_096;
 
 const ESC = "\u001b";
 
@@ -75,6 +80,8 @@ function sgr(pen: string): string {
 const lineLengths = new WeakMap<Line, number>();
 
 function lineLength(line: Line): number {
+  // Most lines have only one style. Their text already stores the length.
+  if (line.length <= 1) return line[0]?.text.length ?? 0;
   const cached = lineLengths.get(line);
   if (cached !== undefined) return cached;
   let length = 0;
@@ -152,6 +159,11 @@ function writeLine(line: Line, col: number, text: string, pen: string): Line {
   pushRun(runs, { pen, text });
   for (const run of sliceLine(line, col + text.length, length)) pushRun(runs, run);
   return runs;
+}
+
+/** Columns from `col` to the next tab stop, in a line where a tab counts as one column. */
+function toTabStop(col: number, lastTab: number): number {
+  return 8 - ((col - lastTab - 1) % 8);
 }
 
 /** Erase in line: 0 cursor to end, 1 start to cursor, 2 whole line. */
@@ -367,14 +379,61 @@ class Terminal {
     this.saved = screen.saved;
   }
 
+  /**
+   * A tab counts as one column. Before `count` columns from the cursor change, the tabs among
+   * them become the blanks they show, so the text behind them stays in its place.
+   */
+  openTabs(count: number): void {
+    const line = this.lines[this.row];
+    if (!line) return;
+    let length = lineLength(line);
+    if (length > MAX_TABBED_REDRAW) return;
+    const end = this.col + count;
+    if (!sliceLine(line, this.col, end, true).some((run) => run.text.includes("\t"))) return;
+    let col = 0;
+    let lastTab = -1;
+    let savedCol = this.saved?.row === this.row ? this.saved.col : 0;
+    const runs = line.map(({ pen, text }) => {
+      let out = "";
+      let from = 0;
+      for (let tab = text.indexOf("\t"); tab !== -1; tab = text.indexOf("\t", from)) {
+        out += text.slice(from, tab);
+        col += tab - from;
+        from = tab + 1;
+        const width = toTabStop(col, lastTab);
+        const open = col >= this.col && col < end && length <= MAX_TABBED_REDRAW;
+        if (open) length += width - 1;
+        if (open && savedCol > col) savedCol += width - 1;
+        out += open ? " ".repeat(width) : "\t";
+        col += open ? width : 1;
+        lastTab = col - 1;
+      }
+      col += text.length - from;
+      return { pen, text: out + text.slice(from) };
+    });
+    this.lines[this.row] = runs;
+    if (this.saved?.row === this.row) this.saved = { row: this.row, col: savedCol };
+  }
+
   write(text: string): void {
     this.reachRow();
     let line = this.lines[this.row]!;
+    // A fresh log line needs neither a copy nor an entry in the ownership set.
+    // A later write can copy it just like a line from the previous chunk.
+    if (line.length === 0 && this.col === 0 && text.length <= this.maxChars) {
+      this.lines[this.row] = [{ pen: this.pen, text }];
+      this.col = text.length;
+      return;
+    }
+    if (this.col < lineLength(line)) {
+      this.openTabs(text.length);
+      line = this.lines[this.row]!;
+    }
     const length = lineLength(line);
     if (this.col === length && this.owned.has(line)) {
       // Printing at the end of a line this feed already copied: extend it in place.
       pushRun(line as Array<Run>, { pen: this.pen, text });
-      lineLengths.set(line, length + text.length);
+      if (line.length > 1) lineLengths.set(line, length + text.length);
     } else {
       line = writeLine(line, this.col, text, this.pen);
       this.owned.add(line);
@@ -392,7 +451,7 @@ class Terminal {
     }
     // A line keeps only its last `maxChars` columns, trimmed on every write so the
     // result never depends on how the output was split into chunks.
-    let current = lineLength(line);
+    const current = lineLength(line);
     if (current > this.maxChars) {
       let removed = current - this.maxChars;
       if (!this.owned.has(line)) {
@@ -406,14 +465,13 @@ class Terminal {
         trimLineStart(line as Array<Run>, 1);
         removed += 1;
       }
-      current -= removed;
+      if (line.length > 1) lineLengths.set(line, current - removed);
       this.dropped = true;
       this.col = Math.max(0, this.col - removed);
       if (this.saved !== null && this.saved.row === this.row) {
         this.saved = { ...this.saved, col: Math.max(0, this.saved.col - removed) };
       }
     }
-    lineLengths.set(line, current);
     this.lines[this.row] = line;
   }
 
@@ -511,6 +569,15 @@ class Terminal {
         return this.moveToRow(count - 1, Math.max(1, numbers[1] || 1) - 1);
       case "d":
         return this.moveToRow(count - 1, this.col);
+      case "X": {
+        // Erase characters in place. Columns past the written line are already blank.
+        this.openTabs(count);
+        const line = this.lines[this.row];
+        if (!line) return;
+        const width = Math.min(count, lineLength(line) - this.col);
+        if (width > 0) this.lines[this.row] = writeLine(line, this.col, " ".repeat(width), "");
+        return;
+      }
       case "K":
         if (this.row >= this.lines.length) return;
         this.lines[this.row] = eraseLine(this.lines[this.row]!, this.col, numbers[0] ?? 0);
@@ -567,10 +634,29 @@ class Terminal {
     };
     for (let index = 0; index < input.length; index += 1) {
       const code = input.charCodeAt(index);
-      // Printable text, including tabs, is batched into one write.
-      if (code === 0x09 || (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))) {
+      if (code === 0x09) {
+        // Append ordinary tabs verbatim. Over existing text a tab skips to the next field.
+        const appends = () => {
+          const length = lineLength(this.lines[this.row] ?? []);
+          return this.col >= length || length > MAX_TABBED_REDRAW;
+        };
+        if (appends()) continue;
+        flush(index);
+        printable = index;
+        if (appends()) continue;
+        const text = this.lines[this.row]!.map((run) => run.text).join("");
+        // A literal tab in the original line already reaches the next stop.
+        let width = toTabStop(this.col, text.slice(0, this.col).lastIndexOf("\t"));
+        do {
+          const tab = text.slice(this.col, this.col + width).indexOf("\t");
+          this.moveTo(this.row, this.col + (tab === -1 ? width : tab + 1));
+          width = 8;
+          printable++;
+        } while (this.col < text.length && input.charCodeAt(printable) === 0x09);
+        index = printable - 1;
         continue;
       }
+      if (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f)) continue;
       flush(index);
       printable = index + 1;
       if (code === 0x0a) this.newline();
@@ -934,7 +1020,7 @@ function spanStyle(pen: string, palette: ReadonlyArray<string>): TerminalSpanSty
 export function terminalOutputSpans(
   text: string,
   palette: ReadonlyArray<string>,
-  maxSpans = 2_000,
+  maxSpans = TERMINAL_OUTPUT_MAX_SPANS,
 ): ReadonlyArray<TerminalSpan> {
   const spans: Array<TerminalSpan> = [];
   const styles = new Map<string, TerminalSpanStyle | null>();

@@ -67,8 +67,14 @@ without reading message text.
 **Best models for you** uses the last 30 days of recorded usage. Quality combines public benchmarks
 and rated subagent tasks. Its headline shows one benchmark. The percentages compare the overall
 quality score. Value compares models within 15% of the top quality score by quality per
-estimated task dollar. Speed estimates how long it takes to generate benchmark output. Budget pick
-favors quality among routes costing up to $0.10 per million output tokens, including input and cache.
+estimated task dollar. Budget pick favors quality among routes costing up to $0.10 per million
+output tokens, including input and cache.
+
+Speed compares models with at least 80% of the top quality score. Your timings come first once
+a model has 30 timed answers and 20,000 output tokens. Public estimates fill any gaps. A model
+that writes fewer tokens can finish the same benchmark tasks sooner.
+
+Hidden models are left out. When you can use a replacement, the older version drops out.
 
 For a subscription, the model estimate allocates the monthly fee by its share of the account’s
 API-priced work. Missing usage or prices can move the estimate. On web or desktop, open the extra
@@ -116,12 +122,26 @@ Claude resets are not available when the server runs on macOS, where Claude keep
 Keychain. On narrow screens, numbered rows below
 the bar show each account's quota, countdown, and credits. Tap a row to open its details.
 
+On web and desktop, expand **Upcoming resets** to see each account’s next
+reset for each limit, soonest first. The list follows the computer and provider
+filters and skips limits without a known future reset. Select a row to jump to its plan.
+
+If OpenAI announces an early reset, choose **Early Codex reset?** and select today or tomorrow
+to include it in the forecast. Choose **Not coming** to undo it. **Look for the post on X**
+is off by default. Turning it on uses your Codex account to search the web periodically for
+announcements from OpenAI. It can miss a post, especially one from an individual.
+
 **Last week by now** shows what was left of the same account at this point of its last week, from a reading
 seven days earlier. It uses the most recent reading at or before that point, up to 30 minutes
 earlier. The line stays hidden if the readings or weekly resets cannot be matched.
 
 The same account signed in on more than one computer, or reported by a hub as well, counts once.
 Use the computer menu to see one computer's limits.
+
+On web and desktop, a notice says when paid allowance is about to go unused: a weekly or
+monthly limit that resets within 12 hours and would still have a quarter or more left at the
+current pace, or a banked reset that expires within a day. It covers all accounts of the main
+computer in one notice. Once dismissed, it stays away until the next period.
 
 When a machine has an rclone remote named `gdrive:`, a **Storage** card after the plan cards shows
 how much of that Google Drive is used, how much is in its trash, and when it was last checked.

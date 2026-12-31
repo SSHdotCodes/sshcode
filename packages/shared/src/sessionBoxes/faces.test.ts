@@ -43,6 +43,19 @@ describe("session box faces", () => {
 });
 
 describe("picked faces", () => {
+  it("resolves competing picks by time, then chat id, regardless of list order", () => {
+    const pick = (id: string, minute: number) => ({
+      ...chat(id, minute),
+      preferred: "topic-mobile-2",
+    });
+    const a = pick("a", 10);
+    const b = pick("b", 9);
+    const c = pick("c", 9);
+    const faces = sessionBoxFaces([a, c, b], six);
+    expect(faces.get("b")).toBe("topic-mobile-2");
+    expect([...sessionBoxFaces([b, c, a], six)]).toEqual([...faces]);
+  });
+
   it("keeps the title step's pick unless an older chat on screen has it", () => {
     const faces = sessionBoxFaces(
       [

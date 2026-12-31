@@ -1,3 +1,5 @@
+import { saveFileName } from "@t3tools/shared/saveFileName";
+
 import { environmentFetch } from "./environmentFetch";
 
 /** Save a Blob without navigating to an active document in the app's origin. */
@@ -6,7 +8,7 @@ export function downloadBlob(file: Blob, name: string): void {
   try {
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = name;
+    anchor.download = saveFileName(name);
     anchor.click();
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 30_000);

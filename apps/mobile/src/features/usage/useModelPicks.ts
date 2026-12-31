@@ -1,3 +1,4 @@
+import { createModelPickGuidanceAtom } from "@t3tools/client-runtime/state/model-picks";
 import { useAtomValue } from "@effect/atom-react";
 import { EnvironmentId, USAGE_CONTRACT_VERSION } from "@t3tools/contracts";
 import {
@@ -14,10 +15,17 @@ import { Atom } from "effect/reactivity";
 import { useMemo } from "react";
 
 import { environmentPresentations } from "../../state/presentation";
-import { subagentRankingsEnvironment } from "../../state/server";
+import { serverEnvironment, subagentRankingsEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { useUsage } from "../../state/usage";
 import { PROVIDER_LABEL } from "./usageProviders";
 import { useBenchmarkTable } from "./useBenchmarkTable";
+
+const guidanceAtom = createModelPickGuidanceAtom(
+  serverEnvironment,
+  environmentPresentations,
+  environmentSession,
+);
 
 /** Every selected environment's grades in one atom, so the hook count never changes. */
 const rankingsAtom = Atom.family((key: string) =>
@@ -39,8 +47,13 @@ const rankingsAtom = Atom.family((key: string) =>
 export function useModelPicks(
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null,
   now: number,
+  purpose: "cards" | "suggestion" = "suggestion",
 ): { readonly picks: ModelPicks | null; readonly table: ModelBenchmarkTable } {
   const window = useMemo(() => makeWindow(PICKS_WINDOW_DAYS), []);
+  // Opening a composer should not start a month of report queries.
+  const { guidance, pending } = useAtomValue(
+    guidanceAtom(purpose === "cards" ? window.sinceDay : null),
+  );
   const { selectedEnvironments } = useUsage(window, selectedEnvironmentIds);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const snapshots = useAtomValue(
@@ -63,7 +76,7 @@ export function useModelPicks(
             },
           ],
     );
-    if (environments.length === 0) return null;
+    if (pending || environments.length === 0) return null;
     const configs = selectedEnvironments.map(
       (environment) => presentations.get(environment.environmentId)?.serverConfig,
     );
@@ -75,6 +88,7 @@ export function useModelPicks(
       Object.assign(planPrices, config?.settings.usagePlanPrices ?? {});
     }
     return buildModelPicks({
+      ...guidance,
       environments,
       contractVersion: USAGE_CONTRACT_VERSION,
       providers: selectedEnvironments.flatMap((environment) =>
@@ -98,7 +112,16 @@ export function useModelPicks(
         ),
       now,
     });
-  }, [now, presentations, selectedEnvironments, snapshots, table, window.timeZone]);
+  }, [
+    guidance,
+    pending,
+    now,
+    presentations,
+    selectedEnvironments,
+    snapshots,
+    table,
+    window.timeZone,
+  ]);
 
   return { picks, table };
 }

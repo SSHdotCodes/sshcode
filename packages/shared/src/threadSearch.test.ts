@@ -3,9 +3,22 @@ import {
   compareThreadSearchOrder,
   findThreadSearchOccurrences,
   focusThreadSearchSnippet,
+  makeThreadSearchContextMatcher,
   makeThreadSearchTitleStrength,
   splitThreadSearchExcerpt,
+  threadSearchExcerpt,
 } from "./threadSearch.ts";
+
+it("matches single words inside names and words in any order, but keeps punctuation literal", () => {
+  const title = "Próject 45: Resumé";
+  expect(makeThreadSearchContextMatcher("  ")(title)).toBe(false);
+  expect(makeThreadSearchContextMatcher("OJEC")(title)).toBe(true);
+  expect(makeThreadSearchContextMatcher("resume")(title)).toBe(true);
+  expect(makeThreadSearchContextMatcher("resume!")(title)).toBe(false);
+  expect(makeThreadSearchContextMatcher("res\tpro")(title)).toBe(true);
+  expect(makeThreadSearchContextMatcher("res. pro")(title)).toBe(false);
+  expect(makeThreadSearchContextMatcher("45: re")(title)).toBe(true);
+});
 
 it("counts distinct folded title words, with prefixes for terms of three or more letters", () => {
   const titleStrength = makeThreadSearchTitleStrength("FIND black hole prompt prompt");
@@ -142,4 +155,19 @@ it("keeps original UTF-16 offsets across repeated and alternating queries", () =
   expect(findThreadSearchOccurrences("AΣ", "aσ")).toEqual([0]);
   expect(findThreadSearchOccurrences("AΣ", "Σ")).toEqual([1]);
   expect(findThreadSearchOccurrences("İ Aς", "aσ")).toEqual([2]);
+});
+
+it("explains a linked pull request and keeps both clues for a model and a message", () => {
+  const name = { source: "user" as const, messageId: null, snippet: "Notes" };
+  expect(threadSearchExcerpt(name, "notes")).toBeNull();
+  expect(threadSearchExcerpt({ ...name, matchedPullRequest: "#83" }, "PR 83")).toEqual({
+    label: "PR",
+    text: "#83",
+  });
+  const model = { ...name, matchedModel: "muse-large" };
+  expect(threadSearchExcerpt(model, "muse")).toEqual({ label: "Model:", text: "muse-large" });
+  const message = { ...model, messageId: "hit", snippet: "The latest update to the orchard" };
+  expect(threadSearchExcerpt(message, "muse orchard", true)?.text).toBe(
+    "muse-large · …the orchard",
+  );
 });

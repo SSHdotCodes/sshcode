@@ -82,7 +82,9 @@ export function GitCommitSheet({ route }: GitCommitSheetProps) {
       featureBranch,
       ...(commitMessage ? { commitMessage } : {}),
       // An excluded file can disappear from status and come back before Git stages the files.
-      ...(chosenFiles !== null ? { filePaths: selectedFiles.map((file) => file.path) } : {}),
+      ...(chosenFiles !== null
+        ? { filePaths: selectedFiles.map((file) => file.path) }
+        : { reviewedPaths: selectedFiles.map((file) => file.path) }),
     });
     if (result !== null && commitMessageDrafts.get(draftKey) === dialogCommitMessage)
       commitMessageDrafts.delete(draftKey);

@@ -15,8 +15,18 @@ export function isLongTimelineJumpOffset(
  * intermediate rows until React hits its nested update limit. Jump directly
  * when the destination is far outside the current viewport.
  */
-export function isLongTimelineJump(state: LegendListState | undefined, index?: number): boolean {
+export function isLongTimelineJump(
+  state: LegendListState | undefined,
+  index?: number,
+  gaps?: readonly { rowIndex: number }[],
+): boolean {
   if (!state?.scrollLength) return false;
+  // Rows on either side of an unloaded stretch can be thousands of turns apart.
+  if (index !== undefined && gaps?.length) {
+    const first = Math.min(state.start, index);
+    const last = Math.max(state.start, index);
+    if (gaps.some(({ rowIndex }) => first < rowIndex && rowIndex <= last)) return true;
+  }
   const end = Math.max(0, state.contentLength - state.scrollLength);
   const measured = index === undefined ? end : state.positionAtIndex(index);
   // A row just appended to the end may not have a measured position yet.

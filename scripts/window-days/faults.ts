@@ -6,20 +6,29 @@ declare global {
     day: {
       reply: Reply;
       delayDispatch: boolean;
+      holdNext?: "answer" | "draft";
+      releaseWrite?: () => void;
+      dropDispatch: boolean;
       full: boolean;
       refused: boolean;
       dropped: boolean;
       legacy: boolean;
       legacyHit: boolean;
+      pending: () => boolean;
+      holdPicture: boolean;
+      pictureWaiting: boolean;
+      releasePicture: () => void;
       disconnect: () => void;
       focus: (front: boolean) => void;
     };
   }
 }
 
-export function installFaults() {
+export function installFaults(secondHost?: string) {
   if (location.protocol !== "http:") return;
   const sockets = new Set<WebSocket>();
+  const pictures: (() => void)[] = [];
+  const writes = new Set<Set<string>>();
   // Chromium headless reports focus in every visible window. Keep the one behind
   // visible (it still paints), but give only the front window a read receipt.
   const hasFocus = document.hasFocus.bind(document);
@@ -34,11 +43,20 @@ export function installFaults() {
     },
     reply: "normal",
     delayDispatch: false,
+    dropDispatch: false,
     full: false,
     refused: false,
     dropped: false,
     legacy: sessionStorage.getItem("window-day:legacy") === "1",
     legacyHit: false,
+    pending: () => [...writes].some((requests) => requests.size > 0),
+    holdPicture: false,
+    pictureWaiting: false,
+    releasePicture() {
+      window.day.holdPicture = false;
+      window.day.pictureWaiting = false;
+      for (const release of pictures.splice(0)) release();
+    },
     disconnect() {
       for (const socket of sockets) socket.close(4001);
     },
@@ -52,23 +70,42 @@ export function installFaults() {
     return set.call(this, key, value);
   };
   window.WebSocket = class extends WebSocket {
+    requests = new Set<string>();
     pending = new Map<string, Reply>();
     constructor(url: string | URL, protocols?: string | string[]) {
       // A build containing a dev origin must never reach an unrelated running server.
       const target = new URL(url, location.href);
-      if (target.host !== location.host) throw new Error("Expected the window sandbox WebSocket");
+      if (target.host !== location.host && target.host !== secondHost)
+        throw new Error("Expected the window sandbox WebSocket");
       super(url, protocols);
       sockets.add(this);
-      this.addEventListener("close", () => sockets.delete(this));
+      writes.add(this.requests);
+      this.addEventListener("close", () => {
+        sockets.delete(this);
+        writes.delete(this.requests);
+      });
       this.addEventListener(
         "message",
         (event) => {
-          if (!this.pending.size || typeof event.data !== "string") return;
+          if (typeof event.data !== "string") return;
+          // The slot gets its final height from the URL reply, before Chrome asks for bytes.
+          if (window.day.holdPicture && event.data.includes('"imageDimensions"')) {
+            window.day.pictureWaiting = true;
+            event.stopImmediatePropagation();
+            pictures.push(() =>
+              this.dispatchEvent(new MessageEvent("message", { data: event.data })),
+            );
+            return;
+          }
+          if (!this.requests.size) return;
           const message = JSON.parse(event.data);
           if (message._tag !== "Exit") return;
           const key = String(message.requestId);
           const action = this.pending.get(key);
-          if (!action) return;
+          if (!action) {
+            this.requests.delete(key);
+            return;
+          }
           this.pending.delete(key);
           event.stopImmediatePropagation();
           if (action === "lost") {
@@ -87,6 +124,28 @@ export function installFaults() {
     override send(data: Parameters<WebSocket["send"]>[0]) {
       if (typeof data === "string" && data.includes('"Request"')) {
         const request = JSON.parse(data);
+        if (
+          request.tag === "orchestration.dispatchCommand" ||
+          request.tag === "scheduledTasks.upsert"
+        )
+          this.requests.add(String(request.id));
+        if (
+          (request.payload?.type === "runtime-request.respond" &&
+            window.day.holdNext === "answer") ||
+          (request.tag === "drafts.write" && window.day.holdNext === "draft")
+        ) {
+          delete window.day.holdNext;
+          window.day.releaseWrite = () => {
+            delete window.day.releaseWrite;
+            this.write(data);
+          };
+          return;
+        }
+        if (request.payload?.type === "message.dispatch" && window.day.dropDispatch) {
+          window.day.dropDispatch = false;
+          window.day.dropped = true;
+          return;
+        }
         if (request.payload?.type === "message.dispatch" && window.day.delayDispatch) {
           window.day.delayDispatch = false;
           setTimeout(() => this.write(data), 600);

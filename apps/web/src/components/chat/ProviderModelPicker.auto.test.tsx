@@ -138,6 +138,20 @@ it("still says how to fill an empty favorites list", () => {
   expect(document.body.textContent).toContain("Star a model to keep it here.");
 });
 
+it("points to setup when the first task has no agent that can run a model", () => {
+  render({
+    model: "",
+    instanceEntries: deriveProviderInstanceEntries([
+      { ...provider, installed: false, status: "error", auth: { status: "unknown" } },
+    ]),
+  });
+  expect(document.body.textContent).toContain("Settings › Providers");
+  expect(document.body.textContent).not.toContain("Star a model");
+  // Refreshing after setup should restore the usual favorites hint in the same picker.
+  render({ model: "" });
+  expect(document.body.textContent).toContain("Star a model to keep it here.");
+});
+
 it("picks Auto and closes", () => {
   render({ onSelectAuto: selectAuto });
   search("auto");

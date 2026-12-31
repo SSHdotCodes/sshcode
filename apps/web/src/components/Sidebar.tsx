@@ -1,4 +1,5 @@
-import { chatDeletionQuestion, unfinishedSubagentsLoss } from "../worktreeCleanup";
+import { copyNavigationName } from "./copyNavigationName";
+import { chatDeletionQuestion, chatsDeletionQuestion } from "../worktreeCleanup";
 import { subagentUsageLimitStatusLine } from "@t3tools/client-runtime/state/subagent-display";
 import {
   pendingQuestionLine,
@@ -32,14 +33,14 @@ import {
   comparisonRowRef,
   groupComparisonThreads,
 } from "@t3tools/client-runtime/state/model-comparison";
-import { connectionWorkLabel } from "@t3tools/client-runtime/connection";
+import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
 import { sessionBoxActivity } from "@t3tools/shared/sessionBoxes";
 import {
   sessionBoxStepText,
   sessionBoxConnectionPresentation,
   workStatusLines,
 } from "@t3tools/client-runtime/state/session-boxes";
-import { hasSubagentsToMessage, openBroadcast } from "../state/broadcast";
+import { hasSubagentsToMessage, openBroadcast, openMessageToChats } from "../state/broadcast";
 import { useEnvironmentPresentationValue } from "../state/presentation";
 import { serverEnvironment } from "../state/server";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
@@ -88,6 +89,7 @@ import {
   presentBackgroundWaitInThreadRow,
   waitingChatProgress,
 } from "@t3tools/client-runtime/state/thread-execution";
+import { hasPausedSubagents } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -112,6 +114,7 @@ import { effectiveSnoozed, threadWokeAt } from "@t3tools/client-runtime/state/th
 import {
   createInboxReturnTracker,
   failureNeedsYou,
+  UNOPENED_FAILURE_ATTENTION_MS,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import {
@@ -157,6 +160,7 @@ import {
   type ChatTabView,
 } from "@t3tools/client-runtime/state/chat-tabs";
 import {
+  CHAT_FINISHED_SETTLE_MS,
   chatIsUnread,
   chatNeedsYou,
   isChatOnSettledShelf,
@@ -164,6 +168,8 @@ import {
 
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
+  MessageSquareIcon,
+  ArchiveIcon,
   AlarmClockIcon,
   AlarmClockOffIcon,
   ArrowRightLeftIcon,
@@ -227,6 +233,7 @@ import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { isMacPlatform } from "~/lib/utils";
+import { selectFromStart } from "../lib/selectFromStart";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
 import { readLocalApi } from "../localApi";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
@@ -257,9 +264,11 @@ import {
 import { useSettingsJump } from "./sidebar/ThreadSidebarPane";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { restoreSidebarFocus } from "./sidebar/restoreSidebarFocus";
+import { ownsResultWalk } from "../subagentResults";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
 import { useClientSettings } from "../hooks/useSettings";
+import { useClockTimeFormatter } from "../hooks/useClockTimeFormatter";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -286,7 +295,9 @@ import {
   compareSessionBoxes,
   presentSessionBoxCached,
   sessionBoxFacesFor,
+  sessionBoxGroup,
   sessionBoxSiblingShare,
+  type SessionBoxGroup,
   type SessionBoxPresentation,
 } from "@t3tools/client-runtime/state/session-boxes";
 import { useUiMode } from "../hooks/useTheme";
@@ -309,8 +320,8 @@ import { DiscordServerSettings } from "./discord/DiscordServerSettings";
 import { useEnvironments } from "../state/environments";
 import { copySelectedChatIds } from "./sidebar/copySelectedChatIds";
 import { useSidebarLayout } from "./sessionBoxes/sidebarLayout";
-import { useChatAttentionNow } from "../hooks/useChatAttentionNow";
-import { useNowMinute, useNowMinuteMs, useNowMinuteValue } from "../hooks/useNowMinute";
+import { useSnoozeNow } from "../hooks/useChatAttentionNow";
+import { useNowMinuteMs, useNowMinuteValue } from "../hooks/useNowMinute";
 import { useNowSecond } from "../hooks/useNowSecond";
 import { TurnWaitClock } from "./TurnWaitClock";
 import {
@@ -343,7 +354,7 @@ import {
   resolveActiveThreadRouteRef,
   resolveThreadRouteTarget,
 } from "../threadRoutes";
-import { formatRelativeTimeLabel, parseTimestampDate } from "../timestampFormat";
+import { clockTimeCallback, formatRelativeTimeLabel, parseTimestampDate } from "../timestampFormat";
 import type { SidebarThreadSummary } from "../types";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -352,6 +363,7 @@ import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import {
   buildDraftActionMenuItems,
   archiveActionLabel,
+  monitorsToStop,
   buildThreadActionMenuItems,
   bulkReadMenuItems,
   threadActionRequiresOperate,
@@ -817,6 +829,17 @@ function useSidebarPrefetchIntent(
   skipThreadPrefetch: boolean,
 ) {
   const pointer = useRef<{ leave: () => void; chat: ReturnType<typeof hoverChat> } | null>(null);
+  const leaveRow = useCallback(() => {
+    pointer.current?.leave();
+    pointer.current?.chat?.leave();
+    pointer.current = null;
+  }, []);
+  const prepare = () => {
+    const hover = pointer.current;
+    if (!hover || skipThreadPrefetch) return;
+    if (!hover.chat) hover.chat = hoverChat(key);
+    return hover.chat;
+  };
   const pointerDown = useRef<(() => void) | null>(null);
   const pointerDownTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focus = useRef<(() => void) | null>(null);
@@ -828,7 +851,7 @@ function useSidebarPrefetchIntent(
   useEffect(() => {
     lastPrefetchScopeRef.current = { key, prefetch, threadPrefetch };
     return () => {
-      pointer.current?.leave();
+      leaveRow();
       focus.current?.();
       if (pointerDownTimer.current !== null) {
         clearTimeout(pointerDownTimer.current);
@@ -837,25 +860,19 @@ function useSidebarPrefetchIntent(
       pointerDown.current?.();
       pointerDown.current = null;
     };
-  }, [key, prefetch, threadPrefetch]);
+  }, [key, leaveRow, prefetch, threadPrefetch]);
   return {
     onPointerEnter: (event: ReactPointerEvent) => {
       if (event.pointerType !== "mouse" || event.buttons !== 0) return;
-      pointer.current?.leave();
-      const leave = prefetch.request(key, revision);
-      const chat = skipThreadPrefetch ? undefined : hoverChat(key);
-      pointer.current = {
-        chat,
-        leave() {
-          leave();
-          chat?.leave();
-        },
-      };
+      leaveRow();
+      pointer.current = { leave: prefetch.request(key, revision), chat: undefined };
     },
-    onPointerLeave: () => {
-      pointer.current?.leave();
-      pointer.current = null;
+    // Opening a shelf or scrolling can put a row under a stationary mouse. Its
+    // tooltip still needs a preview, but prepare the full chat only on movement or press.
+    onPointerMove: (event: ReactPointerEvent) => {
+      if (event.pointerType === "mouse" && event.buttons === 0) prepare();
     },
+    onPointerLeave: leaveRow,
     // Remote chats and quick clicks start reading on press.
     onPointerDown: (event: ReactPointerEvent) => {
       if (
@@ -867,7 +884,7 @@ function useSidebarPrefetchIntent(
         event.altKey
       )
         return;
-      pointer.current?.chat?.press();
+      prepare()?.press();
       if (pointerDownTimer.current !== null) clearTimeout(pointerDownTimer.current);
       pointerDown.current?.();
       const release = threadPrefetch.request(key, revision, { immediate: true });
@@ -926,11 +943,13 @@ function SidebarThreadMessagePreview({
 // several screens away, and other running chats need no navigation to check.
 function SidebarWorkDetail({ thread }: { thread: SidebarThreadSummary }) {
   const now = useNowMinuteMs();
+  const formatClockTime = useClockTimeFormatter();
   // The card can show the whole progress line even when the row only
   // has room for counts and one time. Keep decisions ahead of progress.
+  const status = resolveSidebarThreadStatus(thread);
   const progress =
-    thread.runtime?.activeRunId == null && resolveSidebarThreadStatus(thread) === "waiting"
-      ? waitingChatProgress(thread.pendingBackgroundTasks, now)
+    thread.runtime?.activeRunId == null && (status === "waiting" || status === "ready")
+      ? waitingChatProgress(thread.pendingBackgroundTasks, now, formatClockTime)
       : null;
   const lines = progress ? [progress.line] : workStatusLines(thread.source, now);
   if (!lines.length) return null;
@@ -1666,7 +1685,7 @@ function readSidebarDraftSnapshot(routeDraftId: string): SidebarDraftRowData | n
 // re-render only this block, never the whole sidebar. Vanishes at count 0.
 const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   projectByKey: ReadonlyMap<string, EnvironmentProject>;
-  projectDisplayNameByKey: ReadonlyMap<string, string>;
+  projectDisplayNameByKey: ReadonlyMap<string, { readonly displayName: string }>;
   routeDraftId: string | null;
   onNavigateToDraft: (draftId: DraftId) => void;
   onDraftContextMenu: (draftId: DraftId, position: { x: number; y: number }) => void;
@@ -1735,7 +1754,7 @@ const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
             draftId={draftId}
             composer={composer}
             project={props.projectByKey.get(projectKey) ?? null}
-            projectDisplayName={props.projectDisplayNameByKey.get(projectKey) ?? null}
+            projectDisplayName={props.projectDisplayNameByKey.get(projectKey)?.displayName ?? null}
             isActive={draftId === props.routeDraftId}
             onNavigate={props.onNavigateToDraft}
             // The /draft/$draftId route redirects home on its own when the
@@ -2051,17 +2070,28 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       ? thread.source.limitRecovery.delegated
       : undefined;
   const rawStatus = pause ? "ready" : resolveSidebarThreadStatus(thread);
-  const connectionPhase = useEnvironmentPresentationValue(
+  const connection = useEnvironmentPresentationValue(
     thread.environmentId,
-    (presentation) => presentation?.connection.phase,
+    (presentation) => presentation?.connection,
   );
+  const connectionPhase = connection?.phase;
   const attentionStatus = sidebarAttentionStatus(thread, rawStatus);
   const status =
     attentionStatus === "plan"
       ? "plan"
-      : resolveSidebarDisplayStatus(attentionStatus, connectionPhase);
+      : resolveSidebarDisplayStatus(
+          attentionStatus,
+          connectionPhase,
+          connection?.checking,
+          hasPausedSubagents(thread.pendingBackgroundTasks),
+        );
   const connectionStatus =
-    status === "connecting" || status === "reconnecting" || status === "offline" ? status : null;
+    status === "checking" ||
+    status === "connecting" ||
+    status === "reconnecting" ||
+    status === "offline"
+      ? status
+      : null;
   // A turn that is still open but has shown nothing for a long while: possibly stuck, possibly a
   // slow silent step. The label says only what is known.
   const tryingAgain = status === "working" && thread.runtime?.retryAt !== undefined;
@@ -2074,7 +2104,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const box =
     props.box === undefined
       ? undefined
-      : sessionBoxConnectionPresentation(props.box, connectionPhase);
+      : sessionBoxConnectionPresentation(props.box, connectionPhase, connection?.checking);
   const paint = props.paint;
   // The chat's picked or found picture, color and background (never seen by agents).
   const appearance = useThreadAppearance(thread.environmentId, thread.id);
@@ -2218,7 +2248,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     activeThreadBranch: thread.branch,
     currentGitBranch: visibleGitStatus?.refName ?? null,
   });
-  const prStatus = prStatusIndicator(pr, linkedPullRequestStatus?.sourceControlProvider);
+  const prStatus = prStatusIndicator(
+    pr,
+    linkedPullRequestStatus?.sourceControlProvider,
+    privateLabel,
+  );
 
   const modelInstanceId = thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;
   const providerEntry = props.providerEntryByInstanceId.get(modelInstanceId) ?? null;
@@ -2280,11 +2314,14 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     [onAcknowledgeWoke, props.wokeAt, threadRef],
   );
   const handleContextMenu = useCallback(
-    (event: ReactMouseEvent) => {
+    (event: ReactMouseEvent<HTMLDivElement>) => {
       event.preventDefault();
+      // The menu restores focus here. After Snooze or Settle in a filter, the
+      // empty search box would otherwise take the chat's Undo shortcut.
+      if (searchOption?.query === "") event.currentTarget.focus({ preventScroll: true });
       onContextMenu(threadRef, { x: event.clientX, y: event.clientY });
     },
-    [onContextMenu, threadRef],
+    [onContextMenu, searchOption?.query, threadRef],
   );
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent) => {
@@ -2365,7 +2402,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         onMouseMove: searchOption.onHighlight,
         onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
           prefetchIntent.onPointerDown(event);
-          event.preventDefault();
+          // The browser then sends no mousedown, which opens the Snooze menu and places the
+          // cursor in the name being changed.
+          if (!(event.target instanceof Element && event.target.closest("button, a, input")))
+            event.preventDefault();
         },
         onClick: searchOption.onSelect,
         onKeyDown: searchOption.onKeyDown,
@@ -2666,7 +2706,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const quietMinutes = antigravityCommandWaitMinutes(quietSince, progressAt);
   const background =
     showBackground && quietMinutes === null
-      ? waitingChatProgress(thread.pendingBackgroundTasks, progressAt)
+      ? waitingChatProgress(
+          thread.pendingBackgroundTasks,
+          progressAt,
+          clockTimeCallback(props.timestampFormat),
+        )
       : null;
   const progress =
     !privacy && pause
@@ -2793,7 +2837,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       aria-label="Chat title"
       data-chat-title-input
       onChange={(event) => onRenameTitleChange(event.target.value)}
-      onFocus={(event) => event.currentTarget.select()}
+      onFocus={(event) => selectFromStart(event.currentTarget)}
       onKeyDown={handleRenameKeyDown}
       onBlur={handleRenameBlur}
       onClick={(event) => event.stopPropagation()}
@@ -3771,7 +3815,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                         {idleDot}
                         <WorkflowLeadLine summary={workflowLead} />
                       </span>
-                    ) : progressAsStatus && background?.taskId === null ? (
+                    ) : progressAsStatus && background?.label ? (
                       <span className="flex min-w-0 flex-1 items-center gap-1.5">
                         <span className="min-w-0 truncate">{background.label}</span>
                         {background.elapsed ? (
@@ -3801,7 +3845,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                         <ThreadWorktreeIndicator thread={checkoutThread} />
                         <span className="flex min-w-0 flex-1 text-muted-foreground">
                           <MiddleTruncate
-                            value={privateLabel("Branch", thread.id, shownBranch)}
+                            value={privateLabel("Branch", shownBranch, shownBranch)}
                             showTitle={false}
                           />
                         </span>
@@ -3871,7 +3915,9 @@ async function runWithThreadKeyGuard<T>(
 
 const DiscordCollapsedCategoriesSchema = Schema.Array(Schema.String);
 
-type SessionBoxGroup = "needsYou" | "working" | "recent";
+function sidebarSessionKey(thread: EnvironmentThreadShell) {
+  return scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+}
 
 function isChatLoaded(threads: readonly EnvironmentThreadShell[], threadKey: string): boolean {
   const ref = parseScopedThreadKey(threadKey);
@@ -3881,6 +3927,15 @@ function isChatLoaded(threads: readonly EnvironmentThreadShell[], threadKey: str
       (thread) => thread.id === ref.threadId && thread.environmentId === ref.environmentId,
     )
   );
+}
+
+/** Whether the middle of a row can be seen in the scrolled list. */
+function isRowInView(row: Element): boolean {
+  const list = row.closest('[data-slot="scroll-area-viewport"]')?.getBoundingClientRect();
+  if (!list) return true;
+  const { top, bottom } = row.getBoundingClientRect();
+  const middle = (top + bottom) / 2;
+  return middle > list.top && middle < list.bottom;
 }
 
 /** Memoized: the layout around it re-renders on every navigation. */
@@ -4004,6 +4059,7 @@ export default memo(function Sidebar() {
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
+  const formatClockTime = useClockTimeFormatter();
   const workingShelfEnabled = useClientSettings((s) => s.sidebarWorkingShelfEnabled);
   const showsRowComputer = useClientSettings((s) => !s.hiddenChatRowDetails.includes("computer"));
   const showsRowPictures = useClientSettings((s) => !s.hiddenChatRowDetails.includes("picture"));
@@ -4031,43 +4087,6 @@ export default memo(function Sidebar() {
   const markChatsRead = useMarkChatsRead();
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
-  });
-  const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
-    onCopy: ({ path }) => {
-      toastManager.add({
-        type: "success",
-        title: "Path copied",
-        description: path,
-      });
-    },
-    onError: (error) => {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Could not copy path",
-          description: error instanceof Error ? error.message : "An error occurred.",
-        }),
-      );
-    },
-  });
-  const { copyToClipboard: copyBranchToClipboard } = useCopyToClipboard<{ branch: string }>({
-    target: "branch name",
-    onCopy: ({ branch }) => {
-      toastManager.add({
-        type: "success",
-        title: "Branch copied",
-        description: branch,
-      });
-    },
-    onError: (error) => {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Could not copy branch",
-          description: error instanceof Error ? error.message : "An error occurred.",
-        }),
-      );
-    },
   });
   const { copyToClipboard: copyThreadIdToClipboard } = useCopyToClipboard<{ threadId: ThreadId }>({
     onCopy: ({ threadId }) => {
@@ -4139,7 +4158,9 @@ export default memo(function Sidebar() {
   const [heldOpenChat, setHeldOpenChat] = useState<{
     readonly key: string | null;
     readonly held: boolean;
-  }>({ key: null, held: false });
+    /** Kept chats left since the pointer came: their rows still stand there to be opened again. */
+    readonly left: readonly string[];
+  }>({ key: null, held: false, left: [] });
   // While the mouse is over the list, rows keep the order last shown and any
   // reorder lands once it leaves. Window blur, leaving the document and hiding
   // the page also release, so a missed leave can never freeze the list.
@@ -4149,6 +4170,12 @@ export default memo(function Sidebar() {
     readonly keys: readonly string[];
   } | null>(null);
   const [heldActiveOrder, setHeldActiveOrder] = useState<readonly string[] | null>(null);
+  // Results opened under Unread or Needs you, where they stood. Being read or answered takes a
+  // chat out of the filter; its row stays while the chat is open and until the pointer leaves the
+  // list, or the next row would move under the pointer as it opens one after the other.
+  const [openedResults, setOpenedResults] = useState<
+    ReadonlyArray<{ readonly key: string; readonly index: number }>
+  >([]);
   const shownActiveKeysRef = useRef<readonly string[]>([]);
   const orderHoldRef = useRef<OrderHoldController | null>(null);
   // Through React, so that a menu or card opened from a row counts as the list too.
@@ -4160,6 +4187,10 @@ export default memo(function Sidebar() {
       onRelease: () => {
         setHeldActiveOrder(null);
         setHeldSearchOrder(null);
+        setOpenedResults((current) => (current.length > 1 ? current.slice(-1) : current));
+        setHeldOpenChat((current) =>
+          current.left.length === 0 ? current : { ...current, left: [] },
+        );
       },
       setTimeoutFn: window.setTimeout.bind(window),
       clearTimeoutFn: window.clearTimeout.bind(window),
@@ -4215,32 +4246,53 @@ export default memo(function Sidebar() {
     [projects],
   );
   // Threads without a project name nothing, in hover cards and screen reader labels too.
-  const projectDisplayNameByKey = useMemo(
-    () =>
-      new Map(
-        projectGroups.flatMap((group) =>
-          group.memberProjects.flatMap((project) =>
-            isScratchProject(
-              project,
-              serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot,
-            )
-              ? []
-              : [
-                  [
-                    `${project.environmentId}:${project.id}`,
-                    privateLabel("Project", group.projectKey, group.displayName),
-                  ] as const,
-                ],
-          ),
-        ),
-      ),
-    [projectGroups, serverConfigs, privateLabel],
-  );
+  const projectDisplayNameByKey = useMemo(() => {
+    const names = new Map<string, { displayName: string; searchTerms: string[] }>();
+    for (const group of projectGroups) {
+      // The chat header names the individual project. Settings names the group.
+      const groupName = privateLabel("Project", group.projectKey, group.displayName);
+      for (const project of group.memberProjects) {
+        const config = serverConfigs.get(project.environmentId);
+        if (isScratchProject(project, config?.scratchWorkspaceRoot)) continue;
+        const displayName = privateLabel("Project", project.id, group.displayName);
+        names.set(`${project.environmentId}:${project.id}`, {
+          displayName,
+          searchTerms: privacy ? [displayName, groupName, group.displayName] : [displayName],
+        });
+      }
+    }
+    return names;
+  }, [projectGroups, serverConfigs, privateLabel, privacy]);
   const projectDisplayNameByKeyRef = useCommittedRef(projectDisplayNameByKey);
 
-  const nowMinute = useNowMinute();
+  // Rows keep their own clocks. The list only needs the minute until the last
+  // completion can move or a failure can age out. Boxes rank by age, and a
+  // scheduled run or a snooze shows a time in the list itself.
+  const lastListChange = useMemo(() => {
+    if (sidebarLayout === "boxes" || discordMode) return Infinity;
+    let last = 0;
+    for (const thread of threads) {
+      if (thread.nextScheduledRunAt != null) return Infinity;
+      if (thread.snoozedUntil != null)
+        last = Math.max(last, firstValidTimestampMs(thread.snoozedUntil));
+      if (thread.runtime?.status === "failed") {
+        last = Math.max(
+          last,
+          firstValidTimestampMs(thread.latestRun?.completedAt, thread.updatedAt) +
+            UNOPENED_FAILURE_ATTENTION_MS,
+        );
+      } else if (thread.latestRun?.completedAt != null) {
+        last = Math.max(
+          last,
+          firstValidTimestampMs(thread.latestRun.completedAt) + CHAT_FINISHED_SETTLE_MS,
+        );
+      }
+    }
+    return last;
+  }, [threads, sidebarLayout, discordMode]);
+  const nowMinute = useNowMinuteValue((now) => Math.min(now, lastListChange));
   const changeRequestSnapshotByKey = useAtomValue(threadChangeRequestSnapshotsAtom);
-  const attentionNow = useChatAttentionNow(threads);
+  const attentionNow = useSnoozeNow(threads, nowMinute);
 
   // Same-named projects on two machines are only told apart by where they
   // live, so rows on another machine carry its icon once the catalog spans
@@ -4367,9 +4419,11 @@ export default memo(function Sidebar() {
         status: (thread) => {
           const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
           if (chatNeedsYou(thread, threadLastVisitedAtById[key], attentionNow)) return "attention";
+          const connection = presentationById.get(thread.environmentId)?.connection;
           const status = resolveSidebarDisplayStatus(
             resolveSidebarThreadStatus(thread),
-            presentationById.get(thread.environmentId)?.connection.phase,
+            connection?.phase,
+            connection?.checking,
           );
           // A turn that only waits shows no working mark, as a chat waiting after its turn.
           return status === "working" && turnWait(thread.source) === null ? "working" : null;
@@ -4843,54 +4897,58 @@ export default memo(function Sidebar() {
     v2VisibleThreads,
     workingShelfEnabled,
   ]);
-  const { activeThreads, nextHeldOrder, openChatHeldForRoute } = useMemo(() => {
-    const activeKey = (thread: EnvironmentThreadShell) =>
-      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    const localVisitFor = (thread: EnvironmentThreadShell) =>
-      threadLastVisitedAtById[activeKey(thread)];
-    const nowMs = Date.parse(`${nowMinute}:00.000Z`);
-    const openChatHeld =
-      heldOpenChat.key === sidebarActiveThreadKey
-        ? heldOpenChat.held
-        : (() => {
-            const open = rawActiveThreads.find(
-              (thread) => activeKey(thread) === sidebarActiveThreadKey,
-            );
-            return open !== undefined && sidebarSessionNeedsYou(open, nowMs, localVisitFor(open));
-          })();
-    const sortedActive = sortSidebarSessions(rawActiveThreads, {
-      holdsNeedsYou: (thread) => openChatHeld && activeKey(thread) === sidebarActiveThreadKey,
-      nowMs,
-      localLastVisitedAt: localVisitFor,
-    });
+  const openChatHeldForRoute = useMemo(() => {
+    if (heldOpenChat.key === sidebarActiveThreadKey) return heldOpenChat.held;
+    if (sidebarActiveThreadKey === null) return false;
+    const open = rawActiveThreads.find(
+      (thread) => sidebarSessionKey(thread) === sidebarActiveThreadKey,
+    );
+    return (
+      open !== undefined &&
+      (heldOpenChat.left.includes(sidebarActiveThreadKey) ||
+        sidebarSessionNeedsYou(open, nowMinute, threadLastVisitedAtById[sidebarActiveThreadKey]))
+    );
+  }, [heldOpenChat, nowMinute, rawActiveThreads, sidebarActiveThreadKey, threadLastVisitedAtById]);
+  // Moving between ordinary chats or entering the list doesn't change any chat's rank.
+  const heldKey = openChatHeldForRoute ? sidebarActiveThreadKey : null;
+  const sortedActive = useMemo(
+    () =>
+      sortSidebarSessions(rawActiveThreads, {
+        holdsNeedsYou: (thread) => heldKey !== null && sidebarSessionKey(thread) === heldKey,
+        nowMs: nowMinute,
+        localLastVisitedAt: (thread) => threadLastVisitedAtById[sidebarSessionKey(thread)],
+      }),
+    [heldKey, nowMinute, rawActiveThreads, threadLastVisitedAtById],
+  );
+  const { activeThreads, nextHeldOrder } = useMemo(() => {
     const shownActive =
       optimisticDrop?.section === "active" && optimisticDrop.order !== null
         ? orderItemsByPreferredIds({
             items: sortedActive,
             preferredIds: optimisticDrop.order,
-            getId: activeKey,
+            getId: sidebarSessionKey,
           })
         : heldActiveOrder !== null
-          ? holdSidebarOrder(sortedActive, heldActiveOrder, activeKey)
+          ? holdSidebarOrder(sortedActive, heldActiveOrder, sidebarSessionKey)
           : sortedActive;
     return {
       activeThreads: shownActive,
       // A chat that joins under the pointer, or a tab picked there, is held from then on too.
-      nextHeldOrder: heldActiveOrder && joinHeldOrder(heldActiveOrder, shownActive.map(activeKey)),
-      openChatHeldForRoute: openChatHeld,
+      nextHeldOrder:
+        heldActiveOrder && joinHeldOrder(heldActiveOrder, shownActive.map(sidebarSessionKey)),
     };
-  }, [
-    heldActiveOrder,
-    heldOpenChat,
-    nowMinute,
-    optimisticDrop,
-    rawActiveThreads,
-    sidebarActiveThreadKey,
-    threadLastVisitedAtById,
-  ]);
+  }, [heldActiveOrder, optimisticDrop, sortedActive]);
   if (nextHeldOrder !== heldActiveOrder) setHeldActiveOrder(nextHeldOrder);
   if (heldOpenChat.key !== sidebarActiveThreadKey) {
-    setHeldOpenChat({ key: sidebarActiveThreadKey, held: openChatHeldForRoute });
+    const { key, held, left } = heldOpenChat;
+    setHeldOpenChat({
+      key: sidebarActiveThreadKey,
+      held: openChatHeldForRoute,
+      left:
+        heldActiveOrder !== null && held && key !== null && !left.includes(key)
+          ? [...left, key]
+          : left,
+    });
   }
   useEffect(() => {
     shownActiveKeysRef.current = activeThreads.map((thread) =>
@@ -4900,8 +4958,6 @@ export default memo(function Sidebar() {
 
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [searchVisibleCount, setSearchVisibleCount] = useState(SESSION_LIST_INITIAL_COUNT);
-  // A visit can clear Unread or Needs you before the user has finished with that row.
-  const [openedResult, setOpenedResult] = useState<{ key: string; index: number } | null>(null);
   const [settledResultKey, setSettledResultKey] = useState<string | null>(null);
   // The highlighted result, where it stood, and whether the list scrolls to it. Only the keyboard
   // and a new search scroll: a result under the pointer, or one that others push along, stays put.
@@ -4913,7 +4969,7 @@ export default memo(function Sidebar() {
   const setActiveSearchResultKey = useCallback((key: string | null, index = 0) => {
     if (key === null) {
       setHeldSearchOrder(null);
-      setOpenedResult(null);
+      setOpenedResults([]);
       setSettledResultKey(null);
     }
     setActiveSearchResult({ key, index, reveal: true });
@@ -5043,16 +5099,18 @@ export default memo(function Sidebar() {
     );
     return rankSidebarSearchResults({
       query: threadSearchQuery,
+      privacy,
       matches,
       known: searchable,
       heldKeys: heldSearchKeys,
       projectOf: (thread) => projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
-      projectNameOf: (thread) =>
-        projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`),
+      projectNamesOf: (thread) =>
+        projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`)?.searchTerms,
     });
   }, [
     isSearchingThreads,
     quickFilter,
+    privacy,
     projectByKey,
     projectDisplayNameByKey,
     quickFilterResult.threads,
@@ -5065,21 +5123,27 @@ export default memo(function Sidebar() {
     chatTabViews,
   ]);
   const threadSearchResults = useMemo(() => {
-    if (quickFilter === "all" || !openedResult || openedResult.key !== sidebarActiveThreadKey)
-      return matchingThreads;
-    const section = resultSectionByKey.get(openedResult.key);
-    if (!section || section === "settled" || section === "snoozed") return matchingThreads;
-    const open = searchableThreads.find(
-      (thread) =>
-        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)) === openedResult.key,
-    );
-    if (!open || matchingThreads.includes(open)) return matchingThreads;
+    if (quickFilter === "all" || openedResults.length === 0) return matchingThreads;
+    const shown = new Set<unknown>(matchingThreads);
+    const kept = openedResults.flatMap(({ key, index }) => {
+      if (key !== sidebarActiveThreadKey && heldActiveOrder === null) return [];
+      const section = resultSectionByKey.get(key);
+      if (!section || section === "settled" || section === "snoozed") return [];
+      const thread = searchableThreads.find(
+        (candidate) =>
+          scopedThreadKey(scopeThreadRef(candidate.environmentId, candidate.id)) === key,
+      );
+      return thread && !shown.has(thread) ? [{ thread, index }] : [];
+    });
+    if (kept.length === 0) return matchingThreads;
     const results = [...matchingThreads];
-    results.splice(openedResult.index, 0, open);
+    for (const { thread, index } of kept.sort((left, right) => left.index - right.index))
+      results.splice(index, 0, thread);
     return results;
   }, [
+    heldActiveOrder,
     matchingThreads,
-    openedResult,
+    openedResults,
     quickFilter,
     resultSectionByKey,
     searchableThreads,
@@ -5100,7 +5164,10 @@ export default memo(function Sidebar() {
     const index = threadSearchResultKeys.indexOf(key);
     if (index === -1) return;
     setActiveSearchResultKey(key, index);
-    setOpenedResult({ key, index });
+    setOpenedResults((current) => [
+      ...(heldActiveOrder === null ? [] : current.filter((opened) => opened.key !== key)),
+      { key, index },
+    ]);
   });
   // A text search still lists settled history. Keep those rows available below the notice.
   const finishedFilter =
@@ -5181,6 +5248,7 @@ export default memo(function Sidebar() {
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       return (
         isSidebarSessionBusy(thread) ||
+        hasPausedSubagents(thread.source.pendingBackgroundTasks) ||
         key === sidebarActiveThreadKey ||
         hasUnseenSnoozeWake(thread, threadLastVisitedAtById[key], snoozeNow)
       );
@@ -5306,24 +5374,31 @@ export default memo(function Sidebar() {
     for (const thread of [...listed, ...results]) {
       const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
       if (byKey.has(key)) continue;
+      const known = presentSessionBoxCached(thread, {
+        now: attentionNow,
+        siblingShare,
+        face: threadFaces.get(thread.id),
+        compact: true,
+        unseen: chatIsUnread(thread, threadLastVisitedAtById[key], attentionNow, discordMode),
+        formatClockTime,
+      });
+      // The box row applies the connection label itself. Keep its section and
+      // position from the last update while the computer is away.
       byKey.set(
         key,
-        sessionBoxConnectionPresentation(
-          presentSessionBoxCached(thread, {
-            now: attentionNow,
-            siblingShare,
-            face: threadFaces.get(thread.id),
-            compact: true,
-            unseen: chatIsUnread(thread, threadLastVisitedAtById[key], attentionNow, discordMode),
-          }),
-          presentationById.get(thread.environmentId)?.connection.phase,
-        ),
+        sidebarLayout === "boxes"
+          ? known
+          : sessionBoxConnectionPresentation(
+              known,
+              presentationById.get(thread.environmentId)?.connection.phase,
+            ),
       );
     }
     return byKey;
   }, [
     attentionNow,
     discordMode,
+    formatClockTime,
     pinnedThreads,
     visibleActiveThreads,
     workingThreads,
@@ -5332,6 +5407,7 @@ export default memo(function Sidebar() {
     visibleThreadSearchResults,
     threadFaces,
     threadLastVisitedAtById,
+    sidebarLayout,
     presentationById,
   ]);
   // While the list's order is held, a box also stays in the group it was shown in.
@@ -5355,11 +5431,7 @@ export default memo(function Sidebar() {
       const box = byKey.get(key)!;
       const group =
         heldBoxGroups?.get(key) ??
-        (chatNeedsYou(thread, threadLastVisitedAtById[key], attentionNow)
-          ? "needsYou"
-          : box.tone === "working"
-            ? "working"
-            : "recent");
+        sessionBoxGroup(box, chatNeedsYou(thread, threadLastVisitedAtById[key], attentionNow));
       groups[group].push({ key, thread, box, updatedAt: thread.updatedAt });
     }
     const shown = new Map<string, SessionBoxGroup>();
@@ -5762,14 +5834,19 @@ export default memo(function Sidebar() {
       resolvedLocation?.state.__TSR_key ?? resolvedLocation?.pathname,
   });
   const checkedFilterEntry = useRef(entryKey);
-  const revealAfterFilter = useRef<string | null>(null);
+  // A chat opened anywhere else, such as a fork or a new chat, has its row brought into view
+  // once. Moves of the row afterwards leave the list where it is.
+  const revealOpened = useRef<string | null>(null);
+  const clickedInListRef = useRef<string | null>(null);
+  const draggingRowRef = useRef(false);
+  const checkedOpenChat = useRef(sidebarActiveThreadKey);
   const onChatOpened = useStableCallback((key: string | null) => {
     if (key === null) {
-      setOpenedResult(null);
+      setOpenedResults([]);
     } else if (threadSearchResultKeys.includes(key)) {
-      if (openedResult?.key !== key) rememberOpenedResult(key);
+      if (openedResults.at(-1)?.key !== key) rememberOpenedResult(key);
     } else if (!hasNoRow(key)) {
-      revealAfterFilter.current = key;
+      revealOpened.current = key;
       clearThreadSearch();
     }
   });
@@ -5791,17 +5868,38 @@ export default memo(function Sidebar() {
     sidebarActiveThreadKey,
     threadSearchResultKeys,
   ]);
+  const pointerOnList = heldActiveOrder !== null;
   useLayoutEffect(() => {
-    if (!revealAfterFilter.current || !sidebarVisible || isShowingThreadResults) return;
-    if (sidebarActiveThreadKey && revealAfterFilter.current === sidebarActiveThreadKey) {
-      // A switch of tab or computer can take another render to mount the row.
+    if (checkedOpenChat.current !== sidebarActiveThreadKey) {
+      checkedOpenChat.current = sidebarActiveThreadKey;
+      // A click on the chat that was open already changes nothing and is forgotten here.
+      const clickedInList = clickedInListRef.current === sidebarActiveThreadKey;
+      clickedInListRef.current = null;
+      if (clickedInList) {
+        revealOpened.current = null;
+      } else if (!isShowingThreadResults) {
+        revealOpened.current = sidebarActiveThreadKey;
+      }
+    }
+    if (!revealOpened.current || !sidebarVisible || isShowingThreadResults) return;
+    if (draggingRowRef.current) {
+      revealOpened.current = null;
+      return;
+    }
+    if (sidebarActiveThreadKey && revealOpened.current === sidebarActiveThreadKey) {
+      // A switch of tab or computer can take another render to mount the row, and a new chat
+      // has none until it is sent.
       if (!threadByKey.has(sidebarActiveThreadKey)) return;
       const row = threadListRef.current?.querySelector("[data-sidebar-thread-row][aria-current]");
       if (!row) return;
-      row.scrollIntoView({ block: "nearest" });
+      if (!isRowInView(row)) {
+        // Rows hold still under the pointer or while a menu is open.
+        if (pointerOnList || document.querySelector('[role="menu"]') !== null) return;
+        row.scrollIntoView({ block: "nearest" });
+      }
     }
-    revealAfterFilter.current = null;
-  }, [isShowingThreadResults, sidebarActiveThreadKey, sidebarVisible, threadByKey]);
+    revealOpened.current = null;
+  }, [isShowingThreadResults, pointerOnList, sidebarActiveThreadKey, sidebarVisible, threadByKey]);
 
   const handleThreadSearchKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -5949,6 +6047,8 @@ export default memo(function Sidebar() {
         return;
       }
       if (threadKey !== routeThreadKey) keepInputWhileOpening(event.currentTarget, threadRef);
+      clickedInListRef.current = threadKey;
+      revealOpened.current = null;
       navigateToThread(threadRef);
     },
   );
@@ -6040,6 +6140,7 @@ export default memo(function Sidebar() {
     (ref: ScopedThreadRef, batch?: ReadonlySet<string>) => {
       const key = scopedThreadKey(ref);
       if (filteredKeysRef.current?.includes(key)) setSettledResultKey(key);
+      if (ownsResultWalk(router.state.location.state, ref)) return;
       const advance = planForwardNavigation(key, batch);
       if (!advance) return;
       const plan = { key, advance };
@@ -6060,7 +6161,7 @@ export default memo(function Sidebar() {
           advance("settled");
       };
     },
-    [filteredKeysRef, planForwardNavigation, routeThreadKeyRef],
+    [filteredKeysRef, planForwardNavigation, routeThreadKeyRef, router],
   );
 
   const attemptSettle = useCallback(
@@ -6202,6 +6303,7 @@ export default memo(function Sidebar() {
     setChatTabDropTarget(null);
     endThreadContextDrag();
     if (started) {
+      draggingRowRef.current = false;
       listMotionRef.current?.release();
       setDragState(null);
     }
@@ -6395,7 +6497,7 @@ export default memo(function Sidebar() {
           .filter((thread) =>
             sidebarSessionNeedsYou(
               thread,
-              Date.parse(`${nowMinute}:00.000Z`),
+              nowMinute,
               threadLastVisitedAtById[
                 scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
               ],
@@ -6551,6 +6653,8 @@ export default memo(function Sidebar() {
       } else {
         dragLabelOffsetRef.current = 0;
       }
+      draggingRowRef.current = true;
+      revealOpened.current = null;
       setDragState({
         activeKey,
         activeSection,
@@ -6706,7 +6810,7 @@ export default memo(function Sidebar() {
         applySidebarThreadDrop(thread, "active", dragState.occurredAt),
       ],
       {
-        nowMs: Date.parse(`${nowMinute}:00.000Z`),
+        nowMs: nowMinute,
         localLastVisitedAt: (candidate) => threadLastVisitedAtById[key(candidate)],
       },
     ).map(key);
@@ -7142,6 +7246,11 @@ export default memo(function Sidebar() {
                   },
                 ]
               : []),
+            {
+              id: "message",
+              label: `Message (${count})`,
+              disabled: !canOperateThreads(selectedThreads),
+            },
             ...muteChoices.map(({ item }) => item),
             ...(titleRegenerationMenuItem
               ? [
@@ -7172,6 +7281,13 @@ export default memo(function Sidebar() {
       if (clicked.value === "mark-read") {
         clearSelection();
         await markChatsRead(unread);
+        return;
+      }
+      if (clicked.value === "message") {
+        // The selection stays: after the message it can still be settled or snoozed.
+        openMessageToChats(
+          selectedThreads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+        );
         return;
       }
       if (clicked.value === "copy-chat-ids") {
@@ -7295,13 +7411,10 @@ export default memo(function Sidebar() {
       if (confirmThreadDelete) {
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
-            [
-              `Delete ${count} chat${count === 1 ? "" : "s"}?`,
-              "Their conversations are deleted. This can’t be undone.",
-              ...unfinishedSubagentsLoss(
-                threadKeys.flatMap((threadKey) => threadByKeyRef.current.get(threadKey) ?? []),
-              ),
-            ].join("\n"),
+            chatsDeletionQuestion(
+              count,
+              threadKeys.flatMap((threadKey) => threadByKeyRef.current.get(threadKey) ?? []),
+            ),
             { variant: "destructive" },
           ),
         );
@@ -7381,10 +7494,10 @@ export default memo(function Sidebar() {
               });
             return;
           case "copy-path":
-            if (workspacePath) copyPathToClipboard(workspacePath, { path: workspacePath });
+            if (workspacePath) void copyNavigationName("Path", workspacePath);
             return;
           case "copy-branch":
-            if (session.branch) copyBranchToClipboard(session.branch, { branch: session.branch });
+            if (session.branch) void copyNavigationName("Branch", session.branch);
             return;
           case "discard": {
             // The menu can stay open while the draft sends; discarding a
@@ -7454,7 +7567,7 @@ export default memo(function Sidebar() {
           canExport: serverConfigs.get(threadRef.environmentId)?.saveFiles === true,
           canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
           operateRefusal: readOperateRefusal(threadRef.environmentId),
-          branch: thread.branch ?? null,
+          branch: thread.branch ? privateLabel("Branch", thread.branch, thread.branch) : null,
           projectFilter: null,
           hasProject: projectDisplayNameByKeyRef.current.has(
             `${thread.environmentId}:${thread.projectId}`,
@@ -7468,7 +7581,8 @@ export default memo(function Sidebar() {
           canMessageSubagents: hasSubagentsToMessage(threadRef),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
-          monitorCount: thread.longRunningWork?.monitorCount ?? 0,
+          longRunningWork: thread.longRunningWork,
+          pendingBackgroundTasks: thread.pendingBackgroundTasks,
           supports: {
             settlement: supportsSettlement && !isArchived,
             autoSettleOptOut: supportsAutoSettleOptOut && !isArchived,
@@ -7731,11 +7845,11 @@ export default memo(function Sidebar() {
               );
               return;
             }
-            copyPathToClipboard(threadWorkspacePath, { path: threadWorkspacePath });
+            void copyNavigationName("Path", threadWorkspacePath);
             return;
           case "copy-branch":
             if (thread.branch) {
-              copyBranchToClipboard(thread.branch, { branch: thread.branch });
+              void copyNavigationName("Branch", thread.branch);
             }
             return;
           case "copy-thread-id":
@@ -7750,7 +7864,7 @@ export default memo(function Sidebar() {
                 api.dialogs.confirm(
                   archiveActionLabel(
                     `Archive chat "${privateLabel("Chat", thread.id, thread.title)}"`,
-                    thread.longRunningWork?.monitorCount,
+                    thread,
                   ) + "?",
                 ),
               );
@@ -7758,6 +7872,7 @@ export default memo(function Sidebar() {
             }
             let didArchive = false;
             const result = await archiveThread(threadRef, {
+              stopsMonitors: monitorsToStop(thread),
               onArchived: () => {
                 didArchive = true;
               },
@@ -8065,7 +8180,7 @@ export default memo(function Sidebar() {
             pendingBackgroundTasks: thread.pendingBackgroundTasks,
             longRunningWork: thread.longRunningWork,
             nextScheduledRunAt: thread.nextScheduledRunAt,
-            nowMs: Date.parse(`${nowMinute}:00.000Z`),
+            nowMs: nowMinute,
           })
         : null;
     return (
@@ -8128,7 +8243,8 @@ export default memo(function Sidebar() {
         scratchMachineLabel={scratchMachineLabelFor(thread)}
         project={projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null}
         projectDisplayName={
-          projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null
+          projectDisplayNameByKey.get(`${thread.environmentId}:${thread.projectId}`)?.displayName ??
+          null
         }
         providerEntryByInstanceId={
           providerEntriesByEnvironment.get(thread.environmentId) ?? EMPTY_PROVIDER_ENTRIES
@@ -8305,12 +8421,15 @@ export default memo(function Sidebar() {
             orderHoldRef.current?.forceRelease();
           }}
           onWheel={() => {
+            revealOpened.current = null;
             orderHoldRef.current?.markScroll();
           }}
           onTouchStart={() => {
+            revealOpened.current = null;
             orderHoldRef.current?.markScroll();
           }}
           onTouchMove={() => {
+            revealOpened.current = null;
             orderHoldRef.current?.markScroll();
           }}
           fixedHeader={
@@ -8350,8 +8469,9 @@ export default memo(function Sidebar() {
                   aria-label="Filter chats"
                   // On the chat rows' own inset. The machine menu ends the row, so the two
                   // filters read as one control. It stays while remote sessions show, so
-                  // the nav under it never moves; a filter brings the chats back.
-                  className="@container flex min-w-0 flex-wrap items-center gap-0.5 pt-2"
+                  // the nav under it never moves; a filter brings the chats back. At the default
+                  // width it closes up, so a first count cannot push the menu to a second row.
+                  className="@container flex min-w-0 flex-wrap items-center gap-y-0.5 pt-2"
                 >
                   {(discordMode && showingTerminalSessions
                     ? []
@@ -8384,7 +8504,7 @@ export default memo(function Sidebar() {
                         threadSearchInputRef.current?.focus();
                       }}
                       className={cn(
-                        "inline-flex min-h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 @max-[13rem]:px-1.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
+                        "inline-flex min-h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md me-0.5 px-2 @max-[17rem]:me-0 @max-[17rem]:px-1.5 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
                         !showingTerminalSessions && quickFilter === filter.id
                           ? "bg-sidebar-row-active text-sidebar-foreground"
                           : "text-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
@@ -8402,7 +8522,7 @@ export default memo(function Sidebar() {
                       machines={machines.filter((machine) => machineFilterIds.has(machine.id))}
                       selected={selectedMachineId}
                       onSelect={setMachineSelection}
-                      className="ml-auto"
+                      className="ml-auto @max-[17rem]:px-1"
                     />
                   ) : null}
                 </div>
@@ -8497,60 +8617,87 @@ export default memo(function Sidebar() {
                             ? "Pinned"
                             : "Chats";
                       const result = (() => {
-                        if (!("id" in thread))
+                        if (!("id" in thread)) {
+                          const title = privacy
+                            ? privateLabel("Chat", thread.threadId, "")
+                            : thread.title
+                              ? displayThreadTitle(thread.title)
+                              : "Untitled chat";
                           return (
                             <li key={threadSearchMatchKey(thread)}>
-                              <button
-                                type="button"
-                                role="option"
-                                tabIndex={-1}
-                                onPointerDown={(event) => event.preventDefault()}
-                                id={`sidebar-thread-search-result-${index}`}
-                                aria-selected={activeSearchResultIndex === index}
-                                aria-posinset={index + 1}
-                                aria-setsize={threadSearchResults.length}
-                                className={cn(
-                                  "flex w-full cursor-pointer flex-col gap-1 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                                  activeSearchResultIndex === index && "bg-sidebar-row-hover",
-                                )}
-                                onFocus={() => highlightSearchResult(index)}
-                                // Not on enter: the arrow keys scroll rows under a resting pointer.
-                                onMouseMove={() => highlightSearchResult(index)}
-                                onKeyDown={handleThreadSearchKeyDown}
-                                onClick={() => selectThreadSearchResult(thread)}
-                              >
-                                <span>
-                                  {privacy ? (
-                                    privateLabel("Chat", thread.threadId, "")
-                                  ) : (
-                                    <HighlightedSearchText
-                                      text={
-                                        thread.title
-                                          ? displayThreadTitle(thread.title)
-                                          : "Untitled chat"
-                                      }
-                                      query={threadSearchQuery}
-                                      correction={thread.titleCorrection}
+                              <Tooltip>
+                                <TooltipTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      role="option"
+                                      tabIndex={-1}
+                                      onPointerDown={(event) => event.preventDefault()}
+                                      id={`sidebar-thread-search-result-${index}`}
+                                      aria-selected={activeSearchResultIndex === index}
+                                      aria-posinset={index + 1}
+                                      aria-setsize={threadSearchResults.length}
+                                      // The shape of a chat row: picture, title, one quiet line.
+                                      className={cn(
+                                        "flex min-h-13 w-full cursor-pointer items-center gap-2.5 rounded-lg py-2 ps-2 pe-2.5 text-left hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                                        activeSearchResultIndex === index && "bg-sidebar-row-hover",
+                                      )}
+                                      onFocus={() => highlightSearchResult(index)}
+                                      // Not on enter: the arrow keys scroll rows under a resting pointer.
+                                      onMouseMove={() => highlightSearchResult(index)}
+                                      onKeyDown={handleThreadSearchKeyDown}
+                                      onClick={() => selectThreadSearchResult(thread)}
                                     />
-                                  )}
-                                  <ThreadSearchMatchDetails
-                                    inline
-                                    match={thread}
-                                    computer={
-                                      showsRowComputer && !privacy
-                                        ? environmentLabelById.get(thread.environmentId)
-                                        : undefined
-                                    }
-                                  />
-                                </span>
-                                {!privacy && (
-                                  <ThreadSearchMatchExcerpt
-                                    match={{ ...thread, query: threadSearch.query }}
-                                  />
-                                )}
-                              </button>
+                                  }
+                                >
+                                  {showsRowPictures ? (
+                                    <span
+                                      aria-hidden
+                                      className="flex size-8 shrink-0 items-center justify-center text-muted-foreground"
+                                    >
+                                      {thread.archived ? (
+                                        <ArchiveIcon className="size-4.5" />
+                                      ) : (
+                                        <MessageSquareIcon className="size-4.5" />
+                                      )}
+                                    </span>
+                                  ) : null}
+                                  <span className="flex min-w-0 flex-1 flex-col">
+                                    <span className="line-clamp-1 text-sm break-all">
+                                      {privacy ? (
+                                        title
+                                      ) : (
+                                        <HighlightedSearchText
+                                          text={title}
+                                          query={threadSearchQuery}
+                                          correction={thread.titleCorrection}
+                                        />
+                                      )}
+                                    </span>
+                                    <span className="truncate text-xs text-muted-foreground">
+                                      <ThreadSearchMatchDetails
+                                        match={thread}
+                                        computer={
+                                          showsRowComputer && !privacy
+                                            ? environmentLabelById.get(thread.environmentId)
+                                            : undefined
+                                        }
+                                      />
+                                    </span>
+                                    {!privacy && (
+                                      <ThreadSearchMatchExcerpt
+                                        match={{ ...thread, query: threadSearch.query }}
+                                      />
+                                    )}
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipPopup side="right" className="max-w-72">
+                                  {title}
+                                </TooltipPopup>
+                              </Tooltip>
                             </li>
                           );
+                        }
                         const threadKey = scopedThreadKey(
                           scopeThreadRef(thread.environmentId, thread.id),
                         );
@@ -8751,7 +8898,7 @@ export default memo(function Sidebar() {
                               ? resolveCollapsedGroupStatus(
                                   entries,
                                   threadLastVisitedAtById,
-                                  Date.parse(`${nowMinute}:00.000Z`),
+                                  nowMinute,
                                 )
                               : null;
                             items.push(
@@ -8877,9 +9024,19 @@ export default memo(function Sidebar() {
                             for (const thread of pinnedThreads)
                               boxItems.push(boxFor(thread, "pinned"));
                           }
+                          const working = sessionBoxes.groups.working;
+                          const away = working.filter(({ thread }) =>
+                            connectionWorkStatus(
+                              presentationById.get(thread.environmentId)?.connection.phase,
+                            ),
+                          ).length;
                           const groupLabels = {
                             needsYou: "Needs you",
-                            working: "Working",
+                            working: !away
+                              ? "Working"
+                              : away === working.length
+                                ? "Away"
+                                : "Working and away",
                             recent: "Recent",
                           } as const;
                           for (const group of ["needsYou", "working", "recent"] as const) {

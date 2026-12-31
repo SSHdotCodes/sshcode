@@ -2,6 +2,7 @@ import { reportedContextWindow } from "@t3tools/shared/model";
 import type { OpenCodeClient } from "@opencode/client/effect";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as P from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 
 import { configuredOpenCodeEffort } from "./openCodeVariant.ts";
@@ -74,8 +75,11 @@ export const loadOpenCode2Catalog = (
       );
       return models.data.map((model) => {
         const providerName = providerNames.get(model.providerID);
+        const experimental = "experimental" in model ? model.experimental : undefined;
         const effort =
-          configuredOpenCodeEffort(model.body) ?? configuredOpenCodeEffort(model.settings);
+          configuredOpenCodeEffort(model.body) ??
+          configuredOpenCodeEffort(model.settings) ??
+          (P.isReadonlyObject(experimental) ? experimental.defaultVariant : undefined);
         const defaultVariant =
           effort === undefined ? undefined : model.variants.find(({ id }) => id === effort)?.id;
         return {

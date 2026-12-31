@@ -1,10 +1,11 @@
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { expect, it, vi } from "vite-plus/test";
-import { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { EnvironmentId, SecretRequestError, ThreadId, TurnItemId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type { ConnectionOwnerAccess } from "@t3tools/client-runtime/connection";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
+import * as Cause from "effect/Cause";
 
 const test = vi.hoisted(() => ({
   answer: vi.fn(),
@@ -170,8 +171,8 @@ it("keeps entry private, reveals on demand, sends selected scope/expiry only thr
     );
     await act(async () => button("Show").props.onClick());
     expect(input().props.type).toBe("text");
-    await act(async () => button("This chat only").props.onClick());
-    await act(async () => button("Never").props.onClick());
+    await act(async () => button("This chat only").props.onClick({ nativeEvent: {} }));
+    await act(async () => button("Never").props.onClick({ nativeEvent: {} }));
     await act(async () =>
       root()
         .findByType("form")
@@ -378,7 +379,11 @@ it.each(["t3-connect", "not-owner"] as const)(
       });
       expect(view!.root.findAllByType("input")).toEqual([]);
       expect(view!.root.findAllByType("button")).toEqual([]);
-      expect(JSON.stringify(view!.toJSON())).toContain("Save this on the computer running SSHCode");
+      const words = JSON.stringify(view!.toJSON());
+      expect(words).toContain("Save this on the computer running SSHCode");
+      // A direct window that isn't the owner's must not be told its connection is the trouble.
+      expect(words.includes("direct connection")).toBe(access === "t3-connect");
+      expect(words.includes("isn’t signed in as its owner")).toBe(access === "not-owner");
       expect(test.answer).not.toHaveBeenCalled();
     } finally {
       test.access = "unknown";
@@ -496,6 +501,91 @@ it("asks to confirm the provider of a saved key instead of pasting it again", as
       keyId: "saved-side",
     });
   } finally {
+    await act(async () => view?.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("asks to allow one program, and keeps the question while this window has no direct line", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  test.answer.mockClear();
+  test.allowed = true;
+  const row: SecretRequestItem = {
+    ...item,
+    label: "Let run_probe.py use your Parallel key?",
+    reason: "python run_probe.py, on Remote",
+    apiKey: {
+      name: "PARALLEL_API_KEY",
+      connect: {
+        keyId: "parallel",
+        connection: {
+          device: "Remote",
+          kind: "command",
+          tool: "run_probe.py",
+          variable: "PARALLEL_API_KEY",
+          target: "/work/.venv/bin/python",
+          argsDigest: "0".repeat(64),
+          delivery: "env",
+        },
+        args: ["/work/run_probe.py"],
+        until: 1,
+      },
+    },
+  };
+  const card = () => (
+    <SecretRequestCard item={row} visibility="local" environmentId={EnvironmentId.make("tower")} />
+  );
+  let view: ReactTestRenderer | undefined;
+  const text = () => JSON.stringify(view!.toJSON());
+  const buttons = () => view!.root.findAllByType("button");
+  const press = (label: string) =>
+    act(async () =>
+      buttons()
+        .find((b) => b.children.includes(label))!
+        .props.onClick(),
+    );
+  try {
+    test.access = "t3-connect";
+    await act(async () => {
+      view = create(card());
+    });
+    expect(text()).toContain("Let run_probe.py use your Parallel key?");
+    expect(text()).toContain("The card stays open.");
+    expect(buttons()).toEqual([]);
+
+    // The line is back, but the server has not noticed yet: the refusal shows and nothing is lost.
+    test.access = "unknown";
+    await act(async () => view!.update(card()));
+    expect(text()).not.toContain("The card stays open.");
+    expect(text()).toContain("/work/.venv/bin/python /work/run_probe.py");
+    expect(view!.root.findAllByType("input")).toEqual([]);
+    test.answer.mockResolvedValue({
+      _tag: "Failure",
+      cause: Cause.fail(new SecretRequestError({ reason: "settings_write_required" })),
+    });
+    await press("Allow");
+    expect(view!.root.findByProps({ role: "alert" }).children.join("")).toContain(
+      "The card stays open.",
+    );
+    expect(buttons().map((b) => b.props.disabled)).toEqual([false, false]);
+
+    // Nobody can allow what they cannot read: the card says the same while names are hidden.
+    const asked = text();
+    test.hideNames = true;
+    await act(async () => view!.update(card()));
+    expect(text()).toBe(asked);
+    test.hideNames = false;
+
+    test.answer.mockResolvedValue({ _tag: "Success" });
+    await press("Allow");
+    await press("Not now");
+    expect(test.answer.mock.calls.map(([call]) => call.input.answer)).toEqual([
+      { type: "connect" },
+      { type: "connect" },
+      { type: "decline" },
+    ]);
+  } finally {
+    test.access = "unknown";
     await act(async () => view?.unmount());
     vi.unstubAllGlobals();
   }

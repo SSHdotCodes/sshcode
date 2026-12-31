@@ -57,6 +57,20 @@ export function assertOpenCode2PermissionOutput(
       ["cancelled", "echo THIRD_PROBE"],
     ],
   );
+  // Even a client answering the first pending event must see that request's prompt.
+  const shown = new Set<string>();
+  for (const event of result.domainEvents) {
+    if (event.type === "turn-item.updated" && event.payload.type === "approval_request") {
+      shown.add(event.payload.requestId);
+    }
+    if (event.type === "runtime-request.updated" && event.payload.status === "pending") {
+      assert.isTrue(shown.has(event.payload.id), "approval published before its prompt");
+    }
+  }
+  assert.deepEqual(
+    approvals.map((item) => item.requestId),
+    requests.map((request) => request.id),
+  );
   // "Always" is this session's own rule, not OpenCode's project-wide grant.
   const options = approvals[0]?.type === "approval_request" ? (approvals[0].options ?? []) : [];
   assert.deepInclude(options, {

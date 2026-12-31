@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
 import * as Tracer from "effect/Tracer";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -67,7 +69,7 @@ it.effect("windows that connect share one count of the owner's words", () =>
       },
     });
     // Each connection makes its own reader. Two ask at once, one comes later.
-    const ask = Effect.flatten(makePersonalWordsReader);
+    const ask = Effect.flatMap(makePersonalWordsReader, (reader) => reader.full);
     yield* Effect.all([ask, ask], { concurrency: "unbounded" }).pipe(
       Effect.andThen(ask),
       Effect.withTracer(tracer),
@@ -75,5 +77,29 @@ it.effect("windows that connect share one count of the owner's words", () =>
     );
     // What the owner typed, and what agents replied.
     expect(reads).toBe(2);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("gives a short first count, then the last complete one while a new count is due", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const insert = (id: string, role: string, text: string) => sql`
+      INSERT INTO orchestration_v2_projection_messages
+        (message_id,thread_id,role,streaming,created_at,updated_at,payload_json)
+      VALUES (${id},'fixture',${role},0,'','',${JSON.stringify({ createdBy: "user", creationSource: "web", text })})`;
+    yield* insert("old", "user", "first first");
+
+    yield* insert("new", "assistant", "latest latest");
+    yield* sql`UPDATE orchestration_v2_projection_messages SET rowid=10000 WHERE message_id='new'`;
+    const { preview, full } = yield* makePersonalWordsReader;
+    const latest = { word: "latest", count: 2 };
+    expect(yield* preview).toEqual({ words: [latest], refreshing: true });
+    const counted = yield* full;
+    expect(counted).toEqual({ words: [{ word: "first", count: 2 }, latest] });
+    expect(yield* preview).toBe(counted);
+    yield* insert("later", "user", "later later later");
+    yield* TestClock.adjust("31 minutes");
+    expect(yield* preview).toEqual({ ...counted, refreshing: true });
+    expect((yield* full).words[0]).toEqual({ word: "later", count: 3 });
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

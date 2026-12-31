@@ -698,6 +698,7 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usagePlanPrices: usagePlanPricesPatch,
+    announcedResets: announcedResetsPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
     disabledSkills: disabledSkillsPatch,
@@ -977,6 +978,9 @@ export function applyServerSettingsPatch(
       : {}),
     ...(usagePlanPricesPatch !== undefined
       ? { usagePlanPrices: mergeSettingsEntries(current.usagePlanPrices, usagePlanPricesPatch) }
+      : {}),
+    ...(announcedResetsPatch !== undefined
+      ? { announcedResets: mergeSettingsEntries(current.announcedResets, announcedResetsPatch) }
       : {}),
     ...(usageModelAliasesPatch !== undefined
       ? {

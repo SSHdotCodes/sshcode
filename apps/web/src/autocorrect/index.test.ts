@@ -215,6 +215,102 @@ describe("apps/web/src/autocorrect loader", () => {
     }
   });
 
+  describe("with a model that waits for somebody to type", () => {
+    const word = { text: "i switched it nacl", wordStart: 14, wordEnd: 18 };
+
+    async function setup() {
+      const workers: FakeWorker[] = [];
+      const loader = createAutocorrectLoader({
+        fetchDictionary: async () => MINI_DICT,
+        createWorker: () => {
+          workers.push(new FakeWorker());
+          return workers.at(-1) as unknown as Worker;
+        },
+        origin: "t3code://app",
+        startWithTyping: true,
+        restAfterMs: 10 * 60_000,
+      });
+      const engine = await loader.getAutocorrectEngine();
+      vi.useFakeTimers();
+      onTestFinished(() => void vi.useRealTimers());
+      const answer = async (worker: FakeWorker) => {
+        await vi.waitFor(() => expect(worker.posted.at(-1)?.type).toBe("score"));
+        const asked = worker.posted.at(-1)!;
+        if (asked.type !== "score") throw new Error("Expected score message");
+        const scores = asked.texts.map((text) => (text.endsWith(" back") ? -6 : -26));
+        worker.emitMessage({ type: "result", id: asked.id, scores });
+      };
+      return { engine, workers, answer };
+    }
+
+    it("loads nothing for a window nobody types in, and the first word gets the model's fix", async () => {
+      const { engine, workers, answer } = await setup();
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(workers).toHaveLength(0);
+
+      engine.typing();
+      engine.typing();
+      expect(workers).toHaveLength(1);
+      const first = engine.correct(word);
+      await vi.advanceTimersByTimeAsync(1_000);
+      workers[0]!.emitMessage({ type: "ready", device: "webgpu" });
+      await answer(workers[0]!);
+      expect((await first)?.replacement).toBe("back");
+
+      // Back from a rest, the first letter already loads it again.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(workers[0]!.terminate).toHaveBeenCalledOnce();
+      engine.typing();
+      expect(workers).toHaveLength(2);
+    });
+
+    it("also loads for a word from another window, which sends no letters", async () => {
+      const { engine, workers, answer } = await setup();
+      const first = engine.correct(word);
+      expect(workers).toHaveLength(1);
+      workers[0]!.emitMessage({ type: "ready", device: "webgpu" });
+      await answer(workers[0]!);
+      expect((await first)?.replacement).toBe("back");
+    });
+
+    it("goes on with the dictionary while a first download takes long, then with the model", async () => {
+      const { engine, workers, answer } = await setup();
+      engine.typing();
+      const slow = engine.correct(word);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await slow).toBeNull();
+      expect(await engine.correct(word)).toBeNull();
+      const byDictionary = await engine.correct({
+        text: "i recieve mail",
+        wordStart: 2,
+        wordEnd: 9,
+      });
+      expect(byDictionary?.replacement).toBe("receive");
+      expect(workers[0]!.posted.map(({ type }) => type)).toEqual(["init"]);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      workers[0]!.emitMessage({ type: "ready", device: "webgpu" });
+      const later = engine.correct(word);
+      await answer(workers[0]!);
+      expect((await later)?.replacement).toBe("back");
+      expect(workers).toHaveLength(1);
+    });
+
+    it("uses the dictionary alone when the model cannot load, and tries again after a while", async () => {
+      const { engine, workers } = await setup();
+      const waiting = engine.correct(word);
+      workers[0]!.emitMessage({ type: "init-error", message: "Failed to fetch" });
+      expect(await waiting).toBeNull();
+      engine.typing();
+      expect(workers).toHaveLength(1);
+      const fix = await engine.correct({ text: "i recieve mail", wordStart: 2, wordEnd: 9 });
+      expect(fix?.replacement).toBe("receive");
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      engine.typing();
+      expect(workers).toHaveLength(2);
+    });
+  });
+
   describe("after the model fails", () => {
     const typed = { text: "i switched it nacl", wordStart: 14, wordEnd: 18 };
 

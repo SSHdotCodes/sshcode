@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { useState } from "react";
 import type { ProviderAuthMethod } from "@t3tools/contracts";
 import { RadioGroup, Radio } from "../ui/radio-group";
@@ -25,6 +26,7 @@ export function ChatGptAccountPicker({
   onClose: () => void;
   onSelect: (methodId: string) => void;
 }) {
+  const label = usePrivacyLabel();
   const profiles = methods.filter((method) => method.id.startsWith("chatgpt-profile:"));
   const [selection, setSelection] = useState<string | null>(null);
   const selectedMethodId =
@@ -60,7 +62,9 @@ export function ChatGptAccountPicker({
                 className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 text-sm"
               >
                 <Radio value={profile.id} />
-                <span className="min-w-0 break-all font-medium">{profile.name}</span>
+                <span className="min-w-0 break-all font-medium">
+                  {label("Account", profile.id, profile.name)}
+                </span>
               </label>
             ))}
             <label className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-3 text-sm">

@@ -5,7 +5,11 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "vite-plus/test";
 
-import { markJobLogDelivered, sweepCompletedJobLogs } from "./CompletedJobLogs.ts";
+import {
+  markJobLogDelivered,
+  sweepCompletedJobLogs,
+  sweepJobRequests,
+} from "./CompletedJobLogs.ts";
 
 const temporaryJobs = async () => {
   const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "completed-job-logs-"));
@@ -124,6 +128,27 @@ it("reclaims legacy delivered logs only with an exit receipt and leaves links an
     } finally {
       await NodeFSP.rm(external, { recursive: true, force: true });
     }
+  } finally {
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+});
+
+it("forgets a request key after a month, and nothing else beside it", async () => {
+  const { root } = await temporaryJobs();
+  try {
+    const now = Date.now();
+    await sweepJobRequests(NodePath.join(root, "never-made"), now);
+    for (const [name, days] of [
+      ["a".repeat(64), 31],
+      ["b".repeat(64), 29],
+      ["notes.txt", 400],
+    ] as const) {
+      await NodeFSP.writeFile(NodePath.join(root, name), "{}");
+      const time = (now - days * 86_400_000) / 1_000;
+      await NodeFSP.utimes(NodePath.join(root, name), time, time);
+    }
+    await sweepJobRequests(root, now);
+    expect((await NodeFSP.readdir(root)).sort()).toEqual(["b".repeat(64), "notes.txt"]);
   } finally {
     await NodeFSP.rm(root, { recursive: true, force: true });
   }

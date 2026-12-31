@@ -1,7 +1,13 @@
 import * as Schema from "effect/Schema";
 
 import { EnvironmentAuthorizationError } from "./auth.ts";
-import { NonNegativeInt, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import {
+  ExactPath,
+  NonNegativeInt,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
 import {
   ChatAttachmentId,
   IMAGE_ATTACHMENT_ORIGINAL_MAX_BYTES,
@@ -19,7 +25,7 @@ const ASSET_PATH_MAX_LENGTH = 4096;
 export const AssetResource = Schema.Union([
   Schema.TaggedStruct("workspace-file", {
     threadId: ThreadId,
-    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: ExactPath.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     scriptsAllowed: Schema.optionalKey(Schema.Boolean),
   }),
   // One file served in place from anywhere the environment host can read:
@@ -27,7 +33,7 @@ export const AssetResource = Schema.Union([
   // workspace; a relative one resolves against the thread's workspace.
   Schema.TaggedStruct("media-file", {
     threadId: ThreadId,
-    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: ExactPath.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     // A cache-key hint only, such as the message showing the file. Each scope
     // gets its own URL, so a file rewritten at the same path loads fresh in a
     // newer message while an earlier one keeps what it first showed.
@@ -43,7 +49,7 @@ export const AssetResource = Schema.Union([
   // its workspace root explicitly instead of resolving one from a thread.
   Schema.TaggedStruct("draft-workspace-file", {
     cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
-    path: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
+    path: ExactPath.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     scriptsAllowed: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.TaggedStruct("attachment", {

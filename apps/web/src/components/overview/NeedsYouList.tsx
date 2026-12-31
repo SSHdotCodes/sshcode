@@ -44,10 +44,11 @@ import { useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { useChatAttentionNow } from "../../hooks/useChatAttentionNow";
+import { observeResize } from "../../lib/observeResize";
 import { ignoreSecondClick } from "../../lib/secondClick";
 import { cn, randomUUID } from "../../lib/utils";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../../providerInstances";
@@ -63,7 +64,6 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { ExpandedImageDialog } from "../chat/ExpandedImageDialog";
 import { notifyClosedAnswer } from "../chat/closedAnswerNotice";
 import { expandedImageKey, type ExpandedImagePreview } from "../chat/ExpandedImagePreview";
-import { heldRowOrder } from "../chat/useHeldRows";
 import {
   buildQuestionImagePreview,
   questionImageResource,
@@ -198,16 +198,14 @@ export function NeedsYouList(props: {
     return grouped;
   }, [shells]);
 
-  // A computer that drops out for a moment keeps its rows, so the list neither says that nothing
-  // is waiting nor jumps up and down under the pointer.
+  // A computer that is away keeps its rows, or gets those its chats tell of when Overview opens
+  // later, so the list neither says that nothing is waiting nor jumps up and down under the pointer.
   const environmentIds = useMemo(
     () => [
       ...connectedIds,
-      ...[...sources.keys()].filter(
-        (id) => !connectedIds.includes(id) && shellsByEnvironment.has(id),
-      ),
+      ...[...shellsByEnvironment.keys()].filter((id) => !connectedIds.includes(id)),
     ],
-    [connectedIds, shellsByEnvironment, sources],
+    [connectedIds, shellsByEnvironment],
   );
 
   const [resolved, setResolved] = useState<ReadonlySet<string>>(() => new Set());
@@ -242,8 +240,8 @@ export function NeedsYouList(props: {
 
   const { onRowsChange } = props;
   // With no computer connected yet nothing has answered, which is not the same as nothing to do.
-  const ready =
-    environmentIds.length > 0 && environmentIds.every((id) => sources.get(id)?.ready === true);
+  const asked = environmentIds.filter((id) => connectedIds.includes(id) || sources.has(id));
+  const ready = asked.length > 0 && asked.every((id) => sources.get(id)?.ready === true);
   useEffect(() => onRowsChange(rows, ready), [onRowsChange, ready, rows]);
 
   const entriesByEnvironment = useMemo(() => {
@@ -352,6 +350,7 @@ export function NeedsYouList(props: {
             threadId,
             requestId: row.item.requestId,
             answers: needsYouAnswers(action),
+            requireUnarchived: row.shell?.archivedAt === null,
             resendAfterSocketLoss: true,
           },
         });
@@ -495,18 +494,21 @@ export function NeedsYouList(props: {
           Screen recording privacy hides requests in Overview.
         </p>
       ) : null}
-      {!hidden && requestCount > 0 ? (
-        <div className="flex flex-col gap-1">
-          <h2
-            id="needs-you-heading"
-            tabIndex={-1}
-            data-overview-jump="needs"
-            className="scroll-mt-14 text-sm font-semibold text-warning-foreground"
-          >
-            Needs you
-          </h2>
-          <RequestList rows={[...current.map(renderRequest), ...(props.checks ?? [])]} />
-        </div>
+      {!hidden ? (
+        <RequestList
+          heading={
+            <h2
+              id="needs-you-heading"
+              tabIndex={-1}
+              data-overview-jump="needs"
+              className="scroll-mt-14 text-sm font-semibold text-warning-foreground"
+            >
+              Needs you
+            </h2>
+          }
+          rows={[...current.map(renderRequest), ...(props.checks ?? [])]}
+          resolved={resolved}
+        />
       ) : null}
       {props.children}
       {!hidden && olderCount ? (
@@ -523,7 +525,10 @@ export function NeedsYouList(props: {
             <span className="ml-auto tabular-nums">{olderCount}</span>
           </button>
           {showEarlier ? (
-            <RequestList rows={[...earlier.map(renderRequest), ...props.stuckRows]} />
+            <RequestList
+              rows={[...earlier.map(renderRequest), ...props.stuckRows]}
+              resolved={resolved}
+            />
           ) : null}
         </div>
       ) : null}
@@ -543,22 +548,97 @@ export function NeedsYouList(props: {
 
 const requestKey = (row: React.ReactElement) => row.key!;
 
-/** Append arrivals while someone aims at an answer. Keep only keys, so an answer
- * from another computer still removes its buttons immediately. */
-function RequestList({ rows }: { rows: ReadonlyArray<React.ReactElement> }) {
-  const [held, setHeld] = useState<ReadonlyArray<string> | null>(null);
-  const shown = held === null ? rows : heldRowOrder({ rows, all: rows, held, keyOf: requestKey });
-  if (held && (held.length !== shown.length || shown.some((row, i) => row.key !== held[i])))
-    setHeld(shown.map(requestKey));
+/**
+ * While someone aims at an answer, nothing moves under the pointer: arrivals wait at the end, and
+ * a row that was answered, here or elsewhere, leaves its place empty until the pointer is gone.
+ */
+function RequestList({
+  heading,
+  rows,
+  resolved,
+}: {
+  heading?: React.ReactNode;
+  rows: ReadonlyArray<React.ReactElement>;
+  /** Keys of the rows answered from this window. */
+  resolved: ReadonlySet<string>;
+}) {
+  const list = useRef<HTMLUListElement>(null);
+  const [held, setHeld] = useState<readonly string[] | null>(null);
+  const heights = useRef(new Map<string, number>());
+  const waiting = new Map(rows.map((row) => [requestKey(row), row]));
+  const keys = new Set(held);
+  for (const key of waiting.keys()) keys.add(key);
+  const shown = [...keys];
+  if (held && held.length !== shown.length) setHeld(shown);
+
+  // Measure only during a hover. Keep a space of the last visible height, without
+  // remounting the retired row's controls, image requests or subscriptions.
+  useLayoutEffect(() => {
+    if (!held || !list.current) return;
+    const live = new Map<Element, string>();
+    Array.from(list.current.children).forEach((element, index) => {
+      const key = held[index]!;
+      if (!waiting.has(key)) return;
+      live.set(element, key);
+      if (!heights.current.has(key))
+        heights.current.set(key, element.getBoundingClientRect().height);
+    });
+    return observeResize([...live.keys()], (entries) => {
+      for (const { target } of entries) {
+        const height = target.getBoundingClientRect().height;
+        if (height > 0) heights.current.set(live.get(target)!, height);
+      }
+    });
+  }, [held, waiting]);
+
+  const hovering = held !== null;
+  useEffect(() => {
+    if (!hovering) return;
+    const release = () => setHeld(null);
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", release);
+    return () => {
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", release);
+      heights.current.clear();
+    };
+  }, [hovering]);
+
+  if (shown.length === 0) return null;
   return (
-    <ul
-      className={OVERVIEW_LIST_CLASS}
-      onClickCapture={ignoreSecondClick}
-      onPointerEnter={() => setHeld(rows.map(requestKey))}
-      onPointerLeave={() => setHeld(null)}
-    >
-      {shown}
-    </ul>
+    <div className="flex flex-col gap-1">
+      {heading}
+      <ul
+        ref={list}
+        className={OVERVIEW_LIST_CLASS}
+        onClickCapture={ignoreSecondClick}
+        onPointerEnter={(event) => {
+          if (event.pointerType !== "touch") setHeld((current) => current ?? shown);
+        }}
+        onPointerLeave={() => setHeld(null)}
+        onPointerCancel={() => setHeld(null)}
+      >
+        {shown.map(
+          (key) =>
+            waiting.get(key) ?? (
+              <li
+                key={key}
+                className="relative list-none"
+                ref={(node) => {
+                  if (node) node.style.height = `${heights.current.get(key) ?? 0}px`;
+                }}
+              >
+                <div inert className="h-full" />
+                {resolved.has(key) ? (
+                  <p className="absolute inset-y-0 left-8.5 flex items-center text-sm text-muted-foreground">
+                    Done
+                  </p>
+                ) : null}
+              </li>
+            ),
+        )}
+      </ul>
+    </div>
   );
 }
 
@@ -578,6 +658,9 @@ function OutsideAgentReview(props: { environmentId: EnvironmentId; onDone: () =>
   );
 }
 
+/** Characters that take more than two lines beside three answers. */
+const LONG_QUESTION = 50;
+
 const NeedsYouRowView = memo(function NeedsYouRowView(props: {
   row: NeedsYouRow;
   now: number;
@@ -592,6 +675,8 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
   const opens = needsYouOpensFromRow(row);
   const buttons = needsYouButtons(row);
   const pictures = needsYouPictures(row);
+  const detail = needsYouDetailText(row);
+  const stacked = pictures !== null || (buttons.length > 0 && detail.length > LONG_QUESTION);
   const lead = needsYouLeadTitle(row);
   const label = useEnvironment(row.environmentId)?.label;
   const machine = props.namesComputers ? label : undefined;
@@ -612,8 +697,8 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
     <li
       className={cn(
         "grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-0.5 px-3 py-3 [grid-template-areas:'title_meta'_'detail_detail'_'buttons_buttons']",
-        // Pictures need the row's width, so a row with them stays stacked.
-        pictures === null &&
+        // Pictures and long questions need the row's width, so a row with them stays stacked.
+        !stacked &&
           "@lg/needs-you:gap-x-4 @lg/needs-you:[grid-template-areas:'title_meta'_'detail_buttons']",
         opens && "cursor-pointer hover:bg-accent/40",
       )}
@@ -665,13 +750,20 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
         ) : null}
       </div>
       <div
-        className={cn(
-          "min-w-0 pl-5.5 [grid-area:detail]",
-          pictures === null && "@lg/needs-you:self-center",
-        )}
+        className={cn("min-w-0 pl-5.5 [grid-area:detail]", !stacked && "@lg/needs-you:self-center")}
       >
-        <p className="line-clamp-2 text-sm wrap-anywhere">
-          {needsYouDetailText(row)}
+        {/* Whoever answers here reads the whole question first, as on the phone. */}
+        <p
+          className={cn(
+            "text-sm wrap-anywhere",
+            buttons.some((button) => button.type === "answer")
+              ? "whitespace-pre-line"
+              : buttons.length > 0
+                ? "line-clamp-6"
+                : "line-clamp-2",
+          )}
+        >
+          {detail}
           {row.resetsAt !== null ? ` · ${needsYouResetLabel(row.resetsAt, now)}` : null}
         </p>
         {error ? (
@@ -690,7 +782,13 @@ const NeedsYouRowView = memo(function NeedsYouRowView(props: {
           onExpandImage={props.onExpandImage}
         />
       ) : buttons.length > 0 ? (
-        <div className="mt-1.5 flex flex-wrap gap-1.5 pl-5.5 [grid-area:buttons] @lg/needs-you:mt-0 @lg/needs-you:justify-end @lg/needs-you:self-center @lg/needs-you:pl-0">
+        <div
+          className={cn(
+            "mt-1.5 flex flex-wrap gap-1.5 pl-5.5 [grid-area:buttons]",
+            !stacked &&
+              "@lg/needs-you:mt-0 @lg/needs-you:justify-end @lg/needs-you:self-center @lg/needs-you:pl-0",
+          )}
+        >
           {buttons.map((action, index) => (
             <NeedsYouRowButton
               key={`${action.type}:${action.label}`}

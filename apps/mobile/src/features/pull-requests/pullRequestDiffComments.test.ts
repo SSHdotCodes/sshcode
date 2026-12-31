@@ -43,6 +43,14 @@ describe("PR comments in continuous native diffs", () => {
       "discussion:right",
     ]);
   });
+  it("counts one comment as one", () => {
+    const words = (commentCount: number) =>
+      annotatePullRequestDiff(data, [{ ...thread, commentCount }], [], "abc").rows.find(
+        (row) => row.id === "discussion:t",
+      )?.commentText;
+    expect(words(1)).toContain("1 comment · Tap to open");
+    expect(words(2)).toContain("2 comments · Tap to open");
+  });
   it("keeps outdated and unloaded anchors off the current code", () => {
     const annotated = annotatePullRequestDiff(
       data,

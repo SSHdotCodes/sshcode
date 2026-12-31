@@ -54,12 +54,14 @@ const resolveInstance = (
 ): Effect.Effect<ProviderInstance["textGeneration"], TextGenerationError> =>
   registry.getInstance(instanceId).pipe(
     Effect.flatMap((instance) =>
-      instance
+      instance?.enabled
         ? Effect.succeed(instance.textGeneration)
         : Effect.fail(
             new TextGenerationError({
               operation,
-              detail: `The provider for this model is gone (${instanceId}). Pick another model in Settings.`,
+              detail: instance
+                ? "The selected agent is off. Turn it on in Settings › Providers."
+                : `The provider for this model is gone (${instanceId}). Pick another model in Settings.`,
             }),
           ),
     ),

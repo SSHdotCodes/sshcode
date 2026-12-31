@@ -16,10 +16,16 @@ import ProjectScriptsControl, {
   type NewProjectScriptInput,
   type ProjectScriptActionResult,
 } from "../ProjectScriptsControl";
+import { LinkIcon } from "lucide-react";
 import { memo, type ComponentProps } from "react";
 import type { SessionConfiguration } from "@t3tools/client-runtime/state/harness-comparison";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
+import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { OpenInPicker } from "./OpenInPicker";
+import {
+  THREAD_DETAILS_PANEL_ICON_CLASS,
+  THREAD_DETAILS_PANEL_LABEL_CLASS,
+} from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
@@ -64,6 +70,8 @@ export interface ThreadDetailsPanelProps extends Pick<
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest: () => void;
   onOpenChanges?: () => void;
+  /** Lists the web addresses written in the chat. */
+  onOpenLinks?: () => void;
   onRunProjectScript: (script: ProjectScript) => void;
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
   onUpdateProjectScript: (
@@ -182,6 +190,13 @@ export const ThreadDetailsPanel = memo(function ThreadDetailsPanel(props: Thread
                   onDeleteScript={props.onDeleteProjectScript}
                 />
               ) : null}
+
+              {density !== "essential" && props.onOpenLinks ? (
+                <ThreadDetailsControl onClick={props.onOpenLinks}>
+                  <LinkIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                  <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>Links</span>
+                </ThreadDetailsControl>
+              ) : null}
             </div>
           </ThreadDetailsSection>
 
@@ -201,6 +216,7 @@ export const ThreadDetailsPanel = memo(function ThreadDetailsPanel(props: Thread
                     compact={density !== "full"}
                     gitCwd={props.gitCwd}
                     activeThreadRef={activeThreadRef}
+                    onComposerFocusRequest={props.onComposerFocusRequest}
                     {...(props.draftId ? { draftId: props.draftId } : {})}
                     {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
                   />

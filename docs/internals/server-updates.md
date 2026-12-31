@@ -75,8 +75,8 @@ Queued runs never started, so recovery holds them and continues the run they wai
 behind. A settled run qualifies only when the restart cancels work the agent waits on
 (a monitor, subagent, or background task) and its session was live, so stale records
 from an older crash never wake it. Its continuation prompt is the note of what will not
-report back. A shell alone does not wake a settled run: most are dev servers nobody
-waits on, so that note waits for the next user message.
+report back. A shell wakes a settled run only if the provider would have woken
+the agent on exit. For other shells the note waits for the next user message.
 
 Recovery retires effects tied to the lost process and records continuation intent
 in the durable outbox. That intent survives another restart before provider startup.
@@ -95,18 +95,19 @@ cannot be overwritten by a stale cancellation.
 
 The [continuation handler](../../apps/server/src/orchestration-v2/RestartContinuation.ts)
 rechecks the preference, provider selection, newer user work, a stop the user requested,
-and maintenance turns such as `/compact` before dispatching. Intent and delivery both
-refuse a thread that is archived, settled, or still snoozed, a cut turn whose provider
-turn already completed, and a run waiting on the user: an approval, question, or secret that was pending,
-or that recovery closed on the cut turn. Message-capable questions stay answerable, so
-they do not block. To break crash loops, delivery stops when three consecutive automatic
+and maintenance turns such as `/compact` before dispatching. Archived or explicitly
+settled chats stay put. Snoozed chats can continue. A live approval or question
+loses its callback, so the continuation tells the agent to ask again if needed.
+If another restart cuts that warning before provider startup, the next continuation
+carries it. Message-capable questions and secret cards stay answerable.
+To break crash loops, delivery stops when three consecutive automatic
 continuations each lasted at most ten minutes. Measure each run from `startedAt` to
 `completedAt` so a delayed outbox retry cannot turn a quick cut into a long run.
 Missing timestamps count as quick cuts. Even slow crashes stop after 20 automatic
 continuations. An account move or provider change resets both limits. Stable
 command and message IDs prevent duplicate submissions after an outbox retry. Codex
-resumes without adding provider prompt text unless the turn lost background work;
-other adapters receive the continuation message through their normal turn path.
+resumes natively for a bare continuation. A warning or unread message needs a prompt.
+Other adapters receive the continuation message through their normal turn path.
 
 Delegated tasks (`delegate_task` child threads) are reconciled as their own threads,
 never as the parent's background work. The orchestrator settles child results and

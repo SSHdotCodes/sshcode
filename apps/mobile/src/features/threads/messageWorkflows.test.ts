@@ -203,7 +203,7 @@ describe("message workflow commands", () => {
         sourceThreadId: threadId,
         targetThreadId: "target",
         runId,
-        title: "Chat fork",
+        title: "Fork of Chat",
         creationSource: "mobile",
       },
     });
@@ -289,7 +289,7 @@ it("fork and rewind inputs use original identities and prompt text even when the
   expect(
     forkMessageInput(environmentId, threadId, ThreadId.make("target"), runId, "Original title")
       .input,
-  ).toMatchObject({ sourceThreadId: threadId, runId, title: "Original title fork" });
+  ).toMatchObject({ sourceThreadId: threadId, runId, title: "Fork of Original title" });
   expect(revertMessageInput(environmentId, threadId, 0, commandId, false).input).not.toHaveProperty(
     "display",
   );

@@ -153,7 +153,7 @@ export function flattenTemporaryWorktreeBranchName(refName: string): string {
 }
 
 export function isTemporaryWorktreeBranch(refName: string): boolean {
-  return TEMP_WORKTREE_BRANCH_PATTERN.test(refName.trim().toLowerCase());
+  return TEMP_WORKTREE_BRANCH_PATTERN.test(trimGitWhitespace(refName).toLowerCase());
 }
 
 /**
@@ -436,21 +436,17 @@ function toRemoteStatusPart(status: VcsStatusResult): VcsStatusRemoteResult {
 }
 
 function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
-  return {
-    ...(status.workingFolderSyncsToICloud === undefined
-      ? {}
-      : { workingFolderSyncsToICloud: status.workingFolderSyncsToICloud }),
-    isRepo: status.isRepo,
-    ...(status.sourceControlProvider
-      ? { sourceControlProvider: status.sourceControlProvider }
-      : {}),
-    hasPrimaryRemote: status.hasPrimaryRemote,
-    isDefaultRef: status.isDefaultRef,
-    refName: status.refName,
-    hasWorkingTreeChanges: status.hasWorkingTreeChanges,
-    workingTree: status.workingTree,
-    ...(status.branchChanges ? { branchChanges: status.branchChanges } : {}),
-  };
+  // A remote refresh replaces only the remote fields. In particular it must not clear
+  // local work still in progress, such as a merge waiting for its commit.
+  const {
+    hasUpstream: _hasUpstream,
+    aheadCount: _aheadCount,
+    behindCount: _behindCount,
+    aheadOfDefaultCount: _aheadOfDefaultCount,
+    pr: _pr,
+    ...local
+  } = status;
+  return local;
 }
 
 export function applyGitStatusStreamEvent(

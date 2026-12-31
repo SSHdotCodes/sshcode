@@ -70,6 +70,80 @@ const layerTest = Layer.mergeAll(
   ),
 );
 
+it.effect.each(["thread.delete", "thread.unarchive"] as const)(
+  "a stale archive row cannot apply %s to the chat after it was restored",
+  (type) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("archive-row");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId: ProjectId.make("project:archive"),
+        title: "Draft",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const archive = (id: string) =>
+        orchestrator.dispatch({
+          type: "thread.archive",
+          threadId,
+          commandId: CommandId.make(id),
+        });
+      yield* archive("first");
+      const expectedArchivedAt = (yield* store.getThread(threadId)).archivedAt!;
+      yield* orchestrator.dispatch({
+        type: "thread.unarchive",
+        threadId,
+        commandId: CommandId.make("restore"),
+        expectedArchivedAt,
+      });
+      if (type === "thread.delete") {
+        const stale = yield* orchestrator
+          .dispatch({
+            type,
+            threadId,
+            commandId: CommandId.make("old-delete"),
+            expectedArchivedAt,
+          })
+          .pipe(Effect.flip);
+        assert.match(userFacingDispatchErrorMessage(stale) ?? "", /archive/i);
+        assert.isNull((yield* store.getThread(threadId)).deletedAt);
+      }
+      yield* TestClock.adjust("1 second");
+      yield* archive("second");
+      const current = (yield* store.getThread(threadId)).archivedAt!;
+      const refused = yield* orchestrator
+        .dispatch({
+          type,
+          threadId,
+          commandId: CommandId.make("old-row"),
+          expectedArchivedAt,
+        })
+        .pipe(Effect.flip);
+      assert.match(userFacingDispatchErrorMessage(refused) ?? "", /archive/i);
+      const kept = yield* store.getThread(threadId);
+      assert.isNull(kept.deletedAt);
+      assert.deepEqual(kept.archivedAt, current);
+      yield* orchestrator.dispatch({
+        type,
+        threadId,
+        commandId: CommandId.make("current-row"),
+        expectedArchivedAt: current,
+      });
+      const changed = yield* store.getThread(threadId);
+      if (type === "thread.delete") assert.isNotNull(changed.deletedAt);
+      else assert.isNull(changed.archivedAt);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("an agent rewording its queued send keeps the review attached by another editor", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1902,12 +1976,15 @@ it.effect.each(["child wake", "parent follow-up", "restart continuation"] as con
             source === "parent follow-up" ? NodeId.make(`follow-up:${ordinal}`) : undefined,
           restartContinuationOfRunId:
             source === "restart continuation" ? originalRun.id : undefined,
+          workStartedAt: source === "parent follow-up" ? undefined : now,
           status: "running" as const,
           requestedAt: startedAt,
           startedAt,
           completedAt: null,
         };
-        yield* update(run, true);
+        const working = yield* update(run, true);
+        const start = DateTime.toEpochMillis(run.workStartedAt ?? startedAt);
+        assert.equal(DateTime.toEpochMillis(working.subagents[0]!.startedAt!), start);
         const shell = yield* projections.getThreadShell(parentId);
         // Parent still has an active turn, so shell work is gated until it settles.
         assert.isDefined(shell);
@@ -1992,6 +2069,7 @@ it.effect.each(["child wake", "parent follow-up", "restart continuation"] as con
           false,
         );
         assert.equal(display.subagents[0]!.result, `Latest result ${ordinal}`);
+        assert.equal(DateTime.toEpochMillis(display.subagents[0]!.startedAt!), start);
         assert.isUndefined(display.subagents[0]!.childActivity);
         assert.equal(
           DateTime.toEpochMillis(display.subagents[0]!.completedAt!),

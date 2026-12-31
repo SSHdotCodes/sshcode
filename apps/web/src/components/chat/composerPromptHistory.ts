@@ -4,6 +4,7 @@ import {
   ThreadContextRecord,
 } from "@t3tools/contracts";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
 import * as Schema from "effect/Schema";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
@@ -12,6 +13,7 @@ import {
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "@t3tools/shared/proposedPlanText";
+import { privateQuoteText } from "~/lib/privateQuoteText";
 
 /**
  * Terminal-style prompt recall for the composer. ArrowUp on an empty
@@ -272,22 +274,41 @@ export interface EarlierPrompt {
   readonly preview: string;
 }
 
-/** Replace the chips for display only. A reference can arrive before its record. */
+function replaceCitationLabels(prompt: string, privacy: boolean, cwd?: string): string {
+  if (!prompt.includes("](t3-citation:")) return prompt;
+  const matches = collectAssistantCitations(prompt);
+  if (matches.length === 0) return prompt;
+  let result = "";
+  let cursor = 0;
+  for (const match of matches) {
+    const text = privacy ? privateQuoteText(match.citation.text, cwd) : match.citation.text;
+    const plain =
+      match.citation.comment === undefined ? text : `${text}\nComment: ${match.citation.comment}`;
+    result += prompt.slice(cursor, match.start) + plain;
+    cursor = match.end;
+  }
+  return result + prompt.slice(cursor);
+}
+
+/** Replace the chips and quotes for display only. A reference can arrive before its record. */
 export function promptWithVisibleLabels(
   prompt: string,
   records: readonly ComposerContextRecord[] | undefined,
   privacy: boolean,
   hideImageLabels = false,
+  cwd?: string,
 ): string {
-  if (!prompt.includes("](t3-context:")) return prompt;
-  return replaceComposerContextReferences(prompt, (ref) => {
-    if (hideImageLabels && ref.kind === "image") return "";
-    if (!privacy || ref.kind !== "thread") return ref.label;
-    const chat = records?.find((record) => record.contextId === ref.contextId);
-    return isThreadContextRecord(chat)
-      ? privacyLabel(true, "Chat", chat.threadId, ref.label)
-      : "Chat";
-  });
+  const withContexts = prompt.includes("](t3-context:")
+    ? replaceComposerContextReferences(prompt, (ref) => {
+        if (hideImageLabels && ref.kind === "image") return "";
+        if (!privacy || ref.kind !== "thread") return ref.label;
+        const chat = records?.find((record) => record.contextId === ref.contextId);
+        return isThreadContextRecord(chat)
+          ? privacyLabel(true, "Chat", chat.threadId, ref.label)
+          : "Chat";
+      })
+    : prompt;
+  return replaceCitationLabels(withContexts, privacy, cwd);
 }
 
 /** The text to show and search in prompt lists. Inserting still uses the original prompt. */
@@ -295,8 +316,9 @@ export function promptPreviewText(
   prompt: string,
   records: readonly ComposerContextRecord[] | undefined,
   privacy: boolean,
+  cwd?: string,
 ): string {
-  return plainContextText(privacy ? promptWithVisibleLabels(prompt, records, privacy) : prompt);
+  return plainContextText(promptWithVisibleLabels(prompt, records, privacy, false, cwd));
 }
 
 /**

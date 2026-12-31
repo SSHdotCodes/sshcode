@@ -105,6 +105,7 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { userTextOfExpandedCitations } from "@t3tools/shared/assistantCitations";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
@@ -129,7 +130,7 @@ import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
-import { openCodeProviderFailure } from "../failure.ts";
+import { openCode2ProviderFailure } from "../failure.ts";
 import {
   makeSubagentChildThread,
   makeSubagentConversationArtifacts,
@@ -2248,6 +2249,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitSubagent(call);
     });
 
+    // OpenCode drops the reports it owed for cancelled work. Only a whole
+    // confirmation line counts, since errors echo the requested ID too.
+    const settleCancellations = Effect.fnUntraced(function* (
+      state: ThreadState,
+      ids: unknown,
+      output: string,
+    ) {
+      if (!Array.isArray(ids)) return;
+      const lines = new Set(output.split(/\r?\n/));
+      for (const id of new Set<unknown>(ids)) {
+        if (typeof id !== "string" || !lines.has(`Cancelled ${id}.`)) continue;
+        const child = threads.get(id);
+        if (child?.subagent?.call.state !== state) continue;
+        for (const call of [...runningCalls(child).toReversed(), ...callsAttachedTo(child)]) {
+          // A previous run can already have answered and only be waiting on its report.
+          if (call.run !== call.child?.subagent?.call.run && call.answer !== undefined)
+            yield* settleCall(call, "completed", call.answer);
+          else yield* settleCall(call, "interrupted");
+        }
+      }
+    });
+
     /**
      * Opens the runless turn a subagent's session runs each execution in, on
      * its child thread, with the prompt it answers as the turn's user message.
@@ -2807,13 +2830,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         native,
       });
       yield* emit({ type: "node.updated", driver, node });
+      // A client can answer as soon as the pending request is stored. Its card must already exist.
+      yield* emit({ type: "turn_item.updated", driver, turnItem: item });
       yield* emit({
         type: "runtime_request.updated",
         driver,
         threadId: turn.input.threadId,
         runtimeRequest: request,
       });
-      yield* emit({ type: "turn_item.updated", driver, turnItem: item });
       yield* setSessionStatus("waiting", null);
     });
 
@@ -3061,8 +3085,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             return yield* settleCall(call, "completed", subagentOutput(textOf(event.data.content)));
           }
           const tool = turn.tools.get(key);
-          if (tool !== undefined) tool.open = false;
           const output = textOf(event.data.content);
+          if (tool?.open && tool.name === "cancel")
+            yield* settleCancellations(state, tool.input["ids"], output);
+          if (tool !== undefined) tool.open = false;
           yield* emitTool(state, turn, key, "completed", {
             output,
             files: filesOf(event.data.content),
@@ -3160,15 +3186,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.execution.failed":
           return yield* endExecution(state, turn, {
             status: "failed",
-            failure: openCodeProviderFailure({
-              message: event.data.error.message,
-              // An empty balance shares the quota tag. Keep its HTTP code so a
-              // later account health check does not mistake it for a reset window.
-              code:
-                event.data.error.status === 402 && event.data.error.type === "provider.quota"
-                  ? "402"
-                  : event.data.error.type,
-            }),
+            failure: openCode2ProviderFailure(event.data.error),
           });
         default:
           return;
@@ -3894,9 +3912,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 tool.input = part.state.input as Record<string, unknown>;
               }
               if (part.state.status === "completed") {
+                const output = textOf(part.state.content);
+                if (tool.open && tool.name === "cancel")
+                  yield* settleCancellations(state, tool.input["ids"], output);
                 tool.open = false;
                 yield* emitTool(state, turn, key, "completed", {
-                  output: textOf(part.state.content),
+                  output,
                   files: filesOf(part.state.content),
                   metadata: part.state.metadata,
                 });
@@ -4513,7 +4534,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const promptSkills = Effect.fnUntraced(function* (text: string, directory: string) {
       const mentions = new Set(
-        [...text.matchAll(SKILL_MENTION_PATTERN)].flatMap((match) => match[2] ?? []),
+        [...userTextOfExpandedCitations(text).matchAll(SKILL_MENTION_PATTERN)].flatMap(
+          (match) => match[2] ?? [],
+        ),
       );
       if (mentions.size === 0) return [];
       const list = () =>
@@ -5978,6 +6001,34 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   cause,
                 }),
           ),
+        ),
+      hasRestartPrompt: ({ providerThread, turn, text }) =>
+        Effect.gen(function* () {
+          const promptId = promptOf(turn);
+          if (promptId === undefined) return;
+          const sessionId = yield* sessionIdOf(providerThread);
+          // Look through steers and earlier restart attempts, only as far as the last root prompt.
+          const recent = yield* OpenCode2Client.paginate(
+            { sessionID: Session.ID.make(sessionId), order: "desc" as const, limit: 8 },
+            client.message.list,
+          ).pipe(
+            Stream.filter((message) => message.type === "user"),
+            Stream.takeUntil(
+              (message) =>
+                !message.id.startsWith("msg_t3_steer_") &&
+                !message.id.includes(":message:restart-continuation:"),
+            ),
+            Stream.runCollect,
+          );
+          return recent.some(
+            (message) =>
+              message.id === promptId ||
+              (message.id.includes(":message:restart-continuation:") &&
+                message.text.includes(text)),
+          );
+        }).pipe(
+          Effect.timeout(ACTIVE_CHECK_TIMEOUT),
+          Effect.orElseSucceed(() => undefined),
         ),
       readThreadSnapshot: ({ providerThread }) =>
         Effect.gen(function* () {

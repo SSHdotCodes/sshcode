@@ -12,11 +12,12 @@ import {
   type ThreadRemoteLinkCommand,
 } from "@t3tools/contracts";
 import { parseRemoteLinkInviteDeepLink } from "@t3tools/shared/linkInviteDeepLink";
+import { workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 
 import { goneModelName } from "./composerModelDisplay.ts";
 import { ENCRYPTED_ONLY_LABEL } from "./connection/encryptedOnly.ts";
-import { displayThreadTitle } from "./privacy.ts";
+import { displayThreadTitle, privacyLabel } from "./privacy.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 
 type LinkShell = Pick<EnvironmentThreadShell, "id" | "threadLink" | "threadLinks">;
@@ -159,6 +160,18 @@ export function linkWorkspaceThreadId(input: {
 export function linkShortFolder(path: string): string {
   const parts = path.split(/[/\\]/u).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+/** Only for display. Each no-project chat still has a distinct folder when linking. */
+export function linkFolderDisplay(
+  path: string | null,
+  scratchRoot: string | null | undefined,
+  privacy: boolean,
+): { readonly label: string; readonly path?: string } {
+  if (path === null) return { label: "No folder" };
+  if (privacy) return { label: "Folder hidden" };
+  if (workspaceRelativeFilePath(path, scratchRoot) !== null) return { label: "No project" };
+  return { label: linkShortFolder(path), path };
 }
 
 /** Whether any of a candidate's shown values contains the search text. */
@@ -438,13 +451,14 @@ export function pendingRemoteLinkMatchCode(
 export function remoteLinkOutcomeText(
   thread: LinkShell | null | undefined,
   linkId: string | null | undefined,
+  hideNames = false,
 ): string | null {
   const entry = linkId ? threadLinkEntryById(thread, linkId) : undefined;
   if (entry?.kind !== "remote") return null;
   const { remote } = entry;
   switch (remote.state) {
     case "active":
-      return `Linked with “${remoteLinkPeerName(remote)}”`;
+      return `Linked with “${privacyLabel(hideNames && !!remote.peerName.trim(), "Chat", entry.link.id, remoteLinkPeerName(remote))}”`;
     case "ended":
       return remote.endedReason
         ? remoteLinkEndedReasonText(remote.endedReason)

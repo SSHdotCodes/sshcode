@@ -2,6 +2,8 @@ import {
   AuthEnvironmentScopes,
   AuthSessionId,
   type AuthEnvironmentScope,
+  type RestartReview,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
@@ -19,6 +21,7 @@ import * as OwnerSession from "../auth/OwnerSession.ts";
 import * as Devices from "../e2e/E2eDeviceStore.ts";
 import * as Enrollment from "../e2e/E2eEnrollment.ts";
 import type * as RequireSwitch from "../e2e/E2eRequireSwitch.ts";
+import { announcePlannedRestart } from "../orchestration-v2/PlannedRestart.ts";
 import type { makeChallenges } from "./ControlChallenges.ts";
 
 // Local listener hardening (H0) shipped in 3471845deb and is active by default.
@@ -45,6 +48,10 @@ const unavailable = () =>
 const decodeStart = Schema.decodeUnknownOption(Enrollment.StartInput, {
   onExcessProperty: "error",
 });
+const decodeKeyChat = Schema.decodeUnknownOption(
+  Schema.Struct({ chatId: ThreadId.check(Schema.isMaxLength(200)) }),
+  { onExcessProperty: "error" },
+);
 const decodeKey = Schema.decodeUnknownOption(Enrollment.KeyInput, { onExcessProperty: "error" });
 const decodeOutboundPlaintext = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -242,6 +249,10 @@ export const makeHandler = (
   localActivity?: Effect.Effect<number, SqlError.SqlError>,
   /** Local owner-only credential issuance on the live server (for `sshcode auth` / `sshcode pair`). */
   localAuth?: LocalControlAuth,
+  /** What restarting this server would cut (`readRestartReview`), for updates that ask first. */
+  restartReview?: Effect.Effect<RestartReview, SqlError.SqlError>,
+  /** Whether a command that holds a key may go on in its chat (`keptCommandChat`). */
+  keyChat?: (chatId: ThreadId) => Effect.Effect<"private" | "ended" | "unknown">,
 ) =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -280,6 +291,28 @@ export const makeHandler = (
           Effect.map((working) => HttpServerResponse.jsonUnsafe({ working })),
           Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 500 })),
         );
+      }
+      if (method === "POST" && url === "/local/planned-restart") {
+        yield* announcePlannedRestart;
+        return HttpServerResponse.empty({ status: 204 });
+      }
+      if (method === "GET" && url === "/local/restart-review") {
+        if (!restartReview) return notAvailable();
+        return yield* restartReview.pipe(
+          Effect.map((review) => HttpServerResponse.jsonUnsafe(review)),
+          Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 500 })),
+        );
+      }
+      // Asked every few seconds by a command that holds a key and outlived the server that gave
+      // it: 204 goes on, 403 its chat is linked or deleted, 503 this server cannot tell.
+      if (method === "POST" && url === "/local/key-chat") {
+        if (!keyChat) return notAvailable();
+        const input = decodeKeyChat(yield* readBody(request));
+        if (Option.isNone(input)) return invalid();
+        const status = yield* keyChat(input.value.chatId);
+        return HttpServerResponse.empty({
+          status: status === "private" ? 204 : status === "ended" ? 403 : 503,
+        });
       }
       if (localAuth && method === "POST" && url === "/local/pair") {
         const input = decodeLocalAuthInput(yield* readBody(request));

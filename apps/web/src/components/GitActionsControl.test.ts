@@ -32,11 +32,20 @@ vi.mock("react", async (importOriginal) => ({
   useRef: (current: unknown) => ({ current }),
   useEffect: () => {},
 }));
-vi.mock("zustand", () => ({ create: () => () => "" }));
+vi.mock("zustand", () => ({
+  create: () => Object.assign(() => "", { getState: () => ({}), setState: () => {} }),
+}));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) => (atom === "vcs-state" ? { isRunning: false } : null),
 }));
+vi.mock("~/localApi", () => ({ readLocalApi: () => undefined }));
+vi.mock("~/hooks/usePrivacyMode", () => ({
+  privateNameNow: () => "",
+  usePrivacyMode: () => false,
+  usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
+}));
 vi.mock("~/state/entities", () => ({
+  readThreadShells: () => [],
   useThreadProjectionPart: (ref: unknown, select: (projection: unknown) => unknown) =>
     ref === null || state.detail === null ? null : select({ thread: state.detail }),
   useThreadShellPart: (_ref: unknown, select: (shell: unknown) => unknown) =>
@@ -108,6 +117,7 @@ vi.mock("~/lib/sourceControlActions", () => ({
   useSourceControlActionRunning: () => false,
   useVcsInitAction: () => ({}),
   useVcsPullAction: () => ({}),
+  useVcsUndoCommitAction: () => ({}),
   useSourceControlPublishRepositoryAction: () => ({}),
   useGitStackedAction: () => ({
     run: async ({ featureBranch }: { featureBranch?: boolean }) => {
@@ -117,6 +127,7 @@ vi.mock("~/lib/sourceControlActions", () => ({
       return {
         _tag: "Success",
         value: {
+          commit: { status: "created" },
           branch: featureBranch
             ? { status: "created", name: "feature" }
             : { status: "skipped_not_requested" },

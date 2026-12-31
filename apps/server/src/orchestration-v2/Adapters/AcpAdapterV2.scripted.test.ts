@@ -75,6 +75,7 @@ const openAgent = Effect.fnUntraced(function* (
     readonly flavor?: Partial<AcpAdapterV2Flavor>;
     readonly runtime?: Partial<Runtime>;
     readonly protocolVersion?: number;
+    readonly steeringExtension?: boolean;
     readonly clientTerminals?: boolean;
     readonly setup?: Partial<AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"]>;
     readonly policy?: Partial<ProviderAdapter.ProviderAdapterV2RuntimePolicy>;
@@ -104,6 +105,7 @@ const openAgent = Effect.fnUntraced(function* (
     initializeResult: {
       protocolVersion: options.protocolVersion ?? 1,
       agentCapabilities: { loadSession: true },
+      ...(options.steeringExtension ? { _meta: { steering: { supported: true } } } : {}),
     },
     sessionSetupResult: { sessionId, ...options.setup },
     modelConfigId: undefined,
@@ -321,6 +323,42 @@ const openAgent = Effect.fnUntraced(function* (
 
 const messages = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
   items.flatMap((item) => (item.type === "assistant_message" ? [item.text] : []));
+
+it.effect.each(["hermes", "antigravity"])(
+  "%s releases the opening ACP paragraph before the next text batch",
+  (program) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({
+        program,
+        runtime: { setSessionModel: () => Effect.succeed({}), setMode: () => Effect.succeed({}) },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      const replies = () =>
+        agent.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [event.turnItem.text]
+            : [],
+        );
+      yield* agent.say("One");
+      yield* agent.say(" two");
+      yield* TestClock.adjust(20);
+      yield* agent.say(".\n");
+      yield* agent.say("\n");
+      yield* agent.settle;
+      const paragraph = "One two.\n\n";
+      assert.deepEqual(replies(), ["One", paragraph]);
+      yield* agent.say("Three.\n\n");
+      yield* TestClock.adjust(30);
+      assert.deepEqual(replies(), ["One", paragraph]);
+      yield* TestClock.adjust(20);
+      assert.deepEqual(replies(), ["One", paragraph, paragraph + "Three.\n\n"]);
+      yield* agent.say("Done.");
+      yield* agent.endPrompt();
+      yield* TestClock.adjust(50);
+      assert.deepEqual(replies().slice(3), [paragraph + "Three.\n\nDone."]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
 
 it.effect("places a steer read before its acknowledgement between the two replies only once", () =>
   Effect.gen(function* () {
@@ -886,20 +924,28 @@ it.effect("keeps a read when a later command starts with the same ACP id", () =>
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
-it.effect.each(["refused", "steered"])(
-  "MiniMax starts a reply before the follow-up is %s",
-  (mode) =>
+it.effect.each([
+  { program: "minimax-code", mode: "refused" },
+  { program: "minimax-code", mode: "steered" },
+  { program: "mistral-vibe", mode: "refused" },
+  { program: "mistral-vibe", mode: "steered" },
+])(
+  "$program keeps the follow-up pending if a reply starts before the request is $mode",
+  ({ program, mode }) =>
     Effect.gen(function* () {
       const sent = yield* Deferred.make<void>();
       const answer = yield* Deferred.make<void>();
       const agent = yield* openAgent({
-        program: "minimax-code",
+        program,
+        steeringExtension: program === "mistral-vibe",
         runtime: {
           request: () =>
             Effect.gen(function* () {
               yield* Deferred.succeed(sent, undefined);
               yield* Deferred.await(answer);
-              return { mode };
+              return program === "mistral-vibe"
+                ? { outcome: mode === "steered" ? "injected" : "promptRequired" }
+                : { mode };
             }),
         },
       });
@@ -939,6 +985,94 @@ it.effect.each(["refused", "steered"])(
           : [["pending", true]],
       );
       assert.deepEqual(messages(agent.items()), ["First reply.", "Second reply."]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["exit", "reply", "tools"] as const)(
+  "Devin keeps a follow-up pending past its acceptance timer until the next step (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const sent = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const agent = yield* openAgent({
+        program: "devin",
+        runtime: {
+          request: (method) =>
+            method === "session/prompt"
+              ? Deferred.succeed(sent, undefined).pipe(
+                  Effect.andThen(Deferred.await(answer)),
+                  Effect.as({ stopReason: "end_turn" }),
+                )
+              : Effect.succeed({}),
+        },
+      });
+      const say = (messageId: string, text: string) =>
+        agent.send({
+          sessionUpdate: "agent_message_chunk",
+          messageId,
+          content: { type: "text", text },
+        });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* say("first", "First ");
+      const id = MessageId.make("follow-up");
+      const steer = yield* agent.steerFirstTurn(id).pipe(Effect.forkChild);
+      yield* Deferred.await(sent);
+      // Devin takes a second session/prompt but returns both results at the end of the turn.
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(steer);
+      yield* say("first", "reply.");
+      const statuses = () =>
+        agent.events.flatMap((event) =>
+          event.type === "steer.updated" && event.messageId === id ? [event.status] : [],
+        );
+      if (outcome === "tools") {
+        const read = (toolCallId: string) =>
+          agent.send({
+            sessionUpdate: "tool_call",
+            toolCallId,
+            kind: "read",
+            title: "Read a file",
+            status: "in_progress",
+          });
+        const step = (parentAgentId: string) =>
+          agent.send({
+            sessionUpdate: "usage_update",
+            used: 100,
+            size: 1000,
+            _meta: {
+              "cognition.ai/subagent_context": { parentAgentId },
+              "cognition.ai/inputTokens": 80,
+              "cognition.ai/outputTokens": 20,
+            },
+          });
+        yield* step("child");
+        yield* read("first-call");
+        yield* step("root");
+        yield* agent.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "first-call",
+          status: "completed",
+        });
+        yield* agent.settle;
+        assert.deepEqual(statuses(), ["pending"]);
+        yield* read("next-call");
+        yield* agent.settle;
+        assert.deepEqual(statuses(), ["pending", "completed"]);
+        yield* agent.endPrompt();
+      } else if (outcome === "exit") {
+        yield* agent
+          .runtimeInput()
+          .onTermination(new EffectAcpErrors.AcpProcessExitedError({ code: 7 }));
+      } else {
+        yield* say("second", "Second reply.");
+        yield* agent.endPrompt();
+      }
+      yield* Deferred.succeed(answer, undefined);
+      yield* agent.settle;
+      assert.deepEqual(statuses(), outcome === "exit" ? ["pending"] : ["pending", "completed"]);
+      if (outcome === "reply")
+        assert.deepEqual(agent.dialogue(), ["First reply.", id, "Second reply."]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
@@ -1848,6 +1982,104 @@ it.effect("Qwen keeps the command on the row for a declined shell call", () =>
         .flatMap((item) => (item.type === "command_execution" ? [[item.status, item.input]] : [])),
       [["failed", "pnpm build"]],
     );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["approval", "question", "answer in transit"])(
+  "a process exit closes the pending %s before ending the turn",
+  (kind) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({ policy: { runtimeMode: "approval-required" } });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      const ask = agent.handler("handleElicitation") as Parameters<Runtime["handleElicitation"]>[0];
+      if (kind !== "question") {
+        yield* agent
+          .handler("handleRequestPermission")(
+            {
+              sessionId,
+              toolCall: { toolCallId: "build", title: "pnpm build", kind: "execute" },
+              options: [{ optionId: "yes", name: "Allow once", kind: "allow_once" }],
+            },
+            { requestId: "0", method: "session/request_permission" },
+          )
+          .pipe(Effect.ignore, Effect.forkScoped);
+      } else {
+        yield* ask(
+          {
+            sessionId,
+            mode: "form",
+            message: "Which checks?",
+            requestedSchema: { type: "object", properties: { checks: { type: "string" } } },
+          },
+          { requestId: "0", method: "session/elicitation" },
+        ).pipe(Effect.ignore, Effect.forkScoped);
+      }
+      yield* agent.settle;
+      const card = () =>
+        agent
+          .items()
+          .find((item) => item.type === "approval_request" || item.type === "user_input_request");
+      assert.equal(card()?.status, "waiting");
+      const request = card()!;
+      const exit = agent
+        .runtimeInput()
+        .onTermination(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
+      if (kind === "answer in transit") {
+        const sending = yield* agent.session
+          .respondToRuntimeRequest({
+            requestId: request.requestId,
+            decision: "accept",
+          })
+          .pipe(Effect.result, Effect.forkChild);
+        yield* agent.settle;
+        yield* exit;
+        yield* agent.runtimeInput().onOutgoingResponse!("0");
+        assert.equal((yield* Fiber.join(sending))._tag, "Failure");
+        return;
+      }
+      yield* exit;
+      yield* agent.settle;
+      assert.deepEqual(
+        agent.events.flatMap((event) =>
+          event.type === "runtime_request.updated"
+            ? [event.runtimeRequest.status]
+            : event.type === "turn.terminal"
+              ? [event.status]
+              : [],
+        ),
+        ["pending", "cancelled", "failed"],
+      );
+      assert.equal(card()?.status, "cancelled");
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("an agent that exits between turns takes its listed background commands along", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({ protocolVersion: 2 });
+    const roster = () =>
+      agent.events
+        .findLast((event) => event.type === "provider_thread.updated")
+        ?.providerThread.pendingBackgroundTasks?.map((task) => task.taskId);
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* agent.settle;
+    yield* agent.send({
+      sessionUpdate: "terminal_update",
+      terminalId: "server",
+      command: "pnpm dev",
+    });
+    yield* agent.send({
+      sessionUpdate: "state_update",
+      state: "running",
+      background: [{ type: "terminal", terminalId: "server" }],
+    });
+    yield* agent.endPrompt();
+    assert.deepEqual(roster(), ["server"]);
+    yield* agent
+      .runtimeInput()
+      .onTermination(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
+    yield* agent.settle;
+    assert.deepEqual(roster(), []);
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 

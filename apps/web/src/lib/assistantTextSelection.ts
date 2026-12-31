@@ -1,3 +1,5 @@
+import { fileLinkLabel, splitFilePathPosition } from "@t3tools/shared/fileLinks";
+import { fileChipPath } from "./fileChipPath";
 import type { AssistantCitation } from "@t3tools/contracts";
 import {
   createAssistantTextSelector,
@@ -35,20 +37,29 @@ export function findAssistantCitationSourceAnchor(
 }
 
 const CONTROL_SELECTOR = "button, input, textarea, select, [role=button], [contenteditable]";
-const EXCLUDED_SELECTOR = `${CONTROL_SELECTOR}, [hidden], [aria-hidden=true], script, style, template, noscript, svg`;
+const EXCLUDED_SELECTOR = [
+  CONTROL_SELECTOR,
+  "[hidden], [aria-hidden=true], script, style, template, noscript, svg",
+  ".chat-markdown-codeblock-header, .sr-only, [data-footnote-backref]",
+  // KaTeX writes the formula twice in MathML. Keep the original TeX annotation.
+  ".katex-mathml semantics > :not(annotation)",
+].join(", ");
 const BLOCK_SELECTOR =
   "address, article, aside, blockquote, dd, div, dl, dt, figcaption, figure, footer, h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, td, th, tr, ul";
 
-type TextChunk = { node: Text; start: number; end: number };
+type TextChunk = { node: Text; start: number; end: number; chip: boolean };
 
 /**
  * Uses DOM text order, with a line break between HTML blocks and at <br>.
- * Inline markup, including code and links, contributes its displayed text.
+ * A file chip contributes its written path. Older quotes used its displayed text.
  * Controls and subtrees marked hidden/aria-hidden do not contribute. No layout
  * reads, CSS-generated content, or soft-wrap line breaks enter the stream, so
  * reflow cannot move it.
  */
-function readAssistantText(root: HTMLElement) {
+function readAssistantText(
+  root: HTMLElement,
+  files: "source" | "label" | "short" | "beforeProse" = "source",
+) {
   const parts: string[] = [];
   const chunks: TextChunk[] = [];
   let length = 0;
@@ -58,19 +69,43 @@ function readAssistantText(root: HTMLElement) {
     if (node.nodeType === 3) {
       const text = node as Text;
       if (text.length === 0) return;
-      if (separator && length > 0) {
+      // Ignore formatting whitespace between blocks. A br and the start of the
+      // next text node can both supply the same newline.
+      if (
+        separator &&
+        text.data.includes("\n") &&
+        !text.data.trim() &&
+        !text.parentElement?.closest("pre")
+      )
+        return;
+      if (separator && length > 0 && !text.data.startsWith("\n") && !parts.at(-1)?.endsWith("\n")) {
         parts.push("\n");
         length += 1;
       }
       separator = false;
-      chunks.push({ node: text, start: length, end: length + text.length });
-      parts.push(text.data);
-      length += text.length;
+      let value = text.data;
+      const chip = text.parentElement?.closest("[data-markdown-file-link]");
+      if (chip && files !== "label") {
+        const path = fileChipPath(chip);
+        if (files === "short") value = fileLinkLabel(splitFilePathPosition(path), new Map());
+        else if (files === "source" || chip.getAttribute("data-markdown-copy") === path)
+          value = path;
+      }
+      chunks.push({
+        node: text,
+        start: length,
+        end: length + value.length,
+        chip: !!chip && files !== "label",
+      });
+      parts.push(value);
+      length += value.length;
       return;
     }
     if (node.nodeType !== 1) return;
     const element = node as Element;
-    if (element.matches(EXCLUDED_SELECTOR)) return;
+    // File names remain part of the answer when their only action is a menu.
+    if (element.matches(EXCLUDED_SELECTOR) && !element.matches("button[data-markdown-file-link]"))
+      return;
     const block = element.matches(BLOCK_SELECTOR);
     if (block || element.tagName === "BR") separator = true;
     for (const child of element.childNodes) visit(child);
@@ -83,7 +118,17 @@ function readAssistantText(root: HTMLElement) {
 
 function excludedAncestor(node: Node): Element | null {
   const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
-  return element?.closest(EXCLUDED_SELECTOR) ?? null;
+  const control = element?.closest(EXCLUDED_SELECTOR);
+  return control && !control.matches("button[data-markdown-file-link]") ? control : null;
+}
+
+// The user selects KaTeX's drawing, but the quote matches its hidden TeX annotation.
+// Include both when capturing or revealing an equation at either end of the range.
+function includeDrawnMath(range: Range) {
+  const first = range.startContainer.parentElement?.closest("[data-markdown-math] .katex");
+  const last = range.endContainer.parentElement?.closest("[data-markdown-math] .katex");
+  if (first) range.setStartBefore(first);
+  if (last) range.setEndAfter(last);
 }
 
 function isUsableRange(root: HTMLElement, range: Range): boolean {
@@ -144,6 +189,7 @@ export function captureAssistantTextSelection(
   // boundary. Validate the text actually selected, not that empty endpoint.
   range.setStart(first, first === range.startContainer ? range.startOffset : 0);
   range.setEnd(last, last === range.endContainer ? range.endOffset : last.length);
+  includeDrawnMath(range);
   if (!isUsableRange(source, range)) return null;
 
   const stream = readAssistantText(source);
@@ -151,8 +197,9 @@ export function captureAssistantTextSelection(
   let rawEnd = 0;
   for (const chunk of stream.chunks) {
     if (!range.intersectsNode(chunk.node)) continue;
-    const start = range.startContainer === chunk.node ? range.startOffset : 0;
-    const end = range.endContainer === chunk.node ? range.endOffset : chunk.node.length;
+    const start = !chunk.chip && range.startContainer === chunk.node ? range.startOffset : 0;
+    const end =
+      !chunk.chip && range.endContainer === chunk.node ? range.endOffset : chunk.end - chunk.start;
     if (start === end) continue;
     rawStart ??= chunk.start + start;
     rawEnd = chunk.start + end;
@@ -184,8 +231,17 @@ export function resolveAssistantCitationRange(
   selector: AssistantTextSelector,
 ): Range | null {
   if (excludedAncestor(root) !== null) return null;
-  const stream = readAssistantText(root);
-  const match = findAssistantCitationText(stream.text, selector);
+  let stream = readAssistantText(root);
+  let match = findAssistantCitationText(stream.text, selector);
+  // Older quotes used the displayed label, the label without a folder,
+  // or a literal path in prose beside an inline code label.
+  if (!match && stream.chunks.some((chunk) => chunk.chip)) {
+    for (const mode of ["label", "short", "beforeProse"] as const) {
+      stream = readAssistantText(root, mode);
+      match = findAssistantCitationText(stream.text, selector);
+      if (match) break;
+    }
+  }
   if (match === null) return null;
 
   const start = rawTextOffset(stream.text, match.start);
@@ -195,7 +251,11 @@ export function resolveAssistantCitationRange(
   if (first === undefined || last === undefined) return null;
 
   const range = root.ownerDocument.createRange();
-  range.setStart(first.node, Math.max(0, start - first.start));
-  range.setEnd(last.node, Math.min(last.node.length, end - last.start));
+  range.setStart(first.node, first.chip ? 0 : Math.max(0, start - first.start));
+  range.setEnd(
+    last.node,
+    last.chip ? last.node.length : Math.min(last.node.length, end - last.start),
+  );
+  includeDrawnMath(range);
   return isUsableRange(root, range) ? range : null;
 }

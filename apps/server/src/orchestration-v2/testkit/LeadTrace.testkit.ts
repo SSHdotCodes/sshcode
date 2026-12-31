@@ -208,6 +208,7 @@ export function makeScriptedAdapter(
             yield* publish({
               type: "provider_turn.updated",
               driver,
+              threadId: turn.threadId,
               providerTurn: { ...providerTurn, status: "running", completedAt: null },
             });
             const item = (id: string, ordinal: number, at: DateTime.Utc) => ({
@@ -304,6 +305,7 @@ export function makeScriptedAdapter(
                 publish({
                   type: "provider_turn.updated",
                   driver,
+                  threadId: turn.threadId,
                   providerTurn: { ...providerTurn, status: "interrupted", completedAt },
                 }),
               ),
@@ -346,6 +348,7 @@ export function makeScriptedAdapter(
               yield* publish({
                 type: "provider_turn.updated",
                 driver,
+                threadId: turn.threadId,
                 providerTurn: { ...providerTurn, status, completedAt },
               });
               yield* publish({

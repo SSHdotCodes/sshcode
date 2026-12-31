@@ -1186,7 +1186,7 @@ describe("waiting chat progress", () => {
   const monitor = { kind: "monitor" as const, taskId: "m", description: "Train" };
   const agent = { kind: "subagent" as const, taskId: "a", startedAt: "2026-07-28T12:00:00Z" };
 
-  it("shows a monitor immediately and selects its latest notification ahead of subagents", () => {
+  it("shows a monitor immediately, with its latest notification", () => {
     expect(waitingChatProgress([monitor], nowMs)?.line).toBe("Watching Train");
     const latest = {
       ...monitor,
@@ -1194,9 +1194,13 @@ describe("waiting chat progress", () => {
       lastEventSummary: "Train: epoch 9",
       lastEventAt: "2026-07-28T12:10:00Z",
     };
-    expect(waitingChatProgress([agent, monitor, latest], nowMs)).toEqual({
+    expect(waitingChatProgress([monitor, latest], nowMs)).toEqual({
       taskId: "latest",
       detail: "epoch 9 · 12m ago",
+      label: null,
+      elapsed: "",
+      team: null,
+      watching: "Watching Train · epoch 9 · 12m ago",
       line: "Watching Train · epoch 9 · 12m ago",
     });
     expect(waitingChatProgress([{ ...latest, lastEventSummary: "epoch 9" }], nowMs)?.detail).toBe(
@@ -1209,6 +1213,67 @@ describe("waiting chat progress", () => {
     expect(
       waitingChatProgress([{ ...latest, lastEventSummary: 'Train: {"time":"2026' }], nowMs)?.line,
     ).toBe("Watching Train");
+  });
+
+  it("keeps a running team and its failures in sight while the lead also watches a log", () => {
+    const watch = { ...monitor, lastEventSummary: "epoch 9", lastEventAt: "2026-07-28T12:10:00Z" };
+    const team = { ...agent, finishedSiblingCount: 15, failedSiblingCount: 3 };
+    expect(waitingChatProgress([watch, team, { ...agent, taskId: "b" }], nowMs)).toEqual({
+      taskId: "m",
+      detail: "epoch 9 · 12m ago",
+      watching: "Watching Train · epoch 9 · 12m ago",
+      label: "3 failed · 2 running",
+      elapsed: "22m",
+      team: "15 done · 3 failed · 2 subagents running · longest 22m",
+      line: "15 done · 3 failed · 2 subagents running · longest 22m · Watching Train · epoch 9 · 12m ago",
+    });
+  });
+
+  it("says that subagents are paused by a limit, and until when, instead of nothing", () => {
+    const paused = (taskId: string, resetAt: string) => ({
+      ...agent,
+      taskId,
+      usageLimitPause: { resetAt, planName: "Claude" },
+    });
+    const clock = (at: string) =>
+      new Intl.DateTimeFormat(undefined, {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      }).format(Date.parse(at));
+    const [first, second] = ["2026-07-28T17:30:00Z", "2026-07-28T22:00:00Z"] as const;
+    const team = [paused("a", second), paused("b", first)];
+    expect(waitingChatProgress(team, nowMs)).toMatchObject({
+      label: "2 subagents paused",
+      elapsed: "",
+      line: `2 subagents paused until ${clock(first)}`,
+    });
+    expect(waitingChatProgress(team.slice(0, 1), nowMs)?.line).toBe(
+      `1 subagent paused until ${clock(second)}`,
+    );
+    const live = { ...agent, taskId: "c", finishedSiblingCount: 3 };
+    expect(waitingChatProgress([...team, live], nowMs, () => "17:30")?.line).toContain(
+      "2 paused until 17:30",
+    );
+    expect(waitingChatProgress([...team, live], nowMs)).toMatchObject({
+      label: "2 paused · 1 running",
+      line: `3 done · 1 subagent running · 22m · 2 paused until ${clock(first)}`,
+    });
+  });
+
+  it("names a held message when nothing runs, for the chat waits on a decision", () => {
+    const held = { ...agent, held: { runId: RunId.make("held"), since: "2026-07-28T12:00:00Z" } };
+    expect(waitingChatProgress([held], nowMs)).toMatchObject({
+      label: "1 message held",
+      elapsed: "",
+      line: "1 message held",
+    });
+    expect(waitingChatProgress([held, { ...held, taskId: "b" }], nowMs)?.line).toBe(
+      "2 messages held",
+    );
+    expect(waitingChatProgress([held, { ...agent, taskId: "b" }], nowMs)?.line).toBe(
+      "1 subagent running · 22m",
+    );
   });
 
   it("counts finished siblings and times the longest running subagent", () => {

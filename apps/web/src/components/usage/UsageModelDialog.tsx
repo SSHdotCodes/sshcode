@@ -46,6 +46,7 @@ export interface UsageChartWindow {
  */
 export function UsageModelDialog({
   model,
+  accountLabel,
   environments,
   metric,
   chartWindow,
@@ -53,6 +54,7 @@ export function UsageModelDialog({
   onClose,
 }: {
   readonly model: ModelTotals;
+  readonly accountLabel: string;
   readonly environments: readonly EnvironmentUsageStatus[];
   readonly metric: UsageChartMetric;
   readonly chartWindow: UsageChartWindow;
@@ -103,7 +105,7 @@ export function UsageModelDialog({
             <DialogTitle>{model.model}</DialogTitle>
           </div>
           <DialogDescription>
-            {model.displayName ?? model.instanceId ?? presentation.label}
+            {accountLabel}
             {costUnknown ? "" : ` · ${formatPercent(model.costShare)} of cost`}
           </DialogDescription>
         </DialogHeader>

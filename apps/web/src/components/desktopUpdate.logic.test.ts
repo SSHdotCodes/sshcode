@@ -441,6 +441,16 @@ describe("installing when chats are idle", () => {
     expect(resolveDesktopUpdateButtonAction(waiting)).toBe("install");
   });
 
+  it("offers Restart now while a workflow holds the update, without counting zero chats", () => {
+    const saving = { ...downloaded, installWhenIdle: { working: 0 } };
+    const reason = 'Waiting for the workflow "Proofread" to save';
+    expect(getDesktopUpdateButtonTooltip(saving, reason)).toBe(reason + ". Click to restart now.");
+    expect(getDesktopUpdateInstallConfirmationMessage(saving)).toBe(
+      "Restart SSHCode now to install 1.1.0?",
+    );
+    expect(resolveDesktopUpdateButtonAction(saving)).toBe("install");
+  });
+
   it("waits when it can, and installs at once once waiting or on an older shell", async () => {
     const calls: string[] = [];
     const result = { accepted: true, completed: false, state: downloaded };

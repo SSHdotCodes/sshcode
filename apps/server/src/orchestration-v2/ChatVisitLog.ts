@@ -136,13 +136,20 @@ export const layer = Layer.effectDiscard(
           ),
         );
         const visitEvents = Orchestrator.streamDomainEventsFiltered(orchestrator, {
-          eventTypes: ["thread.visited"],
+          eventTypes: ["thread.visited", "thread.marked-unread", "thread.deleted"],
         });
-        yield* Stream.runForEach(visitEvents, (event) =>
-          event.type === "thread.visited"
-            ? logVisit(event.threadId, event.occurredAt)
-            : Effect.void,
-        );
+        yield* Stream.runForEach(visitEvents, (event) => {
+          if (event.type === "thread.visited") return logVisit(event.threadId, event.occurredAt);
+          if (event.type === "thread.deleted") {
+            readMarks.delete(event.threadId);
+            lastLogged.delete(event.threadId);
+          } else if (event.type === "thread.marked-unread") {
+            // Opening it again is a new choice, even within the quiet minute.
+            readMarks.set(event.threadId, iso(event.payload.lastVisitedAt));
+            lastLogged.delete(event.threadId);
+          }
+          return Effect.void;
+        });
       }).pipe(Effect.catchCause((cause) => Effect.logWarning("Chat visit log stopped", { cause }))),
     );
   }),

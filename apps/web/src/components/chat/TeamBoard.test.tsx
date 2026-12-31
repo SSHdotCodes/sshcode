@@ -15,8 +15,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const board = vi.hoisted(() => ({
   navigate: vi.fn(),
   posted: [] as string[],
+  targets: [] as { repo?: string; replyTo?: string }[],
   postIds: [] as string[],
   problem: undefined as string | undefined,
+  onlyTeam: undefined as string | undefined,
+  startTeam: (_name: string) => {},
   delaySummary: false,
   deliverSummary: () => {},
   finishPost: (_result: AsyncResult.AsyncResult<void, unknown>) => {},
@@ -28,9 +31,14 @@ vi.mock("../../state/environmentLabels", async () => {
   const { Atom } = await import("effect/reactivity");
   return { displayLabelsAtom: Atom.make(new Map([["environment-1", "Orchard"]])) };
 });
-vi.mock("../../hooks/usePrivacyMode", () => ({
-  usePrivacyLabel: () => (_kind: string, _id: string, label: string) => label,
-}));
+const privacy = vi.hoisted(() => ({ hidden: false }));
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyLabel: () => privacyLabel.bind(null, privacy.hidden),
+    usePrivacyMode: () => privacy.hidden,
+  };
+});
 vi.mock("../../state/use-atom-command", async () => {
   const { appAtomRegistry } = await import("../../rpc/atomRegistry");
   return {
@@ -85,12 +93,19 @@ vi.mock("../../state/teamBoard", async () => {
               presence: [],
               problem: board.problem,
             };
+          if (snapshot && board.onlyTeam !== undefined) {
+            const { repos: _several, ...only } = snapshot;
+            const team = (name: string) => ({ ...only, pushId: `/work/site:${name}` });
+            if (request.kind === "details") board.startTeam = (name) => get.setSelf(team(name));
+            return team(board.onlyTeam);
+          }
           return snapshot && request.kind === "details" ? { ...snapshot, repos } : snapshot;
         },
         post: {
           label: "message the team",
           run: (_registry, target) => {
             board.posted.push(target.input.text);
+            board.targets.push(target.input);
             board.postIds.push(target.input.clientRequestId!);
             return new Promise((resolve) => {
               board.finishPost = resolve as typeof board.finishPost;
@@ -111,6 +126,7 @@ let lead: ScopedThreadRef;
 let root: Root;
 
 beforeEach(() => {
+  privacy.hidden = false;
   lead = scopeThreadRef(EnvironmentId.make("environment-1"), ThreadId.make(`lead-${++leads}`));
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -127,9 +143,11 @@ beforeEach(() => {
     value: () => [],
   });
   board.navigate.mockClear();
+  board.onlyTeam = undefined;
   board.delaySummary = false;
   board.deliverSummary = () => {};
   board.posted.length = 0;
+  board.targets.length = 0;
   board.postIds.length = 0;
   const container = document.createElement("div");
   document.body.append(container);
@@ -194,6 +212,89 @@ it("shows a repository's posts after picking one the chosen subagent does not wo
   );
   expect(member("Settings migration")).toBeUndefined();
   expect(posts()).toBe(2);
+});
+
+const messageBox = () => find<HTMLTextAreaElement>('[aria-label="Message the team"]')!;
+const write = (text: string) =>
+  act(() => {
+    const box = messageBox();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, text);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+const pickRepo = async (name: string) => {
+  await click(find("[data-team-board-repo-picker]"));
+  await click(
+    [...document.querySelectorAll('[role="menuitemradio"]')].find(
+      (item) => item.textContent === name,
+    ),
+  );
+};
+const replyTo = (id: string) =>
+  click(find(`[data-team-board-post="${id}"] [aria-label^="Reply to "]`));
+const postMessage = () => click(find('[aria-label="Send to the team"]'));
+
+it("keeps both teams' drafts and reply targets across a repository switch and reopening", async () => {
+  await open({ kind: "live", taskId: null });
+  await replyTo("fx-5");
+  await write("First team");
+  await pickRepo("site");
+  expect(messageBox().value).toBe("");
+  await replyTo("fx-site-2");
+  await write("Second team");
+  await act(() => root.render(null));
+  await open({ kind: "live", taskId: null });
+  expect(messageBox().value).toBe("Second team");
+  await postMessage();
+  await pickRepo("sshcode");
+  expect(messageBox().value).toBe("First team");
+  expect(messageBox().readOnly).toBe(false);
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
+  await postMessage();
+  expect(board.targets).toMatchObject([
+    { repo: "fx-push-site", replyTo: "fx-site-2", text: "Second team" },
+    { repo: "fx-push-live", replyTo: "fx-5", text: "First team" },
+  ]);
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
+  await pickRepo("site");
+  expect(messageBox().value).toBe("");
+  expect(find('[aria-label="Cancel reply"]')).toBeNull();
+});
+
+it("keeps the words for the repository's next team, but not the reply", async () => {
+  board.onlyTeam = "first";
+  await open({ kind: "live", taskId: null });
+  await replyTo("fx-5");
+  await write("For whoever works here");
+  expect(find('[aria-label="Cancel reply"]')).not.toBeNull();
+
+  act(() => board.startTeam("second"));
+  expect(messageBox().value).toBe("For whoever works here");
+  expect(find('[aria-label="Cancel reply"]')).toBeNull();
+  await postMessage();
+  expect(board.targets).toEqual([expect.objectContaining({ repo: "/work/site:second" })]);
+  expect(board.targets[0]!.replyTo).toBeUndefined();
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
+});
+
+it("keeps the new reply selected while a previous message is on the way", async () => {
+  await open({ kind: "live", taskId: null });
+  await write("A general note");
+  await postMessage();
+  await replyTo("fx-5");
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
+  await write("A reply");
+  await postMessage();
+  expect(board.targets[1]).toMatchObject({ replyTo: "fx-5" });
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
+});
+
+it("names the board on screen even before a second repository appears", async () => {
+  board.delaySummary = true;
+  await open({ kind: "live", taskId: null });
+  await write("For the original team");
+  await postMessage();
+  expect(board.targets[0]?.repo).toBe("fx-push-live");
+  await act(async () => board.finishPost(AsyncResult.success(undefined)));
 });
 
 it("says why a board has nothing to show instead of loading for good", async () => {
@@ -328,3 +429,24 @@ it.each([
     expect(later).not.toBe(first);
   },
 );
+
+it("protects card, member, shared file and repository names without changing the selected member", async () => {
+  privacy.hidden = true;
+  await open({ kind: "live", taskId: null });
+  const noNames = () => {
+    expect(
+      [...document.querySelectorAll("[aria-label]")].map((n) => n.ariaLabel).join(" "),
+    ).not.toMatch(/Settings migration|Theme default|src\/settings|sshcode/);
+    expect(document.body.textContent).not.toMatch(/Settings migration|Theme default|src\/settings/);
+  };
+  noNames();
+  const first = member("Chat ")!;
+  await click(first);
+  expect(first.getAttribute("aria-pressed")).toBe("true");
+  await click(first);
+  await click([...document.querySelectorAll("button")].find((b) => b.textContent === "Files"));
+  expect(find("[data-team-board-file]")?.textContent).toContain("File ");
+  noNames();
+  await click(find("[data-team-board-repo-picker]"));
+  expect(document.querySelector('[role="menuitemradio"]')!.textContent).toContain("Project ");
+});

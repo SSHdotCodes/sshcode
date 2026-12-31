@@ -166,7 +166,7 @@ describe("readOpenCodeUsage", () => {
 
         let pageReads = 0;
         yield* watchSqliteWorkerReads((sql) => {
-          if (sql.includes("SELECT id, session_id, data,")) pageReads++;
+          if (sql.includes("SELECT id, session_id, CASE WHEN json_valid(data)")) pageReads++;
         });
         // This store is not in WAL mode. Its pages still never hold up the main thread.
         const mainThreadStatements = yield* Effect.acquireRelease(
@@ -179,7 +179,7 @@ describe("readOpenCodeUsage", () => {
           result.files.flatMap((file) => file.records).map((record) => record.dedupeKey),
           Array.from({ length: 5 }, (_, index) => `opencode:msg-${index + 300}`),
         );
-        assert.strictEqual(pageReads, 5, "each page seeks to 64 existing messages");
+        assert.strictEqual(pageReads, 2, "each page seeks to 256 existing messages");
         assert.deepStrictEqual(mainThreadStatements.mock.calls, []);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -212,7 +212,7 @@ describe("readOpenCodeUsage", () => {
         yield* other.unsafe("INSERT INTO message VALUES ('shared', 's', ?, 20)", [message(2, 20)]);
         let pageReads = 0;
         yield* watchSqliteWorkerReads((sql) => {
-          if (sql.includes("SELECT id, session_id, data,")) pageReads++;
+          if (sql.includes("SELECT id, session_id, CASE WHEN json_valid(data)")) pageReads++;
         });
         const values = (since: number) =>
           readOpenCodeUsage(dir, since).pipe(
@@ -235,6 +235,76 @@ describe("readOpenCodeUsage", () => {
         assert.deepStrictEqual(yield* values(0), [9, 3]);
         assert.strictEqual(pageReads, 6);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reads a database once for two dashboard ranges opened milliseconds apart", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-ranges-" });
+      const db = yield* openDatabase(path.join(dir, "opencode.db"));
+      yield* db.unsafe("CREATE TABLE message (id, session_id, data)");
+      for (const time of [2000, 3000]) {
+        yield* db.unsafe("INSERT INTO message VALUES (?, 'chat', ?)", [
+          String(time),
+          JSON.stringify({ modelID: "m", time: { created: time }, tokens: { output: 5 } }),
+        ]);
+      }
+      let reads = 0;
+      yield* watchSqliteWorkerReads((sql) => {
+        if (sql.includes("FROM message NOT INDEXED")) reads++;
+      });
+      if (openCodeUsageReader.kind !== "scan") return yield* Effect.die("expected a scan reader");
+      const { scan } = openCodeUsageReader;
+      const range = (windowStartMs: number, retentionCutoffMs: number) =>
+        scan({
+          instances: [
+            {
+              instanceId: ProviderInstanceId.make("opencode"),
+              environment: { OPENCODE_DATA_DIR: dir },
+              configured: true,
+              config: undefined,
+            },
+          ],
+          settings: DEFAULT_SERVER_SETTINGS,
+          windowStartMs,
+          retentionCutoffMs,
+          awaitRefresh: true,
+        });
+      const [week, month] = yield* Effect.all([range(3000, 1000), range(2000, 1005)], {
+        concurrency: "unbounded",
+      });
+      assert.strictEqual(week[0]?.files?.[0]?.records.length, 1);
+      assert.strictEqual(month[0]?.files?.[0]?.records.length, 2);
+      assert.strictEqual(reads, 1);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps the snapshot when a read creates an empty WAL", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-idle-" });
+      const file = path.join(dir, "opencode.db");
+      const db = new NodeSqlite.DatabaseSync(file);
+      try {
+        db.exec(`PRAGMA journal_mode = WAL;
+          CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
+          INSERT INTO message VALUES ('m', 's', '{"modelID":"a","tokens":{"output":5},"time":{"created":42}}')`);
+      } finally {
+        db.close();
+      }
+      let reads = 0;
+      yield* watchSqliteWorkerReads((sql) => {
+        if (sql.includes("FROM message NOT INDEXED")) reads++;
+      });
+      const first = yield* readOpenCodeUsage(dir, 0);
+      assert.strictEqual(first.files[0]?.records[0]?.totals.outputTokens, 5);
+      assert.strictEqual(reads, 1);
+      const next = yield* readOpenCodeUsage(dir, 40);
+      assert.deepStrictEqual(next, first);
+      assert.strictEqual(reads, 1);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("counts migrated OpenCode messages once and sees subsequent WAL writes", () =>
@@ -456,6 +526,11 @@ describe("readOpenCodeUsage", () => {
         summary: "",
         recent: "",
       });
+
+      // A reply cut off while it was written costs only itself.
+      yield* db.unsafe(
+        "INSERT INTO session_message SELECT 'broken', session_id, type, 5, time_created, '{\"tokens\":' FROM session_message WHERE id = 'assistant-1'",
+      );
 
       const result = yield* readOpenCodeUsage(dir, 0);
       assert.isFalse(result.error);

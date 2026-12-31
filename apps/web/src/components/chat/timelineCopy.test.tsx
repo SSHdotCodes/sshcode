@@ -9,7 +9,10 @@ import { ProposedPlanCard } from "./ProposedPlanCard";
 
 vi.mock("@tanstack/react-router", () => ({ useParams: () => null }));
 vi.mock("../ChatMarkdown", () => ({ default: () => null }));
-vi.mock("~/state/session", () => ({ useEnvironmentScope: () => false }));
+vi.mock("~/state/session", () => ({
+  environmentSession: {},
+  useEnvironmentScope: () => false,
+}));
 vi.mock("~/state/projects", () => ({ projectEnvironment: {} }));
 vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
 

@@ -20,7 +20,7 @@ export function presentSavedCloudEnvironmentConnection(
   switch (connection.phase) {
     case "connected":
       return {
-        buttonLabel: "Connected",
+        buttonLabel: connectionStatusText(connection),
         statusText: connectionStatusText(connection),
         tone: "connected",
       };

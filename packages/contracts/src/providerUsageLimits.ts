@@ -44,6 +44,8 @@ export const ServerProviderUsageWindow = Schema.Struct({
   /** Provider verdict, when known; a rounded 100% alone may still allow requests. */
   limited: Schema.optional(Schema.Boolean),
   resetsAt: Schema.optional(IsoDateTime),
+  /** The provider said it will start this counter again before `resetsAt`, by about this time. */
+  announcedResetAt: Schema.optionalKey(IsoDateTime),
   windowDurationMins: Schema.optional(NonNegativeInt),
   includedBudget: Schema.optional(
     Schema.Struct({
@@ -79,6 +81,18 @@ export const ServerProviderUsageWindow = Schema.Struct({
 export type ServerProviderUsageWindow = typeof ServerProviderUsageWindow.Type;
 
 /**
+ * A provider's word that it will reset everyone's limits early. Kept after it came or was taken
+ * back (`by` is then no later than `saidAt`), so the same post is not read as a new one.
+ */
+export const AnnouncedReset = Schema.Struct({
+  by: IsoDateTime,
+  saidAt: IsoDateTime,
+  /** The post it was read in. */
+  url: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(300))),
+});
+export type AnnouncedReset = typeof AnnouncedReset.Type;
+
+/**
  * Reset credits a provider banks on the account. Codex grants these when it
  * has rate-limited the user unfairly; redeeming one clears the current
  * windows. Only present when the provider reports them at all.
@@ -112,6 +126,8 @@ export type ServerProviderUsageBalance = typeof ServerProviderUsageBalance.Type;
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
   windows: ForwardCompatibleArray(ServerProviderUsageWindow),
+  /** Only until a check for an early reset succeeds or is switched off. */
+  announcedResetCheckFailedAt: Schema.optionalKey(IsoDateTime),
   /** Remaining unit balance when the provider reports a balance instead of percentage windows. */
   balance: Schema.optional(ServerProviderUsageBalance),
   /** Saved windows served while the provider verifies its current limits. */

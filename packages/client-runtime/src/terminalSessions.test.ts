@@ -272,10 +272,12 @@ it("keeps a reply's id until its answer comes or its text leaves the message box
   expect(send("yes")).toBe("id-1");
   terminalReplyIds.edited("cse_ids", "yes ");
   expect(send("yes")).toBe("id-1");
-  terminalReplyIds.sent("cse_ids");
+  expect(terminalReplyIds.sent("cse_ids", "id-1")).toBe(true);
   expect(send("yes")).toBe("id-2");
   // The words typed again later are a second reply, though the first answer never came.
   terminalReplyIds.edited("cse_ids", "");
+  expect(send("yes")).toBe("id-3");
+  expect(terminalReplyIds.sent("cse_ids", "id-2")).toBe(false);
   expect(send("yes")).toBe("id-3");
   expect(send("no")).toBe("id-4");
 });

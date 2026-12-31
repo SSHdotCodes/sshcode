@@ -14,3 +14,10 @@ export function truncate(text: string, maxLength = 50): string {
   }
   return trimmed;
 }
+
+/** The title a fork starts with. It leads with the word, which a cut title still shows. */
+export function forkTitle(title: string): string {
+  const trimmed = title.trim();
+  if (trimmed.length === 0) return "Fork";
+  return /^fork of\s+/iu.test(trimmed) ? trimmed : `Fork of ${trimmed}`;
+}

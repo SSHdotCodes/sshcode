@@ -4,7 +4,7 @@
  * Only Grok's agent connection carries X search (`grok -p` does not), so each
  * search is a short ACP session. Posts are untrusted text, so the session runs
  * in Grok's strict sandbox from an empty folder with web fetch off: it can read
- * no user files. Only the X connector's post search can receive one-time approval.
+ * no user files, and nothing it asks to do is approved.
  *
  * @module provider-grok/server/xSearch
  */
@@ -32,11 +32,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type * as EffectAcpErrors from "effect-acp/errors";
 
-import {
-  readXAiMcpOutput,
-  XAiPromptFailureText,
-  xAiRateLimitedErrorCode,
-} from "./xaiAcpExtension.ts";
+import { XAiPromptFailureText, xAiRateLimitedErrorCode } from "./xaiAcpExtension.ts";
 import type { GrokSettings } from "../settings.ts";
 import {
   applyGrokAcpModelSelection,
@@ -55,6 +51,11 @@ const GROK_X_POST_LINK =
   /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})\b/giu;
 /** Searching needs little thinking, and the user's default is often the highest effort. */
 const GROK_X_SEARCH_REASONING_EFFORT = "low";
+/**
+ * Only passes the request on to the search, whose own model picks the posts. It does that in 1.7 s,
+ * against 4 to 6 s for Grok 4.7 (measured 12-31).
+ */
+const GROK_X_SEARCH_MODEL = "grok-4.5";
 const GROK_X_SEARCH_LAUNCH_FLAGS = ["--disable-web-search"] as const;
 /** Agents send several searches in one turn. Each is a program of about 85 MB that mostly waits. */
 const GROK_X_SEARCH_CONCURRENCY = 8;
@@ -74,55 +75,60 @@ export class GrokXSearchError extends Schema.TaggedError<GrokXSearchError>()("Gr
   }
 }
 
-const X_SEARCH_CREDITS_DEPLETED = "X search credits are used up on Grok's side (HTTP 402).";
 const X_SEARCH_SIGNED_OUT =
   "Grok is signed out on this computer. Sign in again in Settings > Providers.";
-const decodeCreditProblem = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      status: Schema.Literal(402),
-      detail: Schema.Literal("credits depleted"),
-    }),
-  ),
-);
-const decodeMcpError = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      isError: Schema.Literal(true),
-      content: Schema.Array(Schema.Struct({ type: Schema.Literal("text"), text: Schema.String })),
-    }),
-  ),
-);
-function isCreditProblem(text: string): boolean {
-  if (!text.includes("credits depleted")) return false;
-  if (Option.isSome(decodeCreditProblem(text))) return true;
-  const error = decodeMcpError(text);
-  return (
-    Option.isSome(error) &&
-    error.value.content.some((block) => Option.isSome(decodeCreditProblem(block.text)))
-  );
-}
-const isXConnectorOutput = Schema.is(
+/** Grok's search of X. It writes a summary that links the posts it is based on. */
+const isXSearch = Schema.is(
   Schema.Struct({
-    type: Schema.Literal("MCP"),
-    server_name: Schema.Literal("X"),
-    tool_name: Schema.Literal("search_posts_all"),
+    _meta: Schema.Struct({ "x.ai/tool": Schema.Struct({ name: Schema.Literal("x_search") }) }),
   }),
 );
+const isXSearchResult = Schema.is(Schema.Struct({ content: Schema.String }));
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const isXConnectorSearch = Schema.is(
-  Schema.Struct({
-    rawInput: Schema.Struct({
-      variant: Schema.Literal("MCPTool"),
-      tool_name: Schema.Literal("X__search_posts_all"),
-    }),
-    _meta: Schema.Struct({ "x.ai/tool": Schema.Struct({ name: Schema.Literal("use_tool") }) }),
-  }),
-);
+const FROM = String.raw`from:@?\w{1,15}(?!\w)`;
+const AUTHORS = new RegExp(String.raw`(?<![\w-])${FROM}(?:\s+OR\s+${FROM})*`, "giu");
+const DAY = /(?<!\S)(since|until):(\d{4}-\d{2}-\d{2})(?!\S)/giu;
+
+/** The search's own input for a query written the way people search X. */
+export function grokXSearchInput(query: string) {
+  const days: { from_date?: string; to_date?: string } = {};
+  const words = query
+    .replace(DAY, (_, operator: string, day: string) => {
+      if (operator.toLowerCase() === "since") days.from_date = day;
+      else {
+        // `until:` leaves its day out; the search's last day is included.
+        const before = DateTime.make(`${day}T00:00:00Z`);
+        if (Option.isSome(before))
+          days.to_date = DateTime.formatIso(DateTime.subtract(before.value, { days: 1 })).slice(
+            0,
+            10,
+          );
+      }
+      return "";
+    })
+    .replace(/\s+/gu, " ")
+    .trim();
+  // One group of authors the whole query is about. `from:a OR topic` also means other people's posts.
+  const groups = [...words.matchAll(AUTHORS)];
+  const group = groups[0]?.[0] ?? "";
+  const rest = words.replace(group, "").replace(/[()]/gu, " ");
+  const authors = [
+    ...new Set([...group.matchAll(/from:@?(\w+)/giu)].map(([, author]) => author!.toLowerCase())),
+  ];
+  const only =
+    groups.length === 1 && authors.length <= 10 && !/^\s*OR\b|\bOR\s*$|\bOR\s+OR\b/u.test(rest);
+  return {
+    query: words || query,
+    ...(only ? { allowed_x_handles: authors } : {}),
+    ...days,
+  };
+}
 
 export function grokXSearchPrompt(query: string): string {
   return [
-    "Search X (Twitter) with your X search tools for the request below and report the posts. If the built-in X search is unavailable, use the X connector's search_posts_all with the query. Use no other tools: no files, no commands.",
+    `Search X (Twitter) once, right away: call x_search (also named XSearch) with exactly this input: ${encodeJson(grokXSearchInput(query))}`,
+    "You know its input, so don't look the tool up first. Without that tool, use your other built-in X search. Use no other tools: no connectors, no files, no commands.",
     "",
     `Request: ${query}`,
     "",
@@ -135,20 +141,28 @@ export function grokXSearchEnvironment(environment: NodeJS.ProcessEnv): NodeJS.P
   return { ...environment, GROK_SANDBOX: "strict", GROK_MEMORY: "0" };
 }
 
-/** Grok identifies the connector in rawInput; the display title can name any tool. */
+/** A search needs no permission; whatever else Grok asks for is refused. */
 export function grokXSearchPermission(
-  request: Pick<EffectAcpSchema.RequestPermissionRequest, "toolCall" | "options">,
+  request: Pick<EffectAcpSchema.RequestPermissionRequest, "options">,
 ): EffectAcpSchema.RequestPermissionResponse {
-  if (isXConnectorSearch(request.toolCall)) {
-    const once = request.options.find((option) => option.kind === "allow_once");
-    if (once) return { outcome: { outcome: "selected", optionId: once.optionId } };
-  }
   const reject =
     request.options.find((option) => option.kind === "reject_once") ??
     request.options.find((option) => option.kind === "reject_always");
   return reject === undefined
     ? { outcome: { outcome: "cancelled" } }
     : { outcome: { outcome: "selected", optionId: reject.optionId } };
+}
+
+/** The distinct posts a text links to, as links alone. */
+function postLinks(text: string): string | undefined {
+  const links = new Map<string, string>();
+  for (const [url, id] of text.matchAll(GROK_X_POST_LINK)) {
+    if (id !== undefined && !links.has(id)) {
+      links.set(id, url);
+      if (links.size >= GROK_X_SEARCH_MAX_LINKS) break;
+    }
+  }
+  return links.size === 0 ? undefined : [...links.values()].join("\n");
 }
 
 /**
@@ -320,8 +334,8 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
     Effect.gen(function* () {
       yield* fileSystem.makeDirectory(input.cwd, { recursive: true });
       const answerRef = yield* Ref.make("");
-      const connectorCalls = new Set<string>();
-      const billingFailure = yield* Deferred.make<never, GrokXSearchError>();
+      const searches = new Set<string>();
+      const found = yield* Deferred.make<string, GrokXSearchError>();
       let permissionDenied = false;
       const runtime = yield* makeGrokAcpRuntime({
         grokSettings: input.grokSettings,
@@ -335,30 +349,25 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, commandSpawner),
       );
       yield* runtime.handleRequestPermission((request) => {
-        if (isXConnectorSearch(request.toolCall)) connectorCalls.add(request.toolCall.toolCallId);
-        else permissionDenied = true;
+        permissionDenied = true;
         return Effect.succeed(grokXSearchPermission(request));
       });
       yield* runtime.handleSessionUpdate((notification) => {
         const update = notification.update;
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-          if (isXConnectorSearch(update)) connectorCalls.add(update.toolCallId);
-          // Completion updates may carry only the call ID and result. Post text
-          // in unrelated tools or assistant messages cannot declare a billing failure.
-          if (connectorCalls.has(update.toolCallId) || isXConnectorOutput(update.rawOutput)) {
-            const output = readXAiMcpOutput(update.rawOutput);
-            const depleted =
-              (output !== undefined && isCreditProblem(output.text)) ||
-              update.content?.some(
-                (block) =>
-                  block.type === "content" &&
-                  block.content.type === "text" &&
-                  isCreditProblem(block.content.text),
-              );
-            if (depleted)
+          if (isXSearch(update)) searches.add(update.toolCallId);
+          if (searches.has(update.toolCallId)) {
+            // The posts are known here. Waiting for Grok to repeat their links took 5 to 13 s more,
+            // in which it also went on to searches that failed.
+            const links =
+              update.status === "completed" && isXSearchResult(update.rawOutput)
+                ? postLinks(encodeJson(update.rawOutput))
+                : undefined;
+            if (links !== undefined) return Deferred.succeed(found, links).pipe(Effect.asVoid);
+            if (update.status === "failed")
               return Deferred.fail(
-                billingFailure,
-                new GrokXSearchError({ detail: X_SEARCH_CREDITS_DEPLETED, blocked: true }),
+                found,
+                new GrokXSearchError({ detail: "Grok's X search does not work right now." }),
               ).pipe(Effect.asVoid);
           }
           return update.sessionUpdate === "tool_call" ? Ref.set(answerRef, "") : Effect.void;
@@ -371,44 +380,47 @@ export const makeGrokXSearch = Effect.fn("makeGrokXSearch")(function* (input: {
       });
 
       const started = yield* runtime.start();
-      yield* applyGrokAcpModelSelection({
-        runtime,
-        currentModelId: currentGrokModelIdFromSessionSetup(started.sessionSetupResult),
-        currentReasoningEffort: currentGrokReasoningEffortFromSessionSetup(
-          started.sessionSetupResult,
-        ),
-        requestedModelId: undefined,
-        requestedReasoningEffort: GROK_X_SEARCH_REASONING_EFFORT,
-        mapError: (cause) => cause,
-        // A Grok that refuses the effort still searches at its default.
-      }).pipe(Effect.ignore);
-      const result = yield* runtime
-        .prompt({
+      const selectModel = (effort: string | undefined) =>
+        applyGrokAcpModelSelection({
+          runtime,
+          currentModelId: currentGrokModelIdFromSessionSetup(started.sessionSetupResult),
+          currentReasoningEffort: currentGrokReasoningEffortFromSessionSetup(
+            started.sessionSetupResult,
+          ),
+          requestedModelId: started.sessionSetupResult.models?.availableModels.some(
+            ({ modelId }) => modelId === GROK_X_SEARCH_MODEL,
+          )
+            ? GROK_X_SEARCH_MODEL
+            : undefined,
+          requestedReasoningEffort: effort,
+          mapError: (cause) => cause,
+        });
+      // Some plans offer the model without a choice of effort; without either Grok still searches.
+      yield* selectModel(GROK_X_SEARCH_REASONING_EFFORT).pipe(
+        Effect.catch(() => selectModel(undefined)),
+        Effect.ignore,
+      );
+      const answered = Effect.gen(function* () {
+        const result = yield* runtime.prompt({
           prompt: [{ type: "text", text: grokXSearchPrompt(query) }],
-        })
-        .pipe(Effect.raceFirst(Deferred.await(billingFailure)));
-      const answer = grokXSearchAnswer(yield* Ref.get(answerRef));
-      if (result.stopReason === "cancelled") {
-        return yield* new GrokXSearchError({
-          detail: permissionDenied
-            ? "Grok cancelled the search after requesting a tool outside the permitted X search."
-            : "Grok cancelled the search before returning posts.",
         });
-      }
-      if (answer === "NO_MATCHES") return "No matching posts on X.";
-      const links = new Map<string, string>();
-      for (const [url, id] of answer.matchAll(GROK_X_POST_LINK)) {
-        if (id !== undefined && !links.has(id)) {
-          links.set(id, url);
-          if (links.size >= GROK_X_SEARCH_MAX_LINKS) break;
+        const answer = grokXSearchAnswer(yield* Ref.get(answerRef));
+        if (result.stopReason === "cancelled") {
+          return yield* new GrokXSearchError({
+            detail: permissionDenied
+              ? "Grok cancelled the search after requesting a tool outside the permitted X search."
+              : "Grok cancelled the search before returning posts.",
+          });
         }
-      }
-      if (links.size === 0) {
-        return yield* new GrokXSearchError({
-          detail: "Grok could not retrieve posts with its X search tools.",
-        });
-      }
-      return [...links.values()].join("\n");
+        if (answer === "NO_MATCHES") return "No matching posts on X.";
+        return (
+          postLinks(answer) ??
+          (yield* new GrokXSearchError({
+            detail: "Grok could not retrieve posts with its X search tools.",
+          }))
+        );
+      });
+      return yield* Effect.raceFirst(answered, Deferred.await(found));
     }).pipe(
       Effect.scoped,
       Effect.timeoutOption(GROK_X_SEARCH_TIMEOUT),

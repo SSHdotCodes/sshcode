@@ -13,11 +13,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import type { ProjectChangeEntryInput } from "@t3tools/contracts";
 import { createPendingAttachmentId } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import { forgetOldDeletedEntries } from "./entryChanges.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -381,6 +383,63 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           resolvedPath,
         });
         expect("cause" in error).toBe(false);
+      }),
+    );
+
+    it.effect("does not take a name that ends with a space for the one without", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "notes.txt", "plain\n");
+        yield* writeTextFile(cwd, "notes.txt ", "with a space\n");
+        const relativePath = "notes.txt ";
+        const file = yield* workspaceFileSystem.readFile({ cwd, relativePath });
+        expect(file.contents).toBe("with a space\n");
+        yield* workspaceFileSystem.writeFile({
+          cwd,
+          relativePath,
+          contents: "edited\n",
+          ifRevision: file.revision!,
+        });
+        const read = (name: string) =>
+          Effect.promise(() => NodeFSP.readFile(NodePath.join(cwd, name), "utf8"));
+        expect([yield* read("notes.txt"), yield* read("notes.txt ")]).toEqual([
+          "plain\n",
+          "edited\n",
+        ]);
+      }),
+    );
+
+    it.effect("reads other encodings only for a client that will not save over them", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const read = (anyEncoding?: true) =>
+          workspaceFileSystem.readFile({
+            cwd,
+            relativePath: "export.csv",
+            ...(anyEncoding ? { anyEncoding } : {}),
+          });
+        const write = (bytes: Uint8Array) =>
+          fileSystem.writeFile(path.join(cwd, "export.csv"), bytes);
+
+        yield* write(Buffer.from("Name;Preis\r\nMüller;12,50", "latin1"));
+        expect(yield* read(true)).toMatchObject({
+          contents: "Name;Preis\r\nMüller;12,50",
+          encoding: "Windows-1252",
+          byteLength: 24,
+        });
+        expect(yield* read().pipe(Effect.flip)).toBeInstanceOf(
+          WorkspaceFileSystem.WorkspaceBinaryFileError,
+        );
+
+        yield* write(Buffer.from("\uFEFFMüller", "utf16le"));
+        expect(yield* read(true)).toMatchObject({ contents: "Müller", encoding: "UTF-16" });
+
+        yield* write(Buffer.from("Müller"));
+        expect(yield* read(true)).not.toHaveProperty("encoding");
       }),
     );
 
@@ -1308,6 +1367,342 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             lstatSpy.mockRestore();
             openSpy.mockRestore();
           }
+        }),
+    );
+  });
+
+  describe("changeEntry", () => {
+    const deletedId = (number: number) =>
+      `5b1f0c9e-3d0a-4b7e-9c55-${`${number}`.padStart(12, "0")}`;
+    const setup = Effect.gen(function* () {
+      const { changeEntry } = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const cwd = yield* makeTempDir;
+      const at = (name: string) => NodePath.join(cwd, name);
+      const change = (input: ProjectChangeEntryInput["change"]) =>
+        changeEntry({ cwd, change: input });
+      return {
+        cwd,
+        at,
+        change,
+        /** Why it was refused. */
+        refused: (input: ProjectChangeEntryInput["change"]) =>
+          change(input).pipe(
+            Effect.flip,
+            Effect.map((error) => error.failure),
+          ),
+        read: (name: string) => Effect.promise(() => NodeFSP.readFile(at(name), "utf8")),
+        names: (folder = "") =>
+          Effect.promise(async () => (await NodeFSP.readdir(at(folder))).toSorted()),
+      };
+    });
+
+    it.effect("creates files and folders, and never over something that is there", () =>
+      Effect.gen(function* () {
+        const { cwd, change, refused, read, names } = yield* setup;
+        yield* change({ kind: "create", path: "src/new/a.ts", entryKind: "file" });
+        yield* change({ kind: "create", path: "docs", entryKind: "directory" });
+        expect(yield* read("src/new/a.ts")).toBe("");
+        expect(yield* names()).toEqual(["docs", "src"]);
+
+        yield* writeTextFile(cwd, "docs/plan.md", "words");
+        for (const entryKind of ["file", "directory"] as const)
+          expect(yield* refused({ kind: "create", path: "docs/plan.md", entryKind })).toBe(
+            "exists",
+          );
+        expect(yield* read("docs/plan.md")).toBe("words");
+      }),
+    );
+
+    it.effect("renames and moves, and never over something that is there", () =>
+      Effect.gen(function* () {
+        const { cwd, change, refused, read, names } = yield* setup;
+        yield* writeTextFile(cwd, "a.txt", "a");
+        yield* writeTextFile(cwd, "b.txt", "b");
+        yield* writeTextFile(cwd, "folder/inner.txt", "inner");
+
+        expect(yield* change({ kind: "move", path: "a.txt", to: "deep/er/A.txt" })).toEqual({
+          path: "deep/er/A.txt",
+        });
+        expect(yield* read("deep/er/A.txt")).toBe("a");
+        yield* change({ kind: "move", path: "folder", to: "renamed" });
+        expect(yield* names()).toEqual(["b.txt", "deep", "renamed"]);
+
+        expect(yield* refused({ kind: "move", path: "b.txt", to: "deep/er/A.txt" })).toBe("exists");
+        expect(yield* refused({ kind: "move", path: "deep", to: "renamed" })).toBe("exists");
+        expect(yield* refused({ kind: "move", path: "deep", to: "deep/er/deep" })).toBe(
+          "inside_itself",
+        );
+        expect(yield* refused({ kind: "move", path: "a.txt", to: "c.txt" })).toBe("gone");
+        expect([yield* read("deep/er/A.txt"), yield* read("b.txt")]).toEqual(["a", "b"]);
+      }),
+    );
+
+    it.effect("does not delete or edit a lookalike when the requested name is gone", () =>
+      Effect.gen(function* () {
+        const { cwd, change, refused, read } = yield* setup;
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        yield* writeTextFile(cwd, "note", "same");
+        const { revision } = yield* files.readFile({ cwd, relativePath: "note" });
+        const reread = files.readFile({
+          cwd,
+          relativePath: "note ",
+          includeTruncatedRevision: true,
+        });
+        expect(yield* reread.pipe(Effect.result)).toMatchObject({
+          failure: { _tag: "WorkspaceFileSystemOperationError" },
+        });
+        const save = files.writeFile({
+          cwd,
+          relativePath: "note ",
+          contents: "edit",
+          ifRevision: revision!,
+        });
+        expect(yield* save.pipe(Effect.result)).toMatchObject({
+          failure: { _tag: "WorkspaceFileChangedError" },
+        });
+        expect(yield* refused({ kind: "delete", path: "note ", deletedId: deletedId(21) })).toBe(
+          "gone",
+        );
+        expect(yield* read("note")).toBe("same");
+
+        const spaced = { path: " note", deletedId: deletedId(22) };
+        yield* writeTextFile(cwd, spaced.path, "original");
+        yield* change({ kind: "delete", ...spaced });
+        yield* change({ kind: "restore", ...spaced });
+        expect(yield* read(spaced.path)).toBe("original");
+      }),
+    );
+
+    it.effect(
+      "does not substitute an accent twin when deleting on a disk that distinguishes them",
+      () =>
+        Effect.gen(function* () {
+          const { cwd, at, refused, read } = yield* setup;
+          yield* writeTextFile(cwd, "é", "other");
+          const path = "é".normalize("NFD");
+          if (
+            yield* Effect.promise(() =>
+              NodeFSP.lstat(at(path)).then(
+                () => true,
+                () => false,
+              ),
+            )
+          )
+            return;
+          expect(yield* refused({ kind: "delete", path, deletedId: deletedId(23) })).toBe("gone");
+          expect(yield* read("é")).toBe("other");
+        }),
+    );
+
+    it.effect("copies beside the original under a free name", () =>
+      Effect.gen(function* () {
+        const { cwd, change, read, names } = yield* setup;
+        yield* writeTextFile(cwd, "notes.md", "words");
+        yield* writeTextFile(cwd, "notes copy.md", "someone's");
+        yield* writeTextFile(cwd, "v1.2/deep/a.txt", "a");
+        expect((yield* change({ kind: "duplicate", path: "notes.md" })).path).toBe(
+          "notes copy 2.md",
+        );
+        expect((yield* change({ kind: "duplicate", path: "v1.2" })).path).toBe("v1.2 copy");
+        expect(yield* names()).toEqual([
+          "notes copy 2.md",
+          "notes copy.md",
+          "notes.md",
+          "v1.2",
+          "v1.2 copy",
+        ]);
+        expect(yield* read("notes copy.md")).toBe("someone's");
+        expect(yield* read("notes copy 2.md")).toBe("words");
+        expect(yield* read("v1.2 copy/deep/a.txt")).toBe("a");
+      }),
+    );
+
+    it.effect("puts back exactly what was deleted, unless the name is taken", () =>
+      Effect.gen(function* () {
+        const { cwd, at, change, refused, read, names } = yield* setup;
+        yield* writeTextFile(cwd, "tool/run.sh", "echo hi");
+        yield* writeTextFile(cwd, "kept.txt", "kept");
+        yield* Effect.promise(async () => {
+          await NodeFSP.chmod(at("tool/run.sh"), 0o755);
+          await NodeFSP.symlink("../kept.txt", at("tool/link"));
+        });
+        const deletion = { path: "tool", deletedId: deletedId(1) };
+        yield* change({ kind: "delete", ...deletion });
+        expect(yield* names()).toEqual(["kept.txt"]);
+        const back = { kind: "restore", ...deletion } as const;
+
+        yield* writeTextFile(cwd, "tool", "a new one");
+        expect(yield* refused(back)).toBe("exists");
+        // An id that already holds something never takes a second thing.
+        expect(yield* refused({ kind: "delete", ...deletion })).toBe("failed");
+        expect(yield* read("tool")).toBe("a new one");
+        yield* change({ kind: "move", path: "tool", to: "newer" });
+        // Another project cannot take it, and neither can another name.
+        const other = yield* setup;
+        expect(yield* other.refused(back)).toBe("gone");
+        expect(yield* refused({ ...back, path: "elsewhere" })).toBe("gone");
+        expect(yield* refused({ ...back, deletedId: "../attachments" })).toBe("gone");
+        expect(yield* refused({ kind: "delete", path: "newer", deletedId: "../x" })).toBe("failed");
+
+        yield* change(back);
+        expect(yield* read("tool/run.sh")).toBe("echo hi");
+        const info = yield* Effect.promise(async () => ({
+          mode: (await NodeFSP.stat(at("tool/run.sh"))).mode & 0o777,
+          link: await NodeFSP.readlink(at("tool/link")),
+        }));
+        expect(info).toEqual({ mode: 0o755, link: "../kept.txt" });
+        expect(yield* refused(back)).toBe("gone");
+      }),
+    );
+
+    it.effect("keeps Undo available when a deleted file's record cannot be read once", () =>
+      Effect.gen(function* () {
+        const { cwd, change, refused, read } = yield* setup;
+        const deletion = { path: "plan.txt", deletedId: deletedId(27) };
+        yield* writeTextFile(cwd, deletion.path, "draft");
+        yield* change({ kind: "delete", ...deletion });
+        const restore = { kind: "restore", ...deletion } as const;
+        vi.mocked(NodeFSP.readFile).mockRejectedValueOnce(
+          Object.assign(new Error("disk unavailable"), { code: "EIO" }),
+        );
+        // "gone" tells the window to permanently forget this Undo.
+        expect(yield* refused(restore)).toBe("failed");
+        yield* change(restore);
+        expect(yield* read(deletion.path)).toBe("draft");
+        expect(yield* refused(restore)).toBe("gone");
+      }),
+    );
+
+    it.effect("keeps what was deleted for a week", () =>
+      Effect.gen(function* () {
+        const { cwd, change, refused, read } = yield* setup;
+        const deletedDir = NodePath.join(
+          (yield* ServerConfig.ServerConfig).stateDir,
+          "deleted-files",
+        );
+        yield* writeTextFile(cwd, "old/a.txt", "a");
+        yield* writeTextFile(cwd, "new.txt", "new");
+        const old = { path: "old", deletedId: deletedId(2) };
+        const recent = { path: "new.txt", deletedId: deletedId(3) };
+        yield* change({ kind: "delete", ...old });
+        yield* change({ kind: "delete", ...recent });
+        yield* Effect.promise(async () => {
+          const now = (await NodeFSP.stat(NodePath.join(deletedDir, recent.deletedId))).mtimeMs;
+          const eightDaysAgo = now / 1000 - 8 * 24 * 60 * 60;
+          await NodeFSP.utimes(
+            NodePath.join(deletedDir, old.deletedId),
+            eightDaysAgo,
+            eightDaysAgo,
+          );
+          await forgetOldDeletedEntries(deletedDir, now);
+        });
+        expect(yield* refused({ kind: "restore", ...old })).toBe("gone");
+        yield* change({ kind: "restore", ...recent });
+        expect(yield* read("new.txt")).toBe("new");
+      }),
+    );
+
+    it.effect("changes a link itself, and never leaves the project or touches Git's data", () =>
+      Effect.gen(function* () {
+        const { cwd, at, change, refused, names } = yield* setup;
+        const outside = yield* makeTempDir;
+        yield* writeTextFile(outside, "precious.txt", "p");
+        yield* writeTextFile(cwd, ".git/config", "[core]");
+        yield* Effect.promise(async () => {
+          await NodeFSP.symlink(outside, at("way-out"));
+          await NodeFSP.symlink(NodePath.join(outside, "precious.txt"), at("link.txt"));
+        });
+        for (const path of ["way-out/precious.txt", "../x", "way-out/new/x"]) {
+          expect(yield* refused({ kind: "delete", path, deletedId: deletedId(11) })).toBe(
+            "outside",
+          );
+          expect(yield* refused({ kind: "create", path, entryKind: "file" })).toBe("outside");
+          expect(yield* refused({ kind: "move", path: ".git", to: path })).toBe("git_data");
+          expect(yield* refused({ kind: "move", path: "link.txt", to: path })).toBe("outside");
+        }
+        for (const path of [".git", ".git/config", "sub/.git/hooks/x", ".G\u200cit/config"])
+          expect(yield* refused({ kind: "delete", path, deletedId: deletedId(12) })).toBe(
+            "git_data",
+          );
+        yield* change({ kind: "delete", path: "link.txt", deletedId: deletedId(13) });
+        yield* change({ kind: "delete", path: "way-out", deletedId: deletedId(14) });
+        expect(yield* names()).toEqual([".git"]);
+        expect(yield* Effect.promise(() => NodeFSP.readdir(outside))).toEqual(["precious.txt"]);
+      }),
+    );
+
+    it.effect("does not move, duplicate or delete a nested Git worktree with its parent", () =>
+      Effect.gen(function* () {
+        const { cwd, refused, read } = yield* setup;
+        yield* writeTextFile(cwd, "folder/sub/.git", "gitdir: ../../.git/modules/sub");
+        yield* writeTextFile(cwd, "other/sub/.GiT", "gitdir: /repo/.git/worktrees/sub");
+        for (const path of ["folder", "other"]) {
+          expect(yield* refused({ kind: "move", path, to: "renamed" })).toBe("git_data");
+          expect(yield* refused({ kind: "duplicate", path })).toBe("git_data");
+          expect(yield* refused({ kind: "delete", path, deletedId: deletedId(25) })).toBe(
+            "git_data",
+          );
+        }
+        expect(yield* read("folder/sub/.git")).toBe("gitdir: ../../.git/modules/sub");
+      }),
+    );
+
+    it.effect("keeps a repository that another worktree still points to in place", () =>
+      Effect.gen(function* () {
+        const { cwd, refused, read } = yield* setup;
+        const path = "folder";
+        const record = "folder/repo/.git/worktrees/edit/gitdir";
+        yield* writeTextFile(cwd, record, "/other/edit/.git");
+        expect(yield* refused({ kind: "move", path, to: "renamed" })).toBe("git_data");
+        expect(yield* refused({ kind: "delete", path, deletedId: deletedId(28) })).toBe("git_data");
+        expect(yield* refused({ kind: "duplicate", path })).toBe("git_data");
+        expect(yield* read(record)).toBe("/other/edit/.git");
+      }),
+    );
+
+    it.effect("takes an ordinary clone along with its folder, and back with Undo", () =>
+      Effect.gen(function* () {
+        const { cwd, change, read } = yield* setup;
+        yield* writeTextFile(cwd, "other/repo/.git/HEAD", "ref: refs/heads/main");
+        yield* change({ kind: "move", path: "other", to: "renamed" });
+        yield* change({ kind: "delete", path: "renamed", deletedId: deletedId(26) });
+        yield* change({ kind: "restore", path: "renamed", deletedId: deletedId(26) });
+        expect(yield* read("renamed/repo/.git/HEAD")).toBe("ref: refs/heads/main");
+      }),
+    );
+
+    it.effect("does not begin a copy that would fill the disk", () =>
+      Effect.gen(function* () {
+        const { cwd, at, refused, names } = yield* setup;
+        yield* writeTextFile(cwd, "data/huge.bin", "");
+        // It takes no room itself: nothing is written in it.
+        yield* Effect.promise(() => NodeFSP.truncate(at("data/huge.bin"), 8 * 1024 ** 4));
+        for (const path of ["data", "data/huge.bin"])
+          expect(yield* refused({ kind: "duplicate", path })).toBe("failed");
+        expect([yield* names(), yield* names("data")]).toEqual([["data"], ["huge.bin"]]);
+      }),
+    );
+
+    // Nothing is refused to root, and Windows has no such rights.
+    it.effect.skipIf((process.getuid?.() ?? 0) === 0)(
+      "leaves everything where it was when the disk refuses",
+      () =>
+        Effect.gen(function* () {
+          const { cwd, at, change, refused, read, names } = yield* setup;
+          yield* writeTextFile(cwd, "locked/a.txt", "a");
+          yield* writeTextFile(cwd, "b.txt", "b");
+          yield* Effect.promise(() => NodeFSP.chmod(at("locked"), 0o555));
+          expect(
+            yield* refused({ kind: "delete", path: "locked/a.txt", deletedId: deletedId(15) }),
+          ).toBe("failed");
+          expect(yield* refused({ kind: "duplicate", path: "locked/a.txt" })).toBe("failed");
+          expect(yield* refused({ kind: "move", path: "b.txt", to: "locked/b.txt" })).toBe(
+            "failed",
+          );
+          expect([yield* read("locked/a.txt"), yield* read("b.txt")]).toEqual(["a", "b"]);
+          yield* Effect.promise(() => NodeFSP.chmod(at("locked"), 0o755));
+          expect(yield* names("locked")).toEqual(["a.txt"]);
+          yield* change({ kind: "delete", path: "locked", deletedId: deletedId(16) });
         }),
     );
   });

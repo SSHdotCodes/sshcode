@@ -68,14 +68,15 @@ let root: Root;
 let container: HTMLDivElement;
 const expandedEntries = new Set<string>();
 const onExpand = vi.fn();
+const openReport = vi.fn();
 const show = () =>
   act(() =>
     root.render(
       <SubagentReports
-        parentRef={{ environmentId: EnvironmentId.make("home"), threadId: ThreadId.make("lead") }}
+        parentRef={{ environmentId: EnvironmentId.make("desk"), threadId: ThreadId.make("lead") }}
         taskIds={taskIds}
         providerStatuses={providerStatuses}
-        onOpenThread={() => {}}
+        onOpenThread={openReport}
         fallback={null}
         entryId="wake"
         expandedEntries={expandedEntries}
@@ -117,6 +118,32 @@ it("holds the chat's place as the rest opens, and keeps them open after scrollin
   expect(rows()).toBe(9);
 });
 
+it("includes folded reports in the result order, failures first, skipping chats already at work again", async () => {
+  const original = thread.projection.subagents;
+  thread.projection.subagents = original.map((agent, i) => ({
+    ...agent,
+    status: i === 8 ? "failed" : i === 1 ? "running" : "completed",
+    remote: i === 2 ? { environmentId: EnvironmentId.make("tower") } : undefined,
+  }));
+  try {
+    expandedEntries.clear();
+    await show();
+    expect(rows()).toBe(6);
+    await act(() =>
+      container.querySelector<HTMLButtonElement>("[data-subagent-team-row] button")!.click(),
+    );
+    expect(openReport.mock.lastCall).toEqual([
+      "chat-task-8",
+      [8, 0, 2, 3, 4, 5, 6, 7].map((i) => ({
+        environmentId: i === 2 ? "tower" : "desk",
+        threadId: `chat-task-${i}`,
+      })),
+    ]);
+  } finally {
+    thread.projection.subagents = original;
+  }
+});
+
 it("names the account of a subagent on another computer as that computer calls it", async () => {
   // Bug covered: both computers can have an account with the same id. The card in the chat named
   // this computer's, and the list beside the chat the right one.
@@ -131,9 +158,10 @@ it("names the account of a subagent on another computer as that computer calls i
     }));
   computers.set("tower", {
     label: "Tower",
+    connection: { phase: "connected" },
     serverConfig: { providers: accounts("Tower account") },
   });
-  providerStatuses = accounts("Mac account") as unknown as ServerProvider[];
+  providerStatuses = accounts("Desk account") as unknown as ServerProvider[];
   const subagent = thread.projection.subagents[0]!;
   subagent.remote = { environmentId: EnvironmentId.make("tower") };
   await show();
@@ -146,7 +174,7 @@ it("names the account of a subagent on another computer as that computer calls i
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(document.body.textContent).toContain("Tower account");
-    expect(document.body.textContent).not.toContain("Mac account");
+    expect(document.body.textContent).not.toContain("Desk account");
   } finally {
     vi.useRealTimers();
     subagent.remote = undefined;
@@ -176,7 +204,11 @@ it("reads the chat of a subagent on another computer from there for its hover ca
 it("shows no real name of a computer or a chat while names are hidden", async () => {
   // Bug covered: the lines and cards in a chat kept the real names that the sidebar and the list
   // beside the chat hide.
-  computers.set("tower", { environmentId: "tower", label: "Dana's Tower" });
+  computers.set("tower", {
+    environmentId: "tower",
+    label: "Dana's Tower",
+    connection: { phase: "connected" },
+  });
   const subagent = thread.projection.subagents[0]!;
   subagent.remote = { environmentId: EnvironmentId.make("tower") };
   try {
@@ -203,7 +235,7 @@ it("keeps saying what a subagent reported then, once it works again", async () =
     await act(() =>
       root.render(
         <SubagentNotificationLink
-          parentRef={{ environmentId: EnvironmentId.make("home"), threadId: ThreadId.make("lead") }}
+          parentRef={{ environmentId: EnvironmentId.make("desk"), threadId: ThreadId.make("lead") }}
           childThreadId={subagent.childThreadId}
           source={{ kind: "delegated_task", taskIds: [subagent.id] }}
           outcome="completed"
@@ -229,6 +261,53 @@ it("keeps saying what a subagent reported then, once it works again", async () =
   }
 });
 
+it.each(["card", "line"] as const)(
+  "stops the clock of a subagent whose computer went away (%s)",
+  async (layout) => {
+    const subagent = thread.projection.subagents[0]!;
+    const before = { ...subagent };
+    Object.assign(subagent, {
+      status: "running",
+      progress: "Writing a test.",
+      result: null,
+      startedAt: DateTime.makeUnsafe(Date.now() - 65_000),
+      remote: { environmentId: EnvironmentId.make("tower") },
+    });
+    const showCard = (phase: string) => {
+      computers.set("tower", { environmentId: "tower", label: "Tower", connection: { phase } });
+      return act(() =>
+        root.render(
+          <V2LifecycleRow
+            key={phase}
+            item={
+              { ...subagent, type: "subagent", subagentId: subagent.id, threadId: "lead" } as never
+            }
+            subagentLayout={layout}
+            environmentId={EnvironmentId.make("desk")}
+            createdAt="2026-01-01T00:00:00.000Z"
+            timestampFormat="24-hour"
+            providerStatuses={[]}
+            runs={[]}
+            onOpenThread={() => {}}
+          />,
+        ),
+      );
+    };
+    try {
+      await showCard("connected");
+      expect(container.textContent).toContain("1m");
+      expect(container.querySelector(".bg-info")).not.toBeNull();
+      await showCard("reconnecting");
+      expect(container.textContent).toContain("Reconnecting");
+      expect(container.textContent).not.toContain("1m");
+      expect(container.textContent).not.toContain("Running");
+      expect(container.querySelector(".bg-info")).toBeNull();
+    } finally {
+      Object.assign(subagent, before);
+    }
+  },
+);
+
 it("shows the report of a research subagent that rests", async () => {
   const subagent = thread.projection.subagents[0]!;
   const before = { ...subagent };
@@ -244,7 +323,7 @@ it("shows the report of a research subagent that rests", async () => {
           item={
             { ...subagent, type: "subagent", subagentId: subagent.id, threadId: "lead" } as never
           }
-          environmentId={EnvironmentId.make("home")}
+          environmentId={EnvironmentId.make("desk")}
           createdAt="2026-01-01T00:00:00.000Z"
           timestampFormat="24-hour"
           providerStatuses={[]}

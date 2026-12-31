@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type ThreadCatchUp,
@@ -87,8 +88,40 @@ describe("Overview work", () => {
     };
     expect(overviewWork(retrying, true, now).current).toMatch(/^Trying again at /);
     expect(overviewWork(retrying, true, now + 4 * minute).current).toBe("Trying again");
+    const away = {
+      ...retrying,
+      activityRunStatus: null,
+      turnWait: { connection: true as const, since: iso(70) },
+    };
+    expect(overviewWork(away, true, now).current).toBe("Waiting for connection");
+  });
+  it("shows the first team reset on the viewer's clock", () => {
+    const paused = {
+      ...shell,
+      status: "completed" as const,
+      activeRunId: null,
+      currentStep: null,
+      pendingBackgroundTasks: [20, 5].map((minutes) => ({
+        taskId: String(minutes),
+        kind: "subagent" as const,
+        usageLimitPause: { planName: "Team", resetAt: iso(-minutes) },
+      })),
+    };
+    const clock = (at: number) => (at === now + 5 * minute ? "18:18" : "18:33");
+    expect(overviewWork(paused, true, now, undefined, clock).current).toBe(
+      "2 subagents paused until 18:18",
+    );
   });
   it("uses a clear reason and keeps an error response out of the list", () => {
+    const missingBase =
+      "Git did not find that branch or commit. It may have been deleted or renamed.";
+    expect(failureWords("validation_error", missingBase)).toBe(missingBase);
+    expect(
+      failureWords("validation_error", "There is nothing to compact yet. Send a message first."),
+    ).toBe("There is nothing to compact yet. Send a message first.");
+    expect(failureWords("validation_error", 'HTTP 400. Body: {"input":"private"}')).toBe(
+      "The provider rejected the request (400)",
+    );
     expect(
       failureWords(
         null,
@@ -97,6 +130,16 @@ describe("Overview work", () => {
     ).toBe("The provider rejected the request (400)");
     expect(failureWords(null, '{"error":"confidential"}')).toBe("The provider returned an error");
     expect(failureWords(null, "Build stopped.\nprivate")).toBe("Build stopped.");
+    expect(failureWords("provider_error", "The model is overloaded.\nprivate")).toBe(
+      "The model is overloaded.",
+    );
+    expect(failureWords("provider_error", 'API Error: {"type":"error"}')).toBe(
+      "The provider returned an error",
+    );
+    expect(failureWords("provider_error", null)).toBe("The provider returned an error");
+    expect(failureWords("billing_error", "Balance too low")).toBe(
+      "Stopped: the account is out of credit",
+    );
   });
   it("extends the list preview past the cutoff and keeps the actual figure, just once", () => {
     const preview = history.updates[0]!.text.slice(0, 119) + "…";
@@ -168,6 +211,61 @@ describe("Overview work", () => {
     expect(work.latest).toBeNull();
     expect(work.earlier).toEqual([]);
     expect(work.current).not.toContain("echo this command");
+  });
+
+  it("names a long silent command that started after the last words", () => {
+    const running = (startedMinutesAgo: number) => ({
+      ...shell,
+      currentStep: { ...shell.currentStep!, startedAt: ago(startedMinutesAgo) },
+    });
+    const later = now + 25 * minute;
+    // The last words are two minutes old at first.
+    expect(overviewWork(running(1), true, now + 3 * minute, history).current).toBe("");
+    expect(overviewWork(running(1), true, now + 4 * minute, history).current).toBe(
+      "Running a command · 5m",
+    );
+    expect(overviewWork(running(1), true, later, history).current).toBe("Running a command · 26m");
+    // Words that came after the command started say more than its name.
+    expect(overviewWork(running(3), true, later, history).current).toBe("");
+    // A turn that only waits isn't using a tool.
+    const sleeping = { ...running(1), activityRunStatus: "running", turnWait: {} } as const;
+    expect(overviewWork(sleeping, true, later, history).current).toBe("Waiting");
+  });
+
+  it("doesn't let a snoozed chat that asks something look like it works", () => {
+    // A snoozed chat never stands under "Needs you", so its row here is the only one.
+    const asking = (kind: "user_input" | "command") =>
+      overviewWork(
+        {
+          ...shell,
+          pendingRuntimeRequest: { id: RuntimeRequestId.make("ask"), kind, createdAt: ago(30) },
+        },
+        true,
+        now,
+        history,
+      ).current;
+    expect(asking("user_input")).toBe("Waiting for your answer");
+    expect(asking("command")).toBe("Waiting for approval");
+  });
+
+  it("says what a resting chat waits for, in the chat list's words", () => {
+    const resting = {
+      ...shell,
+      activeRunId: null,
+      currentStep: null,
+      latestRunCompletedAt: ago(2),
+    };
+    const command = {
+      taskId: "c",
+      kind: "command",
+      wakesAgent: true,
+      description: "Run the browser tests",
+    } as const;
+    const timer = { taskId: "t", kind: "background_task", wakeAt: iso(-30) } as const;
+    const current = (task: typeof command | typeof timer) =>
+      overviewWork({ ...resting, pendingBackgroundTasks: [task] }, true, now, history).current;
+    expect(current(command)).toBe("Waiting on 1 background command · Run the browser tests");
+    expect(current(timer)).toMatch(/^Waiting on a timer · \d/);
   });
 
   it("shows a pending job before its first report and picks up a reply finished on screen", () => {

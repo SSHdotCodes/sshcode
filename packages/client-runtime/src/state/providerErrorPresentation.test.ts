@@ -7,6 +7,7 @@ import {
   providerErrorPresentation,
   providerFailureLabel,
   providerFailureText,
+  providerRetryLabel,
 } from "./providerErrorPresentation.ts";
 
 type ErrorItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
@@ -25,6 +26,21 @@ it("names retries by how far they got", () => {
   );
   expect(providerErrorPresentation(error({ status: "cancelled", retry })).label).toBe(
     "Provider retry stopped (2/10)",
+  );
+});
+
+it("writes the retry clock in the viewer's own format without naming a zone", () => {
+  const retryAt = "2026-03-09T10:05:00.000Z";
+  const now = Date.parse(retryAt) - 60_000;
+  expect(providerRetryLabel(retryAt, now, () => "06:05")).toBe("Trying again at 06:05");
+  expect(providerRetryLabel(retryAt, now)).toMatch(/^Trying again at /);
+  expect(providerRetryLabel(retryAt, now)).not.toContain("ET");
+  expect(providerRetryLabel(retryAt, now + 120_000)).toBe("Trying again");
+  const scheduled = error({
+    automaticProviderRetry: { attempt: 1, status: "scheduled", scheduledAt: retryAt },
+  });
+  expect(providerFailureText(scheduled, () => "06:05:00")).toContain(
+    "Retrying the same model at 06:05:00.",
   );
 });
 

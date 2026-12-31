@@ -115,6 +115,7 @@ export function buildReviewCommentTarget(
 
 export function formatReviewSelectedRangeLabel(target: ReviewCommentTarget): string {
   const lines = getSelectedReviewCommentLines(target);
+  if (!lines.length) return "File comment";
   const firstLine = lines[0]!;
   const lastLine = lines[lines.length - 1]!;
   const firstNumber = getReviewUnifiedLineNumber(firstLine);
@@ -160,6 +161,7 @@ const HUNK_HEADER_MAX_CHARS = 64;
 
 export function formatReviewSelectedDiff(target: ReviewCommentTarget): string {
   const selectedLines = getSelectedReviewCommentLines(target);
+  if (!selectedLines.length) return "";
   const oldRange = getDiffHunkRange(selectedLines, "oldLineNumber");
   const newRange = getDiffHunkRange(selectedLines, "newLineNumber");
   const diffBody = selectedLines

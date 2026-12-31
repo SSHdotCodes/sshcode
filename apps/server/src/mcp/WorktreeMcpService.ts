@@ -511,7 +511,14 @@ const make = Effect.gen(function* () {
                       scriptName: result.scriptName,
                       terminalId: result.terminalId,
                     }
-                  : { status: "no-script" },
+                  : result.status === "differs"
+                    ? {
+                        status: "failed",
+                        detail: result.otherRepository
+                          ? "Did not run: this branch holds a pull request from another repository."
+                          : "Did not run: this branch's t3.json has another setup command than the project's own.",
+                      }
+                    : { status: "no-script" },
               ),
               // catchCause via reportFailed: the thread is already re-pointed at the
               // worktree, so even a defect in the setup runner must not fail the handoff.

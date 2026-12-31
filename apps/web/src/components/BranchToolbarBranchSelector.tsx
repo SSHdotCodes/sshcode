@@ -1,7 +1,8 @@
+import { copyNavigationName } from "./copyNavigationName";
 import { useRouter } from "@tanstack/react-router";
 import { checkoutFailure } from "./checkoutFailure";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { privateNameNow, usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
@@ -41,8 +42,8 @@ import {
 } from "react";
 
 import { useComposerDraftStore, type DraftId } from "../composerDraftStore";
-import { writeTextToClipboard } from "../hooks/useCopyToClipboard";
 import { readLocalApi } from "../localApi";
+import { beforeBranchChange } from "../lib/branchChangeQuestion";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
 import { whileSwitchingBranch } from "../state/branchSwitches";
 import { usePaginatedBranches } from "../state/queries";
@@ -448,28 +449,6 @@ export function BranchToolbarBranchSelector({
   // ---------------------------------------------------------------------------
   // Branch actions
   // ---------------------------------------------------------------------------
-  const copyBranchName = useCallback((branchName: string) => {
-    void writeTextToClipboard(branchName, "branch name").then(
-      (didCopy) => {
-        if (!didCopy) return;
-        toastManager.add({
-          type: "success",
-          title: "Branch name copied",
-          description: privateNameNow("Branch", branchName, branchName),
-        });
-      },
-      (error: unknown) => {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not copy branch name",
-            description: gitFailureDescription(error),
-          }),
-        );
-      },
-    );
-  }, []);
-
   const handleBranchContextMenu = useCallback(
     (event: ReactMouseEvent, branchName: string | null) => {
       if (!branchName) return;
@@ -481,10 +460,10 @@ export function BranchToolbarBranchSelector({
         { id: "copy-branch-name", label: "Copy branch name", icon: "copy" },
       ];
       void api.contextMenu.show(items, { x: event.clientX, y: event.clientY }).then((action) => {
-        if (action === "copy-branch-name") copyBranchName(branchName);
+        if (action === "copy-branch-name") void copyNavigationName("Branch name", branchName);
       });
     },
-    [copyBranchName],
+    [],
   );
 
   const runBranchAction = (action: () => Promise<void>) => {
@@ -540,7 +519,7 @@ export function BranchToolbarBranchSelector({
     setIsBranchMenuOpen(false);
     onComposerFocusRequest?.();
 
-    runBranchAction(async () => {
+    const switchBranch = async () => {
       const previousBranch = resolvedActiveBranch;
       setOptimisticBranch(selectedBranchName);
       const moveThread = async (branch: string | null, worktreePath: string | null) => {
@@ -589,7 +568,15 @@ export function BranchToolbarBranchSelector({
           }),
         );
       }
-    });
+    };
+    void beforeBranchChange(
+      {
+        environmentId,
+        folder: selectionTarget.checkoutCwd,
+        title: `Switch to “${privateLabel("Branch", selectedBranchName, selectedBranchName)}”?`,
+      },
+      () => runBranchAction(switchBranch),
+    );
   };
 
   const createRef = (rawName: string) => {
@@ -600,7 +587,7 @@ export function BranchToolbarBranchSelector({
     setIsBranchMenuOpen(false);
     onComposerFocusRequest?.();
 
-    runBranchAction(async () => {
+    const createAndSwitch = async () => {
       const previousBranch = resolvedActiveBranch;
       setOptimisticBranch(name);
       const createBranchResult = await createRefMutation({
@@ -626,7 +613,15 @@ export function BranchToolbarBranchSelector({
           }),
         );
       }
-    });
+    };
+    void beforeBranchChange(
+      {
+        environmentId,
+        folder: branchCwd,
+        title: `Create and switch to “${privateLabel("Branch", name, name)}”?`,
+      },
+      () => runBranchAction(createAndSwitch),
+    );
   };
 
   // Default the worktree base to the repo default branch (origin/HEAD), only
@@ -680,12 +675,21 @@ export function BranchToolbarBranchSelector({
     [handleOpenChange, isBranchActionPending, isCreatingWorktree, isInitialBranchesLoadPending],
   );
 
+  const branchStatus = branchStatusQuery.data;
+  const hasPrimaryRemote =
+    branchStatus?.hasPrimaryRemote ??
+    branchRefState.data?.hasPrimaryRemote ??
+    activeBranchRefQuery.data?.hasPrimaryRemote;
+  const rebasedBranch = branchStatus?.unfinishedWork?.branch;
   const triggerLabel = resolveBranchTriggerLabel({
+    isDetached: branchStatus?.isRepo === true && branchStatus.refName === null,
+    rebasedBranch: rebasedBranch && privateLabel("Branch", rebasedBranch, rebasedBranch),
     activeWorktreePath,
     effectiveEnvMode,
     resolvedActiveBranch,
     resolvedActiveBranchIsRemote,
     startFromOrigin,
+    hasPrimaryRemote,
   });
 
   // Branch status is the fallback when this thread has no linked pull requests.
@@ -715,6 +719,7 @@ export function BranchToolbarBranchSelector({
   const displayedPrStatus = prStatusIndicator(
     displayedPr,
     linkedStatus?.sourceControlProvider ?? branchStatusQuery.data?.sourceControlProvider,
+    privateLabel,
   );
   const prNumber = currentLinkedPr?.number ?? displayedPr?.number;
   const prUrl = currentLinkedPr?.url ?? displayedPr?.url;
@@ -825,7 +830,7 @@ export function BranchToolbarBranchSelector({
             : "branch"
       }
       originControl={
-        isSelectingWorktreeBase
+        isSelectingWorktreeBase && hasPrimaryRemote !== false
           ? { checked: startFromOrigin, onCheckedChange: onStartFromOriginChange }
           : undefined
       }

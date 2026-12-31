@@ -1,3 +1,4 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { formatWorkDuration } from "@t3tools/shared/orchestrationTiming";
 import { selectSteerReasoningReplies, type SteerReasoningReply } from "@t3tools/shared/casualVoice";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
@@ -9,6 +10,8 @@ import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execu
 import {
   isMovedWake,
   mergeMonitorUpdates,
+  privateMonitorSummary,
+  privateSubagentSummary,
   monitorUpdateContinues,
 } from "@t3tools/client-runtime/work-log/monitor-notification";
 import * as DateTime from "effect/DateTime";
@@ -64,6 +67,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type AssetResource,
   type OrchestrationV2Run,
+  type OrchestrationV2TurnItemStatus,
   type RunAttemptId,
   RunId,
   type ThreadId,
@@ -103,6 +107,10 @@ import {
 import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 import {
+  compareHistoryItems,
+  type ThreadHistoryWindow,
+} from "@t3tools/client-runtime/state/threads";
+import {
   indexTimelineRuns,
   isRestartNoticeItem,
 } from "@t3tools/client-runtime/work-log/restart-notice";
@@ -111,7 +119,12 @@ export type TimelineMessageRun = HandoffTimelineRun &
   Partial<
     Pick<
       OrchestrationV2Run,
-      "userMessageId" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+      | "userMessageId"
+      | "status"
+      | "startedAt"
+      | "workStartedAt"
+      | "completedAt"
+      | "restartContinuationOfRunId"
     >
   >;
 
@@ -135,6 +148,7 @@ export function stableTimelineRuns(
         old.modelSelection.instanceId === run.modelSelection.instanceId &&
         old.modelSelection.model === run.modelSelection.model &&
         Equal.equals(old.startedAt, run.startedAt) &&
+        Equal.equals(old.workStartedAt, run.workStartedAt) &&
         Equal.equals(old.completedAt, run.completedAt)
       );
     })
@@ -151,21 +165,24 @@ export function stableTimelineRuns(
     providerInstanceId: run.providerInstanceId,
     modelSelection: run.modelSelection,
     ...(run.startedAt === undefined ? {} : { startedAt: run.startedAt }),
+    ...(run.workStartedAt === undefined ? {} : { workStartedAt: run.workStartedAt }),
     ...(run.completedAt === undefined ? {} : { completedAt: run.completedAt }),
   }));
 }
 
 type TimelineRunTiming = Pick<
   TimelineMessageRun,
-  "id" | "status" | "startedAt" | "completedAt" | "restartContinuationOfRunId"
+  "id" | "status" | "startedAt" | "workStartedAt" | "completedAt" | "restartContinuationOfRunId"
 >;
 
-/** Only settled, known timings describe a turn's duration. */
+/** Keep the live work clock across a restart. A queued run never started work. */
 export function completedTimelineRunDuration(
-  run: Pick<TimelineMessageRun, "startedAt" | "completedAt"> | undefined,
+  run: Pick<TimelineMessageRun, "startedAt" | "workStartedAt" | "completedAt"> | undefined,
 ): number | null {
   if (run?.startedAt == null || run.completedAt == null) return null;
-  const duration = DateTime.toEpochMillis(run.completedAt) - DateTime.toEpochMillis(run.startedAt);
+  const duration =
+    DateTime.toEpochMillis(run.completedAt) -
+    DateTime.toEpochMillis(run.workStartedAt ?? run.startedAt);
   return Number.isFinite(duration) && duration >= 0 ? duration : null;
 }
 
@@ -289,6 +306,30 @@ function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefin
   );
 }
 
+/** Change only the generated filename, keeping e.g. "Read" and "+2 more". */
+export function privateWorkFileLabel(
+  hidden: boolean,
+  entry: WorkLogEntry,
+  label: string,
+  workspaceRoot: string | undefined,
+) {
+  if (!hidden || entry.questionAnswer || entry.command) return label;
+  const item = entry.projectedItem?.item;
+  if (item?.type === "notification")
+    return item.source.kind === "monitor"
+      ? privateMonitorSummary(item)
+      : (privateSubagentSummary(item) ?? label);
+  const read = label.startsWith("Read ");
+  const paths = read ? workEntryReadRawPaths(entry) : entry.changedFiles;
+  const path = paths?.[0];
+  if (!path) return label;
+  const prefix = read ? "Read " : "";
+  const suffix = paths.length > 1 ? ` +${paths.length - 1} more` : "";
+  const shown = formatWorkspaceRelativePath(path, workspaceRoot);
+  if (label !== prefix + shown + suffix && label !== prefix + path + suffix) return label;
+  return prefix + privacyLabel(true, "File", path, path) + suffix;
+}
+
 /** Only rearrange a known path. A tool title, command or diagnostic can also contain slashes. */
 export function workEntryFileLabel(
   entry: WorkLogEntry,
@@ -407,6 +448,7 @@ export function workEntryReadOutput(
     "changedFiles" | "detail" | "viewedImagePath" | "structuredPayload" | "toolData"
   >,
   workspaceRoot: string | undefined,
+  hidden = false,
 ): string | null {
   const paths = [
     ...new Set(
@@ -431,9 +473,24 @@ export function workEntryReadOutput(
     return null;
   }
   if (paths.length > 0) {
-    return paths.join("\n");
+    return (hidden ? paths.map((path) => privacyLabel(true, "File", path, path)) : paths).join(
+      "\n",
+    );
   }
   return null;
+}
+
+/** Says that an answer ends in the middle. Why it did stands in the row below it. */
+export function unfinishedAnswerLabel(status: OrchestrationV2TurnItemStatus): string | null {
+  switch (status) {
+    case "cancelled":
+    case "interrupted":
+      return "Cut off";
+    case "failed":
+      return "Failed";
+    default:
+      return null;
+  }
 }
 
 export function liveWorkEntryLabel(
@@ -814,6 +871,8 @@ type MessagesTimelineRowContent =
       createdAt: string | null;
       snapshot: WorktreeSetupSnapshot;
       embedded: boolean;
+      /** The failed turn's own row gives the reason, so the card need not. */
+      reasonBelow: boolean;
     }
   | {
       kind: "work";
@@ -1010,13 +1069,56 @@ export function observeTimelineMessageArrivals(
   };
 }
 
+function timelineEntryProjectedItem(entry: TimelineEntry) {
+  return entry.kind === "message" || entry.kind === "event"
+    ? entry.projectedItem
+    : entry.kind === "work"
+      ? entry.entry.projectedItem
+      : undefined;
+}
+
+function rowProjectedItem(row: MessagesTimelineRow) {
+  return "projectedItem" in row
+    ? row.projectedItem
+    : row.kind === "work" || row.kind === "work-live"
+      ? row.groupedEntries[0]?.projectedItem
+      : undefined;
+}
+
+/** First item of each loaded window preceded by an unloaded history gap. */
+function historyGapStartIds<T>(
+  items: ReadonlyArray<T>,
+  windows: readonly ThreadHistoryWindow[] | undefined,
+  projectedOf: (item: T) => OrchestrationV2ProjectedTurnItem | undefined,
+  idOf: (item: T) => string,
+): ReadonlySet<string> | undefined {
+  if (!windows || windows.length < 2) return undefined;
+  const ids = new Set<string>();
+  let index = 0;
+  for (let i = 1; i < windows.length; i++) {
+    const { first, cursor, forkOrder } = windows[i]!;
+    if (!cursor || !windows[i - 1]!.next) continue;
+    while (index < items.length) {
+      const projected = projectedOf(items[index]!);
+      if (projected && compareHistoryItems(projected.item, first, forkOrder) >= 0) break;
+      index++;
+    }
+    if (index < items.length) ids.add(idOf(items[index]!));
+  }
+  return ids.size > 0 ? ids : undefined;
+}
+
 export function computeMessageDurationStart(
   messages: ReadonlyArray<TimelineDurationMessage>,
+  gapMessageIds?: ReadonlySet<string>,
 ): Map<string, string> {
   const result = new Map<string, string>();
   let lastBoundary: string | null = null;
 
   for (const message of messages) {
+    if (gapMessageIds?.has(message.id)) {
+      lastBoundary = null;
+    }
     if (message.role === "user") {
       lastBoundary = message.createdAt;
     }
@@ -1059,6 +1161,21 @@ function expandedWorkGroupRow(
     groupedEntries,
     isExpandedToolGroup: true,
   };
+}
+
+/** The question answered last, whose row keeps the way to change its answer in sight. */
+export function newestAnsweredRequestId(entries: ReadonlyArray<TimelineEntry>): string | null {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    const answer =
+      entry.kind === "message"
+        ? entry.message.questionAnswer
+        : entry.kind === "work"
+          ? entry.entry.questionAnswer
+          : undefined;
+    if (answer !== undefined) return answer.requestId;
+  }
+  return null;
 }
 
 export function resolveAssistantMessageCopyState({
@@ -1461,6 +1578,8 @@ function deriveTurnFolds(input: {
   completeSupersededReplyEntryIds: ReadonlySet<string>;
   /** A bot's home chat: each turn's tools fold into one plain-words row, cards stay out. */
   botChat?: boolean | undefined;
+  /** First entry of each loaded window preceded by an unloaded history gap. */
+  gapEntryIds?: ReadonlySet<string> | undefined;
 }): ReadonlyMap<string, TurnFold> {
   const interruptedRunIds = new Set<RunId>();
   const promptIndexByRunId = new Map<RunId, number>();
@@ -1502,6 +1621,11 @@ function deriveTurnFolds(input: {
   let responseKey: RunId | null = null;
   let pendingBoundary: { createdAt: string; anchorEntryId: string } | null = null;
   for (const [index, entry] of input.timelineEntries.entries()) {
+    if (input.gapEntryIds?.has(entry.id)) {
+      pendingBoundary = null;
+      runlessKey = null;
+      responseKey = null;
+    }
     if (timelineEntryStartsResponse(entry)) {
       // A Stop's request draws no row, so a fold cannot start there.
       let nextIndex = index + 1;
@@ -1987,6 +2111,8 @@ export function deriveMessagesTimelineRows(input: {
   worktreeSetup?: WorktreeSetupSnapshot | null;
   /** A bot's home chat: settled turns fold their tools into one row named for what it did. */
   botChat?: boolean | undefined;
+  /** Loaded history stretches when jumping left unloaded gaps between them. */
+  historyWindows?: readonly ThreadHistoryWindow[] | undefined;
 }): MessagesTimelineRow[] {
   // Repeated subagent notices are marked once the folds are known, below.
   let timelineEntries = timelineRowEntries(input.timelineEntries);
@@ -2027,8 +2153,24 @@ export function deriveMessagesTimelineRows(input: {
   const nextRows: MessagesTimelineRow[] = [];
   /** Tool calls a row already names on its own, so the bottom status line needn't repeat them. */
   const toolsNamedInRows = new Set<string>();
+  const gapEntryIds = historyGapStartIds(
+    timelineEntries,
+    input.historyWindows,
+    timelineEntryProjectedItem,
+    (entry) => entry.id,
+  );
+  const messageEntries = timelineEntries.filter(
+    (entry): entry is Extract<TimelineEntry, { kind: "message" }> => entry.kind === "message",
+  );
+  const gapMessageIds = historyGapStartIds(
+    messageEntries,
+    input.historyWindows,
+    (entry) => entry.projectedItem,
+    (entry) => entry.message.id,
+  );
   const durationStartByMessageId = computeMessageDurationStart(
-    timelineEntries.flatMap((entry) => (entry.kind === "message" ? [entry.message] : [])),
+    messageEntries.map((entry) => entry.message),
+    gapMessageIds,
   );
   const unsettledRunId = deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null);
   const failedRunIds = failedTimelineRunIds(timelineEntries, input.latestRun ?? null, input.runs);
@@ -2056,6 +2198,7 @@ export function deriveMessagesTimelineRows(input: {
     liveSubagentEntryIds,
     completeSupersededReplyEntryIds: completeSupersededReplyIds,
     botChat: input.botChat,
+    gapEntryIds,
   });
   const collapsedEntryIds = new Set<string>();
   for (const fold of foldsByAnchorEntryId.values()) {
@@ -2646,12 +2789,19 @@ export function deriveMessagesTimelineRows(input: {
     !setupHandedOff &&
     (input.worktreeSetup?.phase === "running" || input.worktreeSetup?.phase === "done");
   if (input.worktreeSetup && (!setupHandedOff || input.worktreeSetup.phase !== "running")) {
+    const reason = input.worktreeSetup.phase === "failed" ? input.worktreeSetup.error : null;
     const setupRow = {
       kind: "worktree-setup",
       id: WORKTREE_SETUP_ROW_ID,
       createdAt: input.worktreeSetup.startedAt,
       snapshot: input.worktreeSetup,
       embedded: setupHandedOff,
+      reasonBelow:
+        reason !== null &&
+        timelineEntries.some((entry) => {
+          const item = entry.kind === "work" ? entry.entry.projectedItem?.item : undefined;
+          return item?.type === "error" && item.failure.message === reason;
+        }),
     } as const;
     const firstUserRowIndex = nextRows.findIndex(
       (row) => row.kind === "message" && row.message.role === "user",
@@ -2754,7 +2904,10 @@ export function deriveMessagesTimelineRows(input: {
   );
   return result.map((row, index) => {
     const next = result[index + 1];
-    if (timelineRowIsWorkLog(row) && timelineRowIsWorkLog(next)) {
+    // The last line of a live turn swaps between "Thinking" and a running command. Both end flush,
+    // or the swap changes the row's height and everything above it moves.
+    const isLiveEnd = next === undefined && row.id === LIVE_ACTIVITY_ROW_ID;
+    if (timelineRowIsWorkLog(row) && (isLiveEnd || timelineRowIsWorkLog(next))) {
       return { ...row, continuesWorkLog: true };
     }
     if (
@@ -3478,6 +3631,7 @@ function sameSettledTurns(
     (next.runningRunId && settled.has(next.runningRunId)) ||
     next.supportsConversationRollback !== before.supportsConversationRollback ||
     next.botChat !== before.botChat ||
+    next.historyWindows !== before.historyWindows ||
     !shallow(before.expandedRunIds, next.expandedRunIds) ||
     !shallow(before.expandedAttemptIds, next.expandedAttemptIds) ||
     !shallow(before.expandedWorkGroupIds, next.expandedWorkGroupIds)
@@ -3521,10 +3675,21 @@ function projectActiveTurn(
   if (before !== timelineEntries) {
     for (let i = 0; i < entryIndex; i++) if (before[i] !== timelineEntries[i]) return;
   }
-  const tail = { ...input, timelineEntries: timelineEntries.slice(entryIndex) };
+  const tail =
+    input.historyWindows === undefined
+      ? { ...input, timelineEntries: timelineEntries.slice(entryIndex) }
+      : { ...input, timelineEntries: timelineEntries.slice(entryIndex), historyWindows: undefined };
+  const previousTail =
+    previous.input.historyWindows === undefined
+      ? { ...previous.input, timelineEntries: before.slice(entryIndex) }
+      : {
+          ...previous.input,
+          timelineEntries: before.slice(entryIndex),
+          historyWindows: undefined,
+        };
   const rows =
     replaceStreamingContentRows(tail, {
-      input: { ...previous.input, timelineEntries: before.slice(entryIndex) },
+      input: previousTail,
       rows: previous.rows.slice(rowIndex),
     }) ?? deriveMessagesTimelineRows(tail);
   return previous.rows.slice(0, rowIndex).concat(rows);
@@ -3607,8 +3772,12 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.runningTool === bt.runningTool
       );
     }
-    case "worktree-setup":
-      return a.snapshot === (b as typeof a).snapshot && a.embedded === (b as typeof a).embedded;
+    case "worktree-setup": {
+      const bs = b as typeof a;
+      return (
+        a.snapshot === bs.snapshot && a.embedded === bs.embedded && a.reasonBelow === bs.reasonBelow
+      );
+    }
 
     case "assistant-meta": {
       const bm = b as typeof a;
@@ -3872,6 +4041,7 @@ export function decorateMessagesTimelineRows(
     casualVoice?: boolean;
     preserveWorkingRow?: boolean;
     hasMoreHistory?: boolean;
+    historyWindows?: readonly ThreadHistoryWindow[] | undefined;
     timelineEntries?: ReadonlyArray<TimelineEntry>;
     providerByRunId?: ReadonlyMap<string, string>;
     runs?: ReadonlyArray<
@@ -3912,6 +4082,7 @@ export function decorateMessagesTimelineRows(
     watermark,
     openedAt,
     hasMoreHistory: options.hasMoreHistory,
+    historyWindows: options.historyWindows,
     markedUnread: markedUnread !== undefined,
     providerByRunId: options.providerByRunId,
     discord: options.discord,
@@ -3935,22 +4106,68 @@ export function decorateMessagesTimelineRows(
       !isBlankAssistantMessage(entry)
     );
   };
+  const hasHistoryGaps = (options.historyWindows?.length ?? 0) > 1;
   const entries = options.timelineEntries;
+  const gapEntryIds = hasHistoryGaps
+    ? historyGapStartIds(
+        entries ?? [],
+        options.historyWindows,
+        timelineEntryProjectedItem,
+        (entry) => entry.id,
+      )
+    : undefined;
   const past = boundary && !history ? entries?.slice(0, boundary.entryIndex) : undefined;
   const current = boundary ? entries?.slice(boundary.entryIndex) : entries;
   const checkVisit = options.hasMoreHistory && !markedUnread && Number.isFinite(watermark);
   const pastIncludesVisit = history?.includesVisit ?? (!!checkVisit && !!past?.some(includesVisit));
-  const unreadBoundaryLoaded =
+  let unreadBoundaryLoaded =
     !options.hasMoreHistory ||
     markedUnread !== undefined ||
     pastIncludesVisit ||
     (!!checkVisit && (current ?? rows).some(includesVisit));
   const pastUnseen =
     history?.firstUnseen ?? (Number.isFinite(watermark) ? past?.find(isUnseen) : undefined);
-  const firstUnseen =
+  let firstUnseen =
     unreadBoundaryLoaded && Number.isFinite(watermark)
       ? (pastUnseen ?? current?.find(isUnseen))
       : undefined;
+  if (hasHistoryGaps && markedUnread === undefined && Number.isFinite(watermark)) {
+    // Only draw "New" when the visit boundary falls inside a loaded contiguous window,
+    // never at a gap seam whose preceding turns are still unloaded.
+    let windowHasVisit = !options.hasMoreHistory;
+    firstUnseen = undefined;
+    unreadBoundaryLoaded = false;
+    if (entries) {
+      for (const entry of entries) {
+        if (gapEntryIds?.has(entry.id)) windowHasVisit = false;
+        if (includesVisit(entry)) windowHasVisit = true;
+        if (isUnseen(entry)) {
+          if (windowHasVisit) {
+            firstUnseen = entry;
+            unreadBoundaryLoaded = true;
+          }
+          break;
+        }
+      }
+    } else {
+      const rowGapIds = historyGapStartIds(
+        rows,
+        options.historyWindows,
+        rowProjectedItem,
+        (r) => r.id,
+      );
+      for (const row of rows) {
+        if (rowGapIds?.has(row.id)) windowHasVisit = false;
+        if (includesVisit(row)) windowHasVisit = true;
+        const message = row.kind === "message" ? row.message : null;
+        const at = row.createdAt === null ? NaN : Date.parse(row.createdAt);
+        if (message !== null && at > watermark && at <= openedAt && !ownMessage(message)) {
+          if (windowHasVisit) unreadBoundaryLoaded = true;
+          break;
+        }
+      }
+    }
+  }
   const replies = options.casualVoice
     ? selectSteerReasoningReplies(
         (options.timelineEntries ?? []).flatMap((entry) => {
@@ -3989,7 +4206,15 @@ export function decorateMessagesTimelineRows(
           : [row];
       })
     : rows;
+  const gapRowIds = hasHistoryGaps
+    ? historyGapStartIds(displayedRows, options.historyWindows, rowProjectedItem, (row) => row.id)
+    : undefined;
   const decorate = (row: MessagesTimelineRow): MessagesTimelineRow[] => {
+    if (gapRowIds?.has(row.id)) {
+      previousAuthor = null;
+      previousMessageAt = NaN;
+      if (row.kind !== "message" || row.message.runId !== foldedRunId) foldedRunId = null;
+    }
     if (options.discord && row.kind === "working" && !options.preserveWorkingRow) return [];
     if (
       options.discord &&

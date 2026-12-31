@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import "@xyflow/react/dist/base.css";
 
 import {
@@ -122,7 +123,7 @@ export function WorkflowRunPage({
       ? view.state.workflows.find((entry) => entry.id === run.workflowId)
       : undefined;
   return (
-    <ReactFlowProvider key={run.id}>
+    <ReactFlowProvider key={`${environmentId}:${run.id}`}>
       <WorkflowRunView
         environmentId={environmentId}
         run={run}
@@ -186,6 +187,7 @@ function WorkflowRunView({
   const navigate = useNavigate();
   const flow = useReactFlow();
   const runTitle = useWorkflowRunTitle(environmentId, run);
+  const privateLabel = usePrivacyLabel();
   const commands = useWorkflowCommands(environmentId);
   const catalog = useWorkflowModelCatalog(environmentId);
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -353,7 +355,11 @@ function WorkflowRunView({
   const runAgain = async (task: string) => {
     const requestedFrom = router.state.location.href;
     const lead = readThreadShell(scopeThreadRef(environmentId, run.leadThreadId));
-    const result = await commands.start(workflowRunAgainRequest(run, task, lead?.projectId));
+    if (!workflow) return "This workflow is gone.";
+    const result = await commands.start({
+      ...workflowRunAgainRequest(run, task, lead?.projectId),
+      expectedUpdatedAt: workflow.updatedAt,
+    });
     if (!result.ok) {
       return result.issues.length > 0
         ? `Fix the drawing first: ${result.issues[0]!.message}`
@@ -361,7 +367,7 @@ function WorkflowRunView({
     }
     setAgainOpen(false);
     // Whoever went to another page meanwhile stays there; the run is in the lists.
-    if (router.state.location.href === requestedFrom) {
+    if (canvasRef.current && router.state.location.href === requestedFrom) {
       void navigate({
         to: "/workflows/$environmentId/runs/$runId",
         params: { environmentId, runId: result.value.runId },
@@ -395,7 +401,9 @@ function WorkflowRunView({
           >
             <ArrowLeftIcon />
           </Button>
-          <h1 className="truncate text-sm font-medium">{run.snapshot.name}</h1>
+          <h1 className="truncate text-sm font-medium">
+            {privateLabel("Task", run.snapshot.name, run.snapshot.name)}
+          </h1>
           <RunStatusBadge run={run} />
           <span className="text-xs text-muted-foreground">
             <RunElapsed run={run} />
@@ -454,9 +462,11 @@ function WorkflowRunView({
         </div>
       ) : null}
       <WorkflowStartDialog
+        draftKey={`workflow-rerun:${environmentId}:${run.id}`}
         open={againOpen}
         onOpenChange={setAgainOpen}
-        workflowName={workflow?.name}
+        workflowName={workflow && privateLabel("Task", workflow.name, workflow.name)}
+        updatedAt={workflow?.updatedAt}
         nodes={workflow?.nodes ?? []}
         issues={issues}
         onShowIssues={editWorkflow}

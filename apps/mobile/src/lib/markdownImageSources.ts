@@ -1,3 +1,4 @@
+import { markdownWithSpacedFileLinks } from "@t3tools/shared/markdownLinks";
 import { parseMarkdownDocument, type MarkdownNode } from "./markdownDocument";
 
 export function markdownImageSources(markdown: string): string[] {
@@ -7,6 +8,6 @@ export function markdownImageSources(markdown: string): string[] {
     if (node.type === "image") sources.add(node.url);
     if ("children" in node) node.children.forEach(visit);
   };
-  visit(parseMarkdownDocument(markdown));
+  visit(parseMarkdownDocument(markdownWithSpacedFileLinks(markdown)));
   return [...sources];
 }

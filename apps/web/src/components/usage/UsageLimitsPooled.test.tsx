@@ -10,6 +10,8 @@ const state = vi.hoisted(() => ({
   presentations: new Map(),
   labels: new Map<string, string>(),
   hideNames: false,
+  settings: {} as Record<string, unknown>,
+  saved: [] as unknown[],
 }));
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
@@ -29,7 +31,9 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
 vi.mock("../../hooks/useSettings", () => ({
-  usePrimarySettings: () => "24h",
+  usePrimarySettings: (select: (settings: object) => unknown) =>
+    select({ timestampFormat: "24-hour", ...state.settings }),
+  useUpdatePrimarySettings: () => (patch: unknown) => void state.saved.push(patch),
   useClientSettings: (select: (settings: typeof DEFAULT_CLIENT_SETTINGS) => unknown) =>
     select({ ...DEFAULT_CLIENT_SETTINGS, screenRecordingPrivacy: state.hideNames }),
   useClientSettingsHydrated: () => true,
@@ -38,7 +42,7 @@ vi.mock("../chat/ProviderInstanceIcon", () => ({ ProviderInstanceIcon: () => nul
 vi.mock("./PlanActivity", () => ({ PlanActivity: () => null }));
 
 import { displayLabelsAtom } from "../../state/environmentLabels";
-import { UsageLimitsSection } from "./UsageLimits";
+import { UsageLimitsSection } from "./UsageLimitsPooled";
 import { clearUsageLimitsFocus, focusUsageLimitsPlan } from "./usageLimitsFocus";
 
 const NOW = Date.parse("2026-12-25T18:00:00Z");
@@ -84,6 +88,8 @@ beforeEach(() => {
   scrolledTo.length = 0;
   state.labels.clear();
   state.hideNames = false;
+  state.settings = {};
+  state.saved = [];
   root = createRoot(document.body.appendChild(document.createElement("div")));
 });
 afterEach(async () => {
@@ -108,7 +114,7 @@ const text = () => document.body.textContent!;
 
 it("opens on the plan of the ring that was clicked, also while another account is signed out", async () => {
   const presentations = {
-    mac: computer("Mac", [
+    desk: computer("Desk", [
       plan("claudeAgent", "claudeAgent", "Personal", { auth: { status: "unauthenticated" } }),
       plan("claude_work", "claudeAgent", "Work"),
     ]),
@@ -127,6 +133,49 @@ it("opens on the plan of the ring that was clicked, also while another account i
   focusUsageLimitsPlan(ring!.key);
   await show(presentations);
   expect(scrolledTo).toEqual(["Work"]);
+});
+
+it("keeps custom plan names out of headings, segments and buttons until names are shown again", async () => {
+  const presentations = {
+    one: computer("Desk", [
+      plan("codex", "codex", "Codex"),
+      plan("second", "codex", "Marble office"),
+    ]),
+  };
+  const visible = () =>
+    [
+      text(),
+      ...Array.from(document.querySelectorAll("[aria-label]"), (e) => e.getAttribute("aria-label")),
+    ].join(" ");
+  await show(presentations);
+  expect(visible()).toContain("Marble office");
+  state.hideNames = true;
+  await show(presentations);
+  expect(visible()).not.toContain("Marble office");
+  expect(visible()).toMatch(/Account \w+/);
+  expect(visible()).toContain("Codex");
+  state.hideNames = false;
+  await show(presentations);
+  expect(visible()).toContain("Marble office");
+});
+
+it("masks a custom hub name in a failed reading", async () => {
+  const presentations = {
+    desk: computer("Desk", [], {
+      serverConfig: {
+        providers: [],
+        usageLimitSources: [
+          { id: "source", label: "Marble hub", error: "Could not sign in.", accounts: [] },
+        ],
+      },
+    }),
+  };
+  await show(presentations);
+  expect(text()).toContain("Marble hub: Could not sign in.");
+  state.hideNames = true;
+  await show(presentations);
+  expect(text()).not.toContain("Marble hub");
+  expect(text()).toMatch(/Account \w+: Could not sign in\./);
 });
 
 it("names no computer in its notices while names are hidden", async () => {
@@ -191,14 +240,14 @@ it("does not say that agents report no limits before their computer was heard", 
   expect(text()).not.toContain("None of the agents");
   expect(text()).not.toContain("Sign in to an agent");
 
-  await show({ mac: computer("Mac", []), tower: computer("Tower", null, away) });
+  await show({ desk: computer("Desk", []), tower: computer("Tower", null, away) });
   expect(text()).toContain("None of the agents on the connected computers report a plan limit.");
 
   await show({ tower: computer("Tower", null) });
   expect(text()).toContain("Loading limits");
   expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
 
-  await show({ mac: computer("Mac", []) });
+  await show({ desk: computer("Desk", []) });
   expect(text()).toContain("None of the agents on these computers report a plan limit.");
   expect(text()).toContain("Sign in to an agent");
 });
@@ -266,4 +315,156 @@ it("shows weekly use alongside an actual earlier reading, including zero, once p
     ]),
   });
   expect(text()).not.toContain("Last week by now");
+});
+
+it("lists upcoming resets in time order across plans once, follows filters and jumps to the right plan", async () => {
+  const session = {
+    id: "primary",
+    kind: "session",
+    label: "5 hours",
+    usedPercent: 49,
+    limited: true,
+    resetsAt: "2026-12-25T19:00:00Z",
+  };
+  const weekly = {
+    id: "secondary",
+    kind: "weekly",
+    label: "Weekly",
+    usedPercent: 99.6,
+    resetsAt: "2026-12-26T19:00:00Z",
+  };
+  const main = plan("codex", "codex", "Studio", {
+    usageLimits: {
+      checkedAt: "2026-12-25T18:00:00Z",
+      windows: [
+        weekly,
+        session,
+        { ...session, id: "old", label: "Past", resetsAt: "2026-12-25T18:00:00Z" },
+      ],
+    },
+  });
+  const second = plan("claudeAgent", "claudeAgent", "Library", {
+    usageLimits: {
+      checkedAt: "2026-12-25T17:40:00Z",
+      refreshing: true,
+      windows: [
+        { ...weekly, usedPercent: 30, resetsAt: "2026-12-25T22:15:00Z" },
+        { ...session, label: "Unknown", resetsAt: undefined },
+      ],
+    },
+  });
+  const presentations = {
+    desk: computer("Desk", [main, second]),
+    study: computer("Study", [main]),
+  };
+  await show(presentations);
+  const toggle = () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label="Upcoming resets"]');
+  expect(toggle()).toBeTruthy();
+  const rows = () => [
+    ...document.querySelectorAll<HTMLButtonElement>('ol[aria-label="Upcoming resets"] button'),
+  ];
+  expect(rows()).toHaveLength(0);
+  await act(async () => toggle()!.click());
+  const listed = rows();
+  expect(listed).toHaveLength(3);
+  expect(listed.map((row) => row.querySelector("time")?.dateTime)).toEqual([
+    session.resetsAt,
+    "2026-12-25T22:15:00Z",
+    weekly.resetsAt,
+  ]);
+  expect(listed[0]!.textContent).toMatch(/Studio.*5 hours.*0% left/);
+  expect(listed[1]!.textContent).toMatch(/Library.*Weekly.*70% left/);
+  expect(listed[1]!.textContent).toContain("as of");
+  expect(listed[2]!.textContent).toContain("<1% left");
+  expect(listed.some((row) => row.textContent!.includes("@example.com"))).toBe(false);
+  await act(async () => listed[1]!.click());
+  expect(scrolledTo).toEqual(["Claude"]);
+  expect(document.activeElement?.querySelector("h2")?.textContent).toBe("Claude");
+  await show(presentations, ["claude"]);
+  expect(rows().map((row) => row.querySelector("time")?.dateTime)).toEqual([
+    session.resetsAt,
+    weekly.resetsAt,
+  ]);
+  await act(async () => toggle()!.click());
+  expect(rows()).toHaveLength(0);
+  await show({ desk: computer("Desk", []) });
+  expect(toggle()).toBeNull();
+});
+
+it("keeps two plan jumps distinct even if the instance names differ only by punctuation", async () => {
+  await show({
+    desk: computer("Desk", [
+      plan("codex", "codex", "Default"),
+      plan("code_one", "codex", "First"),
+      plan("code-one", "codex", "Second"),
+    ]),
+  });
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>('button[aria-label="Upcoming resets"]')!.click(),
+  );
+  const second = [
+    ...document.querySelectorAll<HTMLButtonElement>('ol[aria-label="Upcoming resets"] button'),
+  ].find((button) => button.textContent?.includes("Second"));
+  await act(async () => second!.click());
+  expect(scrolledTo).toEqual(["Second"]);
+});
+
+it("says when Codex resets early, and lets the user take that back", async () => {
+  const weekly = {
+    id: "weekly",
+    kind: "weekly",
+    label: "Weekly",
+    usedPercent: 40,
+    resetsAt: "2026-12-30T18:00:00Z",
+  };
+  const desk = (announcedResetAt?: string) => ({
+    desk: computer("desk", [
+      plan("codex", "codex", "Codex", {
+        usageLimits: {
+          checkedAt: "2026-12-25T18:00:00Z",
+          windows: [announcedResetAt ? { ...weekly, announcedResetAt } : weekly],
+        },
+      }),
+    ]),
+  });
+  await show(desk());
+  expect(text()).toContain("Early Codex reset?");
+
+  const url = "https://x.com/example/status/1234567890123456789";
+  state.settings = { announcedResets: { codex: { by: "2026-12-25T21:00:00Z", url } } };
+  await show(desk("2026-12-25T21:00:00Z"));
+  expect(text()).toMatch(/Early Codex reset by .+\./);
+  expect(document.querySelector(`a[href="${url}"]`)?.textContent).toBe("See the post");
+  await act(async () =>
+    [...document.querySelectorAll("button")]
+      .find((button) => button.textContent === "Not coming")!
+      .click(),
+  );
+  const [patch] = state.saved as [{ announcedResets: { codex: Record<string, string> } }];
+  expect(patch.announcedResets.codex.by).toBe(patch.announcedResets.codex.saidAt);
+  expect(patch.announcedResets.codex.url).toBe(url);
+
+  await show({ desk: computer("desk", [plan("claudeAgent", "claudeAgent", "Claude")]) });
+  expect(text()).not.toContain("Codex reset");
+});
+
+it("shows when the last reset check failed and clears the note when it succeeds or stops", async () => {
+  const codex = plan("codex", "codex", "Codex");
+  const failed = {
+    desk: computer("Desk", [
+      {
+        ...codex,
+        usageLimits: { ...codex.usageLimits, announcedResetCheckFailedAt: "2026-12-25T17:35:00Z" },
+      },
+    ]),
+  };
+  state.settings = { watchAnnouncedResets: true };
+  await show(failed);
+  expect(text()).toMatch(/Last check failed at \d+:35/);
+  await show({ desk: computer("Desk", [codex]) });
+  expect(text()).not.toContain("Last check failed");
+  state.settings = { watchAnnouncedResets: false };
+  await show(failed);
+  expect(text()).not.toContain("Last check failed");
 });

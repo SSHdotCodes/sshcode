@@ -4,7 +4,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 
 import {
+  type AgentCommand,
   AgentScope,
+  JobMemory,
   agentScopeCommand,
   type AgentScopeShape,
   type AgentSystemdScope,
@@ -18,6 +20,8 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -86,6 +90,20 @@ const LeftPrograms = Schema.Struct({
   instanceId: Schema.String,
   /** Epoch ms. */
   leftAt: Schema.Int,
+  jobMemory: Schema.optionalKey(JobMemory),
+  /** A crash can come after this record but before any of the monitor journal writes. */
+  adopting: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...ProcessIdentity.fields,
+        cwd: Schema.String,
+        output: Schema.String,
+        startedAt: Schema.Number,
+        description: Schema.String,
+        adoptedFrom: Schema.Array(Schema.String),
+      }),
+    ),
+  ),
   /** Only until the agent and its tools have exited. Later, every process belongs to the chat. */
   closing: Schema.optionalKey(
     Schema.Struct({
@@ -266,7 +284,10 @@ interface LinuxProcess extends ScopedProcess {
   readonly startTime: number;
 }
 
-const identity = ({ pid, startTime }: LinuxProcess) => ({ pid, startTime });
+const identity = ({ pid, startTime }: Pick<LinuxProcess, "pid" | "startTime">) => ({
+  pid,
+  startTime,
+});
 
 function livePrograms(
   processes: ReadonlyArray<LinuxProcess>,
@@ -835,11 +856,12 @@ export const make = Effect.gen(function* () {
           );
         }
       }
-      return { kills: yield* watchKills(controlGroup) };
+      return { controlGroup, kills: yield* watchKills(controlGroup) };
     });
 
-  // Runs once, on recovery or on the first agent or terminal launch.
-  const systemd = yield* Effect.cached(
+  // Runs once, on recovery or on the first agent or terminal launch. It belongs to the server:
+  // a caller that stops waiting must not cut it short and leave the next one to start it over.
+  const systemdStart = yield* Effect.cached(
     Effect.gen(function* () {
       const runtimeDir = hostEnvironment.XDG_RUNTIME_DIR;
       if (runtimeDir === undefined || runtimeDir.length === 0) return undefined;
@@ -920,7 +942,12 @@ export const make = Effect.gen(function* () {
         scopeOptions,
         shared,
       };
-    }),
+    }).pipe(Effect.forkIn(layerScope, { startImmediately: true })),
+  );
+  const systemd = systemdStart.pipe(
+    Effect.flatMap(Fiber.await),
+    // Cut short only when the server closes: then there is no scope to look after.
+    Effect.flatMap((exit) => (Exit.hasInterrupts(exit) ? Effect.succeed(undefined) : exit)),
   );
 
   // The newest scope per thread, oldest thread first. A thread runs one agent
@@ -1089,7 +1116,7 @@ export const make = Effect.gen(function* () {
 
   // The counter is cumulative and vanishes with the last process. The user
   // manager journals counter increments even when it immediately unloads the unit.
-  const diagnoseKilledAgent = (unit: string, exitedAt: number, state: ScopeState | undefined) =>
+  const lastUnitKill = (unit: string) =>
     Effect.gen(function* () {
       const journal = yield* resolve("journalctl", hostEnvironment);
       if (journal) {
@@ -1105,10 +1132,60 @@ export const make = Effect.gen(function* () {
         ]);
         if (record._tag === "Some" && record.value.code === 0) {
           const timestamp = /^(\d+\.\d+) /.exec(record.value.stdout);
-          if (timestamp) return Math.abs(Number(timestamp[1]) * 1000 - exitedAt) <= 2000;
+          if (timestamp) return Number(timestamp[1]) * 1000;
         }
       }
-      return (state?.oomKills ?? 0) > 0;
+      return undefined;
+    });
+
+  const diagnoseKilledAgent = (unit: string, exitedAt: number, state: ScopeState | undefined) =>
+    Effect.gen(function* () {
+      const last = yield* lastUnitKill(unit);
+      return last === undefined ? (state?.oomKills ?? 0) > 0 : Math.abs(last - exitedAt) <= 2000;
+    });
+
+  const jobMemory = Effect.fnUntraced(function* (unit: string, scopeAtStart?: number) {
+    const shared = (yield* systemd)?.shared;
+    const sharedAtStart = shared
+      ? parseCgroupCounter(yield* readCgroupFile(shared.controlGroup, "memory.events"), "oom_kill")
+      : undefined;
+    return {
+      unit,
+      ...(scopeAtStart === undefined ? {} : { scopeAtStart }),
+      ...(sharedAtStart === undefined ? {} : { sharedAtStart }),
+    };
+  });
+
+  const jobOom: NonNullable<AgentScopeShape["jobOom"]> = ({ unit, scopeAtStart, sharedAtStart }) =>
+    Effect.gen(function* () {
+      if (!/^t3code-[\w.-]+\.scope$/.test(unit)) return;
+      const scope = yield* systemd;
+      if (!scope) return;
+      const own = scopeAtStart === undefined && /^t3code-(?:job|monitor)-/.test(unit);
+      if (scope.shared) {
+        const root = scope.shared.controlGroup;
+        const group = path.join(root, unit);
+        const events = yield* readCgroupFile(group, "memory.events");
+        if (events) {
+          const count = parseCgroupCounter(events, "oom_kill");
+          if (count !== undefined && count > (scopeAtStart ?? 0)) return own ? "job" : "shared";
+          return;
+        }
+        // The parent can be the only memory controller. Never attribute its total
+        // to this command or use a count from before the job started.
+        const total = parseCgroupCounter(yield* readCgroupFile(root, "memory.events"), "oom_kill");
+        if (sharedAtStart === undefined || total === undefined || total <= sharedAtStart) return;
+        if (own && (yield* lastUnitKill(unit)) !== undefined) return "job";
+        return "shared";
+      }
+      const state = yield* readScope(scope.systemctl, unit);
+      if ((state?.oomKills ?? 0) > (scopeAtStart ?? 0)) return own ? "job" : "shared";
+      if (
+        own &&
+        (state?.result === "oom-kill" ||
+          (!state?.controlGroup && (yield* lastUnitKill(unit)) !== undefined))
+      )
+        return "job";
     });
 
   const stop = Effect.fn("AgentScope.stop")(function* (unit: string, exitedBySigkill = false) {
@@ -1468,7 +1545,7 @@ export const make = Effect.gen(function* () {
       if (!state || !owns(unit, state) || !isInvocationId(state.invocationId)) return;
       const processes = yield* processesInScope(state);
       if (processes === undefined || processes === "gone") return;
-      const agent = processes.find(({ ppid }) => ppid === process.pid || ppid === launcherPid());
+      const agent = agentOf(processes);
       if (agent === undefined) return;
       const parents = yield* outsideParents(processes, agent);
       const pids = new Set(processes.map((proc) => proc.pid));
@@ -1518,6 +1595,102 @@ export const make = Effect.gen(function* () {
       if (left.includes(record)) yield* watchLeft(scope.systemctl, record, state.controlGroup);
     }).pipe(leftLock.withPermit);
 
+  const agentOf = (processes: ReadonlyArray<LinuxProcess>) =>
+    processes.find(({ ppid }) => ppid === process.pid || ppid === launcherPid());
+
+  const ownOutput: NonNullable<AgentScopeShape["ownOutput"]> = (unit) =>
+    Effect.gen(function* () {
+      const scope = yield* systemd;
+      if (scope?.shared === undefined) return [];
+      const state = yield* readScope(scope.systemctl, unit);
+      if (!state || !owns(unit, state)) return [];
+      const processes = yield* processesInScope(state);
+      if (processes === undefined || processes === "gone") return [];
+      const agent = agentOf(processes);
+      if (agent === undefined) return [];
+      // Start times count hundredths of a second on a clock that a container can hide, so this
+      // server's own start and age tell what it says now.
+      const self = parseProcStat(yield* fileSystem.readFileString(`/proc/${process.pid}/stat`));
+      if (self === null) return [];
+      const nowMs = self.startTime * 10 + process.uptime() * 1_000;
+      const commands: AgentCommand[] = [];
+      for (const { pid, ppid, pgid, startTime, argv } of processes) {
+        if (ppid !== agent.pid || pgid !== pid || pid === agent.pid) continue;
+        // A command that exits during the scan loses its /proc entries. Keep scanning its siblings.
+        const link = (name: string) =>
+          fileSystem.readLink(`/proc/${pid}/${name}`).pipe(Effect.orElseSucceed(() => ""));
+        const output = yield* link("fd/1");
+        if (output !== (yield* link("fd/2")) || !path.isAbsolute(output)) continue;
+        // A deleted file reads as "PATH (deleted)", which is no file either.
+        const file = yield* fileSystem.stat(output).pipe(Effect.option);
+        if (file._tag === "None" || file.value.type !== "File") continue;
+        const cwd = yield* link("cwd");
+        if (!cwd) continue;
+        commands.push({
+          pid,
+          startTime,
+          ranMs: Math.max(0, nowMs - startTime * 10),
+          commandLine: argv.join(" "),
+          cwd,
+          output,
+        });
+      }
+      return commands;
+    }).pipe(Effect.catch(() => Effect.succeed([])));
+
+  const leaving = new Set<string>();
+  const leave: NonNullable<AgentScopeShape["leave"]> = (input) =>
+    Effect.gen(function* () {
+      const { unit, threadId, instanceId } = input;
+      const scope = yield* systemd;
+      if (scope?.shared === undefined || !isAgentUnit(unit)) return false;
+      const state = yield* readScope(scope.systemctl, unit);
+      if (!state || !owns(unit, state) || !isInvocationId(state.invocationId)) return false;
+      const processes = yield* processesInScope(state);
+      if (processes === undefined || processes === "gone") return false;
+      const agent = agentOf(processes);
+      const programs = input.programs.map(identity);
+      if (!agent || livePrograms(processes, programs).length === 0) return false;
+      const record = {
+        unit,
+        invocationId: state.invocationId,
+        threadId,
+        instanceId,
+        leftAt: yield* Clock.currentTimeMillis,
+        ...(input.adopting
+          ? { adopting: input.adopting, jobMemory: yield* jobMemory(unit, state.oomKills ?? 0) }
+          : {}),
+        closing: { agent: identity(agent), programs },
+      };
+      yield* saveLeft([...left.filter((entry) => entry.unit !== unit), record]);
+      if (!left.includes(record)) return false;
+      leaving.add(unit);
+      return true;
+    }).pipe(leftLock.withPermit);
+
+  const endLeaving: NonNullable<AgentScopeShape["endLeaving"]> = (unit, kept) =>
+    Effect.gen(function* () {
+      const record = left.find((entry) => entry.unit === unit);
+      const scope = yield* systemd;
+      if (!leaving.delete(unit) || !record || !scope) return;
+      const state = yield* readScope(scope.systemctl, unit);
+      if (state && matches(record, state)) {
+        // Keep a fallback until the group ends. Even a clean shutdown can lose the
+        // monitor journal if the disk fills after we save the scope.
+        const narrowed =
+          kept && record.closing
+            ? {
+                ...record,
+                closing: { ...record.closing, programs: kept.map(identity) },
+                adopting: (record.adopting ?? []).filter((job) =>
+                  kept.some(({ pid, startTime }) => pid === job.pid && startTime === job.startTime),
+                ),
+              }
+            : record;
+        yield* replaceLeft(record, yield* finishHandOver(narrowed, state, false));
+      }
+    }).pipe(leftLock.withPermit);
+
   const endLeft: NonNullable<AgentScopeShape["endLeft"]> = (owner) =>
     Effect.gen(function* () {
       // An idle session leaves the live map before it gets here. Sign-out can arrive first.
@@ -1527,10 +1700,17 @@ export const make = Effect.gen(function* () {
         instanceId,
       }: Pick<LeftPrograms, "threadId" | "instanceId">) =>
         "threadId" in owner ? threadId === owner.threadId : owner.instanceIds.includes(instanceId);
-      for (const session of sessions) {
-        if (matchesOwner(session)) session.stoppedAt = now;
+      // Rolling back a failed adoption concerns just this agent. An earlier update
+      // may have left other jobs in the same chat.
+      const onlyUnit = "threadId" in owner ? owner.unit : undefined;
+      if (!onlyUnit) {
+        for (const session of sessions) {
+          if (matchesOwner(session)) session.stoppedAt = now;
+        }
       }
-      const owned = left.filter(matchesOwner);
+      const owned = left.filter(
+        (record) => matchesOwner(record) && (!onlyUnit || onlyUnit === record.unit),
+      );
       const scope = owned.length > 0 ? yield* systemd : undefined;
       if (scope === undefined) return;
       for (const record of owned) {
@@ -1573,10 +1753,12 @@ export const make = Effect.gen(function* () {
       const marked = threadId !== undefined && envBinary !== null && !found.includes("=");
       const resolved = marked ? envBinary : found;
       const argv = marked ? [`${CHAT_ID_ENV}=${threadId}`, found, ...args] : args;
-      const scope = yield* systemd;
+      // Joined, so that a server which closes meanwhile launches nothing outside a scope.
+      const scope = yield* Effect.flatMap(systemdStart, Fiber.join);
       if (scope === undefined) return agentScopeCommand({ command: resolved, args: argv, shell });
       const unit = `t3code-${name}-${NodeCrypto.randomUUID().replaceAll("-", "")}.scope`;
-      if (threadId !== undefined)
+      const isJob = name === "job" || name === "monitor";
+      if (threadId !== undefined && !isJob)
         yield* track(
           scope.systemctl,
           threadId,
@@ -1598,13 +1780,16 @@ export const make = Effect.gen(function* () {
         unit,
         // Without a thread, or with shared memory, nothing reads the result, so
         // let systemd unload the unit even when it fails.
-        options: threadId === undefined || scope.shared ? [...options, "--collect"] : options,
+        options:
+          isJob || threadId === undefined || scope.shared ? [...options, "--collect"] : options,
       };
       return {
         ...agentScopeCommand({ command: resolved, args: argv, scope: systemdScope, shell }),
         unit,
+        ...(isJob ? { jobMemory: yield* jobMemory(unit) } : {}),
       };
     }),
+    jobOom,
     oomKilled,
     stop,
     end,
@@ -1612,6 +1797,9 @@ export const make = Effect.gen(function* () {
     hasExtraLiveProcesses,
     trackSession,
     handOver,
+    ownOutput,
+    leave,
+    endLeaving,
     goesOn,
     left: Effect.sync(() => left),
     endLeft,

@@ -35,6 +35,7 @@ import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.t
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
+import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
@@ -435,6 +436,56 @@ const clientLaunchHarness = (input: {
   );
   return { projectId, scratchProjectId, modelSelection, dependencies: layerDependencies };
 };
+
+it.effect(
+  "tells a project caller which folder inputs need correcting without exposing internal errors",
+  () =>
+    Effect.gen(function* () {
+      const paths = { workspaceRoot: "/work/project", normalizedWorkspaceRoot: "/work/project" };
+      let cause: unknown;
+      const dependencies = Layer.merge(
+        clientLaunchHarness({ launched: [], runtimeModeCeiling: "full-access" }).dependencies,
+        Layer.mock(Project.ProjectService)({
+          create: () =>
+            Effect.fail(
+              new Project.ProjectOperationError({ operation: "normalize-workspace", cause }),
+            ),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+      const create = () =>
+        toolkit
+          .handle("t3_project_create", { title: "Example", workspaceRoot: paths.workspaceRoot })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((rows) => rows.at(-1)?.result),
+            Effect.provide(dependencies),
+          );
+
+      cause = new WorkspacePaths.WorkspaceRootNotExistsError(paths);
+      expect(yield* create()).toMatchObject({
+        code: "invalid_request",
+        message: "The project folder does not exist.",
+      });
+      cause = new WorkspacePaths.WorkspaceRootNotDirectoryError(paths);
+      expect(yield* create()).toMatchObject({
+        code: "invalid_request",
+        message: "The project path is not a folder.",
+      });
+      cause = new Error("internal detail");
+      expect(yield* create()).toMatchObject({
+        code: "orchestration_error",
+        message: expect.not.stringContaining("internal detail"),
+      });
+    }),
+);
 
 it.effect(
   "a client launches at its ceiling, defaults to scratch without projectId, and rejects unknown ids clearly",

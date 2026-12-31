@@ -93,7 +93,7 @@ describe("settings landing search", () => {
     expect(why("bedside")).toBe("Bedside screen");
     expect(why("queue")).toBe("Queue");
     expect(why("notif")).toBeUndefined();
-    expect(why("machines")).toBeUndefined();
+    expect(why("computers")).toBeUndefined();
     expect(why("")).toBeUndefined();
   });
 

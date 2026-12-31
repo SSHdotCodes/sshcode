@@ -1,6 +1,6 @@
 import { SettingsGroup } from "./SettingsGroup";
 import { ChevronRightIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -9,7 +9,8 @@ import { useSettingsSearchTarget, useSettingsSearchTargetId } from "./settingsLa
 /**
  * A grouped settings section that starts closed. The header carries the title,
  * a one line summary of what is set inside, and an optional control such as
- * the section's own switch. A settings search that targets the section opens it.
+ * the section's own switch. A settings search that targets the section opens it. So does a growing
+ * `added`, the count of things the reader has just put inside from the header, and scrolls to it.
  */
 export function FoldedSettingsSection({
   id,
@@ -17,6 +18,7 @@ export function FoldedSettingsSection({
   summary,
   control,
   headerPlacement = "inside",
+  added = 0,
   children,
 }: {
   readonly id: string;
@@ -24,6 +26,7 @@ export function FoldedSettingsSection({
   readonly summary?: ReactNode;
   readonly control?: ReactNode;
   readonly headerPlacement?: "inside" | "outside";
+  readonly added?: number;
   readonly children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -35,6 +38,18 @@ export function FoldedSettingsSection({
     setOpenedForTarget(id);
     if (!open) setOpen(true);
   }
+  const [shownAdded, setShownAdded] = useState(added);
+  if (added !== shownAdded) {
+    setShownAdded(added);
+    if (added > shownAdded && !open) setOpen(true);
+  }
+  const scrolledAdded = useRef(added);
+  useEffect(() => {
+    if (added > scrolledAdded.current) {
+      document.getElementById(id)?.scrollIntoView({ block: "start" });
+    }
+    scrolledAdded.current = added;
+  }, [added, id]);
 
   if (headerPlacement === "outside") {
     return (
@@ -69,7 +84,7 @@ export function FoldedSettingsSection({
   }
 
   return (
-    <section id={id} ref={targetRef} tabIndex={-1} className="outline-none">
+    <section id={id} ref={targetRef} tabIndex={-1} className="scroll-mt-16 outline-none">
       <Collapsible open={open} onOpenChange={setOpen} render={<SettingsGroup />}>
         <div className="flex flex-wrap items-center gap-x-4 px-3 sm:px-4">
           <CollapsibleTrigger className="flex min-h-11 min-w-44 flex-1 items-center gap-2 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-md">

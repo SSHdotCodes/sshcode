@@ -67,6 +67,7 @@ const state = vi.hoisted(() => ({
     readonly continueOnModel: {
       readonly candidates: ReadonlyArray<object>;
       readonly onContinue: (candidate: object) => Promise<void>;
+      readonly onTryAgain: () => void;
     };
   },
 }));
@@ -377,6 +378,7 @@ it.each([
     "Continue on another model",
     () => state.timeline.continueOnModel.onContinue(state.timeline.continueOnModel.candidates[0]!),
   ],
+  ["Try again", async () => state.timeline.continueOnModel.onTryAgain()],
 ])("sends %s once when it is pressed again after a lost answer", async (_what, send) => {
   state.lastRunFailed = true;
   await render();
@@ -395,6 +397,33 @@ it.each([
   expect(first?.commandId).toBeTruthy();
   expect(again).toEqual(first);
   expect(another?.messageId).not.toBe(first?.messageId);
+});
+
+it("tries a failed turn again on the chat's own model", async () => {
+  state.lastRunFailed = true;
+  await render();
+  await act(async () => state.timeline.continueOnModel.onTryAgain());
+  const sent = state.sent.find((input) => input.message)!;
+  expect(sent).toMatchObject({ message: { text: "Continue." }, dispatchMode: "auto" });
+  expect(sent.continueWorkOfRunId).toBeTruthy();
+  expect(sent.modelSelection).toBeUndefined();
+});
+
+it("ignores a second Try again or Continue click while the first one is still in flight", async () => {
+  state.lastRunFailed = true;
+  let settle!: () => void;
+  state.answer = () =>
+    new Promise((resolve) => {
+      settle = () => resolve(AsyncResult.success({ sequence: 1 }));
+    });
+  await render();
+  await act(async () => {
+    state.timeline.continueOnModel.onTryAgain();
+    state.timeline.continueOnModel.onTryAgain();
+    void state.timeline.continueOnModel.onContinue(state.timeline.continueOnModel.candidates[0]!);
+  });
+  expect(state.sent.filter((input) => input.message)).toHaveLength(1);
+  await act(async () => settle());
 });
 
 it.each([
@@ -547,6 +576,68 @@ it("takes back that the computer is not connected once it is", async () => {
   expect(close).not.toHaveBeenCalled();
   await connect("connected");
   expect(close).toHaveBeenCalledWith(notice.id);
+});
+
+it("leaves Space to a full-screen video and resumes typing after exit", async () => {
+  await render();
+  const inserted: string[] = [];
+  state.composer.composerRef.current = {
+    ...sendContext(""),
+    isModelPickerOpen: () => false,
+    insertTextAtEnd: (key: string) => inserted.push(key) > 0,
+  };
+  const video = document.body.appendChild(document.createElement("video"));
+  video.controls = true;
+  const press = (target: HTMLElement, key: string) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  const pressSpace = (target: HTMLElement) => press(target, " ");
+  try {
+    Object.defineProperty(document, "fullscreenElement", { configurable: true, value: video });
+    expect(pressSpace(document.body)).toBe(true);
+    expect(pressSpace(video)).toBe(true);
+    Reflect.deleteProperty(document, "fullscreenElement");
+    expect(pressSpace(video)).toBe(true);
+    expect(inserted).toEqual([]);
+    expect(pressSpace(document.body)).toBe(false);
+    // A message typed right after pressing play still reaches the composer.
+    expect(press(video, "h")).toBe(false);
+    expect(inserted).toEqual([" ", "h"]);
+  } finally {
+    Reflect.deleteProperty(document, "fullscreenElement");
+    video.remove();
+  }
+});
+
+it("lets the press that activates the window start a selection before refocusing", async () => {
+  await render();
+  const frame = () => act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  await frame();
+  const focus = vi.fn();
+  state.composer.composerRef.current = { ...sendContext(""), focusAtEnd: focus };
+  const output = document.body.appendChild(document.createElement("p"));
+  output.textContent = "Select this";
+  const press = (type: string) =>
+    output.dispatchEvent(new PointerEvent(type, { bubbles: true, isPrimary: true, pointerId: 1 }));
+  const activate = async () => {
+    window.dispatchEvent(new Event("focus"));
+    press("pointerdown");
+    await frame();
+    await frame();
+  };
+  try {
+    await activate();
+    expect(focus).not.toHaveBeenCalled();
+    document.getSelection()!.selectAllChildren(output);
+    press("pointerup");
+    expect(focus).not.toHaveBeenCalled();
+    document.getSelection()!.removeAllRanges();
+    await activate();
+    expect(focus).not.toHaveBeenCalled();
+    press("pointerup");
+    expect(focus).toHaveBeenCalledOnce();
+  } finally {
+    output.remove();
+  }
 });
 
 it("leaves the keyboard to a chat's name that a double click opened for editing", async () => {

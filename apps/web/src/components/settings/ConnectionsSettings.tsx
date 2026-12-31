@@ -1,3 +1,5 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { copyHiddenField } from "../../lib/copyHiddenField";
 import { privateNameNow, usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { computerRecovery } from "../chat/EnvironmentRecovery";
 import { useConnectionIssue } from "~/state/presentation";
@@ -57,6 +59,7 @@ import {
   RelayConnectionTarget,
   connectionRoutes,
   connectionEncryptionText,
+  connectionStatusText,
   environmentMcpUrl,
 } from "@t3tools/client-runtime/connection";
 import {
@@ -2170,8 +2173,8 @@ function EmptyRemoteEnvironments({ cloudEnabled = true }: { readonly cloudEnable
       title="No other computers yet"
       description={
         cloudEnabled
-          ? "Choose Add computer to pair a device, or connect one from T3 Connect."
-          : "Choose Add computer to pair another device."
+          ? "To reach SSHCode on another computer, choose Add computer or select one from T3 Connect."
+          : "Choose Add computer to connect to SSHCode on another computer."
       }
     />
   );
@@ -2201,6 +2204,7 @@ export function ConnectionsSettings() {
   const { environments } = useEnvironments();
   const primaryEnvironment = usePrimaryEnvironment();
   const privateLabel = usePrivacyLabel();
+  const hidden = usePrivacyMode();
   const primaryName =
     primaryEnvironment &&
     privateLabel("Computer", primaryEnvironment.environmentId, primaryEnvironment.label);
@@ -2765,6 +2769,7 @@ export function ConnectionsSettings() {
               type: "error",
               title: "Could not add computer",
               description: message,
+              data: { whenNamesHidden: { description: "Error details hidden." } },
             }),
           );
         }
@@ -2783,8 +2788,15 @@ export function ConnectionsSettings() {
         type: "success",
         title: routeTarget ? "Route added" : "Computer connected",
         description: routeTarget
-          ? `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} can now be reached over SSH ${target.alias}.`
+          ? `${routeTarget.label} can now be reached over SSH ${target.alias}.`
           : `${target.alias} is ready over an SSH-managed tunnel.`,
+        data: {
+          whenNamesHidden: {
+            description: routeTarget
+              ? `${privacyLabel(true, "Computer", routeTarget.environmentId, routeTarget.label)} can now be reached over SSH.`
+              : `${privacyLabel(true, "Computer", target.alias, target.alias)} is ready over an SSH-managed tunnel.`,
+          },
+        },
       });
       setIsAddingSavedBackend(false);
     },
@@ -2826,6 +2838,7 @@ export function ConnectionsSettings() {
           type: "error",
           title: "Could not add computer",
           description: message,
+          data: { whenNamesHidden: { description: "Error details hidden." } },
         }),
       );
       setIsAddingSavedBackend(false);
@@ -2846,6 +2859,7 @@ export function ConnectionsSettings() {
             type: "error",
             title: "Could not add computer",
             description: message,
+            data: { whenNamesHidden: { description: "Error details hidden." } },
           }),
         );
       }
@@ -2866,6 +2880,11 @@ export function ConnectionsSettings() {
             type: "success",
             title: "Route added",
             description: `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} now has another way to connect.`,
+            data: {
+              whenNamesHidden: {
+                description: `${privacyLabel(true, "Computer", routeTarget.environmentId, routeTarget.label)} now has another way to connect.`,
+              },
+            },
           }
         : {
             type: "success",
@@ -3155,6 +3174,9 @@ export function ConnectionsSettings() {
         <label className="block">
           <span className="mb-1.5 block text-xs font-medium text-foreground">Host</span>
           <Input
+            type={hidden ? "password" : undefined}
+            autoComplete={hidden ? "off" : undefined}
+            onCopy={copyHiddenField(hidden, savedBackendHost)}
             value={savedBackendHost}
             onChange={(event) => handleSavedBackendHostChange(event.target.value)}
             onKeyDown={handleSavedBackendRemoteFieldKeyDown}
@@ -3218,6 +3240,11 @@ export function ConnectionsSettings() {
       type: "success",
       title: "Route added",
       description: `${privateNameNow("Computer", routeTarget.environmentId, routeTarget.label)} falls back to T3 Connect when its other routes are unreachable.`,
+      data: {
+        whenNamesHidden: {
+          description: `${privacyLabel(true, "Computer", routeTarget.environmentId, routeTarget.label)} falls back to T3 Connect when its other routes are unreachable.`,
+        },
+      },
     });
   };
   const renderRemoteModeBody = () => (
@@ -3240,7 +3267,7 @@ export function ConnectionsSettings() {
       {renderRemoteFields()}
       {savedBackendError ? (
         <p role="alert" className="text-xs text-destructive">
-          {savedBackendError}
+          {hidden ? "Connection details hidden." : savedBackendError}
         </p>
       ) : null}
       <Button
@@ -3285,6 +3312,9 @@ export function ConnectionsSettings() {
           >
             <AutocompleteInput
               id="saved-backend-ssh-host"
+              type={hidden ? "password" : undefined}
+              autoComplete={hidden ? "off" : undefined}
+              onCopy={copyHiddenField(hidden, savedBackendSshHost)}
               onKeyDown={handleSavedBackendSshHostKeyDown}
               placeholder="Search hosts or type devbox"
               disabled={isAddingSavedBackend}
@@ -3309,11 +3339,11 @@ export function ConnectionsSettings() {
                           className="h-8 min-h-8 whitespace-nowrap"
                         >
                           <span className="min-w-0 truncate text-sm font-medium">
-                            {target.alias}
+                            {privateLabel("Computer", target.alias, target.alias)}
                           </span>
                           {address !== target.alias ? (
                             <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                              {address}
+                              {privateLabel("Site", address, address)}
                             </span>
                           ) : (
                             <span className="flex-1" />
@@ -3338,6 +3368,9 @@ export function ConnectionsSettings() {
           <label className="block">
             <span className="mb-1.5 block text-xs font-medium text-foreground">Username</span>
             <Input
+              type={hidden ? "password" : undefined}
+              autoComplete={hidden ? "off" : undefined}
+              onCopy={copyHiddenField(hidden, savedBackendSshUsername)}
               value={savedBackendSshUsername}
               onChange={(event) => setSavedBackendSshUsername(event.target.value)}
               onKeyDown={handleSavedBackendSshFieldKeyDown}
@@ -3361,7 +3394,11 @@ export function ConnectionsSettings() {
         </div>
         {savedBackendError || discoveredSshHostsError ? (
           <Alert variant="error">
-            <AlertDescription>{savedBackendError ?? discoveredSshHostsError}</AlertDescription>
+            <AlertDescription>
+              {hidden
+                ? "Connection details hidden."
+                : (savedBackendError ?? discoveredSshHostsError)}
+            </AlertDescription>
           </Alert>
         ) : null}
         <Button
@@ -3890,7 +3927,8 @@ export function ConnectionsSettings() {
             titleAction={
               primaryEnvironment?.connection.phase === "connected" ? (
                 <span className="ml-1 text-xs text-muted-foreground">
-                  {desktopBridge ? "This computer · Connected" : "Connected"}
+                  {desktopBridge ? "This computer · " : null}
+                  {connectionStatusText(primaryEnvironment.connection)}
                 </span>
               ) : null
             }
@@ -4000,6 +4038,7 @@ export function ConnectionsSettings() {
             <FoldedSettingsSection
               id="authorized-clients"
               title="Devices and links"
+              added={createdPairingCredentials.size}
               // Without a list there is nothing to count: "0 clients" would be a claim.
               summary={
                 authAccessChanges.error !== null ? (

@@ -1,5 +1,6 @@
 import { needsYouKindLabel } from "@t3tools/client-runtime/needsYou";
-import type { NeedsYouItem } from "@t3tools/contracts";
+import type { NeedsYouItem, ThreadUsage } from "@t3tools/contracts";
+import { formatUsd } from "@t3tools/shared/usageFormat";
 
 /** What the team page needs to know about a subagent to place it. */
 export interface TeamRowFacts {
@@ -66,8 +67,13 @@ export function groupTeamRows<Row extends TeamRowFacts>(
 /**
  * "1 needs you · 11 running · 5 finished · 1 failed · 988 older"; a part with nobody in it is left
  * out. `older` ones finished in turns the chat has not loaded, and are not among the rows yet.
+ * `cost` is what all of them came to.
  */
-export function teamSummary(rows: ReadonlyArray<TeamRowFacts>, older = 0): string {
+export function teamSummary(
+  rows: ReadonlyArray<TeamRowFacts>,
+  older = 0,
+  cost: string | null = null,
+): string {
   const { needsYou, working, paused, finished, failed, stopped } = groupTeamRows(rows);
   const parts = [
     needsYou.length > 0
@@ -80,7 +86,41 @@ export function teamSummary(rows: ReadonlyArray<TeamRowFacts>, older = 0): strin
     stopped.length > 0 ? `${stopped.length} stopped` : null,
     older > 0 ? `${older.toLocaleString("en-US")} older` : null,
   ].filter((part) => part !== null);
-  return parts.length === 0 ? "No subagents yet" : parts.join(" · ");
+  return parts.length === 0
+    ? "No subagents yet"
+    : [...parts, ...(cost === null ? [] : [`${cost} at API prices`])].join(" · ");
+}
+
+/** What usage came to at API prices; null while nothing with a known price was used. */
+const costText = (amount: { readonly costUsd: number; readonly unpricedTokens: number }) =>
+  amount.costUsd > 0
+    ? `${amount.costUsd < 0.01 ? "<$0.01" : formatUsd(amount.costUsd)}${amount.unpricedTokens > 0 ? " +" : ""}`
+    : null;
+
+/**
+ * What each subagent cost, by its chat, and what they came to together. The lead's computer does
+ * not know what the ones on another computer (`someElsewhere`) used, so the sum gets a "+" too.
+ */
+export function teamCosts(
+  perSubagent: ThreadUsage["perSubagent"],
+  someElsewhere = false,
+): {
+  readonly byChat: ReadonlyMap<string, string>;
+  readonly total: string | null;
+} {
+  const total = { costUsd: 0, unpricedTokens: 0 };
+  const byChat = new Map<string, string>();
+  for (const { threadId, ...amount } of perSubagent ?? []) {
+    total.costUsd += amount.costUsd;
+    total.unpricedTokens += amount.unpricedTokens;
+    const text = costText(amount);
+    if (text !== null) byChat.set(threadId, text);
+  }
+  const sum = costText(total);
+  return {
+    byChat,
+    total: sum !== null && someElsewhere && total.unpricedTokens === 0 ? `${sum} +` : sum,
+  };
 }
 
 /** The words for a lead that is gone, the same ones its own page says before it closes. */
@@ -116,7 +156,7 @@ const ASK_KINDS = ["approval", "question", "secret"] as const;
 
 /**
  * What a waiting subagent asks, as its computer lists it: the kind in the words Overview uses
- * ("Question", "Secret", "API key", "Approval") and the first line of the question, command or
+ * ("Question", "Needs a key", "API key", "Approval") and the first line of the question, command or
  * key name. Null while the computer lists nothing for that subagent, or lists an earlier request.
  */
 export function teamAsk(

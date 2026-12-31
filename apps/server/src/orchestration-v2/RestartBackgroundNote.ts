@@ -59,6 +59,7 @@ export function cancelledTurnItemWork(
     case "command_execution":
       return {
         kind: item.monitor === true ? "monitor" : "shell",
+        ...(item.wakesAgent ? { wakesAgent: true } : {}),
         label: compactLabel(item.input) ?? compactLabel(item.title) ?? "background command",
         id: item.id,
       };
@@ -112,8 +113,12 @@ function restartWorkKind(task: OrchestrationV2PendingBackgroundTask): Work["kind
 }
 
 /** Describes a provider-reported background task (the provider-thread roster). */
-export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTask): Work {
-  if (task.parentTaskId !== undefined) {
+export function cancelledRosterTaskWork(
+  task: OrchestrationV2PendingBackgroundTask,
+  kept = false,
+): Work {
+  // A kept shell is identified by its own task id, even after its parent agent has ended.
+  if (!kept && task.parentTaskId !== undefined) {
     return {
       kind: "subagent",
       label: labelWithId(task.description, "background task", ` (subagent ${task.parentTaskId})`),
@@ -128,32 +133,79 @@ export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTa
       compactLabel(description ? `${description} (id ${task.taskId})` : task.taskId) ??
       "background task",
     id: task.taskId,
+    ...(task.kind === "command" && task.wakesAgent ? { wakesAgent: true } : {}),
   };
 }
 
 const MAX_NOTE_ENTRIES = 10;
+/** From here on, running a command again costs enough to say how to protect it. */
+const LONG_COMMAND_SECONDS = 10 * 60;
+
+const listed = <A>(entries: ReadonlyArray<A>, line: (entry: A) => string) => {
+  const omitted = entries.length - MAX_NOTE_ENTRIES;
+  return [
+    ...entries.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${line(entry)}`),
+    ...(omitted > 0 ? [`- and ${omitted} more`] : []),
+  ];
+};
+
+const ranFor = (seconds: number | undefined) => {
+  if (seconds === undefined || seconds < 60) return "";
+  const minutes = Math.floor(seconds / 60);
+  return ` (ran ${minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`})`;
+};
+
+/** A durable job of the chat that runs on: its own, or a command this restart kept. */
+export interface RunningJob {
+  readonly monitorId: string;
+  readonly description: string;
+  readonly logPath?: string | undefined;
+}
+
+function runningJobsNote(
+  jobs: ReadonlyArray<RunningJob>,
+  recorded: ReadonlyArray<Work>,
+): ReadonlyArray<string> {
+  if (jobs.length === 0) return [];
+  if (jobs.length > MAX_NOTE_ENTRIES) {
+    const kept = new Set(recorded.map((entry) => entry.monitorId));
+    jobs = [...jobs].sort((a, b) => Number(kept.has(b.monitorId)) - Number(kept.has(a.monitorId)));
+  }
+  return [
+    "Still running. Don't start these again; each wakes you when it ends:",
+    ...listed(
+      jobs,
+      ({ monitorId, description, logPath }) =>
+        `${compactLabel(description) ?? "job"} (${[monitorId, logPath].filter(Boolean).join(", ")})`,
+    ),
+    ...(jobs.length > MAX_NOTE_ENTRIES
+      ? ["Check monitor_list before starting anything again."]
+      : []),
+  ];
+}
 
 /**
  * Provider-facing text for work the model still expects to hear back from.
  * Bounded (entries and label length) so it cannot crowd out the turn's context.
  */
 export function restartCancelledBackgroundWorkNote(
-  work: ReadonlyArray<Work>,
+  recorded: ReadonlyArray<Work>,
   accountMove = false,
+  jobs: ReadonlyArray<RunningJob> = [],
 ): string {
-  const omitted = work.length - MAX_NOTE_ENTRIES;
+  const work = recorded.filter((entry) => entry.monitorId === undefined);
+  if (work.length === 0) return runningJobsNote(jobs, recorded).join("\n");
   return [
     accountMove
       ? "The account changed and this background work was interrupted before it finished. It will not report back:"
       : onlyProviderExitLoss(work)
         ? "The provider exited. This work stopped and won't report back."
         : "SSHCode restarted and stopped this work. Resume or restart what you need and wait for results.",
-    ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
-    ...(omitted > 0 ? [`- and ${omitted} more`] : []),
-    // A lost subagent has no durable job behind it, and the check costs the reader a call.
-    ...(work.some((entry) => entry.kind !== "subagent")
-      ? ["Durable jobs survive: check monitor_list and logPath before relaunching."]
+    ...listed(work, (entry) => `${entry.kind}: ${entry.label}${ranFor(entry.ranSeconds)}`),
+    ...(work.some((entry) => (entry.ranSeconds ?? 0) >= LONG_COMMAND_SECONDS)
+      ? ["Start a long command again with monitor_start and durable:true: restarts don't stop it."]
       : []),
+    ...runningJobsNote(jobs, recorded),
   ].join("\n");
 }
 
@@ -207,7 +259,9 @@ export function isRestartNoteSource(
  * nobody waits on, so their note waits for the next user message. A shell
  * whose exit wakes the agent anyway (`wakesAgent`) is awaited.
  */
-export function isAwaitedWork(work: Pick<Work, "kind" | "wakesAgent">): boolean {
+export function isAwaitedWork(work: Pick<Work, "kind" | "wakesAgent" | "monitorId">): boolean {
+  // One that goes on wakes the agent itself, when it ends.
+  if (work.monitorId !== undefined) return false;
   return work.kind !== "shell" || work.wakesAgent === true;
 }
 
@@ -233,13 +287,7 @@ export function rosterTaskWakesAgent(
   task: OrchestrationV2PendingBackgroundTask,
   driver: string | null | undefined,
 ): boolean {
-  const work = cancelledRosterTaskWork(task);
-  return isAwaitedWork(
-    withDriverShellWake(
-      task.kind === "command" && task.wakesAgent === true ? { ...work, wakesAgent: true } : work,
-      driver,
-    ),
-  );
+  return isAwaitedWork(withDriverShellWake(cancelledRosterTaskWork(task), driver));
 }
 
 /**

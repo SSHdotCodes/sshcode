@@ -125,3 +125,34 @@ it("sends a reply again under the same id while its answer is missing", async ()
   expect(ids[1]).toBe(ids[0]);
   expect(ids[2]).not.toBe(ids[0]);
 });
+
+it("a late terminal reply leaves the next draft and its retry id alone", async () => {
+  await show("late-reply");
+  const send = () =>
+    act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send"]')!.click());
+  let confirm!: () => void;
+  mocks.run.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        confirm = () => resolve({ _tag: "Success" });
+      }),
+  );
+  await type("Yes");
+  await send();
+  await act(async () => root.render(null));
+  await show("late-reply");
+  await type("");
+  await type("Yes");
+  mocks.run.mockImplementationOnce(async () => ({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("connection lost")),
+  }));
+  await send();
+  await act(async () => confirm());
+  expect(field().value).toBe("Yes");
+  await send();
+  const ids = mocks.run.mock.calls.map(([call]) => call.input.requestId);
+  expect(ids[1]).not.toBe(ids[0]);
+  expect(ids[2]).toBe(ids[1]);
+  expect(field().value).toBe("");
+});

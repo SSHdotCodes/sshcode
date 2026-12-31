@@ -1,3 +1,4 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -3585,10 +3586,12 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
                 ? "completed"
                 : outcome,
           );
-          assert.equal(
-            followup.completionDelivery?.state,
-            outcome === "stopped" ? "disposed" : "claimed",
-          );
+          // Stop leaves it no wake: the lead's next turn reads how it ended.
+          assert.deepEqual(followup.completionDelivery, {
+            state: outcome === "stopped" ? "pending" : "claimed",
+            observedByRunId: null,
+            ...(outcome === "stopped" ? { withNextTurn: true } : {}),
+          });
           if (outcome !== "stopped") {
             if (outcome === "overlapping") yield* TestClock.adjust("15 seconds");
             let wake = yield* requests.take;
@@ -7062,9 +7065,9 @@ it.layer(layerWithWakes)("delegated tasks whose wait ends without a run", (it) =
         ],
       });
       yield* Fiber.join(settled);
-      assert.equal(
-        (yield* taskRow(seeded.childThreadId, grandchild.taskId))?.completionDelivery?.state,
-        "disposed",
+      assert.deepEqual(
+        (yield* taskRow(seeded.childThreadId, grandchild.taskId))?.completionDelivery,
+        { state: "pending", observedByRunId: null, withNextTurn: true },
       );
       yield* assertSettledQuietly(seeded);
     }),
@@ -8574,6 +8577,7 @@ it.layer(layerTest)("subagent adoption", (it) => {
           `message:delegated-task-question:${from.threadId}:req-remote-1`,
         );
         const queuedRunId = RunId.make("run:adopt-remote-question-queued");
+        const questionRowId = IdAllocator.derive.userTurnItem({ messageId: questionMsgId });
 
         yield* eventSink.write({
           commandId: CommandId.make("command:adopt-remote:seed"),
@@ -8698,6 +8702,34 @@ it.layer(layerTest)("subagent adoption", (it) => {
                 updatedAt: now,
               },
             },
+            // The turn it first went to ended before the agent read it.
+            {
+              id: EventId.make("event:adopt-remote:question-row"),
+              type: "turn-item.updated",
+              threadId: from.threadId,
+              runId: from.runId,
+              occurredAt: now,
+              payload: {
+                id: questionRowId,
+                threadId: from.threadId,
+                runId: from.runId,
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 21,
+                status: "pending",
+                title: "Question",
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "notification",
+                source: { kind: "delegated_task", taskIds: [remoteTaskId] },
+                outcome: "updated",
+                summary: "Question",
+              },
+            },
             runEvent({
               threadId: from.threadId,
               runId: queuedRunId,
@@ -8752,6 +8784,10 @@ it.layer(layerTest)("subagent adoption", (it) => {
         assert.isUndefined(fromAfter.subagents.find((t) => t.id === remoteTaskId));
         assert.equal(toAfter.subagents.find((t) => t.id === remoteTaskId)?.runId, to.runId);
         assert.notEqual(fromAfter.runs.find((r) => r.id === queuedRunId)?.status, "queued");
+        assert.equal(
+          fromAfter.turnItems.find((item) => item.id === questionRowId)?.status,
+          "cancelled",
+        );
         const fromNotice = fromAfter.turnItems.find((item) => item.type === "system_notice");
         assert.include(
           fromNotice?.type === "system_notice" ? fromNotice.message : "",

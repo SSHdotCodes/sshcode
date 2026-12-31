@@ -31,6 +31,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { listDueTasks } from "../scheduledTasks/ScheduledTaskService.ts";
+import { SNAPSHOT_BATCH_SIZE } from "./mapSnapshotRows.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { readThreadCatchUp } from "./threadCatchUp.ts";
 
@@ -900,6 +901,12 @@ it.effect("lets other work run while the first list after a start sorts every ch
         yield* applyChat({ id: ThreadId.make(`thread:reply:${n}`), reply: "Shall I go on?" });
       const sort = vi.spyOn(SessionBoxes, "sessionBoxAttention");
       yield* Effect.addFinalizer(() => Effect.sync(() => sort.mockRestore()));
+      // Each reply takes a millisecond here, so the time others may be kept waiting is soon up.
+      const now = performance.now.bind(performance);
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => now() + sort.mock.calls.length);
+      yield* Effect.addFinalizer(() => Effect.sync(() => clock.mockRestore()));
       // Other work: it takes every turn it gets and notes how many replies were sorted since.
       let longest = 0;
       const other = yield* Effect.gen(function* () {
@@ -916,7 +923,7 @@ it.effect("lets other work run while the first list after a start sorts every ch
       assert.lengthOf(threads, chats);
       assert.isTrue(threads.every((thread) => thread.replyAttention !== null));
       assert.lengthOf(sort.mock.calls, chats);
-      assert.isAtMost(longest, 50);
+      assert.isAtMost(longest, SNAPSHOT_BATCH_SIZE);
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

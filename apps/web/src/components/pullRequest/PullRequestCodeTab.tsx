@@ -1,3 +1,4 @@
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import type {
   CodeViewItem,
   DiffLineAnnotation,
@@ -50,7 +51,11 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useSessionChoice } from "~/hooks/useSessionChoice";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { useResolvedTheme } from "~/hooks/useTheme";
-import { areAllDiffFilesCollapsed } from "~/lib/diffCollapse";
+import {
+  areAllDiffFilesCollapsed,
+  opensDiffFileFolded,
+  withDiffFileFolded,
+} from "~/lib/diffCollapse";
 import {
   pullRequestFindingKey,
   refusedPostToast,
@@ -89,6 +94,7 @@ import { DiffFileTree } from "../diffs/DiffFileTree";
 import { useCodeViewFileReveal } from "../diffs/useCodeViewFileReveal";
 import { useCodeViewScrollRestore } from "../diffs/useCodeViewScrollRestore";
 import { diffFileTreeEntries } from "../diffs/diffFileTree.logic";
+import { useFoldedDiffFiles } from "../diffs/useFoldedDiffFiles";
 import { StyledDiffCodeView } from "../diffs/StyledDiffCodeView";
 import { Button } from "../ui/button";
 import { MorphIcon } from "~/components/MorphIcon";
@@ -116,10 +122,8 @@ import {
 } from "./PullRequestReviewAnnotation";
 import {
   firstLineInFileDiff,
-  isFileDiffCollapsed,
   isLineInFileDiff,
   mayFocusKeptBox,
-  toggleFileDiffFoldForViewed,
   type DiffFoldOverride,
 } from "./pullRequestDiff.logic";
 import { PullRequestDiffStat, PullRequestMetaLine } from "./pullRequestPresentation";
@@ -242,13 +246,12 @@ interface DraftAnchor extends LineAddress {
   readonly range: SelectedLineRange;
 }
 
-/** The line a reader is commenting on in a diff, and the files they folded. */
+/** The line a reader is commenting on in a diff, and what they asked of every file at once. */
 interface ReaderState {
   readonly draft: DraftAnchor | null;
-  readonly toggledFiles: ReadonlySet<string>;
   readonly foldOverride: DiffFoldOverride;
 }
-const UNTOUCHED: ReaderState = { draft: null, toggledFiles: new Set(), foldOverride: null };
+const UNTOUCHED: ReaderState = { draft: null, foldOverride: null };
 
 /** By diff, for when it is opened again after another commit, tab or chat. Session-only. */
 const leftReaderStates = new Map<string, ReaderState>();
@@ -318,6 +321,7 @@ function UnfinishedLineComments({
   headSha: string | undefined;
   onDone: (box: string, comment?: PendingReviewComment) => void;
 }) {
+  const privateLabel = usePrivacyLabel();
   const prefix = lineBoxPrefix(readerKey);
   const start = keptTextTarget(prefix);
   const inline = inlineBox && keptTextTarget(inlineBox);
@@ -336,7 +340,7 @@ function UnfinishedLineComments({
     if (decoded._tag === "None") return null;
     const address = decoded.value;
     const box = prefix + encoded;
-    const label = `${address.path}:${getReviewPositionAnchor(address.position).line}`;
+    const label = `${privateLabel("File", address.path, address.path)}:${getReviewPositionAnchor(address.position).line}`;
     const moved = address.headSha && headSha && address.headSha !== headSha;
     const finish = (body?: string) => {
       setEditing(null);
@@ -422,6 +426,7 @@ function PullRequestCodeTab({
   /** A file another tab asked to show. A new nonce asks again for the same path. */
   revealRequest?: { readonly path: string; readonly nonce: number } | null;
 }) {
+  const privateLabel = usePrivacyLabel();
   const resolvedTheme = useResolvedTheme();
   const settings = useClientSettings();
   const referenceKey = pullRequestReviewKey(reference);
@@ -430,15 +435,11 @@ function PullRequestCodeTab({
   // everything below is keyed by both.
   const scopeKey = commit === null ? referenceKey : `${referenceKey}@${commit}`;
   const readerKey = `${environmentId}:${scopeKey}`;
-  // By path: a push gives a changed file another key, and must not fold it on a reader.
-  const [toggledFiles, setToggledFiles] = useState(() => readerStateOf(readerKey).toggledFiles);
   // A change of any size can carry hundreds of commits, and a menu that long is a scroll rather
   // than a choice. The rest arrive ten at a time, on request.
   const [visibleCommitCount, setVisibleCommitCount] = useState(COMMIT_PAGE_SIZE);
-  /** Set once the reader has asked for every file at once, until they pick a file apart again. */
+  /** Set once the reader has asked for every file at once: for the files that are still to come. */
   const [foldOverride, setFoldOverride] = useState(() => readerStateOf(readerKey).foldOverride);
-  const effectiveFoldOverride =
-    foldOverride ?? (settings.diffFilesCollapsed ? "folded" : "expanded");
   const diffLayout = settings.diffLayout;
   const updateClientSettings = useUpdateClientSettings();
   const [wordWrap, setWordWrap] = useSessionChoice("pull-request:wrap", settings.wordWrap);
@@ -474,9 +475,8 @@ function PullRequestCodeTab({
   );
 
   const keepReaderState = useEffectEvent((key: string) => {
-    if (draft === null && foldOverride === null && toggledFiles.size === 0)
-      leftReaderStates.delete(key);
-    else leftReaderStates.set(key, { draft, toggledFiles, foldOverride });
+    if (draft === null && foldOverride === null) leftReaderStates.delete(key);
+    else leftReaderStates.set(key, { draft, foldOverride });
   });
   useEffect(() => () => keepReaderState(readerKey), [readerKey]);
   // The panel keeps this mounted across pull requests, so an open composer would otherwise
@@ -485,7 +485,6 @@ function PullRequestCodeTab({
     const left = readerStateOf(readerKey);
     setDraft(left.draft);
     setSelectedLines(null);
-    setToggledFiles(left.toggledFiles);
     setFoldOverride(left.foldOverride);
     setVisibleCommitCount(COMMIT_PAGE_SIZE);
     setOrphansOpen(false);
@@ -683,21 +682,79 @@ function PullRequestCodeTab({
     onOutdated,
     // Ticking a file folds it, so a tick that did not count unfolds it again.
     onReverted: (reverted) =>
-      setToggledFiles((current) =>
-        reverted.reduce(
-          (toggled, { path, viewed }) =>
-            toggleFileDiffFoldForViewed(path, !viewed, effectiveFoldOverride, toggled),
-          current,
-        ),
+      setFoldedFiles((folded) =>
+        reverted.reduce((now, { path, viewed }) => withDiffFileFolded(now, path, !viewed), folded),
       ),
   });
   const {
     setViewed,
     refresh: refreshFilesViewed,
     enabled: filesViewedEnabled,
+    loaded: filesViewedLoaded,
     isViewed: isFileViewed,
     isStale: isFileViewedStale,
   } = filesViewed;
+  const omittedFileStats = useMemo(
+    () =>
+      new Map(
+        loadedSlices.flatMap((slice) =>
+          (slice.data.omittedFileStats ?? []).map((file) => [file.path, file] as const),
+        ),
+      ),
+    [loadedSlices],
+  );
+  const sourceFileStats = useMemo(
+    () =>
+      new Map(
+        parsedSlices.flatMap((parsed) =>
+          parsed?.kind === "files"
+            ? parsed.files.map(
+                (file, index) =>
+                  [
+                    buildFileDiffRenderKey(file),
+                    getDiffLineStat([parsed.sourceFiles[index] ?? file]),
+                  ] as const,
+              )
+            : [],
+        ),
+      ),
+    [parsedSlices],
+  );
+  // By path: a push gives a changed file another key, and must not fold it on a reader.
+  const { folded: foldedFiles, setFolded: setFoldedFiles } = useFoldedDiffFiles({
+    scopeKey: `pull-request:${readerKey}`,
+    fileKeys: filePaths,
+    foldsNewFile: (index) => {
+      if (foldOverride !== null) return foldOverride === "folded";
+      const file = files[index]!;
+      const path = filePaths[index]!;
+      const { additions, deletions } =
+        omittedFileStats.get(path) ??
+        sourceFileStats.get(buildFileDiffRenderKey(file)) ??
+        getDiffLineStat([file]);
+      return (
+        opensDiffFileFolded({
+          diffFilesCollapsed: settings.diffFilesCollapsed,
+          fileCount: Math.max(files.length, commit === null ? detail.changedFiles : 0),
+          changedLineCount: additions + deletions,
+        }) ||
+        (settings.diffFilesCollapsed && isFileViewed(path))
+      );
+    },
+    foldsBigDiffs: settings.diffFilesCollapsed,
+    // Folds switch on this render, before the effect restores the incoming reader's draft.
+    commentedFileKey: (sliceState.key === readerKey ? draft : readerStateOf(readerKey).draft)?.path,
+  });
+  // Late ticks can finish the initial layout only until the reader takes a position.
+  const awaitsViewed = useRef<string | null>(null);
+  const foldViewedFiles = useEffectEvent(() => {
+    if (!settings.diffFilesCollapsed || foldOverride !== null || draft || selectedLines) return;
+    setFoldedFiles((folded) => new Set([...folded, ...filePaths.filter(isFileViewed)]), "default");
+  });
+  useEffect(() => {
+    if (filesViewedLoaded && awaitsViewed.current === readerKey) foldViewedFiles();
+    awaitsViewed.current = filesViewedEnabled && !filesViewedLoaded ? readerKey : null;
+  }, [filesViewedEnabled, filesViewedLoaded, readerKey]);
   // The button goes around the host's cache, so everything the tab reads from it starts over:
   // the diff from its first page, as pages are positions in one snapshot of it, and with it the
   // ticks, which a push since the last read can have marked as standing against an older version
@@ -864,7 +921,7 @@ function PullRequestCodeTab({
   const items = useMemo<CodeViewDiffItem<ReviewAnnotationGroup>[]>(
     () =>
       visibleFiles.map(({ fileKey, path, fileDiff, annotations, annotationsVersion }) => {
-        const collapsed = isFileDiffCollapsed(path, effectiveFoldOverride, toggledFiles);
+        const collapsed = foldedFiles.has(path);
         // Ticking a file that is already folded changes no fold, so without this the box on
         // screen would keep saying the opposite of what the count says.
         const viewedMark = filesViewedEnabled
@@ -879,40 +936,7 @@ function PullRequestCodeTab({
           version: fnv1a32(`${collapsed ? "1" : "0"}:${viewedMark}:${annotationsVersion}`),
         };
       }),
-    [
-      visibleFiles,
-      filesViewedEnabled,
-      effectiveFoldOverride,
-      isFileViewed,
-      isFileViewedStale,
-      toggledFiles,
-    ],
-  );
-  const omittedFileStats = useMemo(
-    () =>
-      new Map(
-        loadedSlices.flatMap((slice) =>
-          (slice.data.omittedFileStats ?? []).map((file) => [file.path, file] as const),
-        ),
-      ),
-    [loadedSlices],
-  );
-  const sourceFileStats = useMemo(
-    () =>
-      new Map(
-        parsedSlices.flatMap((parsed) =>
-          parsed?.kind === "files"
-            ? parsed.files.map(
-                (file, index) =>
-                  [
-                    buildFileDiffRenderKey(file),
-                    getDiffLineStat([parsed.sourceFiles[index] ?? file]),
-                  ] as const,
-              )
-            : [],
-        ),
-      ),
-    [parsedSlices],
+    [visibleFiles, filesViewedEnabled, foldedFiles, isFileViewed, isFileViewedStale],
   );
   const fileKeys = useMemo(() => items.map((item) => item.id), [items]);
   const collapsedFileKeys = useMemo(
@@ -963,28 +987,19 @@ function PullRequestCodeTab({
   // every tab re-render (a line-selection drag, a keystroke in the draft, a review-store update).
   const toggleFile = useCallback(
     (path: string) =>
-      setToggledFiles((current) => {
-        // The override becomes this file's new default the moment it is folded into the set below,
-        // so nothing has to be re-derived when the reader goes back to choosing one at a time.
-        const next = new Set(current);
-        if (next.has(path)) next.delete(path);
-        else next.add(path);
-        return next;
-      }),
-    [],
+      setFoldedFiles((folded) => withDiffFileFolded(folded, path, !folded.has(path))),
+    [setFoldedFiles],
   );
 
   // The tick and the fold are one gesture: clearing a file puts it away, un-clearing brings it
-  // back. Folding is still held as the reader's difference from the toolbar's default rather
-  // than derived from what has been ticked, so folding everything ticks nothing off.
+  // back. Folding is still held apart from what has been ticked, so folding everything ticks
+  // nothing off.
   const setFileViewed = useCallback(
     (path: string, viewed: boolean) => {
       setViewed(path, viewed);
-      setToggledFiles((current) =>
-        toggleFileDiffFoldForViewed(path, viewed, effectiveFoldOverride, current),
-      );
+      setFoldedFiles((folded) => withDiffFileFolded(folded, path, viewed));
     },
-    [effectiveFoldOverride, setViewed],
+    [setFoldedFiles, setViewed],
   );
 
   // Opened again, the diff is where it was left. Its slices come one by one until it reaches.
@@ -1002,10 +1017,18 @@ function PullRequestCodeTab({
     [place],
   );
   const requestTreeReveal = useCodeViewFileReveal(viewer, readerKey);
+  const onScroll = useCallback(
+    (scrollTop: number, source: object) => {
+      if (scrollTop > 0) awaitsViewed.current = null;
+      place.onScroll(scrollTop, source);
+    },
+    [place],
+  );
   const revealFile = useCallback(
     (path: string) => {
       const item = items.find((candidate) => resolveFileDiffPath(candidate.fileDiff) === path);
       if (item === undefined) return;
+      awaitsViewed.current = null;
       if (item.collapsed === true) toggleFile(path);
       place.discard();
       requestTreeReveal(item.id);
@@ -1040,11 +1063,11 @@ function PullRequestCodeTab({
   ]);
 
   const toggleAllFiles = () => {
-    // Held as an override of the default rather than as the file keys on screen: a diff that is
-    // still paging would otherwise bring its next slice in folded, moments after the reader
-    // asked for everything to be open.
-    setFoldOverride(areAllDiffFilesCollapsed(fileKeys, collapsedFileKeys) ? "expanded" : "folded");
-    setToggledFiles(new Set());
+    // Held as an override too: a diff that is still paging would otherwise bring its next slice
+    // in folded, moments after the reader asked for everything to be open.
+    setFoldOverride(allFilesCollapsed ? "expanded" : "folded");
+    // Seen also includes previously loaded pages that have yet to arrive on this visit.
+    setFoldedFiles((_, seen) => (allFilesCollapsed ? new Set() : seen));
     place.discard();
   };
 
@@ -1389,7 +1412,7 @@ function PullRequestCodeTab({
         {annotation.metadata.draft && draft ? (
           <LineCommentDraft
             box={draft.box}
-            rangeLabel={`${draft.path}:${getReviewPositionAnchor(draft.position).line}`}
+            rangeLabel={`${privateLabel("File", draft.path, draft.path)}:${getReviewPositionAnchor(draft.position).line}`}
             onAddToAgent={
               onAddToAgentSelection &&
               ((text) =>
@@ -1415,6 +1438,7 @@ function PullRequestCodeTab({
       draft,
       finishSelection,
       onAddToAgentSelection,
+      privateLabel,
       removeComment,
       renderThreadCard,
       reviewKey,
@@ -1815,7 +1839,7 @@ function PullRequestCodeTab({
             return (
               <div key={comment.id}>
                 <p className="truncate px-3 pt-2 text-xs text-muted-foreground">
-                  {comment.path}:{line}
+                  {privateLabel("File", comment.path, comment.path)}:{line}
                 </p>
                 <PendingReviewCommentCard
                   comment={comment}
@@ -1955,10 +1979,12 @@ function PullRequestCodeTab({
                     <Tooltip>
                       <TooltipTrigger
                         render={
-                          <p className="truncate px-3 text-xs text-muted-foreground">{path}</p>
+                          <p className="truncate px-3 text-xs text-muted-foreground">
+                            {privateLabel("File", path, path)}
+                          </p>
                         }
                       />
-                      <TooltipPopup side="top">{path}</TooltipPopup>
+                      <TooltipPopup side="top">{privateLabel("File", path, path)}</TooltipPopup>
                     </Tooltip>
                     <div className="mt-1 space-y-2">
                       {threads.map((thread) => (
@@ -1982,6 +2008,10 @@ function PullRequestCodeTab({
             up; the viewer inside still owns its own scrolling. */}
         <div
           className="relative min-h-0 min-w-0 flex-1"
+          // Find can select a line already in sight without scrolling or unfolding its file.
+          onFocusCapture={() => {
+            awaitsViewed.current = null;
+          }}
           // The chevron answers this too, but the whole header row is the target a reader
           // actually aims for. The header lives in the viewer's shadow tree, so the capture
           // listener walks `composedPath` — the only way to see through the shadow boundary.
@@ -2021,7 +2051,7 @@ function PullRequestCodeTab({
             className="@container h-full overflow-auto [scrollbar-gutter:stable]"
             containerRef={scrollerRef}
             viewerRef={attachViewer}
-            onScroll={place.onScroll}
+            onScroll={onScroll}
             items={items}
             selectedLines={selectedLines}
             onSelectedLinesChange={setSelectedLines}
@@ -2036,10 +2066,9 @@ function PullRequestCodeTab({
             // Find can ask again before the unfolded file arrives, so this unfolds and never folds.
             onRevealSearchMatch={(item) => {
               if (item.type !== "diff") return;
+              awaitsViewed.current = null;
               const path = resolveFileDiffPath(item.fileDiff);
-              setToggledFiles((current) =>
-                toggleFileDiffFoldForViewed(path, false, effectiveFoldOverride, current),
-              );
+              setFoldedFiles((folded) => withDiffFileFolded(folded, path, false));
             }}
             unsafeCSSExtra={REPLACE_FILE_COUNTS_CSS}
           />

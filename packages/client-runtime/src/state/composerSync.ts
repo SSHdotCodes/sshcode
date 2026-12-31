@@ -70,6 +70,8 @@ export function applyDraftFrame(current: Drafts, frame: DraftFrame): Drafts {
 
 interface LocalStore {
   read: () => Local;
+  /** Publish a competing edit saved by another window before replacing the local copy. */
+  refresh?: (target: ComposerDraftTarget) => void;
   apply: (target: ComposerDraftTarget, text: string) => void;
   conflictKey: (target: ComposerDraftTarget) => string;
   watch: (onChange: () => void) => () => void;
@@ -158,6 +160,10 @@ export function startDraftSync(port: SyncPort) {
   const conflicts = new Map<string, Conflict>();
   let local = port.read();
   let remote: Drafts | null = null;
+  // A write reply can arrive before its change on the subscription. The next edit
+  // already builds on that reply, even when several echoes are still in transit.
+  const ahead = new Map<string, { text: string; earlier: string[] }>();
+  const serverText = (id: string) => ahead.get(id)?.text ?? remote?.get(id) ?? "";
   let stopped = false;
   const record = (id: string, base: string, cleared = false, pending?: readonly string[]) => {
     const normalizedPending = pending?.length ? pending.slice(-MAX_PENDING_WRITES) : undefined;
@@ -231,7 +237,7 @@ export function startDraftSync(port: SyncPort) {
     const choice: Conflict = {
       other,
       choose: (which) => {
-        if (stopped || conflicts.get(id) !== choice || (remote?.get(id) ?? "") !== other) return;
+        if (stopped || conflicts.get(id) !== choice || serverText(id) !== other) return;
         if (which === "other") adopt(id, other);
         else {
           dismiss(id);
@@ -270,14 +276,13 @@ export function startDraftSync(port: SyncPort) {
         retry.delete(id);
         // The subscription can beat the reply. Never move it back after a
         // different device has already written a newer revision.
-        if (accepted && remote && draftFingerprint(remote.get(id) ?? "") === base) {
-          const next = new Map(remote);
-          if (text) next.set(id, text);
-          else next.delete(id);
-          remote = next;
+        if (accepted && remote && draftFingerprint(serverText(id)) === base) {
+          const pending = ahead.get(id);
+          if (pending) pending.earlier.push(base);
+          ahead.set(id, { text, earlier: pending?.earlier ?? [] });
           record(id, draftFingerprint(text), !!text && !local.has(id));
         }
-        if (!accepted && draftFingerprint(remote?.get(id) ?? "") === base) {
+        if (!accepted && draftFingerprint(serverText(id)) === base) {
           // The winning update is on its way over the subscription.
           schedule(id, 1500);
         } else reconcile(id);
@@ -287,7 +292,7 @@ export function startDraftSync(port: SyncPort) {
   function reconcile(id: string, flush = false, fromRemote = false) {
     if (stopped || !remote) return;
     const mine = local.get(id);
-    const other = remote.get(id) ?? "";
+    const other = serverText(id);
     const otherHash = draftFingerprint(other);
     // Also while the draft is protected or after a restart: finding a fingerprint we
     // wrote from this device on the server is never another device's writing.
@@ -322,14 +327,20 @@ export function startDraftSync(port: SyncPort) {
       record(id, draftFingerprint(text));
       return;
     }
-    if ((!text && !saved?.cleared) || (text && draftFingerprint(text) === base)) {
+    // Clearing yesterday's draft must not delete newer writing on another device.
+    if (text ? draftFingerprint(text) === base : !saved?.cleared || otherHash !== base) {
+      if (fromRemote && port.refresh) {
+        port.refresh(parseTarget(id));
+        if (local.get(id) !== mine) {
+          reconcile(id, flush);
+          return;
+        }
+      }
       adopt(id, other);
       return;
     }
     if (otherHash !== base) {
-      // Clearing yesterday's draft must not delete newer writing on another device.
-      if (!text) adopt(id, other);
-      else conflict(id, other);
+      conflict(id, other);
       return;
     }
     dismiss(id);
@@ -355,14 +366,34 @@ export function startDraftSync(port: SyncPort) {
     }
   });
   return {
-    receive(next: Drafts) {
+    receive(next: Drafts, kind: DraftFrame["type"] = "snapshot") {
       if (stopped) return;
       const prior = remote;
       remote = next;
-      const ids = new Set([...(prior ?? local).keys(), ...next.keys(), ...receipts.keys()]);
+      const ids = new Set([
+        ...(prior ?? local).keys(),
+        ...next.keys(),
+        ...receipts.keys(),
+        ...ahead.keys(),
+      ]);
       for (const id of ids) {
+        if (kind === "change" && prior) {
+          // The accumulated map may include several changes. Only a change to
+          // this chat can confirm a pending clear or supersede a write reply.
+          if (prior.get(id) === next.get(id)) continue;
+          const pending = ahead.get(id);
+          if (pending?.earlier.length) {
+            const index = pending.earlier.indexOf(draftFingerprint(next.get(id) ?? ""));
+            if (index >= 0) {
+              pending.earlier.splice(0, index + 1);
+              continue;
+            }
+          }
+        }
+        const confirmed = ahead.delete(id);
         if (
           !prior ||
+          confirmed ||
           prior.get(id) !== next.get(id) ||
           sending.has(id) ||
           retry.has(id) ||
@@ -400,7 +431,7 @@ export function createComposerSyncAtoms<R, E>(
           (): Drafts => new Map(),
           (current, frame) => {
             const next = applyDraftFrame(current, frame);
-            return [next, [next]] as const;
+            return [next, [{ drafts: next, kind: frame.type }]] as const;
           },
         ),
       ),
@@ -450,7 +481,8 @@ export function createComposerSyncAtoms<R, E>(
             ? registry.subscribe(
                 state({ environmentId, input: {} }),
                 (result) => {
-                  if (result._tag === "Success") sync.receive(result.value);
+                  if (result._tag === "Success")
+                    sync.receive(result.value.drafts, result.value.kind);
                 },
                 { immediate: true },
               )

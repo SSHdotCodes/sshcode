@@ -120,7 +120,7 @@ describe("loadOpenCode2Catalog", () => {
     }),
   );
 
-  it.effect("keeps only an advertised default effort from an OpenRouter model", () =>
+  it.effect("prefers configured effort among advertised variants", () =>
     Effect.gen(function* () {
       const base = {
         id: "inkling-2-mini",
@@ -143,6 +143,16 @@ describe("loadOpenCode2Catalog", () => {
             { ...base, id: "settings", settings: { reasoningEffort: "low" } },
             { ...base, id: "unsupported", settings: { reasoningEffort: "max" } },
             { ...base, id: "unspecified" },
+            // OpenCode 2.6.7 and 2.7.0, models-dev.ts maps default effort to experimental.defaultVariant.
+            { ...base, id: "catalog", experimental: { defaultVariant: "low" } },
+            { ...base, id: "unknown", experimental: { defaultVariant: "max" } },
+            { ...base, id: "other", experimental: null },
+            {
+              ...base,
+              id: "configured",
+              experimental: { defaultVariant: "low" },
+              settings: { reasoningEffort: "high" },
+            },
             {
               ...base,
               id: "switch",
@@ -154,7 +164,7 @@ describe("loadOpenCode2Catalog", () => {
       });
       assert.deepStrictEqual(
         models.map((model) => model.defaultVariant),
-        ["high", "low", undefined, undefined, "none"],
+        ["high", "low", undefined, undefined, "low", undefined, undefined, "high", "none"],
       );
     }),
   );

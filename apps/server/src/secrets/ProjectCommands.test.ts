@@ -4,15 +4,19 @@ import { it } from "@effect/vitest";
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as Semaphore from "effect/Semaphore";
 import * as Redacted from "effect/Redacted";
 import * as Effect from "effect/Effect";
 import * as Data from "effect/Data";
+import * as Option from "effect/Option";
+import { commandDenied } from "./ChatKeyScope.ts";
 import { ThreadId, MODAL_ID, MODAL_SECRET } from "@t3tools/contracts";
 import {
   registerThreadLinkAndLineageCheck,
@@ -20,7 +24,7 @@ import {
   chatPrivacyChanged,
   privateToolChat,
 } from "../bots/botsRuntime.ts";
-import { runProjectCommand } from "../cli/projectSecret.ts";
+import { keyListIn, runProjectCommand } from "../cli/projectSecret.ts";
 import { ApiKeyVault } from "./ApiKeyVault.ts";
 import { makeToolGate } from "./ToolGate.ts";
 import { makeProjectCommands, type ProjectCaller } from "./ProjectCommands.ts";
@@ -145,7 +149,11 @@ function fixture(
     });
   const read = async (id: string) => credentials.get(id);
   const errors: string[] = [];
-  const run = async (ticket: string, command: string[]) => {
+  const run = async (
+    ticket: string,
+    command: string[],
+    alone?: Parameters<typeof runProjectCommand>[2],
+  ) => {
     let out = "",
       err = "";
     const code = await runProjectCommand(
@@ -160,6 +168,7 @@ function fixture(
         },
       },
       read,
+      alone,
     );
     const clean = [...credentials.values(), ticket.split(":")[1]!].every(
       (s) => !out.includes(s) && !err.includes(s),
@@ -191,9 +200,21 @@ it.live("a key whose value the vault does not give gets no ticket that can only 
       const value = f.credentials.get(id)!;
       f.credentials.delete(id);
       expect((yield* f.request(names).pipe(Effect.flip)).reason).toBe("storage");
+      // Checking readiness (as request_api_key does) must report the same storage error.
+      expect((yield* f.commands.request(chat(thread), names, false).pipe(Effect.flip)).reason).toBe(
+        "storage",
+      );
       f.credentials.set(id, value);
     }
     expect((yield* f.request(names)).ticket).toBeTruthy();
+  }),
+);
+
+it.live("commandDenied names the private chat requirement", () =>
+  Effect.sync(() => {
+    const failure = commandDenied();
+    expect(failure.message).toContain("private chat");
+    expect(failure.message).not.toContain("helper");
   }),
 );
 
@@ -221,6 +242,71 @@ it.live(
       expect((yield* f.request(names)).access).toBeDefined();
     }),
 );
+it.live("a lone Modal part never becomes an ordinary environment key", () =>
+  Effect.gen(function* () {
+    for (const name of [MODAL_ID, MODAL_SECRET]) {
+      const f = fixture([chatKey(name)]);
+      expect(yield* Effect.isFailure(f.request([name]))).toBe(true);
+    }
+  }),
+);
+
+it.live(
+  "a key named like a setting of the shell, loader or network never becomes that variable",
+  () =>
+    Effect.gen(function* () {
+      const settings = [
+        "PATH LD_PRELOAD NODE_OPTIONS BASH_ENV PYTHONPATH GIT_SSH_COMMAND",
+        // What a shell or a common tool runs, loads or prints by itself.
+        "PS1 PS4 EDITOR VISUAL PAGER MANPAGER LESSOPEN LESSCLOSE GLIBC_TUNABLES OPENSSL_CONF",
+        "OPENSSL_MODULES CLASSPATH FPATH INPUTRC USER LOGNAME HOSTNAME TZ TZDIR DISPLAY",
+        "LC_ALL LC_MESSAGES OLDPWD _ TMP TEMP TEMPDIR HOSTALIASES",
+        // What the launcher itself clears before it starts a command.
+        "NO_PROXY FTP_PROXY SOCKS_PROXY MODAL_SERVER_URL MODAL_CONFIG_PATH MODAL_ACCESS_TOKEN",
+        "MODAL_OIDC_TOKEN",
+      ].flatMap((line) => line.split(" "));
+      const became: string[] = [];
+      for (const name of settings) {
+        // Saved under that name, or asked for under it and answered with another saved key.
+        const own = fixture([chatKey(name)]);
+        if (!(yield* Effect.isFailure(own.request([name])))) became.push(name);
+        const key: StoredKey = { ...row("unused", "SEARCH_TOKEN"), projectKey: undefined };
+        const asked = fixture([key]);
+        const approved = yield* Effect.try(() =>
+          addSavedApproval(asked.rows(), chat().chat, key.id, "Remote", fake(), 5, name),
+        ).pipe(Effect.option);
+        if (Option.isSome(approved) && approved.value) {
+          yield* asked.persist(approved.value);
+          if (!(yield* Effect.isFailure(asked.request([name])))) became.push(name + " (asked)");
+        }
+      }
+      expect(became).toEqual([]);
+      // Names that only look alike stay usable.
+      for (const name of [
+        "NPM_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "USER_TOKEN",
+        "TZ_API_KEY",
+        "LCD_KEY",
+      ])
+        expect((yield* fixture([chatKey(name)]).request([name])).direct).toEqual([name]);
+    }),
+);
+it.live("a key under a setting's name says why, and the call it names then works", () =>
+  Effect.gen(function* () {
+    const refused = yield* Effect.flip(
+      fixture([chatKey("NODE_AUTH_TOKEN")]).request(["NODE_AUTH_TOKEN"]),
+    );
+    expect(refused.message).toContain('request_api_key with {"name":"MY_NODE_AUTH_TOKEN"}');
+    const next = fixture([chatKey("MY_NODE_AUTH_TOKEN")]);
+    expect((yield* next.request(["MY_NODE_AUTH_TOKEN"])).direct).toEqual(["MY_NODE_AUTH_TOKEN"]);
+    // A name with no key behind it keeps the usual words.
+    expect((yield* Effect.flip(fixture([]).request(["PATH"]))).message).toContain(
+      "missing, expired",
+    );
+  }),
+);
+
 it.live("a ticket read from argv hands out no command token without the vault user's proof", () =>
   Effect.gen(function* () {
     const f = fixture();
@@ -310,6 +396,248 @@ it.live("one approval covers a key that is no default for the whole chat until i
     expect((yield* f.request(["SECOND_OPENAI"])).access).toBeDefined();
   }),
 );
+it.live("a yes that said so lets a chat's commands get a key behind an address as itself", () =>
+  Effect.gen(function* () {
+    const name = "SECOND_OPENAI";
+    const key: StoredKey = { ...row(openai, name), projectKey: null, provider: openai };
+    // Saved on this chat's card with "This chat only".
+    const own: StoredKey = { ...key, id: NodeCrypto.randomUUID(), name: "OWN_OPENAI" };
+    const f = fixture([key, { ...own, scope: "chat", threadId: thread }]);
+    /** What a command that reads the key from its environment gets: the names, or a question. */
+    const itself = (caller = chat(), names = [name]) =>
+      f.commands
+        .request(caller, names, true, true)
+        .pipe(Effect.map((got) => (got.ticket ? got.direct : "asks")));
+    const marks = () =>
+      f.rows().map((r) => r.projectPermissions?.map((p) => [p.chat.id, p.itself]));
+    // Only a command on this computer makes the offer on its card, for a key that has an address.
+    const covers = (kind: string, device: "Mac" | "Remote" = "Remote", id = key.id) =>
+      f.commands.coversChat(thread, id, { kind, device });
+    expect(yield* covers("command")).toBe(true);
+    for (const kind of ["service", "job", "mcp", "harness", "api"])
+      expect(yield* covers(kind)).toBe(false);
+    expect(yield* covers("command", "Mac")).toBe(false);
+    expect(yield* covers("command", "Remote", "no-such-key")).toBe(false);
+
+    // An approval from a card with narrower words: the address, and nothing more.
+    const asked = (yield* f.request([name])).access!;
+    const narrow = yield* f.commands.approve(thread, asked);
+    expect((yield* f.request([name])).ticket).toBeTruthy();
+    expect(yield* itself()).toBe("asks");
+    // A subagent's yes is its own: its lead gains nothing, and the lead's approval stays as it is.
+    const child = { ...chat(id), ancestors: [thread] };
+    yield* f.commands.approveSaved(child.chat, key.id, undefined, true);
+    expect(yield* itself(child)).toEqual([name]);
+    expect(yield* itself()).toBe("asks");
+    expect(marks()[0]).toEqual([
+      [thread, undefined],
+      [id, true],
+    ]);
+    const { undo } = yield* f.commands.approveSaved(child.chat, key.id, undefined, true);
+    yield* undo;
+    expect(yield* itself(child)).toEqual([name]);
+    yield* f.commands.revoke(f.rows()[0]!.projectPermissions![1]!.id);
+
+    // The yes that says so marks the approval the chat has: no second one, so Revoke is one step.
+    const marked = yield* f.commands.approveSaved(chat().chat, key.id, undefined, true);
+    expect(f.rows()[0]?.projectPermissions).toEqual([
+      {
+        id: narrow,
+        chat: chat().chat,
+        at: expect.any(Number),
+        provider: openai,
+        endpoint: asked.keys[0]!.endpoint,
+        itself: true,
+      },
+    ]);
+    // Taking that yes back leaves what the chat had before.
+    yield* marked.undo;
+    expect(marks()[0]).toEqual([[thread, undefined]]);
+    expect(yield* itself()).toBe("asks");
+    yield* f.commands.approveSaved(chat().chat, key.id, undefined, true);
+
+    const { ticket, direct } = yield* f.commands.request(chat(), [name], true, true);
+    expect(direct).toEqual([name]);
+    const digest = NodeCrypto.createHash("sha256").update(f.credentials.get(key.id)!).digest("hex");
+    const code = `const e=process.env,{createHash}=require("node:crypto");
+      const real=(v)=>createHash("sha256").update(v??"").digest("hex")==="${digest}";
+      console.log(real(e.${name}),real(e.OPENAI_API_KEY));console.log(e.${name})`;
+    const once = [process.execPath, "-e", code];
+    // Under its own name only: SSHCode sets no provider variable to the key.
+    expect(yield* Effect.promise(() => f.run(ticket!, once))).toEqual({
+      code: 0,
+      out: "true false\n[REDACTED]\n",
+    });
+    yield* Effect.promise(() => expect(f.run(ticket!, once)).rejects.toThrow());
+    // The safe way stays first: without the word it is the provider's address.
+    expect((yield* f.request([name])).direct).toEqual([]);
+
+    // Its subagents too. Another chat is asked, and so is a chat on the other computer that
+    // inherits this one's approvals: that one keeps the address.
+    expect(yield* itself(child)).toEqual([name]);
+    expect(yield* itself(chat(id))).toBe("asks");
+    const elsewhere = fixture(f.rows() as StoredKey[], undefined, "Mac");
+    const remote = {
+      ...chat(id),
+      chat: { ...chat(id).chat, device: "Mac" as const },
+      peerGrants: [narrow],
+    };
+    expect((yield* elsewhere.commands.request(remote, [name], false)).ready).toBe(true);
+    expect(
+      (yield* elsewhere.commands.request(remote, [name], true, true).pipe(Effect.flip)).reason,
+    ).toBe("owner_required");
+    // A shared chat gets nothing.
+    shared = true;
+    chatPrivacyChanged();
+    expect(yield* Effect.isFailure(itself())).toBe(true);
+    shared = false;
+    chatPrivacyChanged();
+
+    // Revoke ends it, for the command that runs too.
+    const flag = NodePath.join(home, "started");
+    const running = f.run((yield* f.commands.request(chat(), [name], true, true)).ticket!, [
+      process.execPath,
+      "-e",
+      `require("node:fs").writeFileSync(${JSON.stringify(flag)},"");setInterval(()=>{},1000)`,
+    ]);
+    yield* Effect.promise(async () => {
+      while (!NodeFS.existsSync(flag)) await NodeTimersPromises.setTimeout(10);
+    });
+    yield* f.commands.revoke(narrow);
+    expect((yield* Effect.promise(() => running)).code).not.toBe(0);
+    expect(f.errors.at(-1)).toContain("its key was changed or revoked");
+    expect(yield* itself()).toBe("asks");
+    expect((yield* f.request([name])).access).toBeDefined();
+
+    // "All chats in this repo" on this chat's card: the repo's other chats get the address, and
+    // the key itself stays with the chat that asked.
+    const repo = { root: "/work/app", name: "app" };
+    const here = { ...chat(), repo };
+    const forRepo = (yield* f.commands.request(here, [name], false)).access!;
+    yield* f.commands.approve(thread, forRepo, repo, true);
+    expect(yield* itself(here)).toEqual([name]);
+    const neighbour = { ...chat(id), repo };
+    expect((yield* f.commands.request(neighbour, [name], false)).ready).toBe(true);
+    expect(yield* itself(neighbour)).toBe("asks");
+
+    // The chat's own key reaches it through the address unasked. As itself it needs the yes too:
+    // its card said "sent only to" the provider before.
+    expect((yield* f.request([own.name])).ticket).toBeTruthy();
+    expect(yield* itself(chat(), [own.name])).toBe("asks");
+    yield* f.commands.approveSaved(chat().chat, own.id, undefined, true);
+    expect(marks()[1]).toEqual([[thread, true]]);
+    expect(yield* itself(chat(), [own.name])).toEqual([own.name]);
+    // The chat's subagents get it as the chat does. A fork never had a chat's own key.
+    expect(yield* itself(child, [own.name])).toEqual([own.name]);
+    expect(yield* Effect.isFailure(itself(chat(id), [own.name]))).toBe(true);
+  }),
+);
+it.live(
+  "a key saved for this chat only also reaches the chat's own subagents, and nobody else",
+  () =>
+    Effect.gen(function* () {
+      const address: StoredKey = { ...chatKey("OWN_OPENAI", openai) };
+      const search = chatKey("PARALLEL_API_KEY");
+      const f = fixture([address, search]);
+      const child = ThreadId.make("child");
+      const grandchild = ThreadId.make("grandchild");
+      lineage.set(child, { parentThreadId: thread, relationshipToParent: "subagent" });
+      lineage.set(grandchild, { parentThreadId: child, relationshipToParent: "subagent" });
+      const sub = { ...chat(child), ancestors: [thread] };
+      const subsub = { ...chat(grandchild), ancestors: [child, thread] };
+      const names = [address.name, search.name];
+      // Through the address, and the key without one as itself: no card, in the chat and below it.
+      for (const caller of [chat(), sub, subsub]) {
+        const got = yield* f.commands.request(caller, names, true);
+        expect(got.ticket).toBeTruthy();
+        expect(got.direct).toEqual([search.name]);
+      }
+      const digest = NodeCrypto.createHash("sha256")
+        .update(f.credentials.get(search.id)!)
+        .digest("hex");
+      const { ticket } = yield* f.commands.request(subsub, [search.name], true);
+      const code = `const {createHash}=require("node:crypto");
+      process.exit(createHash("sha256").update(process.env.${search.name}??"").digest("hex")==="${digest}"?0:3)`;
+      expect(
+        (yield* Effect.promise(() => f.run(ticket!, [process.execPath, "-e", code]))).code,
+      ).toBe(0);
+      // Not a fork, a chat beside it, or one on the other computer whose lead is this chat.
+      lineage.set(id, { parentThreadId: thread, relationshipToParent: "fork" });
+      for (const other of [chat(id), { ...chat(id), peerGrants: [] }])
+        for (const name of names)
+          expect(yield* Effect.isFailure(f.commands.request(other, [name], true))).toBe(true);
+      // The lead does not get what its subagent saved, and a subagent's own key of a name comes
+      // before its lead's.
+      const below: StoredKey = { ...chatKey("OWN_OPENAI", openai), threadId: child };
+      const nearer: StoredKey = { ...chatKey("CHILD_TOKEN"), threadId: child };
+      for (const key of [below, nearer]) f.credentials.set(key.id, fake());
+      yield* f.persist([...f.rows(), below, nearer]);
+      expect(yield* Effect.isFailure(f.commands.request(chat(), [nearer.name], true))).toBe(true);
+      expect((yield* f.commands.request(subsub, [nearer.name], true)).direct).toEqual([
+        nearer.name,
+      ]);
+      const found = (caller: ProjectCaller) =>
+        f.commands
+          .request(caller, [address.name], true, true)
+          .pipe(Effect.map(({ access }) => access?.keys[0]?.id));
+      expect(yield* found(subsub)).toBe(below.id);
+      expect(yield* found(chat())).toBe(address.id);
+      // Nor can a lead be given its subagent's key as itself.
+      yield* f.commands.approveSaved(chat().chat, below.id, undefined, true);
+      expect(f.rows().find((r) => r.id === below.id)?.projectPermissions).toBeUndefined();
+
+      // As itself where the yes said so: the lead's yes covers its subagents, on a key with an address.
+      const raw = (caller: ProjectCaller) =>
+        f.commands
+          .request(caller, [address.name], true, true)
+          .pipe(Effect.map((got) => (got.ticket ? got.direct : "asks")));
+      yield* f.persist(f.rows().filter((r) => r.id !== below.id && r.id !== nearer.id));
+      expect(yield* raw(sub)).toBe("asks");
+      yield* f.commands.approveSaved(chat().chat, address.id, undefined, true);
+      expect(yield* raw(chat())).toEqual([address.name]);
+      expect(yield* raw(subsub)).toEqual([address.name]);
+      // A subagent's yes on its own card is its own: recorded on the lead's key, for the subagent.
+      const mine = fixture([address]);
+      const asked = (yield* mine.commands.request(sub, [address.name], true, true)).access!;
+      yield* mine.commands.approve(child, asked, undefined, true);
+      expect(mine.rows()[0]?.projectPermissions?.map((p) => [p.chat.id, p.itself])).toEqual([
+        [child, true],
+      ]);
+      expect((yield* mine.commands.request(subsub, [address.name], true, true)).direct).toEqual([
+        address.name,
+      ]);
+      expect(
+        (yield* mine.commands.request(chat(), [address.name], true, true)).access,
+      ).toBeDefined();
+
+      // A running subagent's command ends when the chat's key goes, and when the lead is shared.
+      const flag = NodePath.join(home, "sub-started");
+      const loop = [
+        process.execPath,
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(flag)},"");setInterval(()=>{},1000)`,
+      ];
+      const started = () =>
+        Effect.promise(async () => {
+          while (!NodeFS.existsSync(flag)) await NodeTimersPromises.setTimeout(5);
+          NodeFS.rmSync(flag);
+        });
+      let running = f.run((yield* f.commands.request(subsub, [search.name], true)).ticket!, loop);
+      yield* started();
+      shared = true;
+      chatPrivacyChanged();
+      expect((yield* Effect.promise(() => running)).code).not.toBe(0);
+      expect(yield* Effect.isFailure(f.commands.request(subsub, [search.name], true))).toBe(true);
+      shared = false;
+      chatPrivacyChanged();
+      running = f.run((yield* f.commands.request(subsub, [search.name], true)).ticket!, loop);
+      yield* started();
+      yield* f.persist(f.rows().filter((r) => r.id !== search.id));
+      expect((yield* Effect.promise(() => running)).code).not.toBe(0);
+      expect(yield* Effect.isFailure(f.commands.request(subsub, [search.name], true))).toBe(true);
+    }),
+);
+
 it.live("a card from before approvals covered the whole chat can still be answered", () =>
   Effect.gen(function* () {
     const f = fixture([{ ...row(openai), projectKey: null }]);
@@ -329,10 +657,10 @@ it.live("saving an all-chat key from a chat's card approves it for that chat onl
     expect(f.rows()[0]?.projectPermissions).toHaveLength(1);
     expect((yield* f.request(["SAVED_HERE"])).ticket).toBeTruthy();
     expect((yield* f.request(["SAVED_HERE"], chat(id))).access).toBeDefined();
-    expect((yield* Effect.flip(f.commands.approveSaved(chat().chat, unknown.id))).reason).toBe(
-      "no_provider",
-    );
-    expect(f.rows()[1]?.projectPermissions).toBeUndefined();
+    // Neither does one whose provider SSHCode does not know.
+    yield* f.commands.approveSaved(chat().chat, unknown.id);
+    expect((yield* f.request(["NO_PROVIDER"])).ticket).toBeTruthy();
+    expect((yield* f.request(["NO_PROVIDER"], chat(id))).access).toBeDefined();
     // A shared chat never gets one.
     shared = true;
     expect(yield* Effect.isFailure(f.commands.approveSaved(chat(id).chat, saved.id))).toBe(true);
@@ -431,7 +759,142 @@ it.live("a custom-named chat key saved with its provider reaches only that provi
     expect(sent).toEqual(["https://openrouter.ai/api/v1/models"]);
   }),
 );
-it.live("a key without a provider says so, and a recorded provider cannot be redirected", () =>
+it.live("a key without a known provider reaches any command the chat runs, and only that", () =>
+  Effect.gen(function* () {
+    const name = "PARALLEL_API_KEY";
+    const everywhere: StoredKey = { ...row("unused", "SEARCH_TOKEN"), projectKey: undefined };
+    const f = fixture([...defaults, chatKey(name), everywhere]);
+    const value = f.credentials.get(f.rows()[3]!.id)!;
+    // Saved for this chat: no card. Saved for all chats: one card, which says it is no address.
+    const { access } = yield* f.request([name, "SEARCH_TOKEN"]);
+    expect(access?.keys).toEqual([
+      {
+        name: "SEARCH_TOKEN",
+        variable: "SEARCH_TOKEN",
+        savedAs: "SEARCH_TOKEN",
+        id: everywhere.id,
+        title: "Search",
+        endpoint: null,
+        once: false,
+      },
+    ]);
+    const grant = yield* f.approve(["SEARCH_TOKEN"]);
+    yield* f.approve(single);
+    const { ticket, direct } = yield* f.request([name, "SEARCH_TOKEN", openai]);
+    expect(direct).toEqual([name, "SEARCH_TOKEN"]);
+    // The program and what it starts find the keys. OpenAI still gets a token and an address.
+    const digest = NodeCrypto.createHash("sha256").update(value).digest("hex");
+    const code = `
+      const {execFileSync}=require("node:child_process"),{createHash}=require("node:crypto");
+      const child=execFileSync(process.execPath,["-p","process.env.${name}"],{encoding:"utf8"}).trim();
+      console.log(createHash("sha256").update(child).digest("hex")==="${digest}",
+        /^[a-f0-9]{64}$/.test(process.env.OPENAI_API_KEY)&&!!process.env.OPENAI_BASE_URL,
+        !!process.env.SEARCH_TOKEN);
+      console.log(process.env.${name}, Buffer.from(process.env.${name}).toString("base64"));
+      console.error(process.env.SEARCH_TOKEN);`;
+    const { code: exit, out } = yield* Effect.promise(() =>
+      f.run(ticket!, [process.execPath, "-e", code]),
+    );
+    expect([exit, out]).toEqual([0, "true true true\n[REDACTED] [REDACTED]\n"]);
+    expect(f.errors.at(-1)).toBe("[REDACTED]\n");
+    expect(process.env[name]).toBeUndefined();
+    yield* Effect.promise(() =>
+      expect(f.run(ticket!, [process.execPath, "-e", code])).rejects.toThrow(),
+    );
+    // Subagents of the chat like any allowed key; other chats and shared ones not.
+    expect(
+      (yield* f.request(["SEARCH_TOKEN"], { ...chat(id), ancestors: [thread] })).ticket,
+    ).toBeTruthy();
+    expect((yield* f.request(["SEARCH_TOKEN"], chat(id))).access).toBeDefined();
+    expect((yield* Effect.flip(f.request([name], chat(id)))).reason).toBe("unavailable");
+    const second = yield* f.request([name]);
+    shared = true;
+    chatPrivacyChanged();
+    expect(yield* Effect.isFailure(f.request([name]))).toBe(true);
+    yield* Effect.promise(() =>
+      expect(f.run(second.ticket!, [process.execPath, "-e", code])).rejects.toThrow(),
+    );
+    shared = false;
+    chatPrivacyChanged();
+    // Launches are counted, as for any key a program gets itself.
+    const usage = yield* Effect.promise(() => f.usage.withUsage(f.rows()));
+    expect(usage.find((k) => k.name === name)?.projectUsage?.[0]).toMatchObject({
+      launches: 1,
+      requests: 0,
+    });
+    yield* f.commands.revoke(grant);
+    expect((yield* f.request(["SEARCH_TOKEN"])).access).toBeDefined();
+  }),
+);
+it.live("a key without a provider runs a virtual environment's own python, as typed", () =>
+  Effect.gen(function* () {
+    const f = fixture([chatKey("PARALLEL_API_KEY")]);
+    const venv = NodePath.join(home, "probe env", ".venv");
+    // Not /usr/bin/python3 itself: on a Mac that is a stub which runs under no other name.
+    const [system, version] = NodeChildProcess.execFileSync(
+      "/usr/bin/python3",
+      [
+        "-c",
+        "import os,sys;print(os.path.realpath(sys.executable));print('python%d.%d' % sys.version_info[:2])",
+      ],
+      { encoding: "utf8" },
+    )
+      .trim()
+      .split("\n") as [string, string];
+    const packages = NodePath.join(venv, "lib", version, "site-packages");
+    NodeFS.mkdirSync(packages, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(venv, "bin"));
+    NodeFS.symlinkSync(system, NodePath.join(venv, "bin", "python"));
+    NodeFS.writeFileSync(NodePath.join(venv, "pyvenv.cfg"), `home = ${NodePath.dirname(system)}\n`);
+    NodeFS.writeFileSync(NodePath.join(packages, "only_here.py"), "found = 'package'\n");
+    const script = NodePath.join(home, "run_probe.py");
+    NodeFS.writeFileSync(
+      script,
+      "import os, sys, only_here\n" +
+        "print(only_here.found, len(os.environ['PARALLEL_API_KEY']), os.environ['HTTPS_PROXY'], os.getcwd(), sys.argv[1:])\n",
+    );
+    const before = process.env.HTTPS_PROXY;
+    process.env.HTTPS_PROXY = "http://proxy.example.invalid";
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (before === undefined) delete process.env.HTTPS_PROXY;
+        else process.env.HTTPS_PROXY = before;
+      }),
+    );
+    // Any arguments, and a path as it is written from the agent's own folder.
+    const python = NodePath.relative(process.cwd(), NodePath.join(venv, "bin", "python"));
+    for (const args of [[], ["--tasks", "a b", "--effort", "xhigh"]]) {
+      const { ticket } = yield* f.request(["PARALLEL_API_KEY"]);
+      const { code, out } = yield* Effect.promise(() => f.run(ticket!, [python, script, ...args]));
+      const list = `[${args.map((arg) => `'${arg}'`).join(", ")}]`;
+      expect([code, out]).toEqual([
+        0,
+        `package 64 http://proxy.example.invalid ${process.cwd()} ${list}\n`,
+      ]);
+    }
+  }),
+);
+it.live("revoking a key without a provider ends the command that holds it", () =>
+  Effect.gen(function* () {
+    const key: StoredKey = { ...row("unused", "SEARCH_TOKEN"), projectKey: undefined };
+    const f = fixture([key]);
+    const grant = yield* f.approve(["SEARCH_TOKEN"]);
+    const { ticket } = yield* f.request(["SEARCH_TOKEN"]);
+    const flag = NodePath.join(home, "started");
+    const result = f.run(ticket!, [
+      process.execPath,
+      "-e",
+      `require("node:fs").writeFileSync(${JSON.stringify(flag)},"");setInterval(()=>{},1000)`,
+    ]);
+    yield* Effect.promise(async () => {
+      while (!NodeFS.existsSync(flag)) await NodeTimersPromises.setTimeout(10);
+    });
+    yield* f.commands.revoke(grant);
+    expect((yield* Effect.promise(() => result)).code).not.toBe(0);
+    expect(f.errors.at(-1)).toContain("its key was changed or revoked");
+  }),
+);
+it.live("a recorded provider that contradicts the name says so and cannot be redirected", () =>
   Effect.gen(function* () {
     const proxied: StoredKey = {
       ...row("unused", "ROUTER_EXTRA_KEY"),
@@ -449,12 +912,10 @@ it.live("a key without a provider says so, and a recorded provider cannot be red
       ],
     };
     const f = fixture([
-      chatKey("SIDE_ROUTER_KEY"),
       chatKey("OPENAI_API_KEY", "OPENROUTER_API_KEY"),
       chatKey("OPENROUTER_API_KEY"),
       proxied,
     ]);
-    expect((yield* Effect.flip(f.request(["SIDE_ROUTER_KEY"]))).reason).toBe("no_provider");
     // A record that contradicts the key's own name sends it nowhere.
     expect((yield* Effect.flip(f.request(["OPENAI_API_KEY"]))).reason).toBe("no_provider");
     // Only an owner-approved proxy may move a key off its provider's origin.
@@ -747,4 +1208,276 @@ it.live.runIf(!!python)(
       }
     }),
   30000,
+);
+
+it.live(
+  "a command that holds its key goes on when the server stops, and ends when the key list says no",
+  () =>
+    Effect.gen(function* () {
+      const search: StoredKey = { ...row("unused", "SEARCH_TOKEN"), projectKey: undefined };
+      const own = chatKey("PARALLEL_API_KEY");
+      const name = "OPENAI_SAMPLE";
+      const loop = (flag: string) => [
+        process.execPath,
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(flag)},"");setInterval(()=>{},1000)`,
+      ];
+      let flags = 0;
+      /** One server and one running command that holds the keys `names` (`itself`: an address key). */
+      const start = (names: string[], itself = false, caller = chat()) =>
+        Effect.gen(function* () {
+          const f = fixture([...defaults, search, own]);
+          const first = yield* f.commands.request(caller, names, true, itself);
+          const approval = first.access
+            ? yield* f.commands.approve(caller.thread, first.access, undefined, itself)
+            : undefined;
+          const { ticket } = yield* f.commands.request(caller, names, true, itself);
+          const list = {
+            reads: 0,
+            broken: false,
+            at: 1_000,
+            rows: undefined as StoredKey[] | undefined,
+            /** What the server that runs by then says about the chat; `none`: there is none. */
+            chat: "private" as "private" | "ended" | "unknown" | "none",
+            asked: [] as string[],
+          };
+          const flag = NodePath.join(home, `started-${flags++}`);
+          let ended = false;
+          const running = f
+            .run(ticket!, loop(flag), {
+              list: async () => {
+                list.reads++;
+                if (list.broken) throw new Error("half written");
+                return list.rows ?? f.rows();
+              },
+              chat: async (chatId) => {
+                list.asked.push(chatId);
+                if (list.chat === "none") throw new Error("no server");
+                return list.chat;
+              },
+              everyMs: 5,
+              unreadableMs: 60_000,
+              now: () => list.at,
+            })
+            .finally(() => {
+              ended = true;
+            });
+          const until = (done: () => boolean) =>
+            Effect.promise(async () => {
+              while (!done()) await NodeTimersPromises.setTimeout(5);
+            });
+          yield* until(() => NodeFS.existsSync(flag));
+          /** Looks into the list again, three times. */
+          const looks = () => {
+            const from = list.reads;
+            return until(() => ended || list.reads >= from + 3);
+          };
+          const ends = Effect.gen(function* () {
+            expect((yield* Effect.promise(() => running)).code).not.toBe(0);
+            expect(f.errors.at(-1)).toContain("its key was changed or revoked");
+          });
+          return { f, approval, ticket: ticket!, list, looks, ends, running: () => !ended };
+        });
+
+      // The server stops: the command goes on, and the launcher looks in the key list by itself.
+      const stopped = yield* start(["SEARCH_TOKEN"]);
+      expect(stopped.list.reads).toBe(0);
+      // The restart review counts it as one that goes on.
+      expect(stopped.f.commands.endWithServer()).toEqual([]);
+      stopped.f.gate.close();
+      yield* stopped.looks();
+      expect(stopped.running()).toBe(true);
+      // A list that cannot be read, or is half written, is not a no.
+      stopped.list.broken = true;
+      yield* stopped.looks();
+      stopped.list.at += 59_000;
+      yield* stopped.looks();
+      expect(stopped.running()).toBe(true);
+      stopped.list.broken = false;
+      yield* stopped.looks();
+      // Minutes of that are, counted anew from the next time it cannot be read.
+      stopped.list.broken = true;
+      yield* stopped.looks();
+      stopped.list.at += 59_000;
+      yield* stopped.looks();
+      expect(stopped.running()).toBe(true);
+      stopped.list.at += 2_000;
+      yield* stopped.ends;
+
+      // A server that stops takes its index of linked chats away before it closes
+      // the connection. That is no order to end: it no longer knows which chat is private.
+      const stopping = yield* start(["SEARCH_TOKEN"]);
+      unregisterThreadLinkAndLineageCheck(privacy);
+      stopping.f.gate.close();
+      registerThreadLinkAndLineageCheck(privacy);
+      yield* stopping.looks();
+      expect(stopping.running()).toBe(true);
+      yield* stopping.f.commands.revoke(stopping.approval!);
+      yield* stopping.ends;
+
+      // The server that runs by then says when the chat is linked: no key list shows
+      // that. No server, and one that cannot tell yet, are no answer.
+      const later = yield* start(["SEARCH_TOKEN"]);
+      expect(later.list.asked).toEqual([]);
+      later.f.gate.close();
+      for (const answer of ["none", "unknown", "private"] as const) {
+        later.list.chat = answer;
+        yield* later.looks();
+        expect(later.running()).toBe(true);
+      }
+      expect(new Set(later.list.asked)).toEqual(new Set([thread]));
+      later.list.chat = "ended";
+      yield* later.ends;
+
+      // Revoke after the stop, by the server that came back or another one on this folder.
+      const revoked = yield* start(["SEARCH_TOKEN"]);
+      revoked.f.gate.close();
+      yield* revoked.looks();
+      yield* revoked.f.commands.revoke(revoked.approval!);
+      yield* revoked.ends;
+
+      // Revoke while the server runs: it says so, and the command ends without one look.
+      const told = yield* start(["SEARCH_TOKEN"]);
+      yield* told.f.commands.revoke(told.approval!);
+      yield* told.ends;
+      expect(told.list.reads).toBe(0);
+      expect(told.list.asked).toEqual([]);
+      // So does a chat that is linked, which no key list shows.
+      const linked = yield* start(["SEARCH_TOKEN"]);
+      shared = true;
+      chatPrivacyChanged();
+      yield* linked.ends;
+      expect(linked.list.reads).toBe(0);
+      shared = false;
+      chatPrivacyChanged();
+
+      // What else ends it after the stop: the key removed, expired, or given another provider.
+      for (const change of [
+        (rows: StoredKey[]) => rows.filter((r) => r.id !== search.id),
+        (rows: StoredKey[]) =>
+          rows.map((r) =>
+            r.id === search.id ? { ...r, revision: { ...r.revision!, deleted: true } } : r,
+          ),
+        (rows: StoredKey[]) =>
+          rows.map((r) => (r.id === search.id ? { ...r, expiresAt: 1_500 } : r)),
+        (rows: StoredKey[]) =>
+          rows.map((r) => (r.id === search.id ? { ...r, projectKey: { provider: openai } } : r)),
+        // Revoked and approved again: a new approval is not the one this command got.
+        (rows: StoredKey[]) =>
+          rows.map((r) => ({
+            ...r,
+            ...(r.projectPermissions
+              ? { projectPermissions: r.projectPermissions.map((p) => ({ ...p, id: "another" })) }
+              : {}),
+          })),
+      ]) {
+        const gone = yield* start(["SEARCH_TOKEN"]);
+        gone.f.gate.close();
+        yield* gone.looks();
+        expect(gone.running()).toBe(true);
+        gone.list.at = 2_000;
+        gone.list.rows = change([...gone.f.rows()]);
+        yield* gone.ends;
+      }
+
+      // The chat's own key, and Modal's pair, go on alike; a chat's own key that is deleted ends it.
+      const mine = yield* start([own.name]);
+      mine.f.gate.close();
+      yield* mine.looks();
+      expect(mine.running()).toBe(true);
+      mine.list.rows = mine.f.rows().filter((r) => r.id !== own.id);
+      yield* mine.ends;
+      const pair = yield* start([MODAL_ID, MODAL_SECRET]);
+      pair.f.gate.close();
+      yield* pair.looks();
+      expect(pair.running()).toBe(true);
+      yield* pair.f.commands.revoke(pair.approval!);
+      yield* pair.ends;
+
+      // A key with an address that the chat's commands get as itself: the mark is what holds it.
+      const marked = yield* start([name], true);
+      marked.f.gate.close();
+      yield* marked.looks();
+      expect(marked.running()).toBe(true);
+      marked.list.rows = marked.f.rows().map((r) => ({
+        ...r,
+        ...(r.projectPermissions
+          ? {
+              projectPermissions: r.projectPermissions.map((p) => {
+                const { itself: _, ...address } = p;
+                return address;
+              }),
+            }
+          : {}),
+      }));
+      yield* marked.ends;
+
+      // Through the address there is nothing to go on with: the requests went through the server.
+      const address = yield* start([name]);
+      // The update dialogs say so: the review finds it by its ticket.
+      expect(address.f.commands.endWithServer()).toEqual([{ thread, ticket: address.ticket }]);
+      address.f.gate.close();
+      yield* address.ends;
+      expect(address.list.reads).toBe(0);
+      // Nor with one key through the address beside one that the command holds.
+      const both = yield* start([name, "SEARCH_TOKEN"]);
+      both.f.gate.close();
+      yield* both.ends;
+      // What the other computer's lead was given is not in this list.
+      const peer = fixture([...defaults, search]);
+      const lead = (yield* peer.approve(["SEARCH_TOKEN"]))!;
+      const remote = { ...chat(id), peerGrants: [lead] };
+      const flag = NodePath.join(home, "started-peer");
+      let reads = 0;
+      const far = peer.run(
+        (yield* peer.commands.request(remote, ["SEARCH_TOKEN"], true)).ticket!,
+        loop(flag),
+        { list: async () => (reads++, peer.rows()), everyMs: 5 },
+      );
+      yield* Effect.promise(async () => {
+        while (!NodeFS.existsSync(flag)) await NodeTimersPromises.setTimeout(5);
+      });
+      expect(peer.commands.endWithServer().map((command) => command.thread)).toEqual([id]);
+      peer.gate.close();
+      expect((yield* Effect.promise(() => far)).code).not.toBe(0);
+      expect(peer.commands.endWithServer()).toEqual([]);
+      expect(reads).toBe(0);
+    }),
+  60000,
+);
+
+it.live(
+  "the launcher reads only a key list that is its owner's alone, and skips a row it cannot read",
+  () =>
+    Effect.promise(async () => {
+      const list = keyListIn(home);
+      const names = async () => (await list()).map((key) => key.name);
+      const file = NodePath.join(home, "sshcode-api-keys.json");
+      const rows = [row(openai, "OPENAI_SAMPLE"), chatKey("PARALLEL_API_KEY")];
+      const write = (text: string, at = file) => NodeFSP.writeFile(at, text, { mode: 0o600 });
+      await expect(list()).rejects.toThrow();
+      await write(JSON.stringify(rows));
+      expect(await names()).toEqual(["OPENAI_SAMPLE", "PARALLEL_API_KEY"]);
+      // A newer build wrote a word this launcher does not know into one key. The update that
+      // brought it must not end the commands of every other key.
+      await write(JSON.stringify([{ ...rows[0], scope: "team" }, rows[1]]));
+      expect(await names()).toEqual(["PARALLEL_API_KEY"]);
+      // Half written, or not a list: asked again.
+      await write(JSON.stringify(rows).slice(0, 60));
+      await expect(list()).rejects.toThrow();
+      await write("{}");
+      await expect(list()).rejects.toThrow();
+      // A list that others can read or write, a link, and a file under a second name.
+      await write(JSON.stringify(rows));
+      await NodeFSP.chmod(file, 0o644);
+      await expect(list()).rejects.toThrow();
+      await NodeFSP.rm(file);
+      const elsewhere = NodePath.join(home, "elsewhere.json");
+      await write(JSON.stringify(rows), elsewhere);
+      await NodeFSP.symlink(elsewhere, file);
+      await expect(list()).rejects.toThrow();
+      await NodeFSP.rm(file);
+      await NodeFSP.link(elsewhere, file);
+      await expect(list()).rejects.toThrow();
+    }),
 );

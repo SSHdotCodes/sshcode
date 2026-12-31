@@ -83,11 +83,16 @@ export function resolveMarkdownFileLinkMeta(
 
 function buildFileLinkMetaFromTarget(targetPath: string, cwd?: string): MarkdownFileLinkMeta {
   const { path, line, column } = splitFilePathPosition(targetPath);
+  const workspaceRelativePath = workspaceRelativeFilePath(path, cwd);
   return {
     filePath: path,
     targetPath,
-    displayPath: formatWorkspaceRelativePath(targetPath, cwd),
-    workspaceRelativePath: workspaceRelativeFilePath(path, cwd),
+    // Copy relative path should work from the project root, with the same line and column.
+    displayPath:
+      workspaceRelativePath === null
+        ? formatWorkspaceRelativePath(targetPath, cwd)
+        : workspaceRelativePath + targetPath.slice(path.length),
+    workspaceRelativePath,
     basename: fileBasename(path),
     ...(line !== undefined ? { line } : {}),
     ...(column !== undefined ? { column } : {}),

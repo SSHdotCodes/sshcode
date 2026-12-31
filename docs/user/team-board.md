@@ -35,3 +35,9 @@ are read-only. Open **Team board** and pick a past run to read its posts.
 On web or desktop, turn on **Workflows** in **Settings → General**. Open
 **Workflows** and choose **New workflow** to define a team you can run again
 from a chat or the Workflows page.
+
+SSHCode keeps trying to save your edits after you leave the drawing. If the
+computer is offline, keep SSHCode open until it reconnects. Before quitting,
+reloading or restarting, the desktop app warns you if a workflow may still
+be unsaved. Choose **Keep working** and open **Workflows** to check the drawing.
+If you don’t answer within 30 seconds, the requested action goes ahead.

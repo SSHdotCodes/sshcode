@@ -58,6 +58,9 @@ const state = vi.hoisted(() => ({
   hasFallback: false,
   open: null as ScopedThreadRef | null,
   pathname: "/",
+  walk: undefined as
+    | { subagentResults: ScopedThreadRef[]; subagentLead: ScopedThreadRef }
+    | undefined,
   navigations: [] as unknown[],
 }));
 
@@ -68,10 +71,11 @@ vi.mock("react", () => ({
 }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({
+    history: { back: () => state.navigations.push("back") },
     state: {
       matches: [],
       get location() {
-        return { pathname: state.pathname };
+        return { pathname: state.pathname, state: state.walk ?? {} };
       },
     },
     navigate: async (to: unknown) => {
@@ -320,6 +324,7 @@ beforeEach(() => {
   state.hasFallback = false;
   state.open = null;
   state.pathname = "/";
+  state.walk = undefined;
   state.navigations = [];
   useSplitChatStore.setState({ split: null });
 });
@@ -341,6 +346,44 @@ describe("the chat's name in a question", () => {
   });
 });
 
+describe.each(["settleThread", "archiveThread", "deleteThread"] as const)(
+  "%s while reading a team",
+  (action) => {
+    const next = { environmentId: primary, threadId: ThreadId.make("next") };
+    const lead = { environmentId: primary, threadId: ThreadId.make("lead") };
+    beforeEach(() => {
+      state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+      state.open = target;
+      state.pathname = "/secondary/thread";
+      state.threads.push({ ...state.threads[0]!, environmentId: primary, id: next.threadId });
+      state.walk = { subagentResults: [target, next], subagentLead: lead };
+    });
+
+    it("opens the next result on its own computer", async () => {
+      await useThreadActions()[action](target);
+      expect(state.navigations).toMatchObject([
+        {
+          params: next,
+          replace: true,
+          state: { subagentResults: action === "deleteThread" ? [next] : [target, next] },
+        },
+      ]);
+    });
+    it("goes back to where the walk began after the last result", async () => {
+      state.walk!.subagentResults.reverse();
+      await useThreadActions()[action](target);
+      expect(state.navigations).toEqual(["back"]);
+    });
+    it("leaves a different chat opened in the meantime alone", async () => {
+      state.afterRequest = () => {
+        state.open = next;
+      };
+      await useThreadActions()[action](target);
+      expect(state.navigations).toEqual([]);
+    });
+  },
+);
+
 describe("where deleting the open chat leads", () => {
   const beside = { environmentId: secondary, threadId: ThreadId.make("beside") };
   const open = (
@@ -355,6 +398,33 @@ describe("where deleting the open chat leads", () => {
     state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
     state.threads.push({ ...state.threads[0]!, id: beside.threadId });
     open(target);
+  });
+
+  it("keeps the walk and leaves out the other results being deleted together", async () => {
+    const last = { ...target, threadId: ThreadId.make("last") };
+    state.threads.push({ ...state.threads[0]!, id: last.threadId });
+    state.walk = {
+      subagentResults: [target, beside, last],
+      subagentLead: { ...target, threadId: ThreadId.make("lead") },
+    };
+    await useThreadActions().deleteThread(target, {
+      leavingThreadKeys: new Set([target, beside].map(scopedThreadKey)),
+    });
+    expect(state.navigations).toMatchObject([
+      { params: last, state: { subagentResults: [last] }, replace: true },
+    ]);
+  });
+
+  it("moves on when a result has already left the active list", async () => {
+    state.threads.shift();
+    state.walk = {
+      subagentResults: [target, beside],
+      subagentLead: { ...target, threadId: ThreadId.make("lead") },
+    };
+    await useThreadActions().deleteThread(target);
+    expect(state.navigations).toMatchObject([
+      { params: beside, state: { subagentResults: [beside] } },
+    ]);
   });
 
   it("deletes once across two menus and runs the local cleanup once", async () => {
@@ -712,6 +782,57 @@ describe("deleting a thread's worktree", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("leaves a restored chat running when an archive deletion question is answered", async () => {
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    const restored = state.threads[0]!;
+    const archived = { ...restored, archivedAt: "2026-12-01T10:00:00.000Z" };
+    state.threads = [];
+    state.confirm.mockImplementationOnce(async () => {
+      state.threads = [restored];
+      return true;
+    });
+    const result = await useThreadActions().confirmAndDeleteThread(
+      target,
+      archived.title,
+      archived as never,
+    );
+    expect(result._tag).toBe("Failure");
+    expect(state.requests).toEqual([]);
+    expect(state.clearedDrafts).toEqual([]);
+  });
+
+  it("deletes from the archive while the chat list still shows this app's own guess of the time", async () => {
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    const archived = { ...state.threads[0]!, archivedAt: "2026-12-01T10:00:00.000Z" };
+    // threadCommands.ts puts this app's clock on the row until the list has caught up.
+    state.threads = [{ ...archived, archivedAt: "2026-12-01T09:59:59.870Z" } as never];
+    const result = await useThreadActions().confirmAndDeleteThread(
+      target,
+      archived.title,
+      archived as never,
+    );
+    expect(result._tag).toBe("Success");
+  });
+
+  it("deletes only the archived copy shown, without sending a separate stop", async () => {
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    const archived = { ...state.threads[0]!, archivedAt: "2026-12-01T10:00:00.000Z" };
+    state.threads = [];
+    const result = await useThreadActions().confirmAndDeleteThread(
+      target,
+      archived.title,
+      archived as never,
+    );
+    expect(result._tag).toBe("Success");
+    expect(state.requests).toEqual([
+      {
+        action: "delete",
+        environmentId: secondary,
+        input: { threadId: target.threadId, expectedArchivedAt: archived.archivedAt },
+      },
+    ]);
   });
 
   it("is asked about for an archived chat, which the chat list leaves out", async () => {

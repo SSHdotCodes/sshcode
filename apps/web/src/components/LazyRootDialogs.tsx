@@ -48,6 +48,10 @@ export const RemoteLinkInviteDialogHost = deferred(() =>
 export const BotDialogsHost = deferred(() =>
   import("./bots/SendToBotDialog").then((module) => module.BotDialogsHost),
 );
+/** No dialog, but the same: edits left unsaved by the last window can wait until the app shows. */
+export const UnsavedFileSaves = deferred(() =>
+  import("./files/UnsavedFileSaves").then((module) => module.UnsavedFileSaves),
+);
 export const RelayClientInstallDialog = deferred(() =>
   import("./cloud/RelayClientInstallDialog").then((module) => module.RelayClientInstallDialog),
 );
@@ -69,9 +73,11 @@ export function CustomSnoozeDialogHost() {
 
 /** Hosted once at the root: Cmd-K, a chat's menus and its subagents list all open it. */
 export function BroadcastDialogHost() {
-  const isOpen = useBroadcastRequest((state) => state.request !== null);
-  if (!isOpen) return null;
-  return <LazyBroadcastDialog />;
+  const sessionId = useBroadcastRequest((state) =>
+    state.request === null ? null : state.sessionId,
+  );
+  if (sessionId === null) return null;
+  return <LazyBroadcastDialog key={sessionId} />;
 }
 
 /** Hosted once at the root, so Cmd-K and Settings can open it from anywhere. */

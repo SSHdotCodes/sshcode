@@ -1,4 +1,5 @@
 import { AssetFileSaveError, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import type { DragEvent, MouseEvent } from "react";
@@ -13,6 +14,7 @@ interface ToastOptions {
   readonly type?: string;
   readonly title?: string;
   readonly description?: string | undefined;
+  readonly data?: { readonly whenNamesHidden?: { readonly title?: string } } | undefined;
 }
 const mocks = vi.hoisted(() => ({
   createUrl: vi.fn((target: unknown) => target),
@@ -198,6 +200,10 @@ it("puts a file of this Mac on the clipboard as it is, after its server agreed",
   expect(bridge.start).not.toHaveBeenCalled();
   expect(mocks.environmentFetch).not.toHaveBeenCalled();
   expect(said()).toEqual(copied("plan.xlsx"));
+  const notice = mocks.add.mock.calls.at(-1)?.[0];
+  expect(notice?.data?.whenNamesHidden?.title).toBe(
+    `Copied ${privacyLabel(true, "File", file.absolutePath, "plan.xlsx")}`,
+  );
 });
 
 it("never calls bridge.original for a remote, paired, or SSH connection claiming this Mac's hostEnvironmentId", async () => {
@@ -252,6 +258,9 @@ it("fetches a file of another computer first, and says so meanwhile", async () =
   });
   expect(clipboard).toEqual([{ name: "plan.xlsx", bytes: [1, 2, 3] }]);
   expect(said()).toEqual(copied("plan.xlsx"));
+  const alias = privacyLabel(true, "File", file.absolutePath, "plan.xlsx");
+  expect(mocks.add.mock.calls.at(-1)?.[0]?.data?.whenNamesHidden?.title).toBe(`Copying ${alias}…`);
+  expect(mocks.update.mock.calls.at(-1)?.[1]?.data?.whenNamesHidden?.title).toBe(`Copied ${alias}`);
 });
 
 it("ends without a word when a newer copy took its place", async () => {

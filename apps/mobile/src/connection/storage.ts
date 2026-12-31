@@ -1,7 +1,9 @@
 import {
+  putRelayRefusalInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeConnectionFromCatalog,
+  removeRelayRefusalFromCatalog,
   setConnectionEnabledInCatalog,
   setRoutesInCatalog,
   removeCatalogValue,
@@ -66,7 +68,7 @@ export const layer = Layer.effectContext(
           .pipe(Effect.mapError((error) => targetPersistenceError("register-connection", error))),
       setRoutes: (environmentId, routes) =>
         catalog
-          .update((document) => setRoutesInCatalog(document, environmentId, routes))
+          .update((document) => setRoutesInCatalog(document, environmentId, routes), environmentId)
           .pipe(Effect.mapError((error) => targetPersistenceError("set-connection-routes", error))),
       remove: (environmentId) =>
         catalog
@@ -95,10 +97,19 @@ export const layer = Layer.effectContext(
           ),
         ),
       put: (profile) =>
-        catalog.update((document) => ({
-          ...document,
-          profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, profile),
-        })),
+        catalog.update(
+          (document) => ({
+            ...document,
+            profiles: replaceCatalogValue(
+              document.profiles,
+              (value) => value.connectionId,
+              profile,
+            ),
+          }),
+          profile._tag === "BearerConnectionProfile" && profile.learned
+            ? profile.environmentId
+            : undefined,
+        ),
       remove: (connectionId) =>
         catalog.update((document) => ({
           ...document,
@@ -155,6 +166,20 @@ export const layer = Layer.effectContext(
             environmentId,
           ),
         })),
+      getRelayRefusal: (environmentId) =>
+        catalog.read.pipe(
+          Effect.map((document) =>
+            Option.fromUndefinedOr(
+              document.relayDirectSignInRefusals?.find(
+                (refusal) => refusal.environmentId === environmentId,
+              ),
+            ),
+          ),
+        ),
+      putRelayRefusal: (refusal) =>
+        catalog.update((document) => putRelayRefusalInCatalog(document, refusal)),
+      removeRelayRefusal: (environmentId) =>
+        catalog.update((document) => removeRelayRefusalFromCatalog(document, environmentId)),
     });
     return Context.make(Persistence.ConnectionTargetStore, targetStore).pipe(
       Context.add(GitHubRoutingPermissions, githubRoutingPermissions),

@@ -16,6 +16,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
@@ -135,6 +136,7 @@ function setup(
         Layer.succeed(NetService.NetService, {
           canListenOnHost: (port: number) => Effect.sync(() => !world.takenPorts.has(port)),
         } as unknown as NetService.NetService["Service"]),
+        Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({}),
         FileSystem.layerNoop({
           makeDirectory: () => Effect.void,
           writeFile: () => (world.writeError ? Effect.fail(world.writeError) : Effect.void),

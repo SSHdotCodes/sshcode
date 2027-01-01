@@ -249,6 +249,9 @@ export const PullRequestThreadComment = Schema.Struct({
 });
 export type PullRequestThreadComment = typeof PullRequestThreadComment.Type;
 
+// A review is keyed by the exact Git path, including any spaces at either end.
+const ReviewFilePath = Schema.String.check(Schema.isNonEmpty());
+
 /**
  * A conversation anchored to a line of the diff. The detail carries these alongside `comments`
  * rather than instead of them: the timeline wants one flat, chronological list, and the diff
@@ -256,7 +259,7 @@ export type PullRequestThreadComment = typeof PullRequestThreadComment.Type;
  */
 export const PullRequestReviewThread = Schema.Struct({
   id: TrimmedNonEmptyString,
-  path: TrimmedNonEmptyString,
+  path: ReviewFilePath,
   /** Null when the host anchors the thread to a file rather than to a line. */
   line: Schema.NullOr(PositiveInt),
   side: PullRequestDiffSide,
@@ -1006,7 +1009,7 @@ export type PullRequestDiffInput = typeof PullRequestDiffInput.Type;
 
 /** Real line counts for a file whose hunks the host withheld from the patch. */
 export const PullRequestOmittedFileStat = Schema.Struct({
-  path: TrimmedNonEmptyString,
+  path: ReviewFilePath,
   additions: Schema.Number,
   deletions: Schema.Number,
 });
@@ -1035,8 +1038,8 @@ export const PullRequestDiffFileContentsInput = Schema.Struct({
   /** One commit's own comparison; absent means the whole change request. */
   commit: Schema.optional(TrimmedNonEmptyString),
   changeType: Schema.Literals(["change", "rename-pure", "rename-changed", "new", "deleted"]),
-  oldPath: TrimmedNonEmptyString,
-  newPath: TrimmedNonEmptyString,
+  oldPath: ReviewFilePath,
+  newPath: ReviewFilePath,
 });
 export type PullRequestDiffFileContentsInput = typeof PullRequestDiffFileContentsInput.Type;
 
@@ -1051,11 +1054,7 @@ export type PullRequestDiffFileContentsResult = typeof PullRequestDiffFileConten
  * batch could otherwise carry a megabyte into a SQL statement or a GraphQL field.
  */
 const MAX_FILE_PATH_LENGTH = 4096;
-/**
- * Not trimmed: a leading or trailing space is a legal part of a file's name, and the mark is
- * keyed by the name the host gave, so trimming files it under a name nothing else uses.
- */
-const FilePath = Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(MAX_FILE_PATH_LENGTH));
+const FilePath = ReviewFilePath.check(Schema.isMaxLength(MAX_FILE_PATH_LENGTH));
 
 /**
  * Where one file of a change request stands with the person reading it. `dismissed` is the file
@@ -1213,13 +1212,13 @@ export type PullRequestReviewPosition = typeof PullRequestReviewPosition.Type;
 
 /** One remark in a review that has not been sent yet, anchored to a line of the diff. */
 export const PullRequestReviewCommentDraft = Schema.Struct({
-  path: TrimmedNonEmptyString,
+  path: ReviewFilePath,
   /**
    * What the file was called before the change, sent only when it differs. GitLab resolves a
    * position against both sides of the diff, so a comment on a renamed file needs both names;
    * the hosts that address a comment by one path ignore this.
    */
-  oldPath: Schema.optional(TrimmedNonEmptyString),
+  oldPath: Schema.optional(ReviewFilePath),
   position: PullRequestReviewPosition,
   body: CommentBody,
 });

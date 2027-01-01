@@ -103,7 +103,7 @@ const requestRequired = () =>
   );
 const privateTurnRequired = () =>
   denied(
-    "Only a private chat, in a turn its owner started, can change a model. Shared or linked chats and turns a guest, link or schedule started cannot.",
+    "Only a private chat, in a turn its owner started, can change a model. Linked chats and scheduled turns cannot.",
   );
 const restrictedTarget = "Only the owner can change a linked chat's model, in the app.";
 
@@ -274,8 +274,7 @@ export function makeThreadModelUpdates(input: {
     };
     yield* refuseLinkedPeerTask(threads, caller, threadId);
     yield* refuseOutsideLinkedTree(threads, caller, threadId, local);
-    // userNamedModel is only the agent's word, so it never lets a guest, link or
-    // schedule pick models, even for the caller itself or its subagents.
+    // userNamedModel is only the agent’s word. The turn must come from the owner.
     if (
       scope.thread &&
       (scope.arrivedThroughProxy ||

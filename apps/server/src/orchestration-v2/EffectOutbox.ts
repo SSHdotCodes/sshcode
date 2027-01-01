@@ -6,6 +6,7 @@ import {
   ModelSelection,
   type OrchestrationV2Run,
   NodeId,
+  ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   RunAttemptId,
@@ -34,8 +35,9 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { HeldParentMessage } from "../mcp/HeldParentMessages.ts";
 import { announceBoxChange } from "../sessionBoxes/boxNamerCache.ts";
-import { forkParked } from "../serverActivation.ts";
+import { forkParkedChore } from "../serverActivation.ts";
 
 const AccountMove = Schema.Struct({
   modelSelection: ModelSelection,
@@ -47,6 +49,10 @@ const AccountMove = Schema.Struct({
 export type AccountMoveRequest = typeof AccountMove.Type;
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("subagent-update.held"),
+    message: HeldParentMessage,
+  }),
   Schema.Struct({
     type: Schema.Literal("secret-request.answered"),
     turnItemId: TurnItemId,
@@ -257,8 +263,8 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
  * run. Command retries are deduplicated by their receipts first, and a run's
  * effects are re-enqueued only around one server restart, so a week is far
  * longer than either and leaves recent history for debugging.
- * Failed rows are kept: storage cleanup keeps a deleted thread's worktree while
- * any of its effects failed.
+ * Failed rows are kept, except for held notes: storage cleanup keeps a deleted
+ * thread's worktree while any of its effects failed.
  */
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
@@ -318,6 +324,18 @@ export interface EffectOutboxV2Shape extends EffectAvailability {
   /** Persist rows only. Notify workers after the surrounding transaction commits. */
   readonly enqueue: (
     effects: ReadonlyArray<PendingOrchestrationEffectV2>,
+  ) => Effect.Effect<void, EffectOutboxError>;
+  /** MCP waits for the next steerable turn or the original deadline and sends a batch. */
+  readonly heldUpdates: Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly groupHeldUpdates: (
+    ids: ReadonlyArray<string>,
+    threadId: ThreadId,
+    commandId: CommandId,
+    projectId?: ProjectId,
+  ) => Effect.Effect<void, EffectOutboxError>;
+  readonly settleHeldUpdates: (
+    ids: ReadonlyArray<string>,
+    delivered: boolean,
   ) => Effect.Effect<void, EffectOutboxError>;
   readonly get: (
     effectId: string,
@@ -392,7 +410,10 @@ export interface EffectOutboxV2Shape extends EffectAvailability {
     readonly workerId: string;
     readonly error: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
-  /** Deletes succeeded and cancelled rows older than `SETTLED_EFFECT_RETENTION`. Returns the count. */
+  /**
+   * Deletes succeeded and cancelled rows, and held notes no build could read, once they are older
+   * than `SETTLED_EFFECT_RETENTION`. Returns the count.
+   */
   readonly pruneSettled: Effect.Effect<number, EffectOutboxError>;
 }
 
@@ -428,11 +449,21 @@ export const hasPendingContinuation = (sql: SqlClient.SqlClient, threadId: Threa
   sql`
     SELECT 1 FROM orchestration_v2_effect_outbox
     WHERE thread_id = ${threadId} AND status IN ('pending', 'running')
-      AND effect_type IN ('provider-runtime.continue', 'moved-chat.arrive')
+      AND effect_type IN ('provider-runtime.continue', 'moved-chat.arrive', 'subagent-update.held')
     LIMIT 1
   `.pipe(
     Effect.map((rows) => rows.length > 0),
     Effect.mapError((cause) => new EffectOutboxError({ operation: "pending-continuation", cause })),
+  );
+
+/** False also for a chat with failed effects: nothing tries those again once the chat is deleted. */
+export const hasUnfinishedEffects = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
+  sql`
+    SELECT 1 FROM orchestration_v2_effect_outbox
+    WHERE thread_id = ${threadId} AND status IN ('pending', 'running') LIMIT 1
+  `.pipe(
+    Effect.map((rows) => rows.length > 0),
+    Effect.mapError((cause) => new EffectOutboxError({ operation: "unfinished", cause })),
   );
 
 const accountMoveForRun = (outbox: EffectOutboxV2["Service"], runId: RunId, pendingOnly: boolean) =>
@@ -582,10 +613,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       sql`
         ${now === undefined ? sql`1 = 1` : sql`candidate.available_at <= ${DateTime.formatIso(now)}`}
         AND candidate.status = 'pending'
+        -- MCP owns held batches. They must never hold up the turn that will take them.
+        AND candidate.effect_type != 'subagent-update.held'
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
           WHERE active.thread_id = candidate.thread_id
+            AND active.effect_type != 'subagent-update.held'
             AND (
               active.status = 'running'
               OR (
@@ -762,6 +796,61 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           // and workers must only observe availability after that transaction
           // commits. EventSink owns the corresponding post-commit notification.
         }).pipe(Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause }))),
+      heldUpdates: sql<EffectRow>`
+        SELECT * FROM orchestration_v2_effect_outbox
+        WHERE status IN ('pending', 'failed') AND effect_type = 'subagent-update.held'
+        ORDER BY rowid
+      `.pipe(
+        Effect.flatMap((rows) =>
+          // Only a build that could not read a note fails it. This one can after an update or a
+          // rollback, and sends it after all. A note it cannot read must neither keep the server
+          // from starting nor hold this chat's other notes.
+          Effect.forEach(rows, (row) =>
+            Effect.gen(function* () {
+              const decoded = yield* Effect.result(rowToEffect(row));
+              const readable = Result.isSuccess(decoded);
+              if (readable === (row.status === "failed")) {
+                const now = DateTime.formatIso(yield* DateTime.now);
+                yield* sql`UPDATE orchestration_v2_effect_outbox
+                  SET status = ${readable ? "pending" : "failed"}, updated_at = ${now},
+                      completed_at = ${readable ? null : now},
+                      last_error = ${readable ? null : "This server build cannot decode the held update."}
+                  WHERE effect_id = ${row.effect_id} AND status = ${row.status}`;
+                if (!readable)
+                  yield* Effect.logWarning("Failing a held update this build cannot decode", {
+                    effectId: row.effect_id,
+                    cause: decoded.failure,
+                  });
+              }
+              return readable ? [decoded.success] : [];
+            }),
+          ),
+        ),
+        Effect.map((effects) => effects.flat()),
+        Effect.mapError((cause) => new EffectOutboxError({ operation: "held-updates", cause })),
+      ),
+      // Store the *actual* command before sending. Its receipt covers all members
+      // even if the server goes down before it can mark the group delivered.
+      groupHeldUpdates: (ids, threadId, commandId, projectId) =>
+        sql`UPDATE orchestration_v2_effect_outbox
+          SET thread_id = ${threadId}, command_id = ${commandId},
+              payload_json = ${projectId === undefined ? sql`payload_json` : sql`json_set(payload_json, '$.message.projectId', ${projectId})`}
+          WHERE effect_id IN ${sql.in(ids)} AND effect_type = 'subagent-update.held' AND status = 'pending'
+        `.pipe(
+          Effect.asVoid,
+          Effect.mapError((cause) => new EffectOutboxError({ operation: "group-held", cause })),
+        ),
+      settleHeldUpdates: (ids, delivered) =>
+        Effect.gen(function* () {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`UPDATE orchestration_v2_effect_outbox
+          SET status = ${delivered ? "succeeded" : "cancelled"}, updated_at = ${now}, completed_at = ${now},
+              payload_json = json_set(payload_json, '$.message.text', '', '$.message.senderTitle', '')
+          WHERE effect_id IN ${sql.in(ids)} AND effect_type = 'subagent-update.held' AND status = 'pending'`;
+          yield* signalSettled(ids);
+        }).pipe(
+          Effect.mapError((cause) => new EffectOutboxError({ operation: "settle-held", cause })),
+        ),
       get: (effectId) =>
         sql<EffectRow>`
           SELECT *
@@ -1153,7 +1242,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           WHERE rowid IN (
             SELECT rowid
             FROM orchestration_v2_effect_outbox
-            WHERE status IN ('succeeded', 'cancelled')
+            WHERE status IN ('succeeded', 'cancelled', 'failed')
+              -- No other failed row goes, but a note no build could read still has its text.
+              AND (status != 'failed' OR effect_type = 'subagent-update.held')
               AND completed_at < ${cutoff}
             LIMIT ${PRUNE_BATCH_SIZE}
           )
@@ -1175,11 +1266,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   }),
 );
 
-/** Prunes settled effect rows once the server is active, then every hour. */
+/** The retention scan holds the writer even when nothing expires. Leave startup to recovery. */
 export const layerPruneWorker = Layer.effectDiscard(
   Effect.gen(function* () {
     const outbox = yield* EffectOutboxV2;
-    yield* forkParked(
+    yield* forkParkedChore(
       outbox.pruneSettled.pipe(
         Effect.catch((cause) => Effect.logWarning("Failed to prune settled effects", { cause })),
         Effect.repeat(Schedule.spaced(Duration.hours(1))),

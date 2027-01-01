@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { vi } from "vite-plus/test";
@@ -16,16 +15,18 @@ import * as Path from "effect/Path";
 import type { ProjectChangeEntryInput } from "@t3tools/contracts";
 import { createPendingAttachmentId } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as QuickFiles from "../process/QuickFiles.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import { diskFiles as NodeFSP } from "./diskFiles.ts";
 import { forgetOldDeletedEntries } from "./entryChanges.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
-vi.mock("node:fs/promises", { spy: true });
+vi.mock("./diskFiles.ts", { spy: true });
 
 const layerProject = WorkspaceFileSystem.layer.pipe(
   Layer.provide(WorkspacePaths.layer),
@@ -42,6 +43,7 @@ const layerTest = Layer.empty.pipe(
       prefix: "t3-workspace-files-test-",
     }),
   ),
+  Layer.provideMerge(QuickFiles.layerFileSystem),
   Layer.provideMerge(NodeServices.layer),
 );
 
@@ -1514,6 +1516,40 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         expect(yield* read("notes copy.md")).toBe("someone's");
         expect(yield* read("notes copy 2.md")).toBe("words");
         expect(yield* read("v1.2 copy/deep/a.txt")).toBe("a");
+      }),
+    );
+
+    it.effect("copies and restores a project archive as one file, even inside Electron", () =>
+      Effect.gen(function* () {
+        const { cwd, at, change, names, read } = yield* setup;
+        yield* writeTextFile(cwd, "build/download", "still downloading");
+        yield* Effect.promise(() => NodeFSP.rename(at("build/download"), at("build/app.asar")));
+        yield* change({ kind: "duplicate", path: "build" });
+        yield* change({ kind: "duplicate", path: "build/app.asar" });
+        const deletion = { path: "build/app.asar", deletedId: deletedId(31) };
+        yield* change({ kind: "delete", ...deletion });
+        expect(yield* names("build")).toEqual(["app copy.asar"]);
+        yield* change({ kind: "restore", ...deletion });
+        for (const path of ["build/app.asar", "build/app copy.asar", "build copy/app.asar"]) {
+          yield* change({ kind: "move", path, to: path + ".bin" });
+          expect(yield* read(path + ".bin")).toBe("still downloading");
+        }
+      }),
+    );
+
+    it.effect("opens, saves and measures a file named .asar on disk", () =>
+      Effect.gen(function* () {
+        const { cwd, at, change, read } = yield* setup;
+        const files = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const relativePath = "download.asar";
+        yield* change({ kind: "create", path: relativePath, entryKind: "file" });
+        const { revision } = yield* files.readFile({ cwd, relativePath });
+        yield* files.writeFile({ cwd, relativePath, contents: "partial", ifRevision: revision! });
+        expect((yield* files.getMetadata({ paths: [at(relativePath)] })).entries).toEqual([
+          { kind: "file", byteLength: 7 },
+        ]);
+        yield* change({ kind: "move", path: relativePath, to: "saved" });
+        expect(yield* read("saved")).toBe("partial");
       }),
     );
 

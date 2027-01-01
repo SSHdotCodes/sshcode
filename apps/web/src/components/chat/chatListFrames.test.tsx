@@ -175,6 +175,58 @@ it("draws the rows at its place when it was hidden right after a jump", async ()
   expect(host.textContent).toContain("row 19");
 });
 
+it.each(["before", "after"])(
+  "keeps the reader's place when an answer grows just %s a wheel",
+  async (timing) => {
+    const rows = Array.from({ length: ROWS }, (_, index) => `row ${index}`);
+    const render = (following: boolean) =>
+      act(async () =>
+        root.render(
+          <LegendList
+            ref={list}
+            className="h-full"
+            data={rows}
+            keyExtractor={(item) => item}
+            renderItem={({ item }) => <div data-row>{item}</div>}
+            estimatedItemSize={ROW_HEIGHT}
+            recycleItems={false}
+            maintainScrollAtEnd={following && { animated: true, on: { itemLayout: true } }}
+            maintainScrollAtEndThreshold={1_000}
+          />,
+        ),
+      );
+    await render(false);
+    await runFrames(20);
+    const scroller = host.querySelector(".h-full")!;
+    const end = ROWS * ROW_HEIGHT - viewport;
+    await act(async () => scroller.scrollTo({ top: end }));
+    await runFrames(10);
+    await render(true);
+    const grow = async (extra: number) => {
+      vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(ROWS * ROW_HEIGHT + extra);
+      await act(async () =>
+        list.current!.setItemSize("row 19", { width: 400, height: ROW_HEIGHT + extra }),
+      );
+    };
+    if (timing === "before") await grow(400);
+    // ChatView supersedes pending scrolls on an upward wheel, before the next paint.
+    await act(async () => {
+      void list.current!.scrollToItem({ item: "missing", animated: false });
+      scroller.scrollBy({ top: -650 });
+    });
+    // Another measurement can also arrive while React is turning off follow.
+    if (timing === "after") await grow(400);
+    else await runFrames(1);
+    await render(false);
+    await runFrames(10);
+    expect(scroller.scrollTop).toBe(end - 650);
+    await render(true);
+    await grow(800);
+    await runFrames(10);
+    expect(scroller.scrollTop).toBe(end + 800);
+  },
+);
+
 it("keeps text selected in an answer when the finished work row appears above it", async () => {
   function Chat({ done }: { done: boolean }) {
     const [fold, setFold] = useState(false);

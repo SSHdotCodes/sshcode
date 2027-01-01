@@ -9,7 +9,7 @@ const testState = vi.hoisted(() => ({
 }));
 
 vi.mock("./ui/toast", () => ({
-  toastManager: { add: testState.addToast },
+  toastManager: { add: testState.addToast, close: vi.fn() },
 }));
 
 vi.mock("../hooks/useSettings", () => ({
@@ -21,6 +21,29 @@ vi.mock("../state/desktopUpdate", () => ({ useDesktopUpdateState: () => null }))
 import { showDesktopUpdateWaitingToast } from "./desktopUpdate.toast";
 import { exampleWorkflow } from "./workflows/workflowExamples";
 import { WorkflowDrawing } from "./workflows/workflowProposals";
+
+it("offers Cancel as soon as the install is waiting for a first chat count", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    const cancelUpdateWhenIdle = vi.fn().mockResolvedValue(undefined);
+    testState.addToast.mockClear();
+    showDesktopUpdateWaitingToast(
+      { cancelUpdateWhenIdle },
+      { installWhenIdle: { working: 0, counting: true } },
+    );
+    const toast = testState.addToast.mock.calls[0]![0];
+    await act(async () => root.render(toast.description));
+    expect(host.textContent).toBe("Checking for working chats");
+    expect(toast.actionProps.children).toBe("Cancel");
+    toast.actionProps.onClick();
+    expect(cancelUpdateWhenIdle).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
 
 it("follows pending workflows and privacy while the update notice is visible", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

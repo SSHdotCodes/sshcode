@@ -6,8 +6,12 @@ import type {
 import { useId, useState } from "react";
 
 import { AgentAccessPicker, agentAccessConfig } from "./auth/AgentAccessPicker";
-import { mcpDestinationMismatch, type McpApp } from "./mcp/mcpApps";
-import { suggestedMcpAccess, type McpApprovalPreference } from "./mcp/mcpGate";
+import type { McpApp } from "./mcp/mcpApps";
+import {
+  mcpDestinationMismatch,
+  suggestedMcpAccess,
+  type McpApprovalPreference,
+} from "./mcp/mcpGate";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";

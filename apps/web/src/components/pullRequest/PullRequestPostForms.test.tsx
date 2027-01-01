@@ -222,6 +222,7 @@ it("reviews the commit on the page, and says why a review was refused", async ()
     type: "error",
     title: "The review could not be submitted",
     description: "GitHub returned an error: Line could not be resolved",
+    data: { whenNamesHidden: { description: "Error details hidden." } },
   });
   expect(onRefused).toHaveBeenCalled();
 });
@@ -246,6 +247,7 @@ it("says why a comment was refused", async () => {
     type: "error",
     title: "Could not post the comment",
     description: "GitHub returned an error: Issue is locked",
+    data: { whenNamesHidden: { description: "Error details hidden." } },
   });
 });
 
@@ -477,3 +479,34 @@ it("submits the selected verdict with Command+Return only when the button can su
     expect.objectContaining({ headSha: "pushed", verdict: "approve", body: "" }),
   ]);
 });
+
+it.each(["comment", "approve", "request-changes"] as const)(
+  "keeps the draft and asks to check an unanswered %s review",
+  async (verdict) => {
+    await open(
+      <PullRequestReviewForm
+        environmentId={environmentId}
+        reference={reference}
+        headSha="new-head"
+        verdicts={[verdict]}
+        requestChangesSummaryRequired={false}
+        textareaRef={{ current: null }}
+        pending={false}
+        onPendingChange={() => {}}
+        onSubmitted={() => {}}
+        onRefused={() => {}}
+      />,
+    );
+    host.answers = [lost()];
+    await write("One more note");
+    await post();
+    expect(renderer!.root.findByType("textarea").props.value).toBe("One more note");
+    expect(toastManager.add).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: "warning",
+        description: expect.stringContaining("before trying again"),
+      }),
+    );
+    await write("");
+  },
+);

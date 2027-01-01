@@ -38,7 +38,9 @@ const DRIVER_PLATFORM_LABELS: Readonly<Record<string, string>> = {
 function commandError(
   result: Extract<Parameters<typeof isAtomCommandInterrupted>[0], { _tag: "Failure" }>,
 ) {
-  if (isAtomCommandInterrupted(result)) return null;
+  if (isAtomCommandInterrupted(result)) {
+    return "The connection was interrupted before this finished. Check the status and try again.";
+  }
   const error = squashAtomCommandFailure(result);
   return error instanceof Error ? error.message : "The computer-use request failed.";
 }
@@ -159,6 +161,7 @@ function ComputerUseEnvironmentSettings({
         if (!coordinator.isCurrent(epoch)) return;
         if (result._tag === "Success") {
           setActionResult({ base: query.data, value: result.value });
+          if (action === "refresh" && query.error) query.refresh();
         } else {
           setError(commandError(result));
         }
@@ -171,7 +174,7 @@ function ComputerUseEnvironmentSettings({
         setPending(null);
       }
     },
-    [coordinator, environmentId, query.data, refresh, resume, setup],
+    [coordinator, environmentId, query, refresh, resume, setup],
   );
 
   const takeControl = useCallback(async () => {
@@ -288,7 +291,7 @@ function ComputerUseEnvironmentSettings({
           {error}
         </p>
       ) : null}
-      {query.error ? (
+      {query.error && actionResult?.base !== query.data ? (
         <div className="mx-3 flex items-center justify-between gap-4 rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs text-destructive sm:mx-4">
           <span>Could not load computer-use status: {query.error}</span>
           <Button

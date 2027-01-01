@@ -14,22 +14,24 @@ let sameDisk = false;
 let afterCopy = () => {};
 let mounted = "";
 let failUnlinkAt = 0;
-vi.mock("node:fs/promises", async (original) => {
-  const actual = await original<typeof import("node:fs/promises")>();
+vi.mock("./diskFiles.ts", async (original) => {
+  const { diskFiles: actual } = await original<typeof import("./diskFiles.ts")>();
   return {
-    ...actual,
-    readFile: async (...args: Parameters<typeof actual.readFile>) =>
-      mounted && args[0] === "/proc/self/mountinfo"
-        ? `1 2 3:4 / ${mounted} rw - ext4 disk rw`
-        : actual.readFile(...args),
-    unlink: async (name: string) => {
-      if (failUnlinkAt > 0 && --failUnlinkAt === 0)
-        throw Object.assign(new Error("read only"), { code: "EACCES" });
-      return actual.unlink(name);
-    },
-    cp: async (...args: Parameters<typeof actual.cp>) => {
-      await actual.cp(...args);
-      afterCopy();
+    diskFiles: {
+      ...actual,
+      readFile: async (...args: Parameters<typeof actual.readFile>) =>
+        mounted && args[0] === "/proc/self/mountinfo"
+          ? `1 2 3:4 / ${mounted} rw - ext4 disk rw`
+          : actual.readFile(...args),
+      unlink: async (name: string) => {
+        if (failUnlinkAt > 0 && --failUnlinkAt === 0)
+          throw Object.assign(new Error("read only"), { code: "EACCES" });
+        return actual.unlink(name);
+      },
+      cp: async (...args: Parameters<typeof actual.cp>) => {
+        await actual.cp(...args);
+        afterCopy();
+      },
     },
   };
 });

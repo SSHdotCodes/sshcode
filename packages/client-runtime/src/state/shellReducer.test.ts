@@ -7,6 +7,7 @@ import {
   applyShellStreamEvents,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
+  omittedShellDecorationSequence,
   reuseUnchangedThreadShells,
   shellThreadsDelta,
   threadArrayIndexMap,
@@ -250,6 +251,28 @@ describe("applyShellStreamEvent", () => {
       applyShellStreamEvent(previous, { ...event, project: { ...again(), title: "New" } } as never)
         .projects[0]?.title,
     ).toBe("New");
+  });
+
+  it("keeps the list on a repeated repository check but publishes a new omitted child's details", () => {
+    const previous = { ...v2ShellSnapshot, projects: [{ ...v2Project, repositoryIdentity }] };
+    const options = { resolvedRepositoryIdentityRoots: [v2Project.workspaceRoot] };
+    const check = {
+      ...previous,
+      projects: structuredClone(previous.projects),
+      threads: [],
+      snapshotSequence: 20,
+    };
+    expect(mergeShellSnapshotProjects(previous, check, options)).toBe(previous);
+
+    const update = {
+      ...check,
+      threads: [{ ...v2ThreadShell, id: ThreadId.make("child"), boxName: "Checks" }],
+    };
+    const changed = mergeShellSnapshotProjects(previous, update, options);
+    expect(omittedShellDecorationSequence(previous)).toBe(0);
+    expect(omittedShellDecorationSequence(changed)).toBe(1);
+    expect(changed.projects).toBe(previous.projects);
+    expect(mergeShellSnapshotProjects(changed, update, options)).toBe(changed);
   });
 
   it("lets an enrichment frame patch only the box fields of threads the client has", () => {

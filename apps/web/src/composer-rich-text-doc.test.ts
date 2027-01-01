@@ -1208,6 +1208,12 @@ describe("markdown model mentions", () => {
 describe("the marker a style was typed with", () => {
   it.each([
     "run __init__ in pkg/__init__.py",
+    "**method:**__init__",
+    "__init__**kwargs**",
+    "_left_*right*",
+    "__init__*args*",
+    "`file`__init__.py",
+    "~~**first**__second__~~",
     "_one_ and *two*, __three__ and **four**",
     "__a _b_ c__",
     "___both___ or ***both***",

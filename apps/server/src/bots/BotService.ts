@@ -64,6 +64,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -73,6 +74,7 @@ import * as ServerConfig from "../config.ts";
 import { registerEagerCardsCheck } from "../mcp/toolkits/cards/tools.ts";
 import { runReplyPreview } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { NeedsYouTracker, type StoppedRun } from "../overview/NeedsYouTracker.ts";
 import { makePostedOnce } from "../postedOnce.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
@@ -576,6 +578,28 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const watchersOf = (threadId: string, event: BotWatchEvent, now: number) =>
+    [...runtimes.values()].filter((runtime) =>
+      runtime.watches.some(
+        (watch) =>
+          watch.threadId === threadId && watchAlive(watch, now) && watch.events.includes(event),
+      ),
+    );
+  const tell = (recipients: ReadonlyArray<BotRuntime>, item: BotWakeItem, urgent: boolean) =>
+    lock.withPermits(1)(
+      Effect.forEach(
+        recipients,
+        (runtime) =>
+          runtimes.get(runtime.bot.id) === runtime ? enqueue(runtime, item, urgent) : Effect.void,
+        { discard: true },
+      ),
+    );
+  const logWatchFailure = Effect.catchCause((cause: Cause.Cause<unknown>) =>
+    Cause.hasInterruptsOnly(cause)
+      ? Effect.interrupt
+      : Effect.logWarning("bot watch update failed", { cause: Cause.squash(cause) }),
+  );
+
   const onEvent = (event: OrchestrationV2DomainEvent) =>
     Effect.gen(function* () {
       const threadId: string = event.threadId;
@@ -600,15 +624,7 @@ const make = Effect.gen(function* () {
       }
       const meaning = watchEventOf(event);
       if (meaning === null) return;
-      const now = yield* nowMs;
-      const watchers = [...runtimes.values()].filter((runtime) =>
-        runtime.watches.some(
-          (watch) =>
-            watch.threadId === threadId &&
-            watchAlive(watch, now) &&
-            watch.events.includes(meaning.event),
-        ),
-      );
+      const watchers = watchersOf(threadId, meaning.event, yield* nowMs);
       if (watchers.length === 0) return;
       const recipients =
         meaning.event === "message" && event.type === "message.updated"
@@ -637,23 +653,41 @@ const make = Effect.gen(function* () {
         event: meaning.event,
         ...(reply ? { detail: firstLine(reply) } : {}),
       };
-      yield* lock.withPermits(1)(
-        Effect.forEach(
-          recipients,
-          (runtime) =>
-            runtimes.get(runtime.bot.id) === runtime
-              ? enqueue(runtime, item, meaning.event === "question" || meaning.event === "failed")
-              : Effect.void,
-          { discard: true },
-        ),
+      yield* tell(recipients, item, meaning.event === "question" || meaning.event === "failed");
+    }).pipe(logWatchFailure);
+
+  /** A restart cut a watched chat's turn and nothing continues it: no event will ever say so. */
+  const onStoppedRun = ({ threadId, runId }: StoppedRun) =>
+    Effect.gen(function* () {
+      const watchers = watchersOf(threadId, "failed", yield* nowMs);
+      if (watchers.length === 0) return;
+      const shell = yield* threads.getThreadShell(threadId);
+      if (shell?.latestRunId !== runId) return;
+      if (!remember(threadId, `run:${runId}`)) return;
+      // Not at once: a restart stops many chats in the same moment, which makes one note.
+      yield* tell(
+        watchers,
+        {
+          kind: "event",
+          threadId,
+          title: shell.title,
+          event: "failed",
+          detail: "Stopped by a restart.",
+        },
+        false,
       );
-    }).pipe(
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.interrupt
-          : Effect.logWarning("bot watch update failed", { cause: Cause.squash(cause) }),
-      ),
-    );
+    }).pipe(logWatchFailure);
+  const stoppedRuns = yield* Queue.unbounded<StoppedRun>();
+  const tracker = yield* NeedsYouTracker;
+  yield* Effect.acquireRelease(
+    Effect.sync(() => tracker.onStoppedRun((entry) => void Queue.offerUnsafe(stoppedRuns, entry))),
+    (stop) => Effect.sync(stop),
+  );
+  yield* Queue.take(stoppedRuns).pipe(
+    Effect.flatMap(onStoppedRun),
+    Effect.forever,
+    Effect.forkIn(scope),
+  );
 
   const startWatcher = Effect.suspend(() => {
     if (watcher !== null) return Effect.void;

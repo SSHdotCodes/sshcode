@@ -476,13 +476,13 @@ describe("toDiff", () => {
 
   it("marks an omitted patch incomplete even when GitCafe's own flag is false", () => {
     const diff = decodeDiff({
-      items: [{ path: "large.ts", oldPath: null, status: "modified", tooLarge: true, hunks: [] }],
+      items: [{ path: " large.ts ", oldPath: null, status: "modified", tooLarge: true, hunks: [] }],
       truncated: false,
     });
     const result = GitCafePullRequestJson.toDiff(diff);
     assert.isTrue(result.truncated);
     assert.deepStrictEqual(result.omittedFileStats, [
-      { path: "large.ts", additions: 0, deletions: 0 },
+      { path: " large.ts ", additions: 0, deletions: 0 },
     ]);
   });
 

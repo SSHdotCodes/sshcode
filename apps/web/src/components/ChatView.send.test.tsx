@@ -226,6 +226,7 @@ vi.mock("./chat/ChatComposer", () => ({
     // An open question's answer is what the box shows then.
     props.promptRef.current = props.activePendingProgress?.customAnswer ?? prompt;
     useImperativeHandle(props.composerRef, () => ({
+      focus: () => {},
       focusAtEnd: () => {},
       resetCursorState: () => {},
       validateProviderInput: () => true,
@@ -432,7 +433,7 @@ it.each([false, true])(
     const close = vi.spyOn(toastManager, "close");
     let answer!: (result: unknown) => void;
     const answered = new Promise<unknown>((resolve) => (answer = resolve));
-    Object.assign(state, { resting: false, plan, answer: answered });
+    Object.assign(state, { plan, answer: answered });
     const draft = useComposerDraftStore.getState();
     draft.setPrompt(chat, "first");
     try {
@@ -1080,5 +1081,35 @@ it("keeps a named account and worktree when repeating a new chat", async () => {
     clearRepeatedMessage();
     navigate.mockRestore();
     await act(async () => root.unmount());
+  }
+});
+
+it("warns when starting a plan in a new chat goes unanswered and retries the same chat", async () => {
+  const { open, unmount } = view();
+  const toast = vi.spyOn(toastManager, "add");
+  Object.assign(state, {
+    resting: false,
+    plan: true,
+    answer: Promise.resolve(AsyncResult.failure(Cause.interrupt())),
+  });
+  try {
+    await open(other!);
+    toast.mockClear();
+    const start = () => act(async () => state.composer!.onImplementPlanInNewThread());
+    await start();
+    await start();
+    const attempts = state.sent.filter(
+      (input): input is { projectId: string; threadId: string } =>
+        typeof input === "object" && input !== null && "projectId" in input,
+    );
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]!.threadId).toBe(attempts[0]!.threadId);
+    expect(toast.mock.calls.map(([notice]) => notice)).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/chat/i) },
+      { type: "warning", description: expect.stringMatching(/chat/i) },
+    ]);
+  } finally {
+    toast.mockRestore();
+    await unmount();
   }
 });

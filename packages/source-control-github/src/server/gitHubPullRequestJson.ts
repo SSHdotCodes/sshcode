@@ -2827,9 +2827,9 @@ export function decodeReviewThreadsJson(
   const viewer = trimmed(decoded.success.data.viewer?.login);
   const threads = decoded.success.data.repository.pullRequest.reviewThreads;
   const entries = threads.nodes.flatMap((thread): ReadonlyArray<GitHubReviewThreadEntry> => {
-    const path = trimmed(thread.path);
+    const path = thread.path;
     const id = trimmed(thread.id);
-    if (path === null || id === null || thread.comments.nodes.length === 0) return [];
+    if (!path || id === null || thread.comments.nodes.length === 0) return [];
     return [
       {
         thread: {

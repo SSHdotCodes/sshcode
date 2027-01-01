@@ -264,6 +264,31 @@ describe("KeybindingsSettings for several computers", () => {
     state.second = false;
   });
 
+  it.each(["onSave", "onReset", "onRemove"])(
+    "reports a missing reply and the other computer's refusal together for %s",
+    async (action) => {
+      const answer = async ({ environmentId }: { environmentId: string }) =>
+        environmentId === "second"
+          ? AsyncResult.failure(Cause.fail(new Error("Disk full")))
+          : AsyncResult.failure(Cause.interrupt());
+      state.upsert.mockReset().mockImplementation(answer);
+      state.remove.mockReset().mockImplementation(answer);
+      const groups = visitElements(renderPanel(), (element) =>
+        Array.isArray(element.props.groups),
+      )!;
+      const row = (groups.props.allRows as { defaultKey?: string }[]).find(
+        (row) => row.defaultKey,
+      )!;
+      (groups.props[action] as (input: object) => void)(row);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const notice = state.toast.mock.lastCall?.[0];
+      expect(notice?.title).toBe("Save not confirmed");
+      expect(notice.description).toContain("Check the setting on Mac");
+      expect(notice.description).toContain("Tower: Disk full");
+      expect(notice.data.whenNamesHidden.description).not.toMatch(/Mac|Tower|Disk full/);
+    },
+  );
+
   it("names the computer that did not take a change", async () => {
     const answer = async ({ environmentId }: { environmentId: string }) =>
       environmentId === "second"

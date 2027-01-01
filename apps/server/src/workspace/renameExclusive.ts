@@ -1,9 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+
+import { diskFiles as NodeFSP } from "./diskFiles.ts";
 
 const run = NodeUtil.promisify(NodeChildProcess.execFile);
 

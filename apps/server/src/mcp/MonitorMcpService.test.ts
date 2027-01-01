@@ -170,6 +170,25 @@ const withToolkit = <A, E, R>(
   }).pipe(Effect.scoped);
 
 describe("monitor MCP tools", () => {
+  it.effect("refuses a misspelled option or conflicting retry keys before starting a command", () =>
+    withToolkit(({ invoke, starts }) =>
+      Effect.gen(function* () {
+        for (const extra of [{ durble: true }, { clientRequestId: "one", requestId: "two" }]) {
+          const result = yield* invoke("monitor_start", {
+            command: "make",
+            description: "Build",
+            ...extra,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.content[0]).toMatchObject({
+            text: expect.stringContaining("durble" in extra ? "durble" : "requestId"),
+          });
+        }
+        expect(yield* Ref.get(starts)).toHaveLength(0);
+      }),
+    ),
+  );
+
   it.effect(
     "reads an ignore-case prefix, drops options durable covers, and explains a bad regex",
     () =>

@@ -52,3 +52,39 @@ it("leaves a computer's paintings alone when another computer answers", () => {
   for (const { id } of near) expect(together.get(id)).toBe(alone.get(id));
   expect(sessionBoxFacesFor(far).get(far[2]!.id)).toBe(together.get(far[2]!.id));
 });
+
+it("keeps the other chats' faces when an earlier chat joins or leaves their topic", () => {
+  const environment = EnvironmentId.make("local");
+  const chat = (id: string, title: string) => ({
+    ...presentThreadShell(environment, { ...v2ThreadShell, boxFace: null }),
+    id: ThreadId.make(id),
+    createdAt: "2026-07-01T00:00:00.000Z",
+    title,
+  });
+  const chats = ["b", "c", "d", "e", "f"].map((id) => chat(id, "Phone app"));
+  const before = sessionBoxFacesFor(chats);
+  const check = (title: string) => {
+    // An import or two creations in the same millisecond can sort before existing chats.
+    const faces = sessionBoxFacesFor([chat("a", title), ...chats]);
+    for (const { id } of chats) expect(faces.get(id)).toBe(before.get(id));
+    expect(new Set(faces.values()).size).toBe(6);
+  };
+  check("Phone app");
+  check("GPU benchmark");
+  check("Phone app");
+});
+
+it("keeps the face assigned after a collision when the older chat is renamed", () => {
+  const base = presentThreadShell(EnvironmentId.make("desk"), v2ThreadShell);
+  const older = { ...base, id: ThreadId.make("a"), title: "Phone app" };
+  const newer = {
+    ...base,
+    id: ThreadId.make("b"),
+    source: { ...base.source, boxFace: "topic-mobile-3" },
+  };
+  const picked = { ...older, source: { ...older.source, boxFace: "topic-mobile-3" } };
+  const before = sessionBoxFacesFor([picked, newer]);
+  expect(before.get(newer.id)).not.toBe("topic-mobile-3");
+  const after = sessionBoxFacesFor([{ ...older, title: "GPU benchmark" }, newer]);
+  expect(after.get(newer.id)).toBe(before.get(newer.id));
+});

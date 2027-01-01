@@ -114,6 +114,7 @@ import {
   type UsageMetric,
 } from "./usageShortcuts";
 import { useEscapeToGoBack } from "../../hooks/useNavigateBack";
+import { useNowMinuteValue } from "../../hooks/useNowMinute";
 import { PROVIDER_ORDER, PROVIDER_PRESENTATION, providersWithUsage } from "./usageProviders";
 import {
   readUsagePagePreferences,
@@ -424,20 +425,35 @@ export function UsagePage() {
       window: makeWindow(days, undefined, days === 1 ? "hour" : "day"),
     });
   };
+  // Advance an open chart only when a new bucket starts on the viewer's clock.
+  const bucketStart = useNowMinuteValue((now) => {
+    if (showingLimits) return 0;
+    const date = new Date(now);
+    return isPast24Hours ? now - date.getMinutes() * 60_000 : date.setHours(0, 0, 0, 0);
+  });
   // The period ends when it was chosen. Hours later, "Past 24h" would leave out the hours since.
   const catchUpWindow = () => {
     const nextWindow = makeWindow(windowDays, undefined, isPast24Hours ? "hour" : "day");
     if (
       nextWindow.untilDay !== window.untilDay ||
       nextWindow.sinceDay !== window.sinceDay ||
-      nextWindow.sinceTime !== window.sinceTime
+      nextWindow.timeZone !== window.timeZone ||
+      nextWindow.sinceTime !== window.sinceTime ||
+      // On the hour exactly 24 hours still start where they did.
+      (window.untilTime !== undefined && Date.parse(window.untilTime) < bucketStart)
     ) {
       setWindowSelection({ days: windowDays, window: nextWindow });
+      setLimitsNow(Date.now());
     }
   };
   const onUsageVisible = useEffectEvent(() => {
     if (document.visibilityState === "visible" && !showingLimits) catchUpWindow();
   });
+  const [lastBucket, setLastBucket] = useState(bucketStart);
+  if (bucketStart !== lastBucket) {
+    setLastBucket(bucketStart);
+    if (!showingLimits && document.visibilityState === "visible") catchUpWindow();
+  }
   useEffect(() => {
     document.addEventListener("visibilitychange", onUsageVisible);
     return () => document.removeEventListener("visibilitychange", onUsageVisible);

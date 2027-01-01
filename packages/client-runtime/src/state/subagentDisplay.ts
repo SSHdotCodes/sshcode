@@ -1,4 +1,4 @@
-import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
+import { formatComingTime, localDateTimeFormatter } from "@t3tools/shared/dayTime";
 import {
   type ModelSelection,
   type OrchestrationV2Subagent,
@@ -75,11 +75,16 @@ const resumeClock = (
   formatClockTime?: ClockTimeFormatter,
 ) => {
   const at = Date.parse(pause.resetAt);
-  return formatClockTime?.(at) ?? LOCAL_CLOCK.format(at);
+  // A weekly limit can be days away.
+  // @effect-diagnostics-next-line globalDate:off -- Only names the day, so it needs no ticking clock.
+  return formatComingTime(at, Date.now(), formatClockTime ?? LOCAL_CLOCK.format);
 };
 
-export function subagentUsageLimitStatusLine(pause: OrchestrationV2UsageLimitPause): string {
-  return `Paused · ${pause.planName} limit · resumes ${resumeClock(pause)}`;
+export function subagentUsageLimitStatusLine(
+  pause: OrchestrationV2UsageLimitPause,
+  formatClockTime?: ClockTimeFormatter,
+): string {
+  return `Paused · ${pause.planName} limit · resumes ${resumeClock(pause, formatClockTime)}`;
 }
 
 /** "4 paused until 5:35 AM": how many a usage limit holds, and when the first goes on. */
@@ -110,10 +115,14 @@ export type SubagentGroupState =
   | "idle"
   | "paused";
 
+/** Losing sight of a computer changes the count, not the task's state or its result links. */
+type GroupCount = SubagentGroupState | "unreachable";
+
 /** The order a reader scans a group: what waits on the owner, what still runs, then outcomes. */
-const SUBAGENT_GROUP_STATES: ReadonlyArray<SubagentGroupState> = [
+const SUBAGENT_GROUP_STATES: ReadonlyArray<GroupCount> = [
   "needs-you",
   "working",
+  "unreachable",
   "paused",
   "done",
   "failed",
@@ -167,18 +176,20 @@ export function subagentGroupKeepsShown(state: SubagentGroupState): boolean {
  * states nobody is in. `label` joins them: "1 needs you · 2 working · 6 done".
  */
 export function summarizeSubagentGroup(
-  members: ReadonlyArray<{ readonly state: SubagentGroupState }>,
+  members: ReadonlyArray<{ readonly state: SubagentGroupState; readonly away?: boolean }>,
 ) {
-  const tally: Record<SubagentGroupState, number> = {
+  const tally: Record<GroupCount, number> = {
     "needs-you": 0,
     working: 0,
+    unreachable: 0,
     paused: 0,
     done: 0,
     failed: 0,
     stopped: 0,
     idle: 0,
   };
-  for (const { state } of members) tally[state] += 1;
+  for (const { state, away } of members)
+    tally[away && state === "working" ? "unreachable" : state] += 1;
   const counts = SUBAGENT_GROUP_STATES.flatMap((state) => {
     const count = tally[state];
     if (count === 0) return [];
@@ -593,6 +604,7 @@ export interface SubagentLine {
  */
 export function subagentLine(input: {
   readonly status: OrchestrationV2TurnItemStatus;
+  readonly formatClockTime?: ClockTimeFormatter;
   readonly needsYou?: SubagentNeed | null | undefined;
   readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
   /** Its `subagentAwayLabel`. */
@@ -609,7 +621,7 @@ export function subagentLine(input: {
     return {
       lead: null,
       tone: "plain",
-      detail: subagentUsageLimitStatusLine(input.usageLimitPause),
+      detail: subagentUsageLimitStatusLine(input.usageLimitPause, input.formatClockTime),
     };
   }
   if (input.needsYou) {

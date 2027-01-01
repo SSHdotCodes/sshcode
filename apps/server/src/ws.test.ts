@@ -671,6 +671,7 @@ it.live("shell resume refreshes quiet chat decorations after a busy gap", () =>
     }
     const marker = items[2];
     assert.equal(marker?.kind === "synchronized" && marker.throughSequence, head);
+    assert.isNumber(marker?.kind === "synchronized" && marker.serverTimeMs);
     assert.deepEqual(
       marker?.kind === "synchronized" && marker.decorationCursor,
       shellDecorationCursor(),

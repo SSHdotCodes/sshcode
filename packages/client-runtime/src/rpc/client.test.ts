@@ -43,6 +43,7 @@ import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
+  EnvironmentRpcLabel,
   EnvironmentRpcRequestObserver,
   request,
   requestGuarded,
@@ -191,7 +192,11 @@ describe("edits on an older computer", () => {
         });
       const client = {
         [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
-          Effect.succeed({ archivedAt: restored ? null : archivedAt, deletedAt: null }),
+          Effect.succeed({
+            archivedAt: restored ? null : archivedAt,
+            settledAt: DateTime.makeUnsafe(3000),
+            deletedAt: null,
+          }),
         [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: write,
         [WS_METHODS.serverGetSettings]: () =>
           offline ? Effect.fail(socketLost) : Effect.succeed({ bots: { list: [bot] } }),
@@ -236,6 +241,76 @@ describe("edits on an older computer", () => {
       id: workflowId,
       expectedUpdatedAt,
     });
+
+  it.effect("does not undo a later settlement on an older computer", () =>
+    Effect.gen(function* () {
+      const { run, sent } = yield* writes({ checkedEdits: true, restored: true });
+      const undo = (at: number, id = "undo") =>
+        requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+          type: "thread.unsettle",
+          threadId,
+          commandId: CommandId.make(id),
+          reason: "user",
+          expectedSettledAt: DateTime.makeUnsafe(at),
+        });
+      expect((yield* run(Effect.flip(undo(1000)))).message).toContain("changed");
+      expect(sent).toHaveLength(0);
+      yield* run(undo(3000));
+      expect(sent).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "refuses a fresh settle Undo when another window already unsettled on an older computer, while allowing a replay",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        const sent: string[] = [];
+        let settledAt: DateTime.Utc | null = null;
+        yield* SubscriptionRef.set(
+          harness.activeSession,
+          Option.some({
+            ...session({
+              [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: () =>
+                Effect.succeed({ archivedAt: null, settledAt, deletedAt: null }),
+              [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: { commandId: string }) =>
+                Effect.sync(() => {
+                  sent.push(command.commandId);
+                  settledAt = null;
+                  return { sequence: sent.length };
+                }),
+            } as unknown as WsRpcProtocolClient),
+            initialConfig: Effect.succeed({
+              environment: { capabilities: { checkedEdits: true } },
+            } as never),
+          }),
+        );
+        const run = <A, E>(
+          effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+        ) =>
+          effect.pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, harness.supervisor),
+            Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+          );
+        const undo = (id: string) =>
+          requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+            type: "thread.unsettle",
+            threadId,
+            commandId: CommandId.make(id),
+            reason: "user",
+            expectedSettledAt: DateTime.makeUnsafe(3000),
+          });
+        // Chat was already unsettled elsewhere -> refuse fresh Undo so pin/snooze are not restored.
+        expect((yield* run(Effect.flip(undo("undo-fresh")))).message).toContain("changed");
+        expect(sent).toEqual([]);
+        // Now settle at 3000, send Undo once, and simulate a replay after the server already applied it.
+        settledAt = DateTime.makeUnsafe(3000);
+        yield* run(undo("undo-replay"));
+        expect(settledAt).toBeNull();
+        yield* run(undo("undo-replay"));
+        expect(sent).toEqual(["undo-replay", "undo-replay"]);
+      }),
+  );
 
   it.effect("a later archive cannot be deleted or restored by an earlier menu", () =>
     Effect.gen(function* () {
@@ -514,6 +589,28 @@ describe("commit review on an older computer", () => {
 });
 
 describe("environment RPC", () => {
+  it.effect(
+    "says which of two computers named alike was disconnected at the time of the request",
+    () =>
+      Effect.gen(function* () {
+        const { supervisor } = yield* makeHarness();
+        const command = request(WS_METHODS.cloudGetRelayClientStatus, {});
+        for (const action of [command, sendConnectedCommand(command)]) {
+          const failure = yield* action.pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            Effect.provideService(EnvironmentRpcLabel, (id) =>
+              Effect.succeed(id === TARGET.environmentId ? "Studio 2" : "Studio"),
+            ),
+            Effect.flip,
+          );
+          expect(failure).toMatchObject({
+            environmentId: TARGET.environmentId,
+            message: "Studio 2 was not connected.",
+          });
+        }
+      }),
+  );
+
   it.effect("keeps desktop acknowledgment waits unchanged", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();

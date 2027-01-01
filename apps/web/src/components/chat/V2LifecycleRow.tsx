@@ -723,6 +723,7 @@ function SubagentTimelineLink(props: {
             status={away === null ? status : null}
             statusLabel={statusLabel}
             usageLimitPause={pause}
+            formatClockTime={formatClockTime}
             needsYou={needsYou !== null}
             detail={detail}
             detailEntryId={detailEntryId}

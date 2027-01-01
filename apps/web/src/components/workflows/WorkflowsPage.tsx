@@ -20,7 +20,7 @@ import {
   Trash2Icon,
   WorkflowIcon,
 } from "lucide-react";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { isElectron } from "../../env";
 import { cn, randomUUID } from "../../lib/utils";
@@ -42,6 +42,7 @@ import { PanelLoading } from "../ui/panel-loading";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { Skeleton } from "../ui/skeleton";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { reportWorkflowFailure } from "./workflowFailure";
 import { toastManager } from "../ui/toast";
 import {
   agentNeedsYou,
@@ -63,7 +64,8 @@ import {
   newWorkflowDefinition,
 } from "./workflowGraph";
 import { useWorkflowModelCatalog } from "./workflowModels";
-import { renameWorkflow, usePendingSave } from "./workflowProposals";
+import { usePendingSave } from "./pendingWorkflows";
+import { renameWorkflow } from "./workflowProposals";
 import styles from "./workflows.module.css";
 
 export function WorkflowsPage() {
@@ -158,22 +160,29 @@ function EnvironmentWorkflows({ environmentId }: { readonly environmentId: Envir
     });
   const save = async (workflow: WorkflowDefinition) => {
     const result = await commands.mutate({ type: "save", workflow });
-    if (!result.ok && !result.interrupted) {
-      toastManager.add({ type: "error", title: "Couldn't save", description: result.message });
-    }
+    if (!result.ok) reportWorkflowFailure(result, "Couldn't save");
     return result.ok;
   };
   // Stays set until the new one is open, so a double click does not make two.
-  const creating = useRef(false);
+  const creating = useRef<WorkflowId | null>(null);
+  // Leaving this list (including switching computers) cancels only the jump to the editor.
+  useLayoutEffect(
+    () => () => {
+      creating.current = null;
+    },
+    [],
+  );
   const create = async (example: boolean) => {
     if (creating.current) return;
-    creating.current = true;
     const now = new Date().toISOString();
     const workflow = example
       ? exampleWorkflow(now, false)
       : newWorkflowDefinition("Untitled workflow", now);
-    if (await save(workflow)) open(workflow.id);
-    else creating.current = false;
+    creating.current = workflow.id;
+    const saved = await save(workflow);
+    if (creating.current !== workflow.id) return;
+    if (saved) open(workflow.id);
+    else creating.current = null;
   };
   const duplicate = async (workflow: WorkflowDefinition) => {
     const now = new Date().toISOString();
@@ -222,18 +231,14 @@ function EnvironmentWorkflows({ environmentId }: { readonly environmentId: Envir
       id: workflow.id,
       expectedUpdatedAt: workflow.updatedAt,
     });
-    if (!result.ok && !result.interrupted) {
-      toastManager.add({ type: "error", title: "Couldn't delete", description: result.message });
-    }
+    if (!result.ok) reportWorkflowFailure(result, "Couldn't delete");
   };
   const changeRun = async (
     operation: Extract<WorkflowOperation, { type: "cancelRun" | "deleteRun" }>,
     failed: string,
   ) => {
     const result = await commands.mutate(operation);
-    if (!result.ok && !result.interrupted) {
-      toastManager.add({ type: "error", title: failed, description: result.message });
-    }
+    if (!result.ok) reportWorkflowFailure(result, failed);
   };
 
   if (view.loading) {

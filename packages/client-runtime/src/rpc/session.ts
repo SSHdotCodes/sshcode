@@ -170,6 +170,8 @@ export interface RpcSession {
   >;
   /** Last received transport bytes, including an incomplete compressed message. */
   readonly receivedAt?: Effect.Effect<bigint>;
+  /** Progress for heartbeat checks. A pushed update can arrive on a one-way socket. */
+  readonly silenceSince?: Effect.Effect<bigint>;
   /** RPC response progress, including compressed parts, excluding control frames. */
   readonly rpcReceivedAt?: Effect.Effect<bigint>;
   /** Inbound WebSocket message frames delivered on this session's socket. */
@@ -304,6 +306,13 @@ function mapSessionRpcError(
 // interval to drain buffered frames and answer the supervisor's resume probe,
 // and discard any Pong round-trip that spanned the suspension.
 const WATCHDOG_SUSPENSION_THRESHOLD_MS = 10_000;
+const BULK_BUCKET_NS = 2_500n * 1_000_000n;
+// 16 KiB over 2.5–5 s or a single >= 8 KiB chunk indicates a bulk transfer that
+// can legitimately queue a Pong behind it on a slow link, while small periodic
+// server pushes on a broken send path stay far below it.
+const BULK_TRANSFER_WINDOW_BYTES = 16 * 1024;
+const BULK_TRANSFER_FRAME_BYTES = 8 * 1024;
+const MAX_TRACKED_PINGS = 16;
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.fn("RpcSessionFactory.make")(function* (
@@ -355,10 +364,34 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const network = Option.isSome(sharedTiming) ? sharedTiming.value : makeNetworkTiming();
     const progress = yield* RequestProgress;
     let receivedAt = openingAt;
+    let replyAt = openingAt;
+    let lastChunkAt: bigint | undefined;
+    let bulkBucket = openingAt / BULK_BUCKET_NS;
+    let bulkPrevBytes = 0;
+    let bulkCurrBytes = 0;
     let rpcReceivedAt = openingAt;
     let watchdogTickAt = openingAt;
-    let pingSentAt: bigint | undefined;
+    let pingPending = false;
+    const pingSentTimes: bigint[] = [];
     let pingRoundTrip: { readonly milliseconds: number; readonly measuredAt: bigint } | undefined;
+    const isBulkChunkTransfer = (bytes: number, at: bigint): boolean => {
+      const bucket = at / BULK_BUCKET_NS;
+      if (bucket === bulkBucket) {
+        bulkCurrBytes += bytes;
+      } else if (bucket === bulkBucket + 1n) {
+        bulkPrevBytes = bulkCurrBytes;
+        bulkCurrBytes = bytes;
+        bulkBucket = bucket;
+      } else {
+        bulkPrevBytes = 0;
+        bulkCurrBytes = bytes;
+        bulkBucket = bucket;
+      }
+      return (
+        bytes >= BULK_TRANSFER_FRAME_BYTES ||
+        bulkPrevBytes + bulkCurrBytes >= BULK_TRANSFER_WINDOW_BYTES
+      );
+    };
     const timeoutMs = (minimumMs: number) => network.budget(connection.httpBaseUrl, minimumMs);
     const encrypted = connection.e2e === true;
     if (encrypted && Option.isNone(e2e)) {
@@ -380,43 +413,59 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             const hasBytes = data.length > 0;
             if (hasBytes) receivedAt = clock.monotonicTimeNanosUnsafe();
             const responses = parser.decode(data);
+            let hasChunk = false;
             let hasRpcPayload = false;
             let hasPong = false;
-            const checkPong = typeof data === "string" && pingSentAt !== undefined;
             for (let i = 0; i < responses.length; i++) {
               const value = responses[i];
               if (typeof value !== "object" || value === null || !("_tag" in value)) continue;
               const tag = (value as { readonly _tag: unknown })._tag;
+              if (tag === "Chunk") {
+                hasChunk = true;
+                lastChunkAt = receivedAt;
+              }
+              if (tag === "Pong" || tag === "Exit") replyAt = receivedAt;
               if (tag === "Chunk" || tag === "Exit" || tag === "Defect") {
                 hasRpcPayload = true;
-              } else if (checkPong && tag === "Pong") {
+              } else if (tag === "Pong") {
                 hasPong = true;
+              }
+            }
+            if (hasChunk && hasBytes) {
+              const frameBytes = typeof data === "string" ? data.length : data.byteLength;
+              if (isBulkChunkTransfer(frameBytes, receivedAt)) {
+                replyAt = receivedAt;
               }
             }
             if (
               hasBytes &&
               ((typeof data !== "string" && responses.length === 0) || hasRpcPayload)
             ) {
+              if (responses.length === 0) replyAt = receivedAt;
               rpcReceivedAt = receivedAt;
               progress?.received();
             }
             // Only an actual pong supplies a round-trip sample. Incomplete
             // compressed messages still advance the receive timestamp above.
-            if (hasPong && pingSentAt !== undefined) {
-              const suspendedSinceTick =
-                Number(receivedAt - watchdogTickAt) / 1_000_000 >= WATCHDOG_SUSPENSION_THRESHOLD_MS;
-              if (!suspendedSinceTick) {
-                const sampleMs = Number(receivedAt - pingSentAt) / 1_000_000;
-                network.observe(connection.httpBaseUrl, sampleMs);
-                pingRoundTrip = {
-                  milliseconds:
-                    pingRoundTrip === undefined
-                      ? sampleMs
-                      : 0.7 * pingRoundTrip.milliseconds + 0.3 * sampleMs,
-                  measuredAt: receivedAt,
-                };
+            if (hasPong) {
+              const sentAt = pingSentTimes.shift();
+              pingPending = pingSentTimes.length > 0;
+              if (sentAt !== undefined) {
+                const suspendedSinceTick =
+                  Number(receivedAt - watchdogTickAt) / 1_000_000 >=
+                  WATCHDOG_SUSPENSION_THRESHOLD_MS;
+                if (!suspendedSinceTick) {
+                  const sampleMs = Number(receivedAt - sentAt) / 1_000_000;
+                  network.observe(connection.httpBaseUrl, sampleMs);
+                  pingRoundTrip = {
+                    milliseconds:
+                      pingRoundTrip === undefined
+                        ? sampleMs
+                        : 0.7 * pingRoundTrip.milliseconds + 0.3 * sampleMs,
+                    measuredAt: receivedAt,
+                  };
+                }
               }
-              pingSentAt = undefined;
             }
             return responses;
           },
@@ -427,7 +476,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               "_tag" in value &&
               value._tag === "Ping"
             ) {
-              pingSentAt ??= clock.monotonicTimeNanosUnsafe();
+              pingPending = true;
+              if (pingSentTimes.length < MAX_TRACKED_PINGS) {
+                pingSentTimes.push(clock.monotonicTimeNanosUnsafe());
+              }
             }
             return parser.encode(value);
           },
@@ -501,7 +553,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       onConnect: Effect.gen(function* () {
         const openedAt = yield* Clock.monotonicTimeNanos;
         receivedAt = openedAt;
+        replyAt = openedAt;
         watchdogTickAt = openedAt;
+        pingPending = false;
+        pingSentTimes.length = 0;
         progress?.received();
         network.observe(connection.httpBaseUrl, Number(openedAt - openingAt) / 1_000_000);
         markLoad("socket.open");
@@ -690,7 +745,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         watchdogTickAt = now;
         const suspended = Number(now - sleptAt) / 1_000_000 >= WATCHDOG_SUSPENSION_THRESHOLD_MS;
         if (suspended) {
-          pingSentAt = undefined;
+          pingSentTimes.length = 0;
         }
         const budget = timeoutMs(Duration.toMillis(Duration.fromInputUnsafe(timings.pingTimeout)));
         if (Number(now - receivedAt) / 1_000_000 > budget) {
@@ -862,6 +917,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             }
             yield* PubSub.publish(serverConfigUpdates, buffered.value);
             if (buffered.value.event.type === "snapshot") {
+              replyAt = receivedAt;
               markLoad("config.snapshot", {
                 providers: buffered.value.event.config.providers.length,
                 unchanged: wireEvent.type === "snapshot" && wireEvent.snapshotUnchanged === true,
@@ -1038,6 +1094,17 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       openDurationMs: Deferred.await(connected),
       pingRoundTrip: Effect.sync(() => pingRoundTrip),
       receivedAt: Effect.sync(() => receivedAt),
+      // Count bulk stream downloads and partial replies as progress so a Pong
+      // queued behind a multi-MB chat on a slow link does not look silent, while
+      // small periodic pushes on a broken send path still expose a missed heartbeat.
+      // Count that from the unanswered heartbeat, not from the reply before it: when a
+      // healthy line gets a few seconds slower, text goes on arriving ahead of the Pong.
+      silenceSince: Effect.sync(() => {
+        if (!pingPending || receivedAt !== lastChunkAt) return receivedAt;
+        const askedAt = pingSentTimes[0];
+        if (askedAt === undefined || askedAt <= replyAt) return replyAt;
+        return askedAt < receivedAt ? askedAt : receivedAt;
+      }),
       rpcReceivedAt: Effect.sync(() => rpcReceivedAt),
       inboundFrames: Effect.sync(() => inboundFrames),
       awaitingReply: Effect.sync(() => awaitingReply),

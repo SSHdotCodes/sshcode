@@ -5,6 +5,7 @@ import { useEffect, useEffectEvent, useState } from "react";
 
 import { serverEnvironment } from "../../state/server";
 import { toastCommandFailure } from "../../state/commandFailureToast";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -24,7 +25,10 @@ const SIGNALS = [
 type SignalKey = (typeof SIGNALS)[number]["key"];
 
 /** The latest check for a signal; it describes the field only while `url` is still its value. */
-type EndpointCheck = { readonly url: string; readonly result: OtlpEndpointCheckResult | null };
+type EndpointCheck = {
+  readonly url: string;
+  readonly result: OtlpEndpointCheckResult | null | "failed";
+};
 
 const isHttpUrl = (url: string) => /^https?:\/\/./i.test(url);
 
@@ -33,6 +37,7 @@ function endpointStatus(url: string, check: EndpointCheck | undefined) {
   if (check?.url !== url) return { label: "Not checked", dot: "bg-muted-foreground/40" };
   const { result } = check;
   if (result === null) return { label: "Checking…", dot: "bg-warning" };
+  if (result === "failed") return { label: "Check failed", dot: "bg-destructive" };
   switch (result._tag) {
     case "Accepted":
       return { label: `Connected · ${Math.round(result.latencyMs)} ms`, dot: "bg-success" };
@@ -89,30 +94,32 @@ function TelemetryExportForm() {
   const changed = changedSignals.length > 0;
   const running = environment?.serverConfig?.observability;
 
-  const sendCheck = async (key: SignalKey, signal: OtlpSignal, url: string) => {
+  const sendCheck = async (key: SignalKey, signal: OtlpSignal, check: EndpointCheck) => {
     if (!environmentId) return;
+    const { url } = check;
     const response = await checkOtlpEndpoint({ environmentId, input: { signal, url } });
     // A newer check for the same field replaces this one.
     setChecks((previous) => {
-      if (previous[key]?.url !== url || previous[key].result !== null) return previous;
-      const next = { ...previous };
-      if (response._tag === "Success") next[key] = { url, result: response.value };
-      else delete next[key];
-      return next;
+      if (previous[key] !== check) return previous;
+      return {
+        ...previous,
+        [key]: { url, result: response._tag === "Success" ? response.value : "failed" },
+      };
     });
   };
 
   const checkEndpoint = (key: SignalKey, signal: OtlpSignal, url: string) => {
     if (!isHttpUrl(url)) return;
-    setChecks((previous) => ({ ...previous, [key]: { url, result: null } }));
-    void sendCheck(key, signal, url);
+    const check = { url, result: null };
+    setChecks((previous) => ({ ...previous, [key]: check }));
+    void sendCheck(key, signal, check);
   };
 
   // Sends checks still pending, such as the saved endpoints' when the form opens.
   const sendPendingChecks = useEffectEvent(() => {
     for (const { key, signal } of SIGNALS) {
       const check = checks[key];
-      if (check?.result === null) void sendCheck(key, signal, check.url);
+      if (check?.result === null) void sendCheck(key, signal, check);
     }
   });
   useEffect(() => {
@@ -143,8 +150,11 @@ function TelemetryExportForm() {
             if (result._tag === "Success") {
               setDraft({});
               setMessage("Saved. Restart the server to apply.");
+            } else if (settingSaveFailure(result.cause) === null) {
+              setMessage("Save not confirmed. Check the endpoints before trying again.");
+            } else {
+              toastCommandFailure(result, "Could not save the export endpoints");
             }
-            toastCommandFailure(result, "Could not save the export endpoints");
           } finally {
             setSaving(false);
           }
@@ -202,7 +212,9 @@ function TelemetryExportForm() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!isHttpUrl(url) || checks[key]?.result === null}
+                    disabled={
+                      !isHttpUrl(url) || (checks[key]?.url === url && checks[key].result === null)
+                    }
                     onClick={() => void checkEndpoint(key, signal, url)}
                   >
                     Test

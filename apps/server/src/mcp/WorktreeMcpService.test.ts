@@ -16,6 +16,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -103,6 +104,8 @@ interface HarnessOptions {
   readonly origin?: "missing" | "without-branch";
   readonly setupScript?: "started" | "no-script" | "fails" | "dies";
   readonly dispatchFails?: boolean;
+  readonly afterDispatchFailure?: "committed" | "adopted" | "unreadable" | "deleted";
+  readonly adoptedPath?: string;
   readonly dispatchDies?: boolean;
   readonly dispatchInterrupts?: boolean;
   readonly dispatchGate?: Effect.Effect<void>;
@@ -159,6 +162,24 @@ const makeHarness = (options: HarnessOptions = {}) => {
     );
   });
   const getThreadRecords = vi.fn((id: ThreadId) => {
+    if (options.afterDispatchFailure && dispatch.mock.calls.length > 0) {
+      if (options.afterDispatchFailure === "unreadable")
+        return Effect.fail(new OrchestratorProjectionError({ threadId: id }));
+      if (options.afterDispatchFailure === "deleted")
+        return Effect.succeed(
+          makeProjection({
+            ...thread,
+            deletedAt: "2026-01-01T00:00:00.000Z",
+            worktreePath: null,
+          }),
+        );
+      return Effect.succeed(
+        makeProjection({
+          ...thread,
+          worktreePath: options.adoptedPath ?? "/worktrees/project/adopted",
+        }),
+      );
+    }
     if (options.threadReadError === "dispatch") {
       return Effect.fail(
         new OrchestratorDispatchError({
@@ -367,6 +388,12 @@ const makeHarness = (options: HarnessOptions = {}) => {
       Layer.mergeAll(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           dispatch,
+          hasReceipt: (id, opts) =>
+            Effect.succeed(
+              opts?.acceptedOnly === true &&
+                (dispatch.mock.calls[0]?.[0] as { commandId?: CommandId })?.commandId === id &&
+                options.afterDispatchFailure === "committed",
+            ),
           getThreadRecords,
           sendToThread,
         } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
@@ -925,6 +952,63 @@ describe("t3_worktree_handoff", () => {
     });
   });
 
+  it.effect.each(["committed", "adopted", "unreadable"] as const)(
+    "keeps the checkout if binding fails after dispatch and the thread is %s",
+    (afterDispatchFailure) =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ dispatchFails: true, afterDispatchFailure });
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "adopted", continuationPrompt: "Continue" }),
+        );
+        expect(harness.removeWorktree).not.toHaveBeenCalled();
+        expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
+        if (afterDispatchFailure === "committed") {
+          expect(Exit.isSuccess(exit) && exit.value.continuation.status).toBe("scheduled");
+          expect(harness.sendToThread).toHaveBeenCalledTimes(1);
+        } else {
+          expectTypedFailure(exit, {
+            code: afterDispatchFailure === "adopted" ? "already_in_worktree" : "operation_failed",
+            message: expect.stringContaining("/worktrees/project/adopted"),
+          });
+          expect(harness.sendToThread).not.toHaveBeenCalled();
+        }
+      }),
+  );
+
+  it.effect("removes the unused worktree if the thread was deleted before dispatch", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({ dispatchFails: true, afterDispatchFailure: "deleted" });
+      const exit = yield* Effect.exit(runHandoff(harness, { branch: "deleted-race" }));
+      expectTypedFailure(exit, { code: "thread_not_found" });
+      expect(harness.removeWorktree).toHaveBeenCalledWith({
+        cwd: workspaceRoot,
+        path: "/worktrees/project/deleted-race",
+        force: true,
+      });
+    }),
+  );
+
+  it.effect("keeps an adopted worktree when bound through a symlinked path", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "worktree-symlink-" });
+      const realWt = path.join(dir, "real-wt");
+      const linkWt = path.join(dir, "link-wt");
+      yield* fs.makeDirectory(realWt);
+      yield* fs.symlink(realWt, linkWt);
+      const harness = makeHarness({
+        dispatchFails: true,
+        afterDispatchFailure: "adopted",
+        adoptedPath: realWt,
+      });
+      const exit = yield* Effect.exit(runHandoff(harness, { branch: "symlinked", path: linkWt }));
+      expectTypedFailure(exit, { code: "already_in_worktree" });
+      expect(harness.removeWorktree).not.toHaveBeenCalled();
+      expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("removes the created worktree when the thread update dies with a defect", () => {
     const harness = makeHarness({ dispatchDies: true });
     return Effect.gen(function* () {
@@ -1033,6 +1117,25 @@ describe("t3_worktree_handoff", () => {
       // The setup script must also survive the pending interrupt; otherwise
       // the continuation run starts in a worktree that was never set up.
       expect(harness.runForThread).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it.effect.each([
+    {
+      options: { threadArchivedOnRecheck: true, removeWorktreeFails: true },
+      check: "/worktrees/project/leftover",
+    },
+    {
+      options: { createWorktreeFails: "after-claim", removeWorktreeFails: true },
+      check: "/worktrees/project/leftover",
+    },
+    { options: { dispatchFails: true, deleteLocalBranchFails: true }, check: "branch leftover" },
+  ] as const)("reports incomplete cleanup after a failed handoff %#", ({ options, check }) =>
+    Effect.gen(function* () {
+      const harness = makeHarness(options);
+      const error = yield* runHandoff(harness, { branch: "leftover" }).pipe(Effect.flip);
+      expect(error.message).toContain(check);
+      expect(error.message).not.toContain("was rolled back");
     }),
   );
 

@@ -859,18 +859,24 @@ describe("AgentScope service", () => {
           const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
           const unit = unitOf(agent);
           exitedAgent(units, cgroupRoot, agent, { populated: true, oomKills: undefined });
-          const ending = yield* Effect.forkChild(scope.end!(unit), { startImmediately: true });
-          const nextTurn = Effect.promise(() => new Promise((resolve) => setImmediate(resolve)));
-          for (let turn = 0; turn < 5_000 && calls.at(-1)?.[1] !== "kill"; turn++) yield* nextTurn;
-          expect(calls).toContainEqual(["--user", "kill", "--signal=SIGKILL", unit]);
           if (dies)
-            exitedAgent(units, cgroupRoot, agent, { populated: false, oomKills: undefined });
-          // The files are read for real, so give each step its turn.
-          for (let step = 0; step < 5_000 && ending.pollUnsafe() === undefined; step++) {
-            yield* TestClock.adjust("50 millis");
-            yield* nextTurn;
-          }
-          expect(yield* Fiber.join(ending)).toBe(dies);
+            units.get(unit)!.onKill = () =>
+              exitedAgent(units, cgroupRoot, agent, { populated: false, oomKills: undefined });
+          // Only the poll delay consumes simulated time. The cgroup files are read for real.
+          const clock = yield* Clock.Clock;
+          const ended = yield* scope.end!(unit).pipe(
+            Effect.provideService(Clock.Clock, {
+              ...clock,
+              sleep: (duration) =>
+                Duration.toMillis(duration) === 50
+                  ? TestClock.adjust(duration)
+                  : clock.sleep(duration),
+            }),
+          );
+          const kills = calls.filter(([, verb]) => verb === "kill");
+          expect(kills).toContainEqual(["--user", "kill", "--signal=SIGKILL", unit]);
+          if (dies) expect(kills).toHaveLength(1);
+          expect(ended).toBe(dies);
         }),
       { shared: true },
     ),

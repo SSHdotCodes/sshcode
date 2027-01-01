@@ -1158,8 +1158,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         ),
       });
     }).pipe(
-      Effect.catch(() =>
-        Effect.logDebug("Could not prune managed ACP Registry releases").pipe(Effect.as(null)),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not look for old versions of an agent", { agentId, cause }).pipe(
+          Effect.as(null),
+        ),
       ),
     );
 

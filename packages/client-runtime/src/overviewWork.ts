@@ -7,7 +7,7 @@ import type {
   ThreadCatchUpInput,
 } from "@t3tools/contracts";
 import { messagePreviewExcerpt } from "@t3tools/shared/messagePreview";
-import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+import { formatLocalClockTime, formatLocalComingTime } from "@t3tools/shared/liveProgress";
 import * as DateTime from "effect/DateTime";
 import type { NeedsYouRow } from "./needsYou.ts";
 import { chatIsUnread } from "./state/chatOrder.ts";
@@ -196,7 +196,7 @@ export function overviewWork(
     if (stage) status.push(stage.title);
     if (typeof progress?.percent === "number") status.push(Math.round(progress.percent) + "%");
     if (progress?.etaAt && progress.etaAt > now)
-      status.push("ETA " + formatLocalClockTime(progress.etaAt));
+      status.push("ETA " + formatLocalComingTime(progress.etaAt, now));
     if (children) {
       if (agents.done && !agents.issues && !agents.paused && agents.running === children) {
         status.push(agents.done + "/" + (agents.done + children) + " subagents done");

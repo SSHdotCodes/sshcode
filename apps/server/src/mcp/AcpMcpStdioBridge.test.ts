@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   AcpMcpBridgeError,
@@ -287,6 +288,55 @@ describe("AcpMcpStdioBridge", () => {
     }
   });
 
+  it.effect("keeps using a server that refuses the note after initialize", () =>
+    Effect.gen(function* () {
+      const input = new NodeStream.PassThrough();
+      const output = new NodeStream.PassThrough();
+      const written: Array<string> = [];
+      output.on("data", (chunk) => written.push(String(chunk)));
+      for (const message of [
+        { jsonrpc: "2.0", id: 1, method: "initialize" },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      ])
+        input.write(`${JSON.stringify(message)}\n`);
+      input.end();
+      yield* runAcpMcpStdioBridge({
+        endpoint: "https://mcp.user.test/mcp",
+        authorization: "",
+        input,
+        output,
+        fetchImplementation: async (_url, init) => {
+          const { id } = JSON.parse(String(init?.body)) as { readonly id?: number };
+          return id === undefined
+            ? new Response("no", { status: 400 })
+            : Response.json({ jsonrpc: "2.0", id, result: {} });
+        },
+      });
+      const answers = written.join("").trim().split("\n");
+      expect(answers.map((line) => JSON.parse(line))).toEqual([
+        { jsonrpc: "2.0", id: 1, result: {} },
+        { jsonrpc: "2.0", id: 2, result: {} },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    ["an empty error beside the result", (id: number) => ({ id, result: {}, error: null })],
+    ["the request's number as text", (id: number) => ({ id: String(id), result: {} })],
+  ] as const)("keeps using a server that answers with %s", ([, answer]) =>
+    Effect.gen(function* () {
+      const { input, requests, written, bridge } = makeHarness(async (request) => {
+        const { id } = (await request.json()) as { id: number };
+        return Response.json(answer(id));
+      });
+      input.end('{"id":1,"method":"initialize"}\n{"id":2,"method":"tools/call"}\n');
+      yield* bridge;
+      expect(requests).toHaveLength(2);
+      expect(written.map((line) => JSON.parse(line))).toEqual([answer(1), answer(2)]);
+    }),
+  );
+
   it.effect("calls one tool through a fresh authenticated MCP session", () =>
     Effect.gen(function* () {
       const requests: Array<{ readonly body: unknown; readonly headers: Headers }> = [];
@@ -415,6 +465,67 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
+  it.effect("an unresponsive DELETE cannot block a fresh session", () =>
+    Effect.gen(function* () {
+      const closing = yield* Deferred.make<AbortSignal>();
+      const { input, written, bridge } = makeHarness(async (request) => {
+        if (request.method === "DELETE") {
+          Deferred.doneUnsafe(closing, Effect.succeed(request.signal));
+          return new Promise<Response>(() => {});
+        }
+        const { id } = (await request.json()) as { id: number };
+        return Response.json({ id, result: {} }, { headers: { "mcp-session-id": String(id) } });
+      });
+      const fiber = yield* Effect.forkChild(bridge);
+      input.end('{"id":1,"method":"initialize"}\n{"id":2,"method":"initialize"}\n');
+      const signal = yield* Deferred.await(closing);
+      yield* TestClock.adjust("2 seconds");
+      expect(signal.aborted).toBe(true);
+      yield* Fiber.join(fiber);
+      expect(written.map((line) => JSON.parse(line).id)).toEqual([1, 2]);
+    }),
+  );
+
+  it.effect("a silent handshake releases queued requests without sending them", () =>
+    Effect.gen(function* () {
+      const starting = yield* Deferred.make<AbortSignal>();
+      const { input, requests, written, bridge } = makeHarness((request) => {
+        Deferred.doneUnsafe(starting, Effect.succeed(request.signal));
+        return new Promise<Response>(() => {});
+      });
+      const fiber = yield* Effect.forkChild(bridge);
+      input.end('{"id":1,"method":"initialize"}\n{"id":2,"method":"tools/call"}\n');
+      const signal = yield* Deferred.await(starting);
+      yield* TestClock.adjust("60 seconds");
+      expect(signal.aborted).toBe(true);
+      yield* Fiber.join(fiber);
+      expect(requests).toHaveLength(1);
+      expect(written.map((line) => JSON.parse(line))).toMatchObject([
+        { id: 1, error: { message: expect.stringContaining("60 seconds") } },
+        { id: 2, error: { message: expect.stringContaining("not sent") } },
+      ]);
+    }),
+  );
+
+  it.effect("the discovery deadline never cuts off a running tool", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<AbortSignal>();
+      const result = Promise.withResolvers<Response>();
+      const { input, written, bridge } = makeHarness((request) => {
+        Deferred.doneUnsafe(started, Effect.succeed(request.signal));
+        return result.promise;
+      });
+      const fiber = yield* Effect.forkChild(bridge);
+      input.end('{"id":7,"method":"tools/call"}\n');
+      const signal = yield* Deferred.await(started);
+      yield* TestClock.adjust("1 hour");
+      expect(signal.aborted).toBe(false);
+      result.resolve(Response.json({ id: 7, result: { sent: true } }));
+      yield* Fiber.join(fiber);
+      expect(written.map((line) => JSON.parse(line))).toEqual([{ id: 7, result: { sent: true } }]);
+    }),
+  );
+
   it.effect("acknowledges notifications silently and synthesizes errors for failed requests", () =>
     Effect.gen(function* () {
       let call = 0;
@@ -484,6 +595,136 @@ describe("AcpMcpStdioBridge", () => {
       expect(requests.map((request) => request.body)).toEqual([message]);
       expect(written.map((chunk) => JSON.parse(chunk))).toEqual([
         { jsonrpc: "2.0", id: 4, result: { ok: true } },
+      ]);
+    }),
+  );
+
+  it.effect(
+    "a broken stream after a reply cannot turn a completed tool into a second, failed reply",
+    () =>
+      Effect.gen(function* () {
+        const { input, written, bridge } = makeHarness(
+          () =>
+            new Response(
+              'data: {"id":7,"method":"ping"}\n\ndata: {"id":7,"result":{"sent":true}}\n\ndata: oops\n\n',
+              { headers: { "content-type": "text/event-stream" } },
+            ),
+        );
+        input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+        yield* bridge;
+        expect(written.map((line) => JSON.parse(line))).toEqual([
+          { id: 7, method: "ping" },
+          { id: 7, result: { sent: true } },
+        ]);
+      }),
+  );
+
+  it.effect("returns a terminal tool's answer even if the server never closes its stream", () =>
+    Effect.gen(function* () {
+      let cancelled = false;
+      const result = yield* callAcpMcpTool({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        tool: "t3_thread_send",
+        arguments: {},
+        fetchImplementation: async (_url, init) => {
+          const { id, method } = JSON.parse(String(init?.body));
+          if (method === "initialize") return Response.json({ id, result: {} });
+          if (method !== "tools/call") return new Response(null, { status: 202 });
+          return new Response(
+            new ReadableStream({
+              start: (controller) => {
+                const batch = [
+                  { method: "notifications/progress" },
+                  { id, result: { sent: true } },
+                ];
+                controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(batch)}\n\n`));
+              },
+              cancel: () => {
+                cancelled = true;
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        },
+      });
+      expect(result).toEqual({ sent: true });
+      expect(cancelled).toBe(true);
+    }),
+  );
+
+  it.effect.each([
+    { code: "ENOTFOUND", expected: "Could not connect" },
+    { code: "ECONNREFUSED", expected: "Could not connect" },
+    { code: "ECONNRESET", expected: "Check what went through" },
+    { code: "ETIMEDOUT", expected: "Check what went through" },
+  ])("distinguishes $code at a tool call from a lost reply", ({ code, expected }) =>
+    Effect.gen(function* () {
+      const cause = new TypeError("fetch failed", { cause: Object.assign(new Error(), { code }) });
+      const { input, written, bridge } = makeHarness(() => Promise.reject(cause));
+      input.end('{"id":7,"method":"tools/call"}\n');
+      yield* bridge;
+      expect(JSON.parse(written[0]!).error.message).toContain(expected);
+
+      const error = yield* callAcpMcpTool({
+        endpoint: "https://tools.example.test/mcp",
+        authorization: "",
+        tool: "write",
+        arguments: {},
+        fetchImplementation: async (_url, init) => {
+          const { id, method } = JSON.parse(String(init?.body));
+          if (method === "initialize") return Response.json({ id, result: {} });
+          if (method !== "tools/call") return new Response(null, { status: 202 });
+          throw cause;
+        },
+      }).pipe(Effect.asVoid, Effect.flip);
+      expect(error.message).toContain(expected);
+      expect(error.cause).toBe(cause);
+    }),
+  );
+
+  it.effect("an unreadable reply cannot say that the send failed or send again", () =>
+    Effect.gen(function* () {
+      const { input, written, requests, bridge } = makeHarness(() => new Response("broken"));
+      input.end('{"id":7,"method":"tools/call"}\n');
+      yield* bridge;
+      expect(requests).toHaveLength(1);
+      expect(JSON.parse(written[0]!).error.message).toContain("Check what went through");
+
+      let sends = 0;
+      const disconnected = new Error("Connection closed");
+      const error = yield* callAcpMcpTool({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer bridge-test",
+        tool: "t3_thread_send",
+        arguments: {},
+        fetchImplementation: async (_url, init) => {
+          const { id, method } = JSON.parse(String(init?.body));
+          if (method === "initialize") return Response.json({ id, result: {} });
+          if (method !== "tools/call") return new Response(null, { status: 202 });
+          sends++;
+          throw disconnected;
+        },
+      }).pipe(Effect.asVoid, Effect.flip);
+      expect(sends).toBe(1);
+      expect(error.cause).toBe(disconnected);
+      expect(error.message).toContain("Check what went through");
+    }),
+  );
+
+  it.effect("says a tool is unconfirmed when only progress arrived before disconnect", () =>
+    Effect.gen(function* () {
+      const { input, written, bridge } = makeHarness(
+        () =>
+          new Response('data: {"method":"notifications/progress"}\n\n', {
+            headers: { "content-type": "text/event-stream" },
+          }),
+      );
+      input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+      yield* bridge;
+      expect(written.map((line) => JSON.parse(line))).toMatchObject([
+        { method: "notifications/progress" },
+        { id: 7, error: { message: expect.stringContaining("Check") } },
       ]);
     }),
   );
@@ -711,6 +952,37 @@ describe("AcpMcpStdioBridge", () => {
 
       expect(result).toEqual({ content: [] });
       expect(sent).toContainEqual({ jsonrpc: "2.0", id: "server-ping", result: {} });
+    }),
+  );
+
+  it.effect("ends a live agent's tool requests when the agent closes stdin", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<AbortSignal | undefined>();
+      const input = new NodeStream.PassThrough();
+      const written: string[] = [];
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "https://tools.example.test/mcp",
+        authorization: "",
+        input,
+        shutdownOnEof: true,
+        output: { write: (line) => written.push(line) },
+        fetchImplementation: pendingFetch(started),
+      }).pipe(Effect.forkChild);
+      input.write('{"id":7,"method":"tools/call"}\n');
+      const signal = yield* Deferred.await(started);
+      yield* TestClock.adjust("1 hour");
+      expect(signal?.aborted).toBe(false);
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            input.once("end", resolve);
+            input.end();
+          }),
+      );
+      yield* TestClock.adjust("2 seconds");
+      expect(signal?.aborted).toBe(true);
+      yield* Fiber.join(fiber);
+      expect(written).toEqual([]);
     }),
   );
 

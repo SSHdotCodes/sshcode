@@ -14,6 +14,7 @@ import {
   dynamicToolTitle,
   formatReadToolLabel,
   formatSearchToolLabel,
+  searchResultPreview,
 } from "@t3tools/shared/toolActivity";
 import { answerMcpElicitation } from "../../provider/mcpElicitation.ts";
 import { withoutClaudeMemoryMarks } from "../../provider/replyMarks.ts";
@@ -32,30 +33,29 @@ import {
   claudeReportedContextWindow,
   normalizeClaudeTurnTokenUsage,
 } from "../../provider/ClaudeTurnTokenUsage.ts";
-import {
-  type HookCallback,
-  type CanUseTool,
-  type EffortLevel,
-  type ForkSessionOptions,
-  type ForkSessionResult,
-  getSessionMessages,
-  getSubagentMessages,
-  query,
-  type Options as ClaudeQueryOptions,
-  type PermissionMode,
-  type PermissionResult,
-  type PermissionUpdate,
-  type Query as ClaudeQuery,
-  type Settings as ClaudeSdkSettings,
-  type SpawnOptions as ClaudeSpawnOptions,
-  type SpawnedProcess as ClaudeSpawnedProcess,
-  type SDKAssistantMessage,
-  type SDKMessage,
-  type SDKRateLimitInfo,
-  type SDKResultMessage,
-  type SDKTaskNotificationMessage,
-  type SDKUserMessage,
+import type {
+  HookCallback,
+  StopHookInput,
+  CanUseTool,
+  EffortLevel,
+  ForkSessionOptions,
+  ForkSessionResult,
+  Options as ClaudeQueryOptions,
+  PermissionMode,
+  PermissionResult,
+  PermissionUpdate,
+  Query as ClaudeQuery,
+  Settings as ClaudeSdkSettings,
+  SpawnOptions as ClaudeSpawnOptions,
+  SpawnedProcess as ClaudeSpawnedProcess,
+  SDKAssistantMessage,
+  SDKMessage,
+  SDKRateLimitInfo,
+  SDKResultMessage,
+  SDKTaskNotificationMessage,
+  SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import { loadClaudeSdk } from "../../provider/claudeSdk.ts";
 import type {
   AskUserQuestionInput,
   WebSearchOutput,
@@ -132,6 +132,8 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import { ClaudeKeepWarmSkip } from "../ClaudeKeepWarm.ts";
+import { nextCronRun } from "../../scheduling/nextCronRun.ts";
+import type { ClaudeTimerProcess } from "../ClaudeTimers.ts";
 import { isProviderStartedTurn } from "../NotificationMailbox.ts";
 import { claudeKeepWarmRateLimitBlock, claudeKeepWarmUsageDelta } from "./ClaudeKeepWarmUsage.ts";
 import * as Context from "effect/Context";
@@ -699,6 +701,8 @@ export type ClaudeAgentSdkQueryOptions = Omit<
 } & ClaudeAgentSdkThreadIdentity;
 
 export interface ClaudeAgentSdkQueryOpenInput {
+  /** The CLI's restored timers are available before the first Stop hook. */
+  readonly onInitialize?: (response: unknown) => void;
   /** A helper process beside the thread's agent: Force stop and OOM reports keep the agent's. */
   readonly untracked?: true;
   readonly options: ClaudeAgentSdkQueryOptions;
@@ -1332,10 +1336,12 @@ export const layerQueryRunner: Layer.Layer<
       return yield* Effect.gen(function* () {
         const held = yield* configDir === undefined
           ? Effect.tryPromise({
-              try: async () =>
-                (await getSessionMessages(sessionId, dir)).some(
+              try: async () => {
+                const { getSessionMessages } = await loadClaudeSdk();
+                return (await getSessionMessages(sessionId, dir)).some(
                   (message) => message.uuid === resumeSessionAt,
-                ),
+                );
+              },
               catch: (cause) => queryRunnerError(cause, "getSessionMessages"),
             })
           : readClaudeAccountHistory(configDir, "holdsMessage", sessionId, {
@@ -1408,6 +1414,10 @@ export const layerQueryRunner: Layer.Layer<
       allocateSessionId,
       open: withStartupRetry(
         Effect.fnUntraced(function* (input: ClaudeAgentSdkQueryOpenInput) {
+          const { query } = yield* Effect.tryPromise({
+            try: loadClaudeSdk,
+            catch: (cause) => queryRunnerError(cause, "query"),
+          });
           const protocolLogger = makeClaudeAgentSdkProtocolLogger({
             nativeEventLogger,
             threadId: input.threadId,
@@ -1676,6 +1686,12 @@ export const layerQueryRunner: Layer.Layer<
             ),
           );
 
+          if (input.onInitialize) {
+            // The SDK caches this promise. No second control request or delay to the first prompt.
+            void queryRuntime
+              .initializationResult()
+              .then(input.onInitialize, () => input.onInitialize?.(undefined));
+          }
           const readPlanUsage = () =>
             queryRuntime.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
               skipBehaviors: true,
@@ -1989,13 +2005,14 @@ export const layerQueryRunner: Layer.Layer<
           const options = input.dir === null ? {} : { dir: input.dir };
           const toolUseId = yield* input.configDir === undefined
             ? Effect.tryPromise({
-                try: async () =>
-                  (
-                    await getSubagentMessages(input.sessionId, input.agentId, {
-                      ...options,
-                      limit: 1,
-                    })
-                  )[0]?.parent_tool_use_id ?? null,
+                try: async () => {
+                  const { getSubagentMessages } = await loadClaudeSdk();
+                  const messages = await getSubagentMessages(input.sessionId, input.agentId, {
+                    ...options,
+                    limit: 1,
+                  });
+                  return messages[0]?.parent_tool_use_id ?? null;
+                },
                 catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
               })
             : readClaudeAccountHistory(
@@ -2217,6 +2234,45 @@ function withoutBackgroundCommandLimit(environment: NodeJS.ProcessEnv): NodeJS.P
     BASH_MAX_TIMEOUT_MS: longestTimeoutMs,
     ...environment,
   };
+}
+
+const isSessionCrons = Schema.is(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.NonEmptyString,
+      schedule: Schema.String,
+      recurring: Schema.Boolean,
+      prompt: Schema.String,
+    }),
+  ),
+);
+
+/**
+ * The timers of a Stop hook, which cuts a prompt after 1,000 characters. `prompts` are the whole
+ * ones. One whose next time Claude leaves out is read from its cron fields.
+ */
+function claudeTimers(
+  crons: Readonly<NonNullable<StopHookInput["session_crons"]>>,
+  prompts: ReadonlySet<string>,
+  nowMs: number,
+): ReadonlyArray<ProviderAdapter.ProviderSessionTimer> {
+  return crons.flatMap((cron) => {
+    const due = field(cron, "next_fire_at");
+    const at = typeof due === "number" ? due : nextCronRun(cron.schedule, nowMs);
+    const cut = /^([^]*)… \[\+\d+ chars\]$/.exec(cron.prompt)?.[1];
+    const whole = cut === undefined ? undefined : [...prompts].find((text) => text.startsWith(cut));
+    return at === null
+      ? []
+      : [
+          {
+            id: cron.id,
+            at,
+            prompt: whole ?? cron.prompt,
+            ...(cron.recurring ? { repeats: cron.schedule } : {}),
+            ...(field(cron, "loop") === true ? { wakeup: true as const } : {}),
+          },
+        ];
+  });
 }
 
 // Settings > Agents Subagents = None turns off Claude Code's native Agent tool too.
@@ -3507,6 +3563,7 @@ function jsonStringifyForTool(value: unknown): string {
 }
 
 function commandInputFromClaudeTool(toolName: string, input: ClaudeNativeToolInput): string {
+  if (input.type === "record" && Object.keys(input.value).length === 0) return "";
   return (
     firstStringInputField(input, ["command", "cmd", "script"]) ??
     `${toolName}: ${jsonStringifyForTool(claudeNativeToolInputValue(input))}`
@@ -3953,8 +4010,6 @@ function isClaudeSubagentAsyncLaunchAck(output: ClaudeNativeToolOutput): boolean
     .replace(CLAUDE_TOOLS_USED_NOTE, "")
     .startsWith("Async agent launched successfully.");
 }
-
-const WEB_FETCH_SNIPPET_MAX_CHARS = 8_000;
 
 function webSearchPatternsFromClaudeTool(input: {
   readonly toolInput: ClaudeNativeToolInput;
@@ -5320,6 +5375,9 @@ interface ClaudeLiveQueryContext {
   readonly openedPermissionMode: PermissionMode;
   permissionMode: PermissionMode;
   readonly sessionCronStarts: () => ReadonlyMap<string, number>;
+  readonly timers: ReturnType<ProviderAdapter.ProviderSessionTimers["open"]> | undefined;
+  /** The long prompts this process was told to send itself later. */
+  readonly timerPrompts: Set<string>;
   // Stop, rollback or fork is closing this process; its work is ending.
   stopping: boolean;
   // Registry entries still running when this process opened. Their process
@@ -7502,6 +7560,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ...itemBase,
                   type: "command_execution",
                   input: commandInputFromClaudeTool(input.toolName, input.toolInput),
+                  // A foreground result without is_error can quote errors from a file or log.
+                  // The acknowledgement of a background command says nothing about its outcome.
+                  ...(input.status === "completed" &&
+                  input.toolNonExecutionKind === undefined &&
+                  field(nativeToolInput, "run_in_background") !== true &&
+                  field(outputValue, "backgroundTaskId") === undefined &&
+                  field(outputValue, "interrupted") !== true
+                    ? { outputIndicatesFailure: false }
+                    : {}),
                   ...(outputText.length === 0 ? {} : { output: outputText }),
                 }
               : itemType === "file_change"
@@ -7528,7 +7595,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                               results: [
                                 {
                                   ...(webFetchUrl === undefined ? {} : { url: webFetchUrl }),
-                                  snippet: outputText.slice(0, WEB_FETCH_SNIPPET_MAX_CHARS),
+                                  snippet: searchResultPreview(outputText),
                                 },
                               ],
                             }
@@ -11812,6 +11879,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             )
               continue;
             const nativeToolInput = claudeNativeToolInputFromUnknown(toolUse.input);
+            if (
+              toolUse.name === "ScheduleWakeup" &&
+              inputRecordValue(nativeToolInput, "stop") === true
+            )
+              liveQuery.timers?.stopWakeup();
+            if (toolUse.name === "ScheduleWakeup" || toolUse.name === "CronCreate") {
+              const prompt = inputRecordValue(nativeToolInput, "prompt");
+              if (typeof prompt === "string" && prompt.length > 1_000)
+                liveQuery.timerPrompts.add(prompt);
+            }
             if (toolUse.name === "Agent") {
               rememberClaudeSubagentLaunch(
                 subagentModelCatalog,
@@ -13482,19 +13559,60 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const program = readProgram();
           // CronCreate and /loop jobs belong to this CLI process. Stop reports a full snapshot.
           let sessionCronStarts = new Map<string, number>();
+          const timerPrompts = new Set<string>();
+          const timers: ClaudeTimerProcess | undefined = input.timers?.open({
+            threadId: input.threadId,
+            resumes: shouldResume,
+            nowMs: yield* Clock.currentTimeMillis,
+          });
+          const report = (crons: Readonly<NonNullable<StopHookInput["session_crons"]>>) => {
+            const now = clock.currentTimeMillisUnsafe();
+            timers?.report(claudeTimers(crons, timerPrompts, now));
+            sessionCronStarts = new Map(
+              crons.map(({ id }) => [id, sessionCronStarts.get(id) ?? now]),
+            );
+          };
+          let restored = shouldResume ? timers?.beginRestore?.() : undefined;
+          const onInitialize = (response: unknown) => {
+            if (!restored) return;
+            restored(clock.currentTimeMillisUnsafe());
+            restored = undefined;
+            const crons = field(field(response, "work_in_flight"), "session_cron_list");
+            if (isSessionCrons(crons)) report(crons);
+          };
           const onStop: HookCallback = (event) => {
             if (event.hook_event_name === "Stop" && event.session_crons !== undefined) {
-              sessionCronStarts = new Map(
-                event.session_crons.map(({ id }) => [
-                  id,
-                  sessionCronStarts.get(id) ?? clock.currentTimeMillisUnsafe(),
-                ]),
-              );
+              restored = undefined;
+              report(event.session_crons);
+              if (timers?.saved) return runPromise(Effect.as(timers.saved, {}));
             }
             return Promise.resolve({});
           };
+          // A crash can come before the next Stop snapshot. Only count successful deletions
+          // and native scheduler fires, never a regular prompt with the same text.
+          const onTimer: HookCallback = async (event) => {
+            if (!timers) return {};
+            if (event.hook_event_name === "PostToolUse" && event.tool_name === "CronDelete") {
+              const id = text(field(event.tool_input, "id"));
+              if (!id) return {};
+              timers.deleted?.(id);
+              sessionCronStarts.delete(id);
+            } else if (event.hook_event_name === "UserPromptSubmit") {
+              if (event.source === "loop_wakeup") timers.stopWakeup();
+              else if (event.source === "schedule_wakeup")
+                timers.fired?.(event.prompt, clock.currentTimeMillisUnsafe());
+              else {
+                // Only a new prompt revives a forgotten process; an old native wake-up must not.
+                timers.used?.();
+                return {};
+              }
+            } else return {};
+            if (timers.saved) await runPromise(timers.saved);
+            return {};
+          };
           const querySession = yield* queryRunner
             .open({
+              ...(restored ? { onInitialize } : {}),
               threadId: turnInput.threadId,
               providerSessionId: input.providerSessionId,
               options: {
@@ -13502,10 +13620,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 hooks: {
                   ...queryOptions.hooks,
                   Stop: [...(queryOptions.hooks?.Stop ?? []), { hooks: [onStop] }],
+                  ...(timers
+                    ? {
+                        PostToolUse: [
+                          ...(queryOptions.hooks?.PostToolUse ?? []),
+                          { matcher: "^CronDelete$", hooks: [onTimer] },
+                        ],
+                        UserPromptSubmit: [
+                          ...(queryOptions.hooks?.UserPromptSubmit ?? []),
+                          { hooks: [onTimer] },
+                        ],
+                      }
+                    : {}),
                 },
               },
             })
             .pipe(
+              Effect.onError(() => Effect.sync(() => timers?.closed())),
               // An interrupted open leaves the old process just as dead.
               Effect.onError(() =>
                 // Same-native-thread replacement: the old process is already
@@ -13552,6 +13683,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             openedPermissionMode: queryOptions.permissionMode,
             permissionMode: queryOptions.permissionMode,
             sessionCronStarts: () => sessionCronStarts,
+            timers,
+            timerPrompts,
             stopping: false,
             subagentsFromEarlierProcesses: new Set(
               [...(yield* Ref.get(sessionSubagentsByTaskId)).values()].filter(
@@ -13749,6 +13882,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
               }),
             ),
+            Effect.ensuring(Effect.sync(() => timers?.closed())),
             Effect.ensuring(Deferred.succeed(closed, undefined)),
             // A plain prompt can attach immediately. Observe an already closed stream first.
             Effect.forkIn(sessionScope, { startImmediately: true }),
@@ -14153,6 +14287,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const currentTurn = yield* Ref.get(activeTurn);
             const requestedId = turnInput.providerThread.nativeThreadRef?.nativeId;
             const nativeThreadId = requestedId == null ? null : routingNativeThreadId(requestedId);
+            if (turnInput.cancelsWakes === true) input.timers?.forget(input.threadId);
             if (currentTurn === null && turnInput.requestRuntimeRestart === true) {
               // Stop after the turn settled. With no CLI process of this
               // native thread left, nothing it started is still running: its
@@ -14531,7 +14666,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           Effect.orElseSucceed(() => false),
         );
 
-        const readTranscriptTail = (transcriptPath: string, maxBytes: number) =>
+        const readTranscriptTail = (transcriptPath: string, maxBytes: number, keepLast = false) =>
           Effect.scoped(
             Effect.gen(function* () {
               const handle = yield* fileSystem.open(transcriptPath, { flag: "r" });
@@ -14542,11 +14677,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const start = cut ? size - maxBytes - 1 : 0;
               yield* handle.seek(BigInt(start), "start");
               const bytes = yield* handle.readAlloc(size - start);
-              const lines = (
-                Option.isSome(bytes) ? new TextDecoder().decode(bytes.value) : ""
-              ).split("\n");
+              if (Option.isNone(bytes) || (keepLast && bytes.value.length !== size - start))
+                return [];
+              const lines = new TextDecoder().decode(bytes.value).split("\n");
               // The last piece is empty or a line Claude is still writing.
-              lines.pop();
+              if (!keepLast) lines.pop();
               if (cut) lines.shift();
               return lines;
             }),
@@ -15614,6 +15749,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ),
               ),
           ),
+          hasRestartPrompt: ({ providerThread, previousNativeTurnId }) =>
+            Effect.gen(function* () {
+              // The running turn is published before the SDK takes its prompt. Only the
+              // exact previous answer still at the end proves the request is missing.
+              const id = providerThread.nativeThreadRef?.nativeId;
+              if (
+                !id ||
+                providerThread.nativeConversationHeadRef !== null ||
+                !previousNativeTurnId ||
+                isSyntheticClaudeTurnId(previousNativeTurnId)
+              )
+                return;
+              const file = yield* findClaudeTranscript(id, "history");
+              if (!file.path || file.status !== "present") return;
+              const lines = yield* readTranscriptTail(
+                file.path,
+                CLAUDE_TRANSCRIPT_TAIL_BYTES,
+                true,
+              );
+              for (let i = lines.length - 1; i >= 0; i--) {
+                const line = lines[i]!;
+                if (!line.trim()) continue;
+                const decoded = decodeClaudeTranscriptLine(line);
+                if (Option.isNone(decoded)) return;
+                const entry = decoded.value;
+                if (entry.type !== "assistant" && entry.type !== "user") continue;
+                if (entry.sessionId !== id || entry.isSidechain === true) return;
+                return entry.type !== "assistant" || entry.uuid !== previousNativeTurnId;
+              }
+            }).pipe(
+              Effect.timeout("5 seconds"),
+              Effect.orElseSucceed(() => undefined),
+            ),
           readThreadSnapshot: (snapshotInput) =>
             Effect.fail(
               new ProviderAdapter.ProviderAdapterReadThreadSnapshotError({
@@ -15641,6 +15809,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
               }
               yield* closeLiveQueryForNativeThread(nativeThreadId);
+              input.timers?.forget(input.threadId);
               const now = yield* DateTime.now;
 
               const canonical = canonicalProviderThread(rollbackInput.providerThread);

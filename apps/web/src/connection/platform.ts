@@ -30,7 +30,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { failureMessage } from "@t3tools/client-runtime/errors";
 import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
-import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
+import { EnvironmentRpcLabel, EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
 import { draftReceiptsKey } from "@t3tools/client-runtime/state/composer-sync";
 import {
   AuthStandardClientScopes,
@@ -1208,6 +1208,14 @@ export const layerEnvironmentOwnedDataCleanup = Layer.succeed(
   }),
 );
 
+// The displayed names depend on this layer. Look them up only when reporting a failure.
+const layerRpcLabel = Layer.succeed(EnvironmentRpcLabel, (id): Effect.Effect<string | undefined> =>
+  Effect.tryPromise(async () => {
+    const { displayLabelsAtom } = await import("../state/environmentLabels");
+    return appAtomRegistry.get(displayLabelsAtom).get(id);
+  }).pipe(Effect.catch(() => Effect.succeed(undefined))),
+);
+
 const layerRpcRequestObserver = Layer.succeed(
   EnvironmentRpcRequestObserver,
   EnvironmentRpcRequestObserver.of({
@@ -1230,6 +1238,7 @@ type ConnectionPlatformLayerSource =
   | typeof layerCapabilities
   | typeof layerPlatformConnectionSource
   | typeof layerEnvironmentOwnedDataCleanup
+  | typeof layerRpcLabel
   | typeof layerRpcRequestObserver;
 
 export const layer: Layer.Layer<
@@ -1255,5 +1264,6 @@ export const layer: Layer.Layer<
   layerCapabilities,
   layerPlatformConnectionSource,
   layerEnvironmentOwnedDataCleanup,
+  layerRpcLabel,
   layerRpcRequestObserver,
 );

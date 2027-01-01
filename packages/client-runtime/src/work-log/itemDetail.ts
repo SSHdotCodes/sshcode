@@ -1,4 +1,5 @@
 import type { AssetResource, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { readToolOutputImage, toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
@@ -212,9 +213,38 @@ function splitFileReadLines(text: string, expectedCount?: number): Array<string>
   return lines;
 }
 
-/** Extracts plain file text from structured provider file-read outputs that would otherwise print as JSON. */
-function structuredFileReadOutputText(output: unknown): string | null | undefined {
+/** Recognized provider results can carry plain text even without MCP content blocks. */
+function structuredToolOutputText({
+  output,
+  toolName,
+  status,
+}: Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>): string | null | undefined {
   if (!isRecord(output)) return undefined;
+  // Codex keeps the error beside any partial result, and prefers structuredContent on success.
+  if (
+    status === "failed" &&
+    typeof output.error === "string" &&
+    output.error.trim() &&
+    Object.keys(output).every((key) => key === "error" || key === "result")
+  ) {
+    const result = formatToolValue(output.result);
+    return result ? `${output.error}\n\n${result}` : output.error;
+  }
+  if (
+    typeof output.posts === "string" &&
+    Object.keys(output).length === 1 &&
+    resolveT3McpToolId(toolName) === "search_x"
+  ) {
+    return output.posts || null;
+  }
+  if (
+    typeof output.post === "string" &&
+    typeof output.url === "string" &&
+    Object.keys(output).length === 2 &&
+    resolveT3McpToolId(toolName) === "read_x_post"
+  ) {
+    return output.post.includes(output.url) ? output.post : `${output.post}\n\n${output.url}`;
+  }
   const file = isRecord(output.file) ? output.file : undefined;
   if (
     file &&
@@ -260,8 +290,8 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
     case "dynamic_tool":
       if (item.outputOmitted === true) return null;
       if (textFromBlocks(item.output, 0) === null) {
-        const fileText = structuredFileReadOutputText(item.output);
-        if (fileText !== undefined) return fileText;
+        const text = structuredToolOutputText(item);
+        if (text !== undefined) return text;
       }
       return formatToolValue(item.output, item.viewedImagePath !== undefined);
     case "file_search":

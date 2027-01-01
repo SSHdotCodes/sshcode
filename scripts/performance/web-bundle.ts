@@ -36,7 +36,7 @@ console.log(
   ),
 );
 
-// A shared shortcut or route can pull an entire settings page into every chat.
+// Shared shortcuts, unsaved work and dialog hosts must not pull entire features into startup.
 // Check the production chunks, since the router splits components during the build.
 for (const { file } of chunks) {
   const map = NodePath.join(directory, `${file}.map`);
@@ -46,7 +46,10 @@ for (const { file } of chunks) {
     if (
       /\/components\/settings\/(scopedSettings|settingsSearch|KeybindingsSettings\.logic|scheduledTasksSettings\.logic)\.ts$/.test(
         source,
-      )
+      ) ||
+      /\/components\/workflows\/(workflowGraph|workflowProposals)\.ts$/.test(source) ||
+      source.includes("/node_modules/roughjs/") ||
+      source.endsWith("/components/mcp/mcpApps.ts")
     ) {
       console.error(`Startup loads ${source} through ${file}`);
       process.exitCode = 1;

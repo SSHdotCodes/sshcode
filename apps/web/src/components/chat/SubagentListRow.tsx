@@ -97,19 +97,18 @@ export function SubagentListRowLink(
 ) {
   const { agent, rowEnvironmentId, title } = props;
   const elsewhere = rowEnvironmentId !== props.environmentId;
-  const otherComputer = useEnvironment(elsewhere ? rowEnvironmentId : null);
-  const label = otherComputer?.label;
-  const privateLabel = usePrivacyLabel();
-  const computer = label && privateLabel("Computer", rowEnvironmentId, label);
   const childRef = scopeThreadRef(rowEnvironmentId, props.threadId);
   const shell = useThreadShell(childRef);
   // A subagent the lead kept no record of still has its own chat's state and words.
   const status = agent?.status ?? recordlessStatus(props.status);
   const working = isActiveSubagentStatus(status);
-  // The lead's own computer being away is said once, above the message box.
+  const environment = useEnvironment(elsewhere || working ? rowEnvironmentId : null);
+  const label = elsewhere ? environment?.label : null;
+  const privateLabel = usePrivacyLabel();
+  const computer = label && privateLabel("Computer", rowEnvironmentId, label);
   const away =
     props.needsYou === null && agent?.usageLimitPause === undefined
-      ? subagentAwayLabel(status, otherComputer?.connection.phase)
+      ? subagentAwayLabel(status, environment?.connection.phase)
       : null;
   const childProject = useProject(
     shell === null ? null : { environmentId: rowEnvironmentId, projectId: shell.source.projectId },
@@ -127,6 +126,7 @@ export function SubagentListRowLink(
   );
   const line = subagentLine({
     status,
+    formatClockTime,
     needsYou: props.needsYou,
     usageLimitPause: agent?.usageLimitPause,
     away,

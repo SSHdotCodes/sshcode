@@ -12,7 +12,63 @@ import { draftFingerprint } from "@t3tools/shared/draftFingerprint";
 
 import { randomUUID } from "~/lib/utils";
 
-export const sendOnce = makeSendOnce(randomUUID);
+// Reloading a window can leave the draft but lose the id of a request already
+// on its way. Keep just fingerprints and ids in this window, never the words.
+function windowSender(key: string, rememberMs: number): ReturnType<typeof makeSendOnce> {
+  const sendOnce = makeSendOnce(
+    randomUUID,
+    {
+      load(since) {
+        const ids = new Map<string, string>();
+        try {
+          const stored: unknown = JSON.parse(sessionStorage.getItem(key) ?? "[]");
+          if (Array.isArray(stored)) {
+            for (const row of stored) {
+              if (!Array.isArray(row)) continue;
+              const [digest, id, at] = row;
+              if (
+                typeof digest !== "string" ||
+                typeof id !== "string" ||
+                !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ||
+                typeof at !== "number" ||
+                Date.now() - at > rememberMs
+              )
+                continue;
+              ids.set(digest, id);
+              since.set(digest, at);
+            }
+          }
+        } catch {
+          // Storage unavailable or unreadable. Retries still work in memory.
+        }
+        return ids;
+      },
+      save(ids, since) {
+        try {
+          const now = Date.now();
+          const entries = [];
+          for (const [digest, id] of ids) {
+            const at = since.get(digest) ?? now;
+            if (now - at <= rememberMs) entries.push([digest, id, at]);
+          }
+          if (entries.length) sessionStorage.setItem(key, JSON.stringify(entries));
+          else sessionStorage.removeItem(key);
+        } catch {
+          // Site storage can be full or disabled.
+        }
+      },
+    },
+    rememberMs,
+  );
+  return (words, send) => sendOnce([draftFingerprint(JSON.stringify(words))], send);
+}
+
+/**
+ * One hour is enough to come back from a tunnel or a short sleep and press again. Later the same
+ * words, such as asking a reviewer for another look, are meant anew: the server would answer with
+ * the first one and do nothing. A duplicated tab also brings a copy of these ids along.
+ */
+export const sendOnce = windowSender("t3code:pending-sends", 60 * 60_000);
 
 // Keep the same retry behavior in this window when site storage is full or disabled.
 const unsavedSchedules = new Map<string, string>();
@@ -56,7 +112,7 @@ export const scheduleMessageOnce = async <R extends AtomCommandResult<unknown, u
 };
 
 /** `sendOnce` for what can be wanted once more later in the day, in the same words. */
-export const sendOnceWithinMinutes = makeSendOnce(randomUUID, undefined, 10 * 60_000);
+export const sendOnceWithinMinutes = windowSender("t3code:recent-sends", 10 * 60_000);
 /**
  * "Run now" on a schedule. Pressed again right after a lost answer it is the same run; later in
  * the day the schedule is wanted once more.

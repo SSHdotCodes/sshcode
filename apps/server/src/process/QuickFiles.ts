@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 
+import { diskFiles, namesArchive } from "../workspace/diskFiles.ts";
 import * as PathsAtHand from "./PathsAtHand.ts";
 
 // The error of Effect's own calls.
@@ -77,6 +78,91 @@ const telling = <A, E, R>(path: string, look: Effect.Effect<A, E, R>) =>
       if (!Exit.hasInterrupts(exit)) PathsAtHand.lookedUp(path);
     }),
   );
+
+// A folder walk needs the archive's own size and identity. A path *inside* the archive
+// still goes through Electron so the server can load its bundled files.
+const archiveFiles = (fs: FileSystem.FileSystem) => {
+  if (!process.versions.electron) return fs;
+  const reasons: Readonly<Record<string, PlatformError.SystemErrorTag>> = {
+    ENOENT: "NotFound",
+    EACCES: "PermissionDenied",
+    EEXIST: "AlreadyExists",
+    EISDIR: "BadResource",
+    ENOTDIR: "BadResource",
+    EBUSY: "Busy",
+    ELOOP: "BadResource",
+  };
+  const onDisk = <A>(method: string, path: string, run: (signal: AbortSignal) => Promise<A>) =>
+    Effect.tryPromise({
+      try: run,
+      catch: (error) => {
+        const cause = error as NodeJS.ErrnoException;
+        return PlatformError.systemError({
+          _tag: reasons[cause.code ?? ""] ?? "Unknown",
+          module: "FileSystem",
+          method,
+          pathOrDescriptor: path,
+          syscall: cause.syscall,
+          cause,
+        });
+      },
+    });
+  return FileSystem.make({
+    ...fs,
+    access: (path, options) => {
+      if (!namesArchive(path)) return fs.access(path, options);
+      const { F_OK, R_OK, W_OK } = NodeFS.constants;
+      const mode = F_OK | (options?.readable ? R_OK : 0) | (options?.writable ? W_OK : 0);
+      return onDisk("access", path, () => diskFiles.access(path, mode));
+    },
+    readFile: (path) =>
+      namesArchive(path)
+        ? onDisk("readFile", path, (signal) => diskFiles.readFile(path, { signal }))
+        : fs.readFile(path),
+    writeFile: (path, data, options) =>
+      namesArchive(path)
+        ? onDisk("writeFile", path, (signal) =>
+            diskFiles.writeFile(path, data, { signal, flag: options?.flag, mode: options?.mode }),
+          )
+        : fs.writeFile(path, data, options),
+    // A file attached to a chat is copied under its own ending.
+    copyFile: (from, to) =>
+      namesArchive(from) || namesArchive(to)
+        ? onDisk("copyFile", from, () => diskFiles.copyFile(from, to))
+        : fs.copyFile(from, to),
+    readDirectory: (path, options) => {
+      if (!options?.recursive || /\.asar[\\/]/i.test(path)) return fs.readDirectory(path, options);
+      return onDisk("readDirectory", path, async () => {
+        // Even original-fs asks Electron which names are folders in a names-only
+        // recursive listing. Dirents carry the type read from the disk.
+        const entries = await diskFiles.readdir(path, { recursive: true, withFileTypes: true });
+        return entries.map((entry) =>
+          NodePath.relative(path, NodePath.join(entry.parentPath, entry.name)),
+        );
+      });
+    },
+    // Electron's recursive rm can leave just the archive behind and fail with ENOTEMPTY.
+    // Effect's scoped cleanup captures its own rm, so it needs the same treatment.
+    remove: (path, options) =>
+      options?.recursive || namesArchive(path)
+        ? onDisk("remove", path, () => diskFiles.rm(path, options))
+        : fs.remove(path, options),
+    makeTempDirectoryScoped: (options) =>
+      Effect.acquireRelease(fs.makeTempDirectory(options), (directory) =>
+        onDisk("makeTempDirectoryScoped", directory, () =>
+          diskFiles.rm(directory, { recursive: true }),
+        ).pipe(Effect.orDie),
+      ),
+    realPath: (path) =>
+      namesArchive(path)
+        ? onDisk("realPath", path, () => diskFiles.realpath(path))
+        : fs.realPath(path),
+    stat: (path) =>
+      namesArchive(path)
+        ? onDisk("stat", path, async () => fileInfo(await diskFiles.stat(path, { bigint: true })))
+        : fs.stat(path),
+  });
+};
 
 /** Replaces the provided file system with one that does both in one call where it can. */
 export const layerFileSystem = Layer.effect(
@@ -145,5 +231,5 @@ export const layerFileSystem = Layer.effect(
               ),
             ),
     });
-  }),
+  }).pipe(Effect.map(archiveFiles)),
 );

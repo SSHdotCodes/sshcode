@@ -57,6 +57,58 @@ it.live("keeps the selected release and the actual rollback, and previews withou
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live(
+  "removes installs a killed server left half done, also before the current one is there",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, input, version } = yield* fixture;
+      const names = [
+        ".install-aB3dE6",
+        ".staging-aB3dE6",
+        ".some-agent-install-aB3dE6",
+        // Just begun, somebody else's, and no folder of an installer at all.
+        ".install-nEw123",
+        ".keep-aB3dE6",
+        "install-aB3dE6",
+      ];
+      for (const name of names) {
+        const directory = path.join(input.versionsDirectory, name);
+        yield* fs.makeDirectory(directory);
+        yield* fs.writeFileString(path.join(directory, "half"), "half");
+        if (name !== ".install-nEw123") yield* fs.utimes(directory, 1, 1);
+      }
+      const options = { ...input, processes: Effect.succeed({ uses: () => false }) };
+      yield* pruneManagedToolVersions({ ...options, current: "2.0.0", dryRun: true });
+      expect(yield* fs.readDirectory(input.versionsDirectory)).toHaveLength(10);
+      yield* pruneManagedToolVersions({ ...options, current: "2.0.0" });
+      expect((yield* fs.readDirectory(input.versionsDirectory)).sort()).toEqual([
+        ...names.slice(3, 5),
+        ...[1, 2, 3, 4].map(version),
+        "install-aB3dE6",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+  "goes on past a version it cannot delete",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, input, directory } = yield* fixture;
+      const locked = path.join(directory(2), "locked");
+      yield* fs.makeDirectory(locked);
+      yield* fs.writeFileString(path.join(locked, "file"), "file");
+      yield* fs.chmod(locked, 0o555);
+      yield* fs.utimes(directory(2), 2, 2);
+      const result = yield* pruneManagedToolVersions({
+        ...input,
+        processes: Effect.succeed({ uses: () => false }),
+      });
+      expect(result).toMatchObject({ failed: [directory(2)], candidates: [directory(1)] });
+      expect(yield* fs.exists(directory(1))).toBe(false);
+      yield* fs.chmod(locked, 0o755);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("rolls back to a release rather than its prerelease when both are as old", () =>
   Effect.gen(function* () {
     const { fs, path, input } = yield* fixture;
@@ -157,5 +209,22 @@ it.live("skips all deletion when it cannot inspect processes", () =>
     const result = yield* pruneManagedToolVersions({ ...input, processes: Effect.succeed(null) });
     expect(result).toMatchObject({ processScanFailed: true, candidates: [] });
     expect(yield* fs.readDirectory(input.versionsDirectory)).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps staging directories that resumed during the process scan", () =>
+  Effect.gen(function* () {
+    const { fs, path, input } = yield* fixture;
+    const stage = path.join(input.versionsDirectory, ".install-aB3dE6");
+    yield* fs.makeDirectory(stage);
+    yield* fs.utimes(stage, 1, 1);
+    const partial = path.join(stage, "downloading");
+    yield* pruneManagedToolVersions({
+      ...input,
+      processes: fs
+        .writeFileString(partial, "new")
+        .pipe(Effect.orDie, Effect.as({ uses: () => false })),
+    });
+    expect(yield* fs.readFileString(partial)).toBe("new");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

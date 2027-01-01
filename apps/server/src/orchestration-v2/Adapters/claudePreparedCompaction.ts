@@ -218,7 +218,19 @@ export function isUnusedClaudeCompaction(entries: Entries, interruptedCut?: stri
       // before /compact. Reject any actual assistant work, even on a fork with our title.
       const message = field(entry, "message");
       const content = field(message, "content");
-      const boundary = entries.slice(index + 1).find(isChainEntry);
+      // A SessionStart hook can extend the chain before the boundary. Only cleanup
+      // can follow a task notice, and neither may jump to another branch.
+      let parent = uuidOf(entry);
+      const boundary = entries.slice(index + 1).find((next) => {
+        if (!isChainEntry(next)) return false;
+        if (copiedOrSidechain(next) || field(next, "parentUuid") !== parent) return true;
+        const hook =
+          field(next, "type") === "attachment" &&
+          field(field(next, "attachment"), "hookEvent") === "SessionStart";
+        if (!hook && !(interruptedCut !== undefined && isTaskNotificationEntry(next))) return true;
+        parent = uuidOf(next);
+        return false;
+      });
       // A cancelled /compact can end at the synthetic stop. Only cleanup may accept
       // that case, and only when the stop directly continues the original copied cut.
       const copied = boundary === undefined ? entries.slice(0, index).filter(isChainEntry) : [];
@@ -239,7 +251,7 @@ export function isUnusedClaudeCompaction(entries: Entries, interruptedCut?: stri
             field(entry, "parentUuid") === uuidOf(cut)
           : field(boundary, "type") === "system" &&
             field(boundary, "subtype") === "compact_boundary" &&
-            field(boundary, "logicalParentUuid") === uuidOf(entry))
+            field(boundary, "logicalParentUuid") === parent)
       );
     }
     if (isEnqueue(entry)) {

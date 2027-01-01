@@ -1,12 +1,15 @@
+import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { DownloadIcon, PlusIcon } from "lucide-react";
 import type { ChangeEvent, DragEvent, UIEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { APP_DISPLAY_NAME } from "../../branding";
 import { cn } from "../../lib/utils";
 import {
   getCustomThemes,
   installCustomTheme,
   parseThemeFile,
   removeCustomTheme,
+  storedThemesMatch,
   THEME_FILE_VERSION,
   updateCustomTheme,
   type ThemeDefinition,
@@ -140,6 +143,15 @@ function ThemeJsonEditor({
   );
 }
 
+function parseThemeJsonc(source: string): unknown {
+  const errors: ParseError[] = [];
+  const value: unknown = parseJsonc(source, errors, { allowTrailingComma: true });
+  if (errors.length > 0 || value === undefined) {
+    throw new Error("That theme file is not valid JSON.");
+  }
+  return value;
+}
+
 /** What the import pipeline needs from a file; DOM File satisfies it. */
 type ImportableThemeFile = { name: string; size: number; text: () => Promise<string> };
 
@@ -177,18 +189,22 @@ export function ThemeImportDialog({
     setError(null);
     setIsReading(false);
     setConflicts(null);
+    return () => {
+      importRequestRef.current += 1;
+    };
   }, [open]);
 
   const readThemeFile = useCallback(async (file: ImportableThemeFile) => {
+    const requestId = ++importRequestRef.current;
     // Check the size first: reading a large file is what locks the UI, so it
     // never gets read at all.
     const oversized = describeOversizedThemeFile(file.size);
     if (oversized) {
+      setIsReading(false);
       setError(oversized);
       return;
     }
 
-    const requestId = ++importRequestRef.current;
     setIsReading(true);
     try {
       const fileText = await file.text();
@@ -226,7 +242,7 @@ export function ThemeImportDialog({
             continue;
           }
           try {
-            const value: unknown = JSON.parse(await file.text());
+            const value: unknown = parseThemeJsonc(await file.text());
             parsed.push({
               sourceName: file.name,
               theme: isVsCodeThemeFile(value) ? parseVsCodeThemeFile(value) : parseThemeFile(value),
@@ -277,11 +293,15 @@ export function ThemeImportDialog({
   // On desktop the native picker opens in ~/.vscode/extensions (when it
   // exists) and reads the files in the main process; the browser input is
   // the fallback everywhere else.
-  const openFilePicker = useCallback(() => {
+  const openFilePicker = useCallback(async () => {
     const bridge = window.desktopBridge;
     if (bridge?.pickThemeFiles) {
-      void bridge.pickThemeFiles().then((picked) => {
-        if (!picked || picked.length === 0) return;
+      // The desktop picker reads the files before replying, potentially after Cancel.
+      const requestId = ++importRequestRef.current;
+      setIsReading(true);
+      try {
+        const picked = await bridge.pickThemeFiles();
+        if (requestId !== importRequestRef.current || !picked?.length) return;
         readThemeFiles(
           picked.map((file) => ({
             name: file.name,
@@ -289,7 +309,12 @@ export function ThemeImportDialog({
             text: () => Promise.resolve(file.text),
           })),
         );
-      });
+      } catch {
+        if (requestId === importRequestRef.current)
+          setError("Could not open the theme files. Try again.");
+      } finally {
+        if (requestId === importRequestRef.current) setIsReading(false);
+      }
       return;
     }
     fileInputRef.current?.click();
@@ -388,7 +413,7 @@ export function ThemeImportDialog({
       return;
     }
     try {
-      const parsed: unknown = JSON.parse(json);
+      const parsed: unknown = parseThemeJsonc(json);
       // VS Code themes are converted on the way in; anything else has to be
       // one of our own files.
       const theme = isVsCodeThemeFile(parsed)
@@ -404,11 +429,15 @@ export function ThemeImportDialog({
         // Roll the install back so a retry can run it again instead of
         // failing on the already-taken theme id.
         try {
+          if (!storedThemesMatch([installedTheme])) {
+            setError("Themes changed in another window. Check your themes before trying again.");
+            return;
+          }
           removeCustomTheme(installedTheme.id);
+          setError("Theme not added. Could not save the selection. Try again.");
         } catch {
-          // Storage is failing wholesale; the error below covers it.
+          setError("Could not select the theme. Check your themes before trying again.");
         }
-        setError("Theme added, but it could not be selected. Try again.");
         return;
       }
       onOpenChange(false);
@@ -530,7 +559,7 @@ export function ThemeImportDialog({
                   <div className="min-w-0">
                     <p className="text-sm font-medium">Theme file</p>
                     <p className="truncate text-xs text-muted-foreground">
-                      {fileName ?? "Drop SSHCode or VS Code .json files"}
+                      {fileName ?? `Drop ${APP_DISPLAY_NAME} or VS Code .json files`}
                     </p>
                   </div>
                   {chooseButton()}

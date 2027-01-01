@@ -370,7 +370,10 @@ interface ProviderSettingsFormProps {
    * and `settings` renders the shared settings row treatment.
    */
   readonly variant: "card" | "dialog" | "settings";
-  readonly onChange: (nextConfig: Record<string, unknown> | undefined) => void;
+  /** False if the save was refused or the computer never answered. */
+  readonly onChange: (
+    nextConfig: Record<string, unknown> | undefined,
+  ) => void | boolean | Promise<void | boolean>;
   /** `1` when a field starts to show a text that `onChange` was not told about, `-1` when it stops. */
   readonly onRefusedCountChange?: ((change: 1 | -1) => void) | undefined;
 }
@@ -450,8 +453,24 @@ function ProviderSettingsFieldRow({
   const privateLabel = usePrivacyLabel();
   const inputId = `${idPrefix}-${field.key}`;
   // An add dialog owns its drafts. Closing it discards them.
-  const [refusedText, setRefusedText] = useRefusedText(inputId, onRefusedCountChange !== undefined);
+  const [refusedText, setRefusedText, keepIfUnsaved] = useRefusedText(
+    inputId,
+    onRefusedCountChange !== undefined,
+  );
   const refused = refusedText !== null;
+  const validDraft = refused ? savedFieldText(definition, field, refusedText) : null;
+  const confirmed =
+    validDraft !== null && validDraft === readProviderConfigString(value, field.key);
+  useEffect(() => {
+    if (confirmed) setRefusedText(null);
+  }, [confirmed, setRefusedText]);
+  const commitText = (next: string) => {
+    const saved = savedFieldText(definition, field, next);
+    if (saved === null) return setRefusedText(next);
+    const result = onChange(nextProviderConfigWithFieldValue(value, field, saved));
+    if (field.control === "password") setRefusedText(null);
+    else void keepIfUnsaved(next, result);
+  };
   const reportRefused = useEffectEvent((change: 1 | -1) => onRefusedCountChange?.(change));
   useEffect(() => {
     if (!refused) return;
@@ -539,11 +558,7 @@ function ProviderSettingsFieldRow({
           }
           placeholder={field.placeholder}
           aria-invalid={refused || undefined}
-          onCommit={(next) => {
-            const saved = savedFieldText(definition, field, next);
-            setRefusedText(saved === null ? next : null);
-            if (saved !== null) onChange(nextProviderConfigWithFieldValue(value, field, saved));
-          }}
+          onCommit={commitText}
           spellCheck={false}
         />
       );
@@ -557,11 +572,19 @@ function ProviderSettingsFieldRow({
           field.description ? <span id={descriptionId}>{field.description}</span> : undefined
         }
         status={
-          refused ? (
+          refused && validDraft === null ? (
             <span role="alert" className="text-destructive">
               {field.folder
                 ? `Not saved. Enter a full path${field.placeholder ? `, such as ${field.placeholder}` : ""}.`
                 : "Not saved. This does not fit here."}
+            </span>
+          ) : refused && !confirmed ? (
+            // Unchanged text commits nothing on Enter, so a second try needs its own button.
+            <span role="alert" className="flex items-center gap-2 text-destructive">
+              Not confirmed.
+              <Button size="xs" variant="outline" onClick={() => commitText(refusedText)}>
+                Save again
+              </Button>
             </span>
           ) : undefined
         }

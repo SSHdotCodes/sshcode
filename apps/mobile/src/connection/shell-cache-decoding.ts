@@ -174,7 +174,6 @@ const THREAD_SHELL_KEYS = new Set([
   "blockedOnThreadWait",
   "turnWait",
   "pendingBackgroundTasks",
-  "preparingRemoteSubagents",
   "backgroundWaitStartedAt",
   "providerInstanceHistory",
   "goal",
@@ -332,9 +331,7 @@ export function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadSh
     (raw.pinnedMessages !== undefined &&
       (!Array.isArray(raw.pinnedMessages) || raw.pinnedMessages.length > 0)) ||
     (raw.pendingBackgroundTasks !== undefined &&
-      (!Array.isArray(raw.pendingBackgroundTasks) || raw.pendingBackgroundTasks.length > 0)) ||
-    (raw.preparingRemoteSubagents !== undefined &&
-      (!Array.isArray(raw.preparingRemoteSubagents) || raw.preparingRemoteSubagents.length > 0))
+      (!Array.isArray(raw.pendingBackgroundTasks) || raw.pendingBackgroundTasks.length > 0))
   ) {
     return null;
   }

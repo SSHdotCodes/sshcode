@@ -7,6 +7,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { guardedNode } from "../testUtils/guardedNode.ts";
 import { ensureAgentDeviceShim } from "./AgentDeviceShim.ts";
 import {
   agentDeviceConfigPath,
@@ -17,6 +18,28 @@ import {
 const exec = NodeUtil.promisify(NodeChildProcess.execFile);
 
 describe("host-bound agent commands", () => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "runs the device command in a shell without the server's Electron flag",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "device-shell-" });
+        const path = yield* Path.Path;
+        const entryPath = path.join(stateDir, "cli.mjs");
+        yield* fs.writeFileString(entryPath, "console.log(process.argv.slice(2).join(' '))");
+        const shim = yield* ensureAgentDeviceShim({ entryPath, stateDir }).pipe(
+          Effect.provideService(HostProcess.ExecutablePath, yield* guardedNode(stateDir)),
+        );
+        const args = ["snapshot", "--config", "c", "--session", "s"];
+        const result = yield* Effect.promise(() =>
+          exec(path.join(shim, "agent-device"), args, {
+            env: {},
+          }),
+        );
+        expect(result.stdout.trim()).toBe(args.join(" "));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("runs two hosts concurrently and only updates the reconnected host", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

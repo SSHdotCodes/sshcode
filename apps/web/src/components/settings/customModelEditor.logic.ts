@@ -211,14 +211,40 @@ function descriptorToEditor(descriptor: ProviderOptionDescriptor): EditorDescrip
   };
 }
 
-export function draftFromDefinition(entry: CustomModelDefinition): CustomModelDraft {
+export interface KeptModelEdit {
+  readonly before: CustomModelDefinition;
+  readonly next: CustomModelDefinition;
+}
+
+export function draftFromDefinition(
+  entry: CustomModelDefinition,
+  base?: { entry: CustomModelDefinition; draft: CustomModelDraft },
+): CustomModelDraft {
   const { optionDescriptors = [], ...facts } = entry.capabilities ?? {};
   return {
     slug: entry.slug,
     name: entry.name === entry.slug ? "" : entry.name,
-    descriptors: optionDescriptors.map(descriptorToEditor),
+    // Reopening an unchanged option with fresh React keys would count it as an edit.
+    descriptors: optionDescriptors.map((option, index) =>
+      base && Equal.equals(option, base.entry.capabilities?.optionDescriptors?.[index])
+        ? base.draft.descriptors[index]!
+        : descriptorToEditor(option),
+    ),
     facts,
   };
+}
+
+/** A retry is still an edit of the model shown before the connection dropped. */
+export function openModelEditor(entry: CustomModelDefinition, kept?: KeptModelEdit | null) {
+  const opened = { entry, draft: draftFromDefinition(entry) };
+  if (!kept) return { opened, draft: opened.draft };
+  const before = { entry: kept.before, draft: draftFromDefinition(kept.before) };
+  const retry = draftFromDefinition(kept.next, before);
+  const merged = resolveCustomModelEdit(retry, before, entry);
+  // On conflict keep the original comparison so Save still warns about the other edit.
+  return merged
+    ? { opened, draft: draftFromDefinition(merged, opened) }
+    : { opened: before, draft: retry };
 }
 
 /** Claude context choices require runtime suffix mappings that custom entries do not carry. */

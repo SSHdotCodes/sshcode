@@ -6,6 +6,8 @@ import { messagePreviewLine } from "@t3tools/shared/messagePreview";
 import { PinIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
+import { openCommandPalette } from "../../commandPaletteBus";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { useEnvironmentSettings } from "../../hooks/useSettings";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useThreadShell } from "../../state/entities";
@@ -59,6 +61,7 @@ function PinnedMessagesPopover({
   readonly pins: NonNullable<EnvironmentThreadShell["pinnedMessages"]>;
   readonly discord: boolean;
 }) {
+  const hidden = usePrivacyMode();
   const timestampFormat = useEnvironmentSettings(
     environmentId,
     (settings) => settings.timestampFormat,
@@ -114,12 +117,22 @@ function PinnedMessagesPopover({
       </Tooltip>
       <PopoverPopup side="bottom" align="end" width="md" padding="compact">
         <div className="flex max-h-[min(28rem,70vh)] flex-col">
-          <p className="px-1 pt-1 pb-2 font-medium text-muted-foreground text-xs">
-            Pinned messages
-          </p>
+          <div className="flex items-center justify-between gap-1 px-1 pb-1">
+            <p className="font-medium text-muted-foreground text-xs">Pinned messages</p>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setOpen(false);
+                openCommandPalette({ open: "pinned-messages" });
+              }}
+            >
+              All chats
+            </Button>
+          </div>
           <ul className="-mx-1 flex flex-col gap-0.5 overflow-y-auto">
-            {newestFirst.map((pin) => {
-              const preview = pin.preview ? messagePreviewLine(pin.preview) : null;
+            {newestFirst.map((pin, index) => {
+              const preview = !hidden && pin.preview ? messagePreviewLine(pin.preview) : null;
               return (
                 <li key={pin.messageId} className="group/pin relative">
                   <button
@@ -133,7 +146,7 @@ function PinnedMessagesPopover({
                         !preview && "text-muted-foreground",
                       )}
                     >
-                      {preview || "Agent message"}
+                      {preview || `Pinned message ${pins.length - index}`}
                     </span>
                     <span className="text-muted-foreground text-xs tabular-nums">
                       Pinned {formatDayAwareTimestamp(pin.pinnedAt, timestampFormat)}

@@ -4,6 +4,8 @@ import { Activity, act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { useRightPanelStore } from "../../rightPanelStore";
+import { Dialog, DialogPopup } from "../ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { PopoverCreateHandle } from "../ui/popover";
 import { KeptChatPane } from "./KeptChatPane";
 import { SplitChatPaneContext } from "./SplitChatPaneContext";
@@ -215,4 +217,83 @@ it("builds details once when opened and updates them when their data changes", a
 
   await show((density) => <p>{density} · Test</p>);
   expect(container.querySelector("aside")?.textContent).toBe("full · Test");
+});
+
+function renderGitActions() {
+  const handle = PopoverCreateHandle();
+  const render = (step: "menu" | "commit" | "done") =>
+    act(async () =>
+      root.render(
+        <ThreadDetailsCard
+          threadRef={threadRef}
+          anchor={{ current: container }}
+          handle={handle}
+          onPresentationChange={() => {}}
+        >
+          {() => (
+            <>
+              <Menu open={step === "menu"}>
+                <MenuTrigger>Git actions</MenuTrigger>
+                <MenuPopup>
+                  <MenuItem>Commit</MenuItem>
+                </MenuPopup>
+              </Menu>
+              <Dialog open={step === "commit"}>
+                <DialogPopup aria-label="Commit">
+                  <textarea aria-label="Commit message" />
+                </DialogPopup>
+              </Dialog>
+            </>
+          )}
+        </ThreadDetailsCard>,
+      ),
+    );
+  return render;
+}
+
+it.each(["inline", "popover"])(
+  "keeps a dialog opened from %s details through a resize",
+  async (from) => {
+    const wide = canvas.container;
+    const narrow = { width: 960, height: 600 };
+    const render = renderGitActions();
+    try {
+      if (from === "popover") {
+        canvas.container = narrow;
+        useRightPanelStore.getState().setThreadPanelOpen(threadRef, "popover", true);
+      }
+      await render("commit");
+      const message = document.querySelector("textarea")!;
+      message.value = "Keep the review open";
+      await act(async () => message.focus());
+      message.setSelectionRange(9, 15, "backward");
+      canvas.container = from === "inline" ? narrow : wide;
+      await render("commit");
+      expect(document.activeElement === message).toBe(true);
+      expect(message.value.slice(message.selectionStart, message.selectionEnd)).toBe("review");
+      expect(message.selectionDirection).toBe("backward");
+      await render("done");
+      expect(document.querySelector("textarea")).toBeNull();
+      expect(Boolean(container.querySelector("aside"))).toBe(from === "popover");
+    } finally {
+      canvas.container = wide;
+    }
+  },
+);
+
+it("lets the menu hand off to a dialog after the card no longer fits", async () => {
+  const wide = canvas.container;
+  const render = renderGitActions();
+  try {
+    await render("menu");
+    canvas.container = { width: 980, height: 560 };
+    await render("menu");
+    expect(document.querySelector('[role="menu"]')?.textContent).toBe("Commit");
+    await render("commit");
+    expect(document.querySelector("textarea")).not.toBeNull();
+    await render("done");
+    expect(container.querySelector("aside")).toBeNull();
+  } finally {
+    canvas.container = wide;
+  }
 });

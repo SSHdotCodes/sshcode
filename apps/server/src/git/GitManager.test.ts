@@ -1166,6 +1166,27 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
     }),
   );
 
+  it.effect("reports whether Undo can go back to a single parent when the tip changes", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(cwd);
+      const { manager } = yield* makeManager();
+      const read = Effect.gen(function* () {
+        yield* manager.invalidateStatus(cwd);
+        return (yield* manager.localStatus({ cwd })).headHasSingleParent;
+      });
+
+      expect(yield* read).toBe(false);
+      yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Next"]);
+      expect(yield* read).toBe(true);
+      yield* runGit(cwd, ["checkout", "-b", "side"]);
+      yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Side"]);
+      yield* runGit(cwd, ["checkout", "main"]);
+      yield* runGit(cwd, ["merge", "--no-ff", "-m", "Together", "side"]);
+      expect(yield* read).toBe(false);
+    }),
+  );
+
   it.effect("the Git menu and branch picker recognize a sole remote with a custom name", () =>
     Effect.gen(function* () {
       const cwd = yield* makeTempDir("t3code-git-manager-");
@@ -4669,6 +4690,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
         action: "push",
         expectedBranch: "main",
       });
+      expect(result.toast.title).toBe("Nothing to push");
       expect(result.push.status).toBe("skipped_up_to_date");
       const runs = NodePath.join(cwd, ".git/filter-runs");
       expect(NodeFS.existsSync(runs)).toBe(false);
@@ -5043,6 +5065,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
         action: "commit",
       });
 
+      expect(result.toast.title).toBe("Nothing to commit");
       expect(result.branch.status).toBe("skipped_not_requested");
       expect(result.commit.status).toBe("skipped_no_changes");
       expect(result.push.status).toBe("skipped_not_requested");
@@ -5247,6 +5270,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
         action: "commit_push",
       });
 
+      expect(result.toast.title).toBe("Nothing to commit or push");
       expect(result.branch.status).toBe("skipped_not_requested");
       expect(result.commit.status).toBe("skipped_no_changes");
       expect(result.push.status).toBe("skipped_up_to_date");
@@ -6634,6 +6658,29 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
     }),
   );
 
+  it.effect("resolves pull requests from the exact branch supplied", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("git-branch-reference-");
+      yield* initRepo(cwd);
+      const reference = "feature/review\u00a0";
+      const { manager, ghCalls } = yield* makeManager({
+        ghScenario: {
+          pullRequest: {
+            number: 8,
+            title: "Review",
+            url: "https://example.test/team/repo/pull/8",
+            baseRefName: "main",
+            headRefName: reference,
+            state: "open",
+          },
+        },
+      });
+      const result = yield* resolvePullRequest(manager, { cwd, reference });
+      expect(ghCalls.some((call) => call.startsWith(`pr view ${reference} `))).toBe(true);
+      expect(result.pullRequest.headBranch).toBe(reference);
+    }),
+  );
+
   it.effect("resolves pull requests from #number references", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -7211,7 +7258,9 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
         }),
       );
       // Nor is the branch of a closed one, which may have moved past the head it closed with.
+      const gitCommands: string[] = [];
       const { manager: mergedManager } = yield* makeManager({
+        gitCommands,
         ghScenario: {
           pullRequest: {
             number: 77,
@@ -7233,6 +7282,7 @@ it.layer(layerGitManagerTest)("GitManager", (one) => {
       );
       const localBranches = (yield* runGit(repoDir, ["branch", "--list"])).stdout;
       expect(localBranches).not.toContain("feature/no-pull-ref");
+      expect(gitCommands.filter((line) => line.includes("+refs/pull/77/head:"))).toHaveLength(1);
 
       const { manager } = yield* makeManager({
         ghScenario: {

@@ -16,7 +16,9 @@ import {
 
 export function BranchNamingSettings() {
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const updateSettings = useUpdateScopedSettings(
+    (patch) => patch.branchNameInstructions ?? patch.branchNamePrefix,
+  );
   const modeMixed = useScopedSettingsMixed(["branchNamingMode"]);
   const prefixMixed = useScopedSettingsMixed(["branchNamePrefix"]);
   const instructionsMixed = useScopedSettingsMixed(["branchNameInstructions"]);

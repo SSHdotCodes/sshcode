@@ -4,6 +4,13 @@ import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 export const VcsDriverKind = Schema.Literals(["git", "jj", "unknown"]);
 export type VcsDriverKind = typeof VcsDriverKind.Type;
 
+export const WORKTREE_REPOSITORY_LIMIT = 4;
+export const WorktreeRepositories = Schema.Struct({
+  paths: Schema.Array(Schema.NonEmptyString).check(Schema.isMaxLength(WORKTREE_REPOSITORY_LIMIT)),
+  more: Schema.Boolean,
+});
+export type WorktreeRepositories = typeof WorktreeRepositories.Type;
+
 export const VcsFreshnessSource = Schema.Literals([
   "live-local",
   "cached-local",

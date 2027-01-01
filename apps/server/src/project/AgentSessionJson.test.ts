@@ -45,6 +45,22 @@ describe("transcript JSON projection", () => {
     },
   );
 
+  it.each([1, 2, 5, 7, 31, 256, 1024])(
+    "validates discarded tool text across %i-character chunks and reads what follows",
+    (size) => {
+      const selected = (path: readonly (string | number | null)[]) => path[0] !== "tool";
+      const prefix = '{"tool":"' + "x".repeat(1024);
+      const suffix = '","usage":{"tokens":42}}';
+      const escaped = String.raw`\\\/\"\b\f\n\r\t\u00e9\uD83D\uDE00\",\"usage\":0`;
+      expect(read(prefix + escaped.repeat(40) + suffix, size, selected)).toEqual({
+        usage: { tokens: 42 },
+      });
+      for (const invalid of ["\\x", "\\u23fg", "\\u000", "\n", "\u0000", "\\"]) {
+        expect(read(prefix + invalid + suffix, size, selected)).toBeUndefined();
+      }
+    },
+  );
+
   it("retains the import allocation and depth limits", () => {
     const limited = createTranscriptJsonReader(
       () => {

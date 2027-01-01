@@ -14,6 +14,8 @@ const READ_BYTES = 256 * 1024;
 export const followLogLines = Effect.fnUntraced(function* (
   fs: FileSystem.FileSystem,
   file: Effect.Effect<string, PlatformError.PlatformError>,
+  /** Include the bounded tail already written when looking for a specific turn id. */
+  includeTail = false,
 ) {
   const regularFileSize = (path: string) =>
     Effect.gen(function* () {
@@ -23,7 +25,7 @@ export const followLogLines = Effect.fnUntraced(function* (
     });
   let current = yield* Effect.orElseSucceed(file, () => undefined);
   let offset =
-    current === undefined
+    includeTail || current === undefined
       ? 0
       : ((yield* Effect.orElseSucceed(regularFileSize(current), () => undefined)) ?? 0);
 

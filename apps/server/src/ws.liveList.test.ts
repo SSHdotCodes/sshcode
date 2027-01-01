@@ -10,6 +10,7 @@ import {
   type OrchestrationV2SubscribeShellInput,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -338,6 +339,7 @@ it.effect("a client that was away too long for a replay still hears which chats 
     const cursor = yield* EventLogCompaction.EventLogCursor;
     yield* cursor.save({ retainedFrom: gone + 1 });
 
+    const replayAt = yield* Clock.currentTimeMillis;
     const items = yield* yield* server.subscribe({
       afterSequence: seen,
       requestCompletionMarker: true,
@@ -355,11 +357,15 @@ it.effect("a client that was away too long for a replay still hears which chats 
       deleted: true,
     });
 
+    assert.deepInclude(items.at(-1), { serverTimeMs: replayAt });
+    yield* TestClock.adjust("30 seconds");
     // One without a list has nothing left of them.
+    const freshAt = yield* Clock.currentTimeMillis;
     const fresh = yield* yield* server.subscribe({ requestCompletionMarker: true });
     assert.deepEqual(
       fresh.map((item) => item.kind),
       ["snapshot", "synchronized"],
     );
+    assert.deepInclude(fresh.at(-1), { serverTimeMs: freshAt });
   }).pipe(Effect.scoped, Effect.provide(TestLayer)),
 );

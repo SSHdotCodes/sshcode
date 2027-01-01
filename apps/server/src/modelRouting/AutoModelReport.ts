@@ -54,7 +54,6 @@ const make = Effect.gen(function* () {
             FROM orchestration_v2_projection_subagents AS task
             WHERE started_at >= ${start}
               AND json_extract(payload_json, '$.autoModel.picked') = 1
-              AND json_extract(payload_json, '$.remote.neverRan') IS NOT 1
               AND json_extract(payload_json, '$.remote.originalTaskId') IS NULL
               -- Local follow-ups copy the original choice too. Its first task
               -- can predate this window. Look it up by the indexed child id.

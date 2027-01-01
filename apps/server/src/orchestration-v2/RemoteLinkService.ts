@@ -34,7 +34,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { INVALID_LINK_INVITE_MESSAGE, parseLinkInviteUrl } from "../link/inviteUrl.ts";
-import { peerModelLooksPrivate as guestModelLooksPrivate } from "../link/peerModelName.ts";
+import { peerModelLooksPrivate } from "../link/peerModelName.ts";
 import { RemoteLinksSwitch } from "../link/RemoteLinksSwitch.ts";
 import { resolveFolderRealPath } from "../link/LinkFiles.ts";
 import type { LinkEditJournal } from "../link/LinkEditJournal.ts";
@@ -63,7 +63,7 @@ import * as ThreadLinkFiles from "./ThreadLinkFiles.ts";
 /**
  * A chat linked to a chat on another computer, in orchestration (design §6.3, §6.4, §11).
  *
- * The socket and dialing (L4) and the host's guest share (L3) sit behind `RemoteLinkTransport`:
+ * The socket and dialing (L4) and the host's invitation (L3) sit behind `RemoteLinkTransport`:
  * this service sends frames through it, and the transport calls `received`, `requested`,
  * `approved`, `connection` and `ended` as frames and socket events arrive. Link state lives on
  * the thread (`ThreadLink.remote`); held messages, dedupe ids and rate counters live in the
@@ -107,7 +107,7 @@ type RedeemedInvite = (input: {
 }) => Effect.Effect<{ readonly origin: string; readonly matchCode?: string }, ThreadLinkError>;
 
 export interface RemoteLinkTransportShape {
-  /** L3: a single-use 24-hour invite on this computer's guest address. */
+  /** L3: a single-use 24-hour invite for this computer. */
   readonly createInvite: (input: {
     readonly linkId: CommandId;
     readonly threadId: ThreadId;
@@ -162,8 +162,8 @@ export interface RemoteLinkServiceShape {
   /**
    * `caller`: the client session making the call; a retried reply answers only that session.
    * `allowEnableRemoteLinks` may be set ONLY by the server's authenticated owner RPC transport
-   * after checking owner admin scopes (`access:write` + `settings:write`), never by a guest,
-   * peer, or relay request.
+   * after checking owner admin scopes (`access:write` + `settings:write`), never by a peer
+   * or relay request.
    */
   readonly command: (
     input: ThreadRemoteLinkCommand,
@@ -193,11 +193,11 @@ export interface RemoteLinkServiceShape {
     linkId: CommandId,
     frame: LinkFrame,
   ) => Effect.Effect<RemoteLinkAnswer | undefined>;
-  /** Queued messages to the peer were dropped (7 days old). */
+  /** Queued messages to the peer were dropped: 7 days old, or the link ended first. */
   readonly outboxDropped: (
     linkId: CommandId,
     count: number,
-    reason: "expired",
+    reason: "expired" | "ended",
   ) => Effect.Effect<void>;
   /** Host: the other computer redeemed the invite; waiting for approval. */
   readonly requested: (input: {
@@ -251,7 +251,7 @@ const OFFLINE_AFTER_MS = 5_000;
 
 export interface RemoteLinkServiceOptions {
   readonly journal?: LinkEditJournal;
-  /** Model ids and names a peer may see (`guestModelNames`); anything else is not shared. */
+  /** Model ids and names a peer may see. */
   readonly modelNames?: Effect.Effect<ReadonlyMap<string, string>>;
   /** A fixed redactor for the name, folder label and model name. */
   readonly redact?: (text: string) => string;
@@ -409,12 +409,12 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
         const redact = yield* redactor;
         const model = thread.modelSelection.model;
         const listed =
-          link.remote.policy.showModel && !guestModelLooksPrivate(model)
+          link.remote.policy.showModel && !peerModelLooksPrivate(model)
             ? names.get(model.trim().toLowerCase())
             : undefined;
         // The shown name too must not read like a private endpoint or hold a redacted term.
         const modelName =
-          listed !== undefined && !guestModelLooksPrivate(listed) && redact(listed) === listed
+          listed !== undefined && !peerModelLooksPrivate(listed) && redact(listed) === listed
             ? listed
             : undefined;
         const { runs } = yield* orchestrator
@@ -1001,7 +1001,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 threadId: thread.id,
                 audience: input.audience,
               });
-              // The host's socket runtime and guest share know the link by its share id.
+              // The host identifies this link by its share id.
               const link = withRemote(
                 { ...draft, id: CommandId.make(invite.shareId) },
                 { inviteExpiresAt: invite.inviteExpiresAt, shareId: invite.shareId },
@@ -1327,13 +1327,13 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
               }),
         ),
       ended: (linkId, reason, notice) => serial(endLink(linkId, reason, notice)),
-      outboxDropped: (linkId, count) =>
+      outboxDropped: (linkId, count, reason) =>
         whileOn(
           serial(
             changeLink(nextKey(linkId, "dropped"), linkId, (link) => ({
               link,
               notices: [
-                `${count === 1 ? "A message" : `${count} messages`} to “${linkPeerTitle(link.remote.peerName)}” could not be delivered (7 days without contact)`,
+                `Delivery of ${count} ${count === 1 ? "message" : "messages"} to “${linkPeerTitle(link.remote.peerName)}” was not confirmed ${reason === "ended" ? "before the link ended" : "after 7 days without contact"}`,
               ],
             })).pipe(Effect.ignore),
           ),

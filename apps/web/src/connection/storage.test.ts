@@ -19,6 +19,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 
 import { projectFaviconCache } from "../assets/projectFaviconCache";
@@ -211,6 +212,246 @@ describe("ConnectionStorage.makeCatalogStore", () => {
       });
       expect(Option.getOrThrow(yield* Fiber.join(listening))).toBe("one");
       expect((yield* store.read).targets.map((t) => t.environmentId)).toEqual(["two"]);
+    }),
+  );
+
+  it.effect(
+    "updates a pop-out on a new pairing and a rename without losing its refreshed token",
+    () =>
+      Effect.gen(function* () {
+        const computer = savedComputer("one");
+        const credential = (token: string) => ({
+          connectionId: computer.connectionId,
+          credential: { _tag: "BearerConnectionCredential", token },
+        });
+        let saved = JSON.stringify({
+          ...emptyCatalog,
+          targets: [computer],
+          credentials: [credential("original")],
+        });
+        const store = yield* ConnectionStorage.makeCatalogStore({
+          keepsChangesInWindow: true,
+          read: Effect.sync(() => saved),
+          write: () => Effect.void,
+        });
+        yield* store.update((doc) => ({
+          ...doc,
+          credentials: decodeCatalog(
+            JSON.stringify({ ...doc, credentials: [credential("renewed")] }),
+          ).credentials,
+        }));
+        const refresh = Effect.gen(function* () {
+          receiveWindowMessage({ type: "connections-changed" });
+          yield* Stream.runHead(store.changedElsewhere);
+          return yield* store.read;
+        });
+        const targets = [{ ...computer, label: "Updated" }, savedComputer("two")];
+        saved = JSON.stringify({ ...emptyCatalog, targets, credentials: [credential("original")] });
+        const next = yield* refresh;
+        expect(next.targets.map((target) => target.label)).toEqual(["Updated", "two"]);
+        expect(next.credentials).toMatchObject([credential("renewed")]);
+        saved = JSON.stringify({ ...emptyCatalog, targets, credentials: [credential("replaced")] });
+        expect((yield* refresh).credentials).toMatchObject([credential("replaced")]);
+      }),
+  );
+
+  it.effect("a pop-out keeps the sign-in it made itself when another computer changes", () =>
+    Effect.gen(function* () {
+      const relay = { _tag: "RelayConnectionTarget", environmentId: "one", label: "one" };
+      const token = (accessToken: string) => ({
+        environmentId: "one",
+        label: "one",
+        endpoint: {
+          httpBaseUrl: "https://one.example.test",
+          wsBaseUrl: "wss://one.example.test",
+          providerKind: "cloudflare_tunnel",
+        },
+        accessToken,
+        expiresAtEpochMs: 9_000_000_000_000,
+        dpopThumbprint: "thumbprint",
+      });
+      const document = (remoteDpopTokens: readonly unknown[], targets: readonly unknown[]) =>
+        JSON.stringify({ ...emptyCatalog, targets, remoteDpopTokens });
+      let saved = document([], [relay]);
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        keepsChangesInWindow: true,
+        read: Effect.sync(() => saved),
+        write: () => Effect.void,
+      });
+      const keep = (tokens: readonly unknown[]) =>
+        store.update((doc) => ({
+          ...doc,
+          remoteDpopTokens: decodeCatalog(document(tokens, [relay])).remoteDpopTokens,
+        }));
+      const tokensAfter = (next: string) =>
+        Effect.gen(function* () {
+          saved = next;
+          receiveWindowMessage({ type: "connections-changed" });
+          yield* Stream.runHead(store.changedElsewhere);
+          return (yield* store.read).remoteDpopTokens.map((item) => item.accessToken);
+        });
+      const local = {
+        connectionId: "local:wsl",
+        credential: { _tag: "BearerConnectionCredential", token: "here" },
+      };
+      yield* store.update((doc) => ({
+        ...doc,
+        credentials: decodeCatalog(JSON.stringify({ ...emptyCatalog, credentials: [local] }))
+          .credentials,
+      }));
+      yield* keep([token("own")]);
+      // The main window reaches this computer another way, so it never saved a token.
+      expect(yield* tokensAfter(document([], [relay, savedComputer("two")]))).toEqual(["own"]);
+      expect(yield* tokensAfter(document([token("main")], [relay]))).toEqual(["main"]);
+      // Refused here and dropped: the saved copy must not bring it back.
+      yield* keep([]);
+      expect(yield* tokensAfter(document([token("main")], [relay, savedComputer("two")]))).toEqual(
+        [],
+      );
+      yield* keep([token("renewed")]);
+      // Signed out in the main window, and then removed there.
+      expect(yield* tokensAfter(document([], [relay]))).toEqual([]);
+      yield* keep([token("late")]);
+      expect(yield* tokensAfter(document([], [savedComputer("two")]))).toEqual([]);
+      expect((yield* store.read).credentials).toMatchObject([local]);
+    }),
+  );
+
+  it.effect("a pop-out keeps the sign-in of a computer removed and added again elsewhere", () =>
+    Effect.gen(function* () {
+      const computer = savedComputer("one");
+      const credentials = [
+        {
+          connectionId: computer.connectionId,
+          credential: { _tag: "BearerConnectionCredential", token: "same" },
+        },
+      ];
+      const paired = JSON.stringify({ ...emptyCatalog, targets: [computer], credentials });
+      let saved = paired;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        keepsChangesInWindow: true,
+        read: Effect.sync(() => saved),
+        write: () => Effect.void,
+      });
+      yield* store.read;
+      saved = JSON.stringify(emptyCatalog);
+      receiveWindowMessage({
+        type: "connection-removed",
+        environmentId: EnvironmentId.make("one"),
+      });
+      yield* Stream.runHead(store.removedElsewhere);
+      expect((yield* store.read).credentials).toEqual([]);
+      saved = paired;
+      receiveWindowMessage({ type: "connections-changed" });
+      expect(yield* Stream.runHead(store.changedElsewhere)).toEqual(Option.some(new Set(["one"])));
+      expect((yield* store.read).credentials).toMatchObject(credentials);
+    }),
+  );
+
+  it.effect("reports another window's sign-in also when a save here saw it first", () =>
+    Effect.gen(function* () {
+      const list = (token: string) =>
+        JSON.stringify({
+          ...emptyCatalog,
+          targets: [savedComputer("one"), savedComputer("two")],
+          credentials: [
+            {
+              connectionId: "bearer:one",
+              credential: { _tag: "BearerConnectionCredential", token },
+            },
+          ],
+        });
+      let saved = list("old");
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.sync(() => saved),
+        write: (next) =>
+          Effect.sync(() => {
+            saved = next;
+          }),
+      });
+      yield* store.read;
+      saved = list("new");
+      yield* store.update((doc) =>
+        setConnectionEnabledInCatalog(doc, EnvironmentId.make("two"), false),
+      );
+      receiveWindowMessage({ type: "connections-changed" });
+      expect(yield* Stream.runHead(store.changedElsewhere)).toEqual(Option.some(new Set(["one"])));
+      receiveWindowMessage({ type: "connections-changed" });
+      expect(yield* Stream.runHead(store.changedElsewhere)).toEqual(Option.some(new Set()));
+    }),
+  );
+
+  it.effect("follows a change and a removal whose first read of the saved list fails", () =>
+    Effect.gen(function* () {
+      const list = (...names: string[]) =>
+        JSON.stringify({ ...emptyCatalog, targets: names.map(savedComputer) });
+      let saved = list("one");
+      let failures = 0;
+      const store = yield* ConnectionStorage.makeCatalogStore({
+        read: Effect.suspend(() =>
+          failures-- > 0
+            ? Effect.fail(new ConnectionTransientError({ reason: "transport", detail: "busy" }))
+            : Effect.succeed(saved),
+        ),
+        write: () => Effect.die("must not write back"),
+      });
+      yield* store.read;
+      const names = store.read.pipe(Effect.map((doc) => doc.targets.map((t) => t.label)));
+      saved = list("one", "two");
+      failures = 2;
+      receiveWindowMessage({ type: "connections-changed" });
+      const change = yield* Effect.forkChild(Stream.runHead(store.changedElsewhere));
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(change);
+      expect(yield* names).toEqual(["one", "two"]);
+      saved = list("two");
+      failures = 2;
+      receiveWindowMessage({
+        type: "connection-removed",
+        environmentId: EnvironmentId.make("one"),
+      });
+      const removal = yield* Effect.forkChild(Stream.runHead(store.removedElsewhere));
+      yield* TestClock.adjust("2 seconds");
+      expect(Option.getOrThrow(yield* Fiber.join(removal))).toBe("one");
+      expect(yield* names).toEqual(["two"]);
+    }),
+  );
+
+  it.effect("keeps both computers when two windows add one from the same snapshot", () =>
+    Effect.gen(function* () {
+      let saved = JSON.stringify(emptyCatalog);
+      const bothWriting = yield* Deferred.make<void>();
+      let attempts = 0;
+      const open = () =>
+        ConnectionStorage.makeCatalogStore({
+          read: Effect.sync(() => saved),
+          write: (next, expected) =>
+            Effect.gen(function* () {
+              attempts++;
+              if (attempts === 2) yield* Deferred.succeed(bothWriting, undefined);
+              yield* Deferred.await(bothWriting);
+              if (saved !== expected) return "changed" as const;
+              saved = next;
+            }),
+        });
+      const first = yield* open();
+      const second = yield* open();
+      const add = (store: typeof first, name: string) =>
+        store.update((doc) => ({
+          ...doc,
+          targets: [
+            ...doc.targets,
+            ...decodeCatalog(JSON.stringify({ ...emptyCatalog, targets: [savedComputer(name)] }))
+              .targets,
+          ],
+        }));
+      yield* Effect.all([add(first, "one"), add(second, "two")], { concurrency: 2 });
+      expect(attempts).toBe(3);
+      receiveWindowMessage({ type: "connections-changed" });
+      for (const store of [first, second]) {
+        yield* Stream.runHead(store.changedElsewhere);
+        expect((yield* store.read).targets.map((t) => t.label).sort()).toEqual(["one", "two"]);
+      }
     }),
   );
 

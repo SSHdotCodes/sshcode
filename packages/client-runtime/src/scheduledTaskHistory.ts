@@ -31,8 +31,8 @@ export function scheduledTaskRunResult(
 
 export const WEBHOOK_DELIVERY_OUTCOME_LABELS: Record<ScheduledTaskWebhookDeliveryOutcome, string> =
   {
-    accepted: "Ran",
-    dispatch_failed: "Run failed",
+    accepted: "Accepted",
+    dispatch_failed: "Could not send",
     rejected_signature: "Bad signature",
     disabled: "Task paused",
     rate_limited: "Rate limited",

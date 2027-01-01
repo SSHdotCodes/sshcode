@@ -66,8 +66,19 @@ export function DiscordProfileSetting() {
             />
           </div>
           {image ? (
-            <Button variant="ghost" size="sm" onClick={() => save(null)}>
-              remove
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                try {
+                  save(null);
+                  setError(null);
+                } catch (cause: unknown) {
+                  setError(cause instanceof Error ? cause.message : "Couldn’t remove that image.");
+                }
+              }}
+            >
+              Remove
             </Button>
           ) : null}
           {error ? <span role="alert">{error}</span> : null}

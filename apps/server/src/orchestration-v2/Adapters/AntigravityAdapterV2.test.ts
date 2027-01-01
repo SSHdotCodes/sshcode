@@ -2833,6 +2833,7 @@ describe("Antigravity assistant turn framing reply boundaries", () => {
 describe("AntigravityAdapterV2 work after the prompt ends", () => {
   const openSilentPrompt = Effect.fn("openSilentPrompt")(function* (options: {
     readonly legacy?: boolean;
+    readonly appTool?: boolean;
     readonly stale?: boolean;
     readonly status?: number;
     readonly format?: number;
@@ -2861,8 +2862,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     add.run(1, 14, 3, Buffer.alloc(0));
     add.run(2, 15, 3, final);
     const opened = yield* openSessionWithRunningCommand(
-      {},
-      { kind: "other", title: "Check notes" },
+      options.appTool ? { ServerName: "t3-code", ToolName: "ask_user" } : {},
+      { kind: "other", title: options.appTool ? "Run mcp_t3-code_ask_user" : "Check notes" },
       { agentVersion: "1.5.25", holdsFirstPrompt: true },
       undefined,
       { directory, profile, onPromptEnd: Effect.void },
@@ -2883,6 +2884,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       directory,
       addStep: (index: number, type: number, payload: Uint8Array) => {
         add.run(index, type, 3, payload);
+        if (!options.legacy)
+          database.prepare("UPDATE steps SET step_format = 0 WHERE idx = ?").run(index);
       },
       untilRetry: (attempt: number) =>
         opened.until(
@@ -2894,6 +2897,70 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         ),
     };
   });
+
+  // Planner field 1 is the answer. A missing field need not mean a blank answer.
+  const blankReply = Buffer.from([0xa2, 1, 4, 0x0a, 2, 0x20, 0x0a]);
+  it.effect.each(["inactivity", "usage", "app tool"] as const)(
+    "settles a stalled prompt with only whitespace in the native answer (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const opened = yield* openSilentPrompt({
+          payload: blankReply,
+          appTool: mode === "app tool",
+        });
+        if (mode !== "inactivity") {
+          yield* opened.send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: " \n" },
+          });
+          yield* opened.send(opened.usage);
+        }
+        yield* TestClock.adjust(mode === "inactivity" ? "15 minutes" : "10 seconds");
+        const terminal = (yield* opened.throughTerminal).at(-1);
+        assert.equal(
+          terminal?.type === "turn.terminal" && terminal.status,
+          mode === "app tool" ? "completed" : "failed",
+        );
+        if (mode !== "app tool")
+          assert.equal(
+            terminal?.type === "turn.terminal" && terminal.failure?.code,
+            "EMPTY_RESPONSE",
+          );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.each([
+    { before: "an answer", toolCall: false, status: "completed" },
+    { before: "only words beside a tool call", toolCall: true, status: "failed" },
+  ] as const)(
+    "a blank step after a wake ends a stalled prompt as $status when it wrote $before",
+    ({ toolCall, status }) =>
+      Effect.gen(function* () {
+        const text = "All tests pass.";
+        const planner = Buffer.concat([
+          Buffer.from([0x0a, text.length]),
+          Buffer.from(text),
+          ...(toolCall ? [Buffer.from([0x3a, 0])] : []),
+        ]);
+        const opened = yield* openSilentPrompt({
+          payload: Buffer.concat([Buffer.from([0xa2, 1, planner.length]), planner]),
+        });
+        const say = (chunk: string) =>
+          opened
+            .send({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: chunk },
+            })
+            .pipe(Effect.andThen(opened.send(opened.usage)));
+        yield* say(text);
+        opened.addStep(5, 14, Buffer.alloc(0));
+        opened.addStep(6, 15, blankReply);
+        yield* say(" \n");
+        yield* TestClock.adjust("10 seconds");
+        const terminal = (yield* opened.throughTerminal).at(-1);
+        assert.equal(terminal?.type === "turn.terminal" && terminal.status, status);
+      }).pipe(Effect.provide(layerSession)),
+  );
 
   it.effect.each([
     { name: "a finished reply", completed: true, options: {} },
@@ -6036,6 +6103,127 @@ describe("AntigravityAdapterV2 quota stops", () => {
 });
 
 describe("AntigravityAdapterV2 session resume and restart", () => {
+  it.effect("reads the saved conversation after a restart without taking it for new work", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const crypto = yield* Crypto.Crypto;
+      const instanceId = ProviderInstanceId.make("antigravity-restart-history-test");
+      const threadId = ThreadId.make("thread-antigravity-restart-history");
+      const nativeId = "saved-session";
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      const text = (content: string) => ({ type: "text", text: content }) as const;
+      // agy replays the whole conversation and marks none of it as a replay.
+      const history: ReadonlyArray<EffectAcpSchema.SessionUpdate> = [
+        { sessionUpdate: "user_message_chunk", content: text("An earlier question") },
+        ...Array.from({ length: 40 }, (_, index) => [
+          { sessionUpdate: "agent_thought_chunk", content: text(`Old thought ${index}`) } as const,
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: `old-call-${index}`,
+            title: `echo ${index}`,
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: `echo ${index}` },
+          } as const,
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: `old-call-${index}`,
+            status: "completed",
+            rawOutput: { output: String(index), exit_code: 0 },
+          } as const,
+          { sessionUpdate: "agent_message_chunk", content: text(`Old answer ${index}`) } as const,
+        ]).flat(),
+        { sessionUpdate: "user_message_chunk", content: text("The request that was cut") },
+      ];
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
+        makeRuntime: (input) => {
+          let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+          return makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [acpMockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_SESSION_LIFECYCLE: "1" },
+            },
+          }).pipe(
+            Effect.provideService(Crypto.Crypto, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdate = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              loadSession: (sessionId, activationOptions) =>
+                Effect.forEach(history, (update) => sessionUpdate!({ sessionId, update }), {
+                  discard: true,
+                }).pipe(Effect.andThen(runtime.loadSession(sessionId, activationOptions))),
+            })),
+          );
+        },
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-restart-history"),
+        modelSelection,
+        runtimePolicy,
+        initialNativeThreadId: nativeId,
+      });
+      const providerThread: OrchestrationV2ProviderThread = {
+        ...(yield* session.ensureThread({ threadId, modelSelection, runtimePolicy })),
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("antigravity"),
+          nativeId,
+          strength: "strong",
+        },
+      };
+      const turnInput = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        modelSelection,
+        runtimePolicy,
+        now: yield* DateTime.now,
+      });
+      const check = (request: string) =>
+        session.hasRestartPrompt!({
+          providerThread,
+          turn: {} as never,
+          text: request,
+        });
+      assert.isTrue(yield* check("The request that was cut"));
+      assert.isFalse(yield* check("A request the agent never got"));
+      assert.isFalse(yield* session.hasPendingBackgroundWork!);
+
+      yield* session.startTurn(turnInput);
+      const events = yield* session.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const items = events.flatMap((event) =>
+        event.type === "turn_item.updated" ? [event.turnItem] : [],
+      );
+      assert.isTrue(items.some((item) => item.type === "assistant_message"));
+      assert.notInclude(JSON.stringify(items), "old-call-");
+      assert.notInclude(JSON.stringify(items), "Old ");
+      assert.isEmpty(offers);
+      assert.isFalse(yield* session.hasPendingBackgroundWork!);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
   it.effect.each([false, true])(
     "resumes directly after inactivity and retries an empty model list (missing on first resume: %s)",
     (missingModels) =>

@@ -1,6 +1,6 @@
 import { parseScopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { gotNoAnswer } from "@t3tools/client-runtime/errors";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
@@ -9,6 +9,7 @@ import {
   type ProjectChangeEntryInput,
   type ThreadId,
 } from "@t3tools/contracts";
+import { isTagged } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import { createElement, useEffect } from "react";
@@ -16,7 +17,9 @@ import { readComposerDraftStore } from "~/composerDraftStore";
 import { privateNameNow, usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import {
+  dispatchLocalStorageChange,
   getLocalStorageItem,
+  setLocalStorageItem,
   useLocalStorage,
   writeLocalStorageValue,
 } from "~/hooks/useLocalStorage";
@@ -41,8 +44,9 @@ type Outcome =
   | { readonly path: string }
   | {
       readonly error: string;
-      /** Without an answer it may have happened. */
-      readonly reason?: ProjectChangeEntryFailure | "no-answer";
+      readonly reason?: ProjectChangeEntryFailure;
+      /** Without a usable answer the change may have happened. */
+      readonly unconfirmed?: string;
     };
 
 /**
@@ -122,11 +126,13 @@ export async function changeEntry(
   );
   if (result._tag !== "Success") {
     const error = squashAtomCommandFailure(result);
-    if (gotNoAnswer(error))
-      return {
-        error: "The computer did not answer. Look in the list before you try again.",
-        reason: "no-answer",
-      };
+    const unconfirmed = isTagged(error, "SchemaError")
+      ? "The answer could not be read"
+      : isUnconfirmed(result)
+        ? "The computer did not answer"
+        : null;
+    if (unconfirmed)
+      return { error: `${unconfirmed}. Look in the list before you try again.`, unconfirmed };
     return {
       error: error instanceof Error ? error.message : "Nothing was changed.",
       ...(isChangeEntryError(error) ? { reason: error.failure } : {}),
@@ -194,9 +200,8 @@ const sayFailed = (title: string, outcome: Extract<Outcome, { error: string }>) 
   toastManager.add(
     stackedThreadToast({
       type: "error",
-      title: outcome.reason === "no-answer" ? "The computer did not answer" : title,
-      description:
-        outcome.reason === "no-answer" ? "Look in the list before you try again." : outcome.error,
+      title: outcome.unconfirmed ?? title,
+      description: outcome.unconfirmed ? "Look in the list before you try again." : outcome.error,
     }),
   );
 
@@ -233,8 +238,6 @@ function readDeletedEntries(): readonly DeletedEntry[] {
     return [];
   }
 }
-const updateDeletedEntries = (update: (entries: readonly DeletedEntry[]) => DeletedEntry[]) =>
-  writeLocalStorageValue(DELETED_ENTRIES_KEY, update, [], DeletedEntries, { keepRejected: true });
 
 export const lastDeletedEntry = (place: EntryListPlace): DeletedEntry | undefined =>
   readDeletedEntries().findLast(
@@ -243,17 +246,67 @@ export const lastDeletedEntry = (place: EntryListPlace): DeletedEntry | undefine
   );
 
 const forgetDeletedEntry = (deletedId: string) =>
-  updateDeletedEntries((entries) => entries.filter((entry) => entry.deletedId !== deletedId));
+  writeLocalStorageValue(
+    DELETED_ENTRIES_KEY,
+    (entries) => entries.filter((entry) => entry.deletedId !== deletedId),
+    [],
+    DeletedEntries,
+    { keepRejected: true },
+  );
 
-export async function deleteEntry(place: EntryListPlace, path: string, onChanged: Changed) {
+// Undo is recorded before the delete leaves. If it overtakes that request, the computer
+// sees no deleted file and the window would throw away the only way to get it back.
+const changing = new Set<string>();
+async function withDeletion(deletedId: string, run: () => Promise<unknown>) {
+  const busy = () => {
+    toastManager.add({
+      type: "info",
+      title: "Still working on this file. Try Undo again in a moment.",
+    });
+  };
+  if (navigator.locks) {
+    await navigator.locks.request(
+      `t3code:deleted-file:${deletedId}`,
+      { ifAvailable: true },
+      (lock) => (lock ? run() : busy()),
+    );
+    return;
+  }
+  if (changing.has(deletedId)) return busy();
+  changing.add(deletedId);
+  try {
+    await run();
+  } finally {
+    changing.delete(deletedId);
+  }
+}
+
+export function deleteEntry(place: EntryListPlace, path: string, onChanged: Changed) {
   const entry = { project: projectKey(place), path, deletedId: randomUUID(), at: Date.now() };
-  const { deletedId } = entry;
-  // Before it is sent: also a delete whose answer is lost can be taken back.
-  updateDeletedEntries((entries) => [...entries, entry].slice(-MAX_DELETED_ENTRIES));
+  return withDeletion(entry.deletedId, () => deleteFile(place, entry, onChanged));
+}
+
+async function deleteFile(place: EntryListPlace, entry: DeletedEntry, onChanged: Changed) {
+  const { path, deletedId } = entry;
+  // Only this record can restore the file after a reload or a lost reply.
+  try {
+    setLocalStorageItem(
+      DELETED_ENTRIES_KEY,
+      // A list that cannot be read offers no Undo any more. It must not stop every later delete.
+      [...readDeletedEntries(), entry].slice(-MAX_DELETED_ENTRIES),
+      DeletedEntries,
+    );
+  } catch {
+    sayFailed(`“${nameOf(path)}” was not deleted`, {
+      error: "SSHCode could not save Undo. Check the available space and try again.",
+    });
+    return;
+  }
+  dispatchLocalStorageChange(DELETED_ENTRIES_KEY);
   const outcome = await changeEntry(place, { kind: "delete", path, deletedId });
   onChanged();
   if ("error" in outcome) {
-    if (outcome.reason !== "no-answer") forgetDeletedEntry(deletedId);
+    if (!outcome.unconfirmed) forgetDeletedEntry(deletedId);
     sayFailed(`“${nameOf(path)}” was not deleted`, outcome);
     return;
   }
@@ -279,17 +332,20 @@ export async function deleteEntry(place: EntryListPlace, path: string, onChanged
 const restoring = new Set<string>();
 
 export async function restoreEntry(place: EntryListPlace, entry: DeletedEntry, onChanged: Changed) {
-  const { path, deletedId } = entry;
-  // A window can close before the answer. Keep Undo until the computer says it is done.
-  if (
-    restoring.has(deletedId) ||
-    !readDeletedEntries().some((other) => other.deletedId === deletedId)
-  )
-    return;
+  const { deletedId } = entry;
+  // The second click of a double click has nothing to add.
+  if (restoring.has(deletedId)) return;
   restoring.add(deletedId);
-  const outcome = await changeEntry(place, { kind: "restore", path, deletedId }).finally(() =>
+  await withDeletion(deletedId, () => restoreFile(place, entry, onChanged)).finally(() =>
     restoring.delete(deletedId),
   );
+}
+
+async function restoreFile(place: EntryListPlace, entry: DeletedEntry, onChanged: Changed) {
+  const { path, deletedId } = entry;
+  // A window can close before the answer. Keep Undo until the computer says it is done.
+  if (!readDeletedEntries().some((other) => other.deletedId === deletedId)) return;
+  const outcome = await changeEntry(place, { kind: "restore", path, deletedId });
   if (!("error" in outcome) || outcome.reason === "gone") forgetDeletedEntry(deletedId);
   if (!("error" in outcome)) return onChanged(outcome.path);
   onChanged();

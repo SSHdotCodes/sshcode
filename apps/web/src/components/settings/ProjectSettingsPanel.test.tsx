@@ -24,6 +24,7 @@ import { cloneElement, type ReactElement, type ReactNode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { toastManager } from "../ui/toast";
 import type { Project } from "../../types";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
@@ -38,14 +39,14 @@ const state = vi.hoisted(() => ({
       (request: {
         environmentId: EnvironmentId;
         input: UpdateProjectInput;
-      }) => Promise<AsyncResult.Success<void>>
+      }) => Promise<AsyncResult.AsyncResult<void, Error>>
     >(),
   delete:
     vi.fn<
       (request: {
         environmentId: EnvironmentId;
         input: DeleteProjectInput;
-      }) => Promise<AsyncResult.Success<void>>
+      }) => Promise<AsyncResult.AsyncResult<void, Error>>
     >(),
   confirm: vi.fn<(message: string) => Promise<boolean>>(),
   hideNames: false,
@@ -180,8 +181,19 @@ vi.mock("./settingsLayout", () => ({
       {children}
     </section>
   ),
-  SettingsRow: ({ control, resetAction }: { control?: ReactNode; resetAction?: ReactNode }) => (
-    <div>
+  SettingsRow: ({
+    title,
+    description,
+    control,
+    resetAction,
+  }: {
+    title?: ReactNode;
+    description?: ReactNode;
+    control?: ReactNode;
+    resetAction?: ReactNode;
+  }) => (
+    <div data-row-title={typeof title === "string" ? title : undefined}>
+      {description ? <span data-row-description>{description}</span> : null}
       {resetAction}
       {control}
     </div>
@@ -248,6 +260,7 @@ let renderer: ReactTestRenderer | undefined;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  state.hideNames = false;
   state.registry = AtomRegistry.make();
   state.sessions.clear();
   for (const id of [primaryId, remoteId])
@@ -559,5 +572,86 @@ describe("project settings permissions", () => {
       });
       expect(state.update).toHaveBeenCalledTimes(allowed ? 2 : 0);
     },
+  );
+
+  it("starts the icon picker from the name the project's own icon is made of", async () => {
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    // Two checkouts named like their repository are listed under its full name.
+    state.projects = state.projects.map((project) => ({
+      ...project,
+      title: "repo",
+      repositoryIdentity: {
+        ...project.repositoryIdentity!,
+        name: "repo",
+        displayName: "owner/repo",
+      },
+    }));
+    const root = await mountPanel();
+    await act(async () => {
+      root.findByProps({ "aria-label": "Choose a project icon" }).props.onClick();
+    });
+    const picker = root.find((node) => String(node.type) === "icon-picker");
+    expect(picker.props.projectName).toBe("repo");
+  });
+
+  it("hides the project name in the icon picker and hides favicon paths during screen recording privacy", async () => {
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    state.hideNames = true;
+    state.projects = state.projects.map((project) => ({
+      ...project,
+      faviconPath: "assets/secret-logo.png",
+    }));
+    const root = await mountPanel();
+    const iconRow = root.findByProps({ "data-row-title": "Project icon" });
+    const description = iconRow.findByProps({ "data-row-description": true }).children.join("");
+    expect(description).toBe("Custom image");
+    expect(description).not.toContain("secret-logo");
+
+    const chooseIcon = root.findByProps({ "aria-label": "Choose a project icon" });
+    await act(async () => {
+      chooseIcon.props.onClick();
+    });
+    const picker = root.find((node) => String(node.type) === "icon-picker");
+    expect(picker.props.projectName).not.toContain("Shared repo");
+    expect(picker.props.projectName).toMatch(/^Project /);
+  });
+});
+
+it("reports a shared project name that only one computer confirmed", async () => {
+  const add = vi.mocked(toastManager.add);
+  const root = await mountPanel();
+  add.mockClear();
+  state.update
+    .mockResolvedValueOnce(AsyncResult.success(undefined))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await act(async () => {
+    const name = root.findByProps({ "aria-label": "Project name" });
+    name.props.onChange();
+    name.props.onBlur({ currentTarget: { value: "My work" } });
+  });
+  expect(state.update).toHaveBeenCalledTimes(2);
+  expect(add).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      title: "Save not confirmed",
+      description: expect.stringMatching(/Check the setting on .*before trying again.*\nSaved on /),
+      data: expect.objectContaining({ whenNamesHidden: expect.any(Object) }),
+    }),
+  );
+});
+
+it("warns after an unanswered removal instead of assuming every checkout stayed", async () => {
+  const root = await mountPanel();
+  const add = vi.mocked(toastManager.add);
+  add.mockClear();
+  state.delete.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await act(async () =>
+    root.findByProps({ "aria-label": "Remove checkout /work/primary" }).props.onClick(),
+  );
+  expect(state.delete).toHaveBeenCalledOnce();
+  expect(add).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      description: expect.stringMatching(/check.*project/i),
+    }),
   );
 });

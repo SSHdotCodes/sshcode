@@ -1,8 +1,11 @@
 import { assert, it, describe } from "@effect/vitest";
 import {
   EventId,
+  ContextHandoffId,
+  ProviderThreadId,
   MessageId,
   NodeId,
+  OrchestrationV2ThreadStreamItem,
   PlanId,
   ProviderDriverKind,
   RunId,
@@ -25,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
@@ -34,18 +38,31 @@ import { vi } from "vite-plus/test";
 import { answerChangeMessage } from "@t3tools/shared/answerChange";
 import * as ThreadFindText from "@t3tools/shared/threadFindText";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 
+import {
+  EMPTY_THREAD_HISTORY_META,
+  applyHistoryPageMeta,
+  keepOlderHistory,
+  mergeOlderHistoryIntoProjection,
+  projectionForCache,
+  threadCacheWindow,
+  type ThreadHistoryMeta,
+} from "../../../../packages/client-runtime/src/state/threadHistoryMerge.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as EventStore from "./EventStore.ts";
 import { findProjectedThreadItems, makeThreadFind } from "./ThreadFind.ts";
+import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
 import {
+  buildBoundedThreadProjection,
   decodeThreadHistoryCursor,
   encodeThreadHistoryCursor,
   encodeThreadMediaCursor,
   selectHistoryPageFromCursor,
   THREAD_HISTORY_PAGE_POLICY,
+  THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
 } from "./threadHistoryPaging.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 
@@ -178,7 +195,7 @@ function subagent(
   id: string,
   ordinal: number,
   card: Pick<Extract<OrchestrationV2TurnItem, { type: "subagent" }>, "title" | "status" | "result">,
-): OrchestrationV2TurnItem {
+): Extract<OrchestrationV2TurnItem, { type: "subagent" }> {
   return {
     ...item(id, ordinal, "", "proposed_plan"),
     ...card,
@@ -1104,6 +1121,62 @@ describe("V2 thread find", () => {
     ["after", 1],
   ];
 
+  const readReport = Effect.fnUntraced(function* (
+    projection: Pick<ProjectionStore.ProjectionStoreV2["Service"], "searchThread">,
+  ) {
+    const closed = { threadId, query: "needle", subagents: true };
+    const open = { ...closed, openReports: [NodeId.make("node:done")] };
+    assert.equal((yield* projection.searchThread(closed)).totalMatches, 5);
+    const match = yield* projection.searchThread({ ...open, index: 3 });
+    assert.equal(match.totalMatches, 6);
+    assert.equal(match.match?.entryId, "done");
+    assert.equal(match.match?.occurrence, 2);
+    assert.equal(
+      (yield* projection.searchThread({ ...open, query: "More about" })).match?.entryId,
+      "done",
+    );
+    assert.equal((yield* projection.searchThread(closed)).totalMatches, 5);
+    assert.equal(
+      (yield* projection.searchThread({ ...closed, query: "More about" })).totalMatches,
+      0,
+    );
+  });
+
+  it.effect(
+    "places the selected word in its report section without counting link destinations",
+    () =>
+      Effect.gen(function* () {
+        const projection = yield* setup;
+        const intro = "[needle](https://example.test/needle) " + "First paragraph. ".repeat(120);
+        yield* putItems([
+          subagent("long", 1, {
+            title: "needle",
+            status: "completed",
+            result: intro + "\n\nLast **needle** and another needle.",
+          }),
+        ]);
+        const input = {
+          threadId,
+          query: "needle",
+          subagents: true,
+          openReports: [NodeId.make("node:long")],
+        };
+        const result = yield* projection.searchThread({ ...input, index: 3 });
+        assert.equal(result.totalMatches, 4);
+        assert.deepEqual(result.match?.report, { index: 1, before: 2 });
+        const first = yield* projection.searchThread({ ...input, index: 0 });
+        assert.equal(first.match?.report, undefined);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("searches the full report of the open card only and forgets it when folded", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      yield* putItems(cards);
+      yield* readReport(projection);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("finds subagents by name and result, for a client that can show where", () =>
     Effect.gen(function* () {
       const projection = yield* setup;
@@ -1137,6 +1210,7 @@ describe("V2 thread find", () => {
         projection.apply,
         { discard: true },
       );
+      yield* readReport(projection);
       assert.deepEqual(yield* cardMatches(projection, true), withCards);
       assert.deepEqual(yield* cardMatches(projection, undefined), withoutCards);
     }).pipe(Effect.provide(ProjectionStore.layerMemory)),
@@ -1630,6 +1704,504 @@ describe("V2 thread find", () => {
 });
 
 describe("V2 history materialization", () => {
+  it.effect("keeps every loaded stretch of a seeded 3,000-turn chat in transcript order", () =>
+    Effect.gen(function* () {
+      let seed = 139;
+      const random = (limit: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return Math.floor((seed / 4294967296) * limit);
+      };
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      yield* createProject(projectId);
+      const child = ThreadId.make("child");
+      const fork = ThreadId.make("fork");
+      const source = thread(threadId, projectId);
+      yield* store.apply({ ...source, payload: { ...source.payload, historyOrigin: "v1_import" } });
+      yield* store.apply(run());
+      yield* store.apply(forkThread(fork, threadId, runId));
+      const sub = thread(child, projectId);
+      yield* store.apply({
+        ...sub,
+        payload: {
+          ...sub.payload,
+          lineage: {
+            parentThreadId: fork,
+            rootThreadId: threadId,
+            relationshipToParent: "subagent",
+          },
+        },
+      });
+
+      // Build the expected sequence as turns happen, independently of either reader.
+      const transcript: string[] = [];
+      const write = Effect.fnUntraced(function* (payload: OrchestrationV2TurnItem) {
+        yield* store.apply({
+          type: "turn-item.updated",
+          threadId: payload.threadId,
+          payload,
+          id: EventId.make(`add-${payload.id}`),
+          occurredAt: at(1),
+        });
+      });
+      for (let n = 1; n <= 120; n++) {
+        const id = `import-${n}`;
+        yield* write({ ...item(id, n, "Imported"), runId: n < 100 ? null : runId });
+        transcript.push(id);
+      }
+      transcript.push(`turn-item:fork:${fork}`);
+      const childRun = RunId.make("child-run");
+      yield* store.apply(run(child, childRun));
+      yield* write({
+        ...item("private", 1, "Child only", "assistant_message", child),
+        runId: childRun,
+      });
+      // A later undo in the source cannot change the point the fork inherited.
+      yield* store.apply({ ...run(threadId, runId, 1, "rolled_back"), type: "run.updated" });
+      const open = Effect.gen(function* () {
+        const snapshot = yield* store.getThreadSnapshotWindow(fork, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+          forWire: true,
+        });
+        return buildBoundedThreadProjection(snapshot);
+      });
+      const saved: Array<Effect.Success<typeof open>> = [];
+      let ordinal = 0;
+      for (let turn = 1; turn <= 3000; turn++) {
+        const key = RunId.make(`turn-${turn}`);
+        const undone = turn < 3000 && random(11) === 0;
+        const replay = undone && random(2) === 0;
+        const status =
+          turn === 3000
+            ? "running"
+            : replay
+              ? "failed"
+              : random(9) === 0
+                ? "interrupted"
+                : "completed";
+        yield* store.apply(run(fork, key, turn, status));
+        const start = transcript.length;
+        const append = Effect.fnUntraced(function* (value: OrchestrationV2TurnItem) {
+          yield* write({ ...value, threadId: fork, ordinal: ++ordinal, runId: key });
+          transcript.push(value.id);
+        });
+        if (!replay) yield* append(item(`ask-${turn}`, 1, "Continue", "user_message"));
+        const extra = item(`extra-${turn}`, 1, "");
+        switch (replay ? -1 : random(10)) {
+          case 0:
+            yield* append({
+              ...extra,
+              type: "compaction",
+              driver: ProviderDriverKind.make("codex"),
+            });
+            break;
+          case 1:
+            yield* append({
+              ...extra,
+              type: "handoff",
+              contextHandoffId: ContextHandoffId.make(extra.id),
+              fromProviderThreadIds: [],
+              toProviderThreadId: ProviderThreadId.make("target"),
+              fromProviderInstanceIds: [],
+              toProviderInstanceId: providerInstanceId,
+              strategy: "full_thread_summary",
+            });
+            break;
+          case 2:
+            yield* append({
+              ...subagent(extra.id, 1, { title: "Task", status: "completed", result: "Done" }),
+              childThreadId: child,
+            });
+            break;
+        }
+        const reply = item(`reply-${turn}`, 1, `Result for ${turn}.`);
+        yield* append(
+          status === "running" && reply.type === "assistant_message"
+            ? { ...reply, status, streaming: true, completedAt: null }
+            : reply,
+        );
+        if (undone) {
+          yield* store.apply({
+            ...run(fork, key, turn, "rolled_back"),
+            type: "run.updated",
+            ...(replay && { cleanup: true }),
+          });
+          transcript.length = start;
+        }
+        if (turn === 60 || turn === 2996) saved.push(yield* open);
+      }
+
+      const initial = yield* open;
+      let { projection } = initial;
+      const historyOf = (value: typeof initial): ThreadHistoryMeta => ({
+        ...EMPTY_THREAD_HISTORY_META,
+        historyCursor: value.historyCursor,
+        hasMoreHistory: value.hasMoreHistory,
+        latestLocalTurnOrdinal: value.latestLocalTurnOrdinal,
+      });
+      let history = historyOf(initial);
+      const index = new Map(transcript.map((id, n) => [id, n]));
+      const loaded = new Set(projection.visibleTurnItems.map((row) => row.sourceItemId));
+      const check = () => {
+        const actual = projection.visibleTurnItems.map((row) => row.sourceItemId);
+        assert.lengthOf(actual, loaded.size);
+        assert.isTrue(actual.every((id) => loaded.has(id)));
+        const expected = history.windows
+          ? history.windows.flatMap(({ first, next }) =>
+              transcript.slice(index.get(first.id), next ? index.get(next.id) : undefined),
+            )
+          : transcript.slice(history.hasMoreHistory ? index.get(actual[0]!) : 0);
+        assert.lengthOf(actual, expected.length);
+        assert.deepEqual(actual, expected);
+        assert.equal(actual.at(-1), "reply-3000");
+        assert.isTrue(projection.visibleTurnItems.every((row, i) => row.position === i));
+        assert.equal(history.hasMoreHistory, history.historyCursor !== null);
+      };
+      const read = Effect.fnUntraced(function* (cursor: string, target?: string) {
+        const page = yield* store.getThreadHistoryPage(
+          fork,
+          cursor,
+          target,
+          target ? "around" : undefined,
+        );
+        for (const row of page.items) loaded.add(row.sourceItemId);
+        if (target)
+          assert.include(
+            page.items.map((row) => row.sourceItemId),
+            target,
+          );
+        projection = mergeOlderHistoryIntoProjection(
+          projection,
+          page.items,
+          page.checkpoints,
+          history.windows?.[0] ?? page.jump,
+        );
+        history = applyHistoryPageMeta(history, page, cursor);
+        check();
+      });
+      check();
+      for (const previous of saved) {
+        const reused = keepOlderHistory(initial.projection, initial.latestLocalTurnOrdinal, {
+          projection: previous.projection,
+          history: historyOf(previous),
+        });
+        assert.equal(reused !== null, previous === saved[1]);
+        if (reused) {
+          for (const row of previous.projection.visibleTurnItems) loaded.add(row.sourceItemId);
+          ({ projection, history } = reused);
+          check();
+        }
+      }
+      const cache = threadCacheWindow(projection, history.historyCursor);
+      const cachedRows = projection.visibleTurnItems;
+      const found = yield* store.searchThread({ threadId: fork, query: "Imported", index: 4 });
+      assert.isDefined(found.match);
+      yield* read(history.historyCursor!, found.match!.entryId);
+      for (let i = 0; i < 12; i++)
+        yield* read(history.historyCursor!, transcript[random(transcript.length - 100)]!);
+      assert.deepEqual(projectionForCache(projection, cache).visibleTurnItems, cachedRows);
+      // Lose the connection with holes on both sides of several search hits.
+      yield* store.apply({
+        ...run(fork, RunId.make("turn-3000"), 3000, "interrupted"),
+        type: "run.updated",
+      });
+      yield* write({
+        ...item("reply-3000", ordinal, "Stopped", "assistant_message", fork),
+        runId: RunId.make("turn-3000"),
+        status: "interrupted",
+      });
+      const reset = yield* open;
+      const kept = keepOlderHistory(reset.projection, reset.latestLocalTurnOrdinal, {
+        projection,
+        history,
+      });
+      assert.isNotNull(kept);
+      ({ projection, history } = kept!);
+      assert.equal(projection.visibleTurnItems.at(-1)?.item.status, "interrupted");
+      check();
+      for (let step = 0; history.historyCursor; step++) {
+        assert.isBelow(step, 300);
+        const windows = history.windows;
+        const window = windows?.[random(windows.length)];
+        if (window?.next && random(2)) yield* read(history.historyCursor, window.next.id);
+        else yield* read(window?.cursor ?? history.historyCursor);
+      }
+      assert.deepEqual(
+        projection.visibleTurnItems.map((row) => row.sourceItemId),
+        transcript,
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("a reconnect cannot keep a cached replay the server hid outside the new window", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const replay = RunId.make("replay");
+      const resumed = RunId.make("resumed");
+      yield* commit([run(threadId, replay, 2, "failed"), run(threadId, resumed, 3)]);
+      const replies = (from: number, count: number, owner: RunId) =>
+        Array.from({ length: count }, (_, i) => ({
+          ...item(`row-${from + i}`, from + i, "Reply"),
+          runId: owner,
+        }));
+      yield* putItems([
+        ...replies(1, 100, runId),
+        ...replies(101, 90, replay),
+        ...replies(191, 40, resumed),
+      ]);
+      const open = Effect.gen(function* () {
+        const snapshot = yield* store.getThreadSnapshotWindow(threadId, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+          forWire: true,
+        });
+        const frame = buildBoundedThreadStreamSnapshot({
+          ...snapshot,
+          compactTurnItems: true,
+          compactIds: true,
+          dedupeBodies: true,
+        });
+        const codec = Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem));
+        const encoded = yield* Schema.encodeEffect(codec)(frame);
+        const decoded = yield* Schema.decodeEffect(codec)(encoded);
+        if (decoded.kind !== "snapshot") return assert.fail("Expected a snapshot");
+        return { ...decoded, projection: boundedSnapshotProjection(decoded) };
+      });
+      const saved = yield* open;
+      // A restart hid the copy, then the agent worked on. The new opening
+      // window overlaps the old one but no longer loads the hidden run.
+      yield* commit([
+        { ...run(threadId, replay, 2, "rolled_back"), type: "run.updated", cleanup: true },
+      ]);
+      yield* putItems(replies(231, 55, resumed));
+      const fresh = yield* open;
+      const kept = keepOlderHistory(fresh.projection, fresh.latestLocalTurnOrdinal ?? null, {
+        projection: saved.projection,
+        history: {
+          ...EMPTY_THREAD_HISTORY_META,
+          historyCursor: saved.historyCursor ?? null,
+          hasMoreHistory: true,
+        },
+      });
+      const visible = (kept?.projection ?? fresh.projection).visibleTurnItems;
+      assert.equal(visible.filter(({ item }) => item.runId === replay).length, 0);
+      const cursor = kept ? kept.history.historyCursor : fresh.historyCursor;
+      const older = yield* store.getThreadHistoryPage(threadId, cursor!);
+      assert.deepEqual(
+        [...older.items, ...visible].slice(-96).map((row) => row.sourceItemId),
+        ["row-100", ...replies(191, 95, resumed).map((row) => row.id)],
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("a reconnect keeps the pages somebody reads after several turns were undone", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const turns = [2, 3, 4, 5].map((ordinal) => RunId.make(`turn-${ordinal}`));
+      yield* commit(turns.map((id, index) => run(threadId, id, index + 2)));
+      const rows = (from: number, count: number, owner: RunId) =>
+        Array.from({ length: count }, (_, i) => ({
+          ...item(`row-${from + i}`, from + i, "Reply"),
+          runId: owner,
+        }));
+      const [replay, second, third, next] = turns as [RunId, RunId, RunId, RunId];
+      yield* putItems([
+        ...rows(1, 150, runId),
+        ...rows(151, 20, replay),
+        ...rows(171, 60, runId),
+        ...rows(231, 10, second),
+        ...rows(241, 10, third),
+      ]);
+      const open = Effect.gen(function* () {
+        const bounded = buildBoundedThreadProjection(
+          yield* store.getThreadSnapshotWindow(threadId, {
+            rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+            userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+            forWire: true,
+          }),
+        );
+        return { ...bounded, latestLocalTurnOrdinal: bounded.latestLocalTurnOrdinal ?? null };
+      });
+      const saved = yield* open;
+      const page = yield* store.getThreadHistoryPage(threadId, saved.historyCursor!);
+      const reading = {
+        projection: mergeOlderHistoryIntoProjection(saved.projection, page.items),
+        history: applyHistoryPageMeta(
+          {
+            ...EMPTY_THREAD_HISTORY_META,
+            historyCursor: saved.historyCursor,
+            hasMoreHistory: true,
+          },
+          page,
+        ),
+      };
+      assert.isTrue(reading.projection.visibleTurnItems.some((row) => row.item.ordinal < 150));
+      // Away from the chat, two turns are undone together, a restart hides an old copy in the
+      // middle, and the agent goes on.
+      yield* commit([
+        { ...run(threadId, second, 3, "rolled_back"), type: "run.updated" },
+        { ...run(threadId, third, 4, "rolled_back"), type: "run.updated" },
+        { ...run(threadId, replay, 2, "rolled_back"), type: "run.updated", cleanup: true },
+      ]);
+      yield* putItems(rows(251, 30, next));
+      const fresh = yield* open;
+      const kept = keepOlderHistory(fresh.projection, fresh.latestLocalTurnOrdinal, reading);
+      const first = reading.projection.visibleTurnItems[0]!.item.ordinal;
+      assert.deepEqual(
+        kept?.projection.visibleTurnItems.map((row) => row.sourceItemId),
+        [...rows(first, 151 - first, runId), ...rows(171, 60, runId), ...rows(251, 30, next)].map(
+          (row) => row.id,
+        ),
+      );
+      assert.equal(kept?.history.historyCursor, reading.history.historyCursor);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("names the undone turns in an opening window, up to a limit", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const undone = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) =>
+          run(threadId, RunId.make(`undone-${from + i}`), from + i, "rolled_back"),
+        );
+      const names = Effect.map(
+        store.getThreadSnapshotWindow(threadId, { rowLimit: 10 }),
+        ({ projection }) => projection.rolledBackRuns,
+      );
+      assert.isUndefined(yield* names);
+      yield* commit(undone(2, 100));
+      const all = yield* names;
+      assert.equal(all?.count, 100);
+      assert.deepEqual(
+        [...(all?.runIds ?? [])].toSorted(),
+        undone(2, 100)
+          .map(({ payload }) => payload.id)
+          .toSorted(),
+      );
+      yield* commit(undone(102, 1));
+      assert.deepEqual(yield* names, { count: 101, lastId: RunId.make("undone-102") });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("continues at a subagent card's old place after the card came back further down", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const card = subagent("card", 225, { title: "Task", status: "completed", result: "Done" });
+      yield* putItems(
+        Array.from({ length: 300 }, (_, i) => (i === 225 ? card : item(`row-${i}`, i, "Message"))),
+      );
+      const opened = buildBoundedThreadProjection(
+        yield* store.getThreadSnapshotWindow(threadId, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+        }),
+      );
+      assert.equal(opened.projection.visibleTurnItems[0]?.sourceItemId, card.id);
+      yield* putItems([{ ...card, ordinal: 300 }], "returned");
+      const older = yield* store.getThreadHistoryPage(threadId, opened.historyCursor!);
+      assert.equal(older.items.at(-1)?.sourceItemId, "row-224");
+      // Find still jumps from there instead of reading everything in between.
+      const found = yield* store.getThreadHistoryPage(
+        threadId,
+        opened.historyCursor!,
+        "row-10",
+        "around",
+      );
+      assert.equal(found.jump?.anchor.ordinal, 225);
+      assert.isTrue(found.items.some((row) => row.sourceItemId === "row-10"));
+      const snapshot = yield* store.getThreadSnapshot(threadId);
+      const full = selectHistoryPageFromCursor({
+        cursor: opened.historyCursor!,
+        items: snapshot.projection.visibleTurnItems,
+        snapshotSequence: snapshot.snapshotSequence,
+      });
+      assert.equal(full.items.at(-1)?.sourceItemId, "row-224");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("never jumps over part of a long fork when the last input was undone", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const child = ThreadId.make("long-fork");
+      const kept = RunId.make("long-turn");
+      const undone = RunId.make("undone");
+      yield* commit([forkThread(child, threadId, runId), run(child, kept), run(child, undone, 2)]);
+      yield* putItems([
+        item("source", 1, "Original prompt", "user_message"),
+        { ...item("prompt", 1, "Go", "user_message", child), runId: kept },
+        ...Array.from({ length: 550 }, (_, i) => ({
+          ...item(`step-${i}`, i + 2, "Reply", "assistant_message", child),
+          runId: kept,
+        })),
+        { ...item("undo", 552, "Undo this", "user_message", child), runId: undone },
+      ]);
+      yield* commit([{ ...run(child, undone, 2, "rolled_back"), type: "run.updated" }]);
+      const opened = buildBoundedThreadProjection(
+        yield* store.getThreadSnapshotWindow(child, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+          forWire: true,
+        }),
+      );
+      const rows = [...opened.projection.visibleTurnItems];
+      let cursor = opened.historyCursor;
+      while (cursor) {
+        const page = yield* store.getThreadHistoryPage(child, cursor);
+        assert.notEqual(page.nextCursor, cursor);
+        rows.unshift(...page.items);
+        cursor = page.nextCursor;
+      }
+      assert.lengthOf(rows, 553);
+      assert.deepEqual(
+        rows.map((row) => row.sourceItemId),
+        [
+          "source",
+          `turn-item:fork:${child}`,
+          "prompt",
+          ...Array.from({ length: 550 }, (_, i) => `step-${i}`),
+        ],
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("a fork with its own prompt reaches all of the very long turn it came from", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const child = ThreadId.make("fork-of-long-turn");
+      const own = RunId.make("own-turn");
+      yield* commit([forkThread(child, threadId, runId), run(child, own)]);
+      yield* putItems([
+        item("source", 1, "Original prompt", "user_message"),
+        ...Array.from({ length: 550 }, (_, i) => item(`step-${i}`, i + 2, "Reply")),
+        { ...item("prompt", 1, "Go on", "user_message", child), runId: own },
+        { ...item("answer", 2, "Done", "assistant_message", child), runId: own },
+      ]);
+      const opened = buildBoundedThreadProjection(
+        yield* store.getThreadSnapshotWindow(child, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+          forWire: true,
+        }),
+      );
+      assert.isTrue(opened.hasMoreHistory);
+      const rows = [...opened.projection.visibleTurnItems];
+      let cursor = opened.historyCursor;
+      while (cursor) {
+        const page = yield* store.getThreadHistoryPage(child, cursor);
+        assert.notEqual(page.nextCursor, cursor);
+        rows.unshift(...page.items);
+        cursor = page.nextCursor;
+      }
+      assert.deepEqual(
+        rows.map((row) => row.sourceItemId),
+        (yield* store.getThreadSnapshot(child)).projection.visibleTurnItems.map(
+          (row) => row.sourceItemId,
+        ),
+      );
+      assert.lengthOf(rows, 554);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("a gallery page crosses folded commands to reach older pictures", () =>
     Effect.gen(function* () {
       const projection = yield* setup;
@@ -2636,6 +3208,83 @@ describe("V2 history materialization", () => {
         assert.equal(error._tag, "ProjectionStoreHistoryTargetNotFoundError");
       }
       assert.equal(wholeReads, 0);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("goes on right before an undone turn that the opening window ended in", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const undone = RunId.make("undone");
+      const last = RunId.make("last");
+      yield* commit([run(threadId, undone, 2), run(threadId, last, 3)]);
+      yield* putItems([
+        ...Array.from({ length: 900 }, (_, i) => item(`row-${i}`, i, `message ${i}`)),
+        ...Array.from({ length: 300 }, (_, i) => ({
+          ...item(`undone-${i}`, 1_000 + i, `copy ${i}`),
+          runId: undone,
+        })),
+        { ...item("newest", 2_000, "newest"), runId: last },
+      ]);
+      // An opening window counts positions from its own first row.
+      const cursor = encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: threadId,
+        sourceItemId: "undone-250",
+        position: 12,
+      });
+      yield* commit([
+        { ...run(threadId, undone, 2, "rolled_back"), id: EventId.make("undo-the-turn") },
+      ]);
+      const shown = (page: { readonly items: ReadonlyArray<{ readonly sourceItemId: string }> }) =>
+        page.items.map((row) => row.sourceItemId);
+      const page = yield* store.getThreadHistoryPage(threadId, cursor);
+      assert.equal(shown(page).at(-1), "row-899");
+      assert.isTrue(page.hasMoreHistory);
+      const next = yield* store.getThreadHistoryPage(threadId, page.nextCursor!);
+      assert.equal(Number(shown(next).at(-1)!.slice(4)) + 1, Number(shown(page)[0]!.slice(4)));
+      // A jump from there lands on its message and can close the gap later.
+      const jump = yield* store.getThreadHistoryPage(threadId, cursor, "row-5", "around");
+      assert.include(shown(jump), "row-5");
+      assert.equal(jump.jump?.anchor.id, "undone-250");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("continues at a subagent card's old place after another chat takes it over", () =>
+    Effect.gen(function* () {
+      const store = yield* setup;
+      const other = ThreadId.make("adopter");
+      const otherRun = RunId.make("adopted");
+      yield* commit([thread(other, projectId), run(other, otherRun)]);
+      const card = subagent("card", 225, { title: "Task", status: "completed", result: "Done" });
+      yield* putItems(
+        Array.from({ length: 300 }, (_, i) => (i === 225 ? card : item(`row-${i}`, i, "Message"))),
+      );
+      const opened = buildBoundedThreadProjection(
+        yield* store.getThreadSnapshotWindow(threadId, {
+          rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+          userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+        }),
+      );
+      assert.equal(opened.projection.visibleTurnItems[0]?.sourceItemId, card.id);
+      yield* putItems([{ ...card, threadId: other, runId: otherRun, ordinal: 1 }]);
+      const older = yield* store.getThreadHistoryPage(threadId, opened.historyCursor!);
+      assert.equal(older.items.at(-1)?.sourceItemId, "row-224");
+      assert.isTrue(older.hasMoreHistory);
+
+      // This time both the anchor and an earlier row disappear. Even an absolute
+      // position would now point into the following page.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id IN ('row-1', ${older.items[0]!.sourceItemId})`;
+      const more = yield* store.getThreadHistoryPage(threadId, older.nextCursor!);
+      assert.equal(more.items.at(-1)?.item.ordinal, older.items[0]!.item.ordinal - 1);
+      const snapshot = yield* store.getThreadSnapshot(threadId);
+      const full = selectHistoryPageFromCursor({
+        cursor: older.nextCursor!,
+        items: snapshot.projection.visibleTurnItems,
+        snapshotSequence: snapshot.snapshotSequence,
+      });
+      assert.deepEqual(more.items, full.items);
     }).pipe(Effect.provide(layerTest)),
   );
 

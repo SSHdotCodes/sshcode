@@ -182,7 +182,11 @@ const refresh = Effect.gen(function* () {
     .pipe(Effect.orElseSucceed(() => undefined));
   if (key === undefined) return;
   const rows = yield* readPublisher(key);
-  if (rows === undefined) return;
+  // A refused key or a list in another shape: the figures on screen only get older.
+  if (rows === undefined)
+    return yield* Effect.logWarning("Model figures could not be read; the last ones stay", {
+      source: FEED_URL,
+    });
   stored = { fetchedAtMs: yield* Clock.currentTimeMillis, rows };
   const contents = encodeStored(stored);
   if (contents.length <= MAX_CACHE_BYTES) {

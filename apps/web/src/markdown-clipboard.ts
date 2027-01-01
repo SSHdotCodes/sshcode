@@ -1,4 +1,5 @@
 import { fileChipPath } from "./lib/fileChipPath";
+import { trimUnselectedMath } from "./lib/mathSelection";
 
 /**
  * Converts a DOM selection inside rendered chat markdown back into markdown
@@ -719,24 +720,25 @@ function htmlCellContent(cell: Element): string {
   let pendingBlockEdge = false;
   for (const token of tokens) {
     if (token === CELL_LINE_BREAK) {
-      html = `${html.replace(/ +$/, "")}<br>`;
+      html += "<br>";
       atLineStart = true;
       pendingBlockEdge = false;
     } else if (token === CELL_BLOCK_EDGE) {
       pendingBlockEdge = true;
     } else {
-      const text = atLineStart || pendingBlockEdge ? token.replace(/^ +/, "") : token;
+      // Only block edges, explicit breaks and the cell's ends border a text token.
+      // Trim here so each break doesn't scan all the preceding lines again.
+      const text = token.replace(/^ | $/g, "");
       if (!text) continue;
-      if (pendingBlockEdge && !atLineStart) html = `${html.replace(/ +$/, "")}<br>`;
+      if (pendingBlockEdge && !atLineStart) html += "<br>";
       html += escapeHtml(text).replaceAll("\u00a0", "&nbsp;");
       atLineStart = false;
       pendingBlockEdge = false;
     }
   }
-  const content = html.replace(/ +$/, "");
-  return content.includes(INLINE_CODE_SPACE)
-    ? `<span style="white-space:pre-wrap">${content.replaceAll(INLINE_CODE_SPACE, " ")}</span>`
-    : content;
+  return html.includes(INLINE_CODE_SPACE)
+    ? `<span style="white-space:pre-wrap">${html.replaceAll(INLINE_CODE_SPACE, " ")}</span>`
+    : html;
 }
 
 /** Physical alignment for a paste target; logical values follow the table direction. */
@@ -1108,6 +1110,7 @@ export function chatMarkdownClipboardPayload(
     const range = selection.getRangeAt(index);
     if (range.collapsed) continue;
     const expanded = range.cloneRange();
+    trimUnselectedMath(expanded);
     excludeUnselectedBlocks(expanded);
     if (expanded.collapsed) continue;
     const elementOf = (node: Node) =>

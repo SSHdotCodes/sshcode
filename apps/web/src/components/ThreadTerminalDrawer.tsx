@@ -107,6 +107,7 @@ import { readEnvironmentScope } from "../state/session";
 import { terminalEnvironment } from "../state/terminal";
 import { useEnvironmentScope } from "../state/session";
 import { openTerminalLinkInPreview } from "./preview/openTerminalLinkInPreview";
+import { isUnanswered, isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { useAtomCommand } from "../state/use-atom-command";
 import { preventTerminalCloseShortcut } from "../lib/terminalCloseShortcut";
 import {
@@ -713,16 +714,18 @@ export function TerminalViewport({
   );
   // A message in the old shell's screen goes with that screen, and an answer can come after it.
   const lostInputRef = useRef<typeof shell | null>(null);
+  const hasNewShell = useEffectEvent(
+    (previous: typeof shell) =>
+      previous !== shell &&
+      previous.environmentId === environmentId &&
+      previous.threadId === threadId &&
+      previous.terminalId === terminalId,
+  );
   const reportLostInput = useEffectEvent(() => {
     const lost = lostInputRef.current;
     if (lost === null || lost === shell) return;
     lostInputRef.current = null;
-    if (
-      lost.environmentId !== environmentId ||
-      lost.threadId !== threadId ||
-      lost.terminalId !== terminalId
-    )
-      return;
+    if (!hasNewShell(lost)) return;
     toastManager.add({
       id: "terminal-input-lost",
       type: "warning",
@@ -1148,6 +1151,9 @@ export function TerminalViewport({
         reportWriteFailure(activeTerminal, await writeTerminal(data), fallbackError);
       };
 
+      // One dropped connection can interrupt a whole line of keystrokes. Never echo or replay them.
+      let warnedAboutInput = false;
+      let saidOffline = false;
       function reportWriteFailure(
         terminal: GhosttyTerminalSurface,
         result: Awaited<ReturnType<typeof writeTerminal>>,
@@ -1155,11 +1161,30 @@ export function TerminalViewport({
         source: "input" | "reply" = "input",
       ) {
         if (source === "input") {
+          if (isUnconfirmed(result)) {
+            if (!warnedAboutInput && (!cancelled || hasNewShell(shell))) {
+              warnedAboutInput = true;
+              // A restart found afterwards says more, and takes this one's place.
+              toastManager.add({
+                id: "terminal-input-lost",
+                type: "warning",
+                title: "Could not confirm the change",
+                description: "Check the terminal before typing again. Some input may have arrived.",
+              });
+            }
+            return;
+          }
+          if (result._tag === "Success") warnedAboutInput = saidOffline = false;
           if (result._tag === "Failure") lostInputRef.current = shell;
           else if (lostInputRef.current === shell) lostInputRef.current = null;
           reportLostInput();
         }
         if (cancelled || result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+        // Nothing typed offline leaves this device. The first key says so, not every one.
+        if (isUnanswered(result)) {
+          if (source === "reply" || saidOffline || warnedAboutInput) return;
+          saidOffline = true;
+        }
         const error = squashAtomCommandFailure(result);
         writeSystemMessage(terminal, error instanceof Error ? error.message : fallbackError);
       }

@@ -4,12 +4,16 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ providers: [] as ReadonlyArray<unknown> }));
+const state = vi.hoisted(() => ({
+  providers: [] as ReadonlyArray<unknown>,
+  run: null as object | null,
+}));
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
   useAtomValue: () => state.providers,
 }));
 vi.mock("../../state/server", () => ({ primaryServerProvidersAtom: {} }));
+vi.mock("./updateEverythingRun", () => ({ useUpdateEverythingRun: () => state.run }));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
   useNavigate: () => () => undefined,
@@ -60,6 +64,35 @@ it("moves on from one update notice to the next and leaves, also while nothing m
     await act(async () => root.unmount());
     container.remove();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("leaves a failure to the button of the run that had it, also after that is dismissed", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const times = { startedAt: "2026-12-24T15:01:00.000Z", message: null, output: null };
+  const show = (minute: number) =>
+    act(async () => {
+      const finishedAt = `2026-12-24T15:0${minute}:00.000Z`;
+      state.providers = [provider({ ...times, status: "failed", finishedAt })];
+      root.render(<SidebarProviderUpdatePill key={"pill"} />);
+    });
+  try {
+    state.run = {};
+    await show(2);
+    expect(container.innerHTML).toBe("");
+    state.run = null;
+    await show(2);
+    expect(container.innerHTML).toBe("");
+    // The same update failing again on its own is news.
+    await show(3);
+    expect(container.textContent).toBe("Codex update failed");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    state.run = null;
     vi.unstubAllGlobals();
   }
 });

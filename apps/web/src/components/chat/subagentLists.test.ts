@@ -127,6 +127,25 @@ describe("subagentChatState", () => {
     expect(subagentChatState(shell("interrupted"))).toMatchObject({ label: "Stopped" });
   });
 
+  it("stops the work clock while the subagent's computer is away and resumes it on return", () => {
+    const running = shell("running");
+    expect(subagentChatState(running, "reconnecting")).toEqual({
+      label: "Reconnecting",
+      tone: "plain",
+      since: null,
+      at: null,
+    });
+    expect(subagentChatState(running, "connected")).toMatchObject({
+      label: "Running",
+      since: run.startedAt,
+    });
+    const waiting = shell("completed", { runtime: { waitingOnBackgroundWork: true } });
+    expect(subagentChatState(waiting, "offline")).toMatchObject({ label: "Offline", since: null });
+    expect(subagentChatState(shell("completed"), "offline")).toMatchObject({ label: "Finished" });
+    const question = shell("running", {}, { id: "r", kind: "command" });
+    expect(subagentChatState(question, "offline")).toMatchObject({ label: "Needs your approval" });
+  });
+
   it("keeps a question for the lead open across computers after the turn ends", () => {
     const remote = (pendingRuntimeRequest: { id: string; kind: string } | null) =>
       shell("completed", {
@@ -151,6 +170,25 @@ describe("subagentChatState", () => {
       label: "Finished",
       at: run.completedAt,
     });
+  });
+
+  it("shows the delegated limit pause only for the turn that will resume", () => {
+    const resetAt = "2026-01-01T01:00:00.000Z";
+    const limited = (runId: string, autoResume: boolean) =>
+      shell("failed", {
+        source: {
+          status: "failed",
+          limitRecovery: { runId, resetAt, autoResume, delegated: { resetAt, planName: "Plan" } },
+        },
+      });
+    expect(subagentChatState(limited(run.runId, true))).toEqual({
+      label: "Paused",
+      tone: "plain",
+      since: null,
+      at: null,
+    });
+    expect(subagentChatState(limited(run.runId, false))?.label).toBe("Failed");
+    expect(subagentChatState(limited("old", true))?.label).toBe("Failed");
   });
 
   it("calls a failed turn that is about to be tried again by itself running, not failed", () => {

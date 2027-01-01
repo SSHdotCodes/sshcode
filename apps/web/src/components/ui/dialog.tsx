@@ -1,7 +1,9 @@
 "use client";
 
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import { use } from "react";
 import { XIcon } from "lucide-react";
+import { PopupPortalRef } from "~/lib/popupLayout";
 import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
@@ -71,7 +73,7 @@ function DialogPopup({
 }) {
   const viewHidden = useKeptViewHidden();
   return (
-    <DialogPortal hidden={viewHidden}>
+    <DialogPortal ref={use(PopupPortalRef)} hidden={viewHidden}>
       {/* Media opens from inside other overlays (a composer chip, a popover), so it sits above them. */}
       <DialogBackdrop className={variant === "media" ? "z-[60]" : undefined} variant={variant} />
       <DialogViewport

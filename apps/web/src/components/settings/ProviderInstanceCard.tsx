@@ -920,7 +920,9 @@ interface ProviderInstanceCardProps {
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
   readonly canWriteSettings?: boolean;
-  readonly onUpdate: (nextInstance: ProviderInstanceConfig) => void;
+  readonly onUpdate: (
+    nextInstance: ProviderInstanceConfig,
+  ) => void | boolean | Promise<void | boolean>;
   /**
    * Pass `undefined` to hide the delete footer entirely. Built-in default
    * instance slots use `undefined` — they can't be deleted without losing
@@ -936,6 +938,8 @@ interface ProviderInstanceCardProps {
    * omit it.
    */
   readonly headerAction?: ReactNode | undefined;
+  /** This agent's last update with its Undo, shown under the editor's header. */
+  readonly updateNote?: ReactNode | undefined;
   readonly setup?: ReactNode;
   readonly runtime?: ReactNode;
   readonly hiddenModels: ReadonlyArray<string>;
@@ -1013,6 +1017,7 @@ export function ProviderInstanceCard({
   onUpdate,
   onDelete,
   headerAction,
+  updateNote,
   setup,
   runtime,
   hiddenModels,
@@ -1164,7 +1169,7 @@ export function ProviderInstanceCard({
   const updateAccentColor = (value: string) => {
     const normalized = normalizeProviderAccentColor(value);
     const { accentColor: _omit, ...rest } = instance;
-    onUpdate(
+    return onUpdate(
       normalized
         ? ({ ...rest, accentColor: normalized } as ProviderInstanceConfig)
         : (rest as ProviderInstanceConfig),
@@ -1173,7 +1178,7 @@ export function ProviderInstanceCard({
 
   const updateConfig = (nextConfig: Record<string, unknown> | undefined) => {
     const { config: _omit, ...rest } = instance;
-    onUpdate(
+    return onUpdate(
       nextConfig !== undefined
         ? ({ ...rest, config: nextConfig } as ProviderInstanceConfig)
         : (rest as ProviderInstanceConfig),
@@ -1187,7 +1192,7 @@ export function ProviderInstanceCard({
       next.map(toCustomModelSetting),
     );
     const { config: _omit, ...rest } = instance;
-    onUpdate({ ...rest, config: nextConfig } as ProviderInstanceConfig);
+    return onUpdate({ ...rest, config: nextConfig } as ProviderInstanceConfig);
   };
 
   const updateEnvironment = (environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>) => {
@@ -1568,6 +1573,7 @@ export function ProviderInstanceCard({
         icon={titleIconNode}
         headerAction={editorHeaderAction}
       >
+        {updateNote}
         <SettingsRow
           title="Display name"
           status={
@@ -1753,6 +1759,7 @@ export function ProviderInstanceCard({
               across connected devices.
             </p>
             <ProviderModelsSection
+              draftKey={`${environmentId ?? ""}:${instanceId}`}
               canManageCustomModels={!readOnly}
               canWritePreferences={canWriteSettings}
               instanceId={instanceId}

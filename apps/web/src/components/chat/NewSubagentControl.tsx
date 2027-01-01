@@ -1,8 +1,5 @@
 import { accountPinAfterPick } from "@t3tools/client-runtime/account-routes";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -188,13 +185,9 @@ function NewSubagentForm(
     });
     setBusy(false);
     if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) return;
-      const cause = squashAtomCommandFailure(result);
-      // What was typed stays in the box.
       setError(
-        cause instanceof Error && cause.message.length > 0
-          ? cause.message
-          : "The subagent could not be started. Try again.",
+        commandFailureMessage(result.cause, "The subagent could not be started. Try again.") ??
+          "Check the subagent list before starting another.",
       );
       return;
     }

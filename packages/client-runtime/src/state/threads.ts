@@ -598,25 +598,42 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   >;
   // Updates left out because their rows are above the loaded part, kept while a page of those
   // rows is on its way: it can have been read before them.
-  // A new map identifies each load even when a reconnect keeps the same cursor.
-  let missedByPage: Map<string, EventItem> | undefined;
+  // Each load has its own updates even when a reconnect keeps the same cursor.
+  let missedByPage: { items: Map<string, EventItem>; moved: Map<string, number> } | undefined;
   const mergePage = (
     current: OrchestrationV2ThreadProjection,
     history: ThreadHistoryMeta,
     page: OrchestrationV2ThreadHistoryPage,
   ) => {
+    // A takeover removes the card entirely. A page read before the move can
+    // still contain it, even though there is no longer a local item to match.
+    const moved = missedByPage?.moved;
+    const rows = moved?.size
+      ? page.items.filter(
+          ({ item, visibility }) =>
+            visibility !== "local" ||
+            item.type !== "subagent" ||
+            (moved.get(item.subagentId) ?? 0) <= page.snapshotSequence,
+        )
+      : page.items;
     const merged = mergeOlderHistoryIntoProjection(
       current,
-      page.items,
+      rows,
       page.checkpoints,
       history.windows?.[0] ?? page.jump,
     );
-    if (missedByPage === undefined || missedByPage.size === 0) return merged;
+    if (missedByPage === undefined || missedByPage.items.size === 0) return merged;
     // A row that was here before the page has had its updates.
     const known = new Set<string>(current.turnItems.map((item) => item.id));
     let next = merged;
-    for (const [itemId, { sequence, event }] of missedByPage) {
+    for (const [itemId, { sequence, event }] of missedByPage.items) {
       if (sequence <= page.snapshotSequence || known.has(itemId)) continue;
+      if (
+        event.type === "turn-item.updated" &&
+        event.payload.type === "subagent" &&
+        (missedByPage.moved.get(event.payload.subagentId) ?? 0) > sequence
+      )
+        continue;
       next =
         applyOrchestrationV2ProjectionEvent(next, event, {
           partialTimeline: true,
@@ -694,12 +711,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             }
           : undefined;
       const next = applyOrchestrationV2ProjectionEvent(current.data.value, item.event, partial);
+      if (
+        missedByPage &&
+        item.event.type === "turn-item.updated" &&
+        item.event.payload.type === "system_notice" &&
+        item.event.payload.movedSubagents
+      ) {
+        for (const id of item.event.payload.movedSubagents.taskIds)
+          missedByPage.moved.set(id, item.sequence);
+      }
       // True no-op when the reducer deliberately returns the current projection
       // reference (e.g. dropped old partial-timeline turn-item). Do not clear
       // stream error/status or enqueue persistence.
       if (next === null || next === current.data.value) {
         if (item.event.type === "turn-item.updated") {
-          missedByPage?.set(item.event.payload.id, item);
+          missedByPage?.items.set(item.event.payload.id, item);
         }
         return [{ _tag: "noop" }, current];
       }
@@ -954,7 +980,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     // no-op if a socket or new bounded snapshot replaced progressive meta mid-flight,
     // even when a reconnect snapshot carries the same cursor.
     let requestCursor = current.history.historyCursor;
-    const updates = new Map<string, EventItem>();
+    const updates = { items: new Map<string, EventItem>(), moved: new Map<string, number>() };
     const started = yield* SubscriptionRef.modify(state, (latest) => {
       if (
         latest.status === "deleted" ||
@@ -1002,7 +1028,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             let history = latest.history;
             const combined =
               pages.length > 1 &&
-              !missedByPage?.size &&
+              !updates.items.size &&
+              !updates.moved.size &&
               !history.windows &&
               !pages.some((page) => page.jump)
                 ? prependDisjointHistoryPages(data, pages)

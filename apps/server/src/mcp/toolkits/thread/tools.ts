@@ -65,7 +65,6 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   .annotate(Tool.Destructive, true);
 
 const commandTool = {
-  success: OrchestrationV2DispatchCommandResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return" as const,
   dependencies: [
@@ -128,6 +127,7 @@ const PendingRequestRespondTool = Tool.make("t3_pending_request_respond", {
   ...commandTool,
   description: "Answer a pending user question. Cannot approve permission requests.",
   parameters: Schema.Struct({ ...requestTarget, answers: ProviderUserInputAnswers }),
+  success: Schema.Struct({ sequence: OrchestrationV2DispatchCommandResult.fields.sequence }),
 })
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);

@@ -4,7 +4,9 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import * as Electron from "electron";
 import { desktopLinkScheme } from "@t3tools/shared/desktopLinkScheme";
@@ -12,7 +14,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as DesktopEarlyElectronStartup from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopAppBranding } from "./DesktopEnvironment.ts";
-import { renderUrlHandlerDesktopEntry } from "./DesktopLinuxUrlHandler.ts";
+import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
+import { installDesktopEntry, renderUrlHandlerDesktopEntry } from "./DesktopLinuxUrlHandler.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 
 export interface DesktopPreReadyCommandLineReader {
@@ -66,7 +69,7 @@ export class DesktopPreReadyElectronOptions extends Context.Service<
 export const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const homeDirectory = yield* HostProcess.HomeDirectory;
-  return yield* Effect.sync((): DesktopPreReadyElectronOptions["Service"] => {
+  return yield* Effect.gen(function* () {
     Electron.app.on("child-process-gone", keepAliveAfterLastGpuFallback);
     const linuxPasswordStoreCommandLine =
       platform === "linux"
@@ -90,7 +93,6 @@ export const make = Effect.gen(function* () {
             ? rawXdgDataHome
             : NodePath.posix.join(homeDirectory, ".local", "share");
         const applicationsDir = NodePath.posix.join(xdgDataHome, "applications");
-        NodeFS.mkdirSync(applicationsDir, { recursive: true });
         const iconPath = Electron.app.isPackaged
           ? NodePath.posix.join(
               applicationsDir,
@@ -113,7 +115,7 @@ export const make = Effect.gen(function* () {
             // Icon installation is optional; registration retries after readiness.
           }
         }
-        NodeFS.writeFileSync(
+        yield* installDesktopEntry(
           NodePath.posix.join(applicationsDir, linux.linuxDesktopEntryName),
           renderUrlHandlerDesktopEntry({
             displayName: resolveDesktopAppBranding({
@@ -124,7 +126,10 @@ export const make = Effect.gen(function* () {
             scheme: desktopLinkScheme(linux.isDevelopment),
             ...(iconPath === undefined ? {} : { iconPath }),
           }),
-          "utf8",
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, DesktopPreReadyFileSystem.make),
+          Effect.provide(Path.layer),
+          Effect.ignore,
         );
       } catch {
         // The URL handler retries with the full environment and logs failures.

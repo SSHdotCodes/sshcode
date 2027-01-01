@@ -7,6 +7,8 @@ import {
   definitionFromDraft,
   descriptorsFromCapabilities,
   draftFromDefinition,
+  openModelEditor,
+  resolveCustomModelEdit,
   validateDraft,
   type CustomModelDraft,
 } from "./customModelEditor.logic";
@@ -19,6 +21,28 @@ const draft = (overrides: Partial<CustomModelDraft>): CustomModelDraft => ({
 });
 
 describe("customModelEditor.logic", () => {
+  it("merges distinct option edits across a retry and a later change", () => {
+    const model = (speed: string, cost: string) => ({
+      slug: "oak",
+      name: "Oak",
+      capabilities: {
+        optionDescriptors: [
+          { id: "fast", type: "boolean" as const, label: speed },
+          { id: "cheap", type: "boolean" as const, label: cost },
+        ],
+      },
+    });
+    const resumed = openModelEditor(model("Speed", "Budget"), {
+      before: model("Speed", "Cost"),
+      next: model("Fast", "Cost"),
+    });
+    expect(resumed.draft.descriptors.map((option) => option.label)).toEqual(["Fast", "Budget"]);
+    const latest = model("Speed", "Economy");
+    expect(resolveCustomModelEdit(resumed.draft, resumed.opened, latest)).toEqual(
+      model("Fast", "Economy"),
+    );
+  });
+
   it("only saves the name or options changed since opening the model editor", () => {
     const original = draftFromDefinition({ slug: "birch", name: "birch", capabilities: null });
     const latest = {

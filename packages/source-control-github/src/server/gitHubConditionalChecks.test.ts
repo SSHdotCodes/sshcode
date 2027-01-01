@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Redacted from "effect/Redacted";
@@ -17,6 +18,57 @@ const credential = {
   token: Redacted.make("token"),
   credentialFingerprint: "one",
 };
+
+it.effect(
+  "a missing status endpoint switches to a full read without waiting for stuck check runs",
+  () =>
+    Effect.gen(function* () {
+      const sha = "a".repeat(40);
+      let stuck = 0;
+      const revalidate = yield* makeChecksRevalidator.pipe(
+        Effect.provide(
+          Layer.mock(GitHubApi.GitHubApi)({
+            rest: ({ path }) => {
+              if (path.includes("check-runs")) {
+                return Effect.acquireUseRelease(
+                  Effect.sync(() => stuck++),
+                  () => Effect.never,
+                  () => Effect.sync(() => stuck--),
+                );
+              }
+              if (path.includes("/status")) {
+                return Effect.delay(
+                  Effect.fail(
+                    new GitHubApi.GitHubApiNotFoundError({
+                      host: reference.host,
+                      operation: "revalidateChecks",
+                    }),
+                  ),
+                  "1 second",
+                );
+              }
+              return Effect.succeed({
+                status: 200,
+                headers: {},
+                truncated: false,
+                invalidUtf8: false,
+                body: encodeJson({ head: { sha, repo: { id: 1 } }, base: { repo: { id: 1 } } }),
+              });
+            },
+          }),
+        ),
+      );
+      const fresh = { state: "open" as const, checks: [] };
+      const reading = yield* revalidate(reference, Effect.succeed(fresh)).pipe(
+        Effect.provideService(GitHubApi.PinnedGitHubCredential, credential),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(stuck).toBe(0);
+      expect(reading.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(reading)).toEqual(fresh);
+    }),
+);
 
 it.effect(
   "reuses unchanged checks and catches reruns, later pages, fork approvals, pushes and account changes",

@@ -67,6 +67,8 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ClaudeTimers from "./ClaudeTimers.ts";
+import { timerCommand } from "./ClaudeTimerWorker.ts";
 import {
   ROLLBACK_FAILED_MESSAGE,
   ROLLBACK_INTERRUPTED_MESSAGE,
@@ -285,6 +287,7 @@ const moveProject = (projectId: ProjectId, workspaceRoot: string, updatedAt: str
 
 const layerTestWithDatabase = Layer.mergeAll(
   RuntimeLayer.layer,
+  ClaudeTimers.layer,
   RuntimeLayer.layerEventSink,
   ProjectStore.layer,
   ProjectionStore.layer,
@@ -556,6 +559,39 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
 );
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
+  it.effect.each(["thread.settle", "thread.archive", "thread.delete", "thread.stop"] as const)(
+    "%s clears a saved wake-up even when Claude is no longer running",
+    (type) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const timers = yield* ClaudeTimers.ClaudeTimers;
+        const threadId = ThreadId.make(`timer-${type}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`create-${threadId}`),
+          threadId,
+          projectId: ProjectId.make("timer-project"),
+          title: "Timer",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const process = timers.session.open({ threadId, resumes: false, nowMs: 0 });
+        process.report([{ id: "later", prompt: "Check the build", at: 60_000 }]);
+        process.closed();
+        yield* orchestrator.dispatch({
+          type,
+          commandId: CommandId.make(`end-${threadId}`),
+          threadId,
+        });
+        assert.isUndefined(timers.all()[threadId]);
+      }),
+  );
+
   it.effect("emits model updates separately from provider switches", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -9102,6 +9138,11 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "snooze-race",
     "new-message",
     "archive",
+    "unarchive-recent",
+    "unarchive-old",
+    "unarchive-before-armed",
+    "unarchive-after-sleep",
+    "unarchive-previous-request",
     "settle",
     "replacement",
     "manual-snooze",
@@ -9188,6 +9229,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
             occurredAt: now,
             payload: {
               ...run,
+              ...(scenario === "unarchive-before-armed" || scenario === "unarchive-previous-request"
+                ? { autoResumeAtLimit: true as const }
+                : {}),
               status: "failed",
               startedAt: DateTime.subtract(now, { minutes: 2 }),
               workStartedAt,
@@ -9254,6 +9298,64 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         (thread) => thread.id === threadId,
       )!;
       assert.isNull(limitRecoveryCommand(shell, false, DateTime.toEpochMillis(now)));
+      if (scenario.startsWith("unarchive-")) {
+        const recent = scenario === "unarchive-recent";
+        if (scenario === "unarchive-previous-request") {
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("recovery:previous-request"),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...projection.thread,
+                  limitRecovery: {
+                    runId: RunId.make("recovery:previous-run"),
+                    resetAt: DateTime.formatIso(now),
+                    autoResume: false,
+                  },
+                },
+              },
+            ],
+          });
+        } else if (recent || scenario === "unarchive-old") {
+          yield* orchestrator.dispatch(
+            limitRecoveryCommand(shell, true, DateTime.toEpochMillis(now))!,
+          );
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make(`recovery:archive:${scenario}`),
+          threadId,
+        });
+        yield* TestClock.adjust(recent ? "24 hours" : "3 days");
+        yield* orchestrator.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make(`recovery:restore:${scenario}`),
+          threadId,
+        });
+        const restored = yield* DateTime.now;
+        const reopened = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (entry) => entry.id === threadId,
+        )!;
+        const latest = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+        const recovery = limitRecoveryCommand(
+          { ...reopened, ...(latest.autoResumeAtLimit ? { autoResumeAtLimit: true } : {}) },
+          true,
+          DateTime.toEpochMillis(restored),
+          false,
+          // The worker last checked just before the failure and the computer then slept.
+          scenario === "unarchive-after-sleep" ? DateTime.toEpochMillis(now) - 1 : undefined,
+        );
+        assert.equal(recovery !== null, recent);
+        if (recovery) yield* orchestrator.dispatch(recovery);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNull(after.thread.archivedAt);
+        assert.deepEqual(after.thread.lastSnoozeWakeAt, restored);
+        assert.lengthOf(after.runs, recent ? 2 : 1);
+        return;
+      }
       if (scenario === "invalid-snooze") {
         const result = yield* orchestrator
           .dispatch({
@@ -9461,7 +9563,16 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         });
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
       }
-      assert.isNull(limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)));
+      assert.isNull(limitRecoveryCommand(armedShell, autoResume, DateTime.toEpochMillis(now)));
+      // Turned on while the chat waits: what the setting left off is put on.
+      if (scenario === "snooze-only")
+        assert.isTrue(
+          (
+            limitRecoveryCommand(armedShell, true, DateTime.toEpochMillis(now)) as {
+              limitRecovery?: { autoResume?: boolean };
+            }
+          ).limitRecovery?.autoResume,
+        );
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(`recovery:early:${scenario}`),

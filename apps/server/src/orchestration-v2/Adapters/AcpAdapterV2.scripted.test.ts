@@ -3,6 +3,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  ChatAttachmentId,
+  ChatFileAttachment,
+  ChatImageAttachment,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -34,6 +37,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import { makeGrokAcpAdapterFlavor } from "@t3tools/provider-grok/testing";
@@ -43,7 +47,9 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -76,6 +82,7 @@ const openAgent = Effect.fnUntraced(function* (
     readonly runtime?: Partial<Runtime>;
     readonly protocolVersion?: number;
     readonly steeringExtension?: boolean;
+    readonly imagePrompts?: boolean;
     readonly clientTerminals?: boolean;
     readonly setup?: Partial<AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"]>;
     readonly policy?: Partial<ProviderAdapter.ProviderAdapterV2RuntimePolicy>;
@@ -104,12 +111,16 @@ const openAgent = Effect.fnUntraced(function* (
     sessionId,
     initializeResult: {
       protocolVersion: options.protocolVersion ?? 1,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: {
+        loadSession: true,
+        ...(options.imagePrompts ? { promptCapabilities: { image: true } } : {}),
+      },
       ...(options.steeringExtension ? { _meta: { steering: { supported: true } } } : {}),
     },
     sessionSetupResult: { sessionId, ...options.setup },
     modelConfigId: undefined,
   };
+  const prompts = yield* Queue.unbounded<void>();
   const fake = new Proxy(
     {
       start: () => Effect.succeed(started),
@@ -138,6 +149,7 @@ const openAgent = Effect.fnUntraced(function* (
           prompt = yield* Deferred.make<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>();
           if (promptOptions?.dispatched)
             yield* Deferred.succeed(promptOptions.dispatched, undefined);
+          yield* Queue.offer(prompts, undefined);
           return yield* Deferred.await(prompt);
         }),
       ...options.runtime,
@@ -271,18 +283,22 @@ const openAgent = Effect.fnUntraced(function* (
     session,
     providerThread,
     events,
+    prompted: Queue.take(prompts),
     offers,
     turn,
     settle,
     runtimeInput: () => runtimeInput,
-    steerFirstTurn: (messageId: MessageId) => {
+    steerFirstTurn: (
+      messageId: MessageId,
+      attachments: ProviderAdapter.ProviderAdapterV2TurnMessage["attachments"] = [],
+    ) => {
       const running = events.findLast((event) => event.type === "provider_turn.updated")!;
       return session.steerTurn({
         threadId,
         runId: turn(1).runId,
         providerThread,
         providerTurnId: running.providerTurn.id,
-        message: turn(1, { messageId, text: "Also test." }).message,
+        message: turn(1, { messageId, text: "Also test.", attachments }).message,
       });
     },
     dialogue: () =>
@@ -358,6 +374,163 @@ it.effect.each(["hermes", "antigravity"])(
       yield* TestClock.adjust(50);
       assert.deepEqual(replies().slice(3), [paragraph + "Three.\n\nDone."]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("shows Kimi Code session warnings once on the next turn, without waking the agent", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({ program: "kimi-code" });
+    // Kimi Code 2.12 reports configuration and MCP failures after session/new returns.
+    const warning = (title: string, description: string) =>
+      ({ sessionUpdate: "notice", severity: "warning", title, description }) as const;
+    const config = warning("Configuration", "Ignored invalid config section [model].");
+    yield* agent.send(config);
+    yield* agent.send(config);
+    yield* agent.send(warning("Other", "Other session"), "other");
+    yield* agent.handler("handleSessionUpdate")({
+      sessionId,
+      _meta: { isReplay: true },
+      update: warning("Old", "From history"),
+    });
+    yield* agent.send(warning("Model request failed; retrying (attempt 2)", "in 2s · timeout"));
+    yield* agent.send(warning("MCP server not connected", "Project search is unavailable."));
+    const notices = () =>
+      agent
+        .items()
+        .flatMap((item) => (item.type === "system_notice" ? [[item.runId, item.message]] : []));
+    assert.deepEqual(agent.offers, []);
+    for (const n of [1, 2]) {
+      yield* agent.session.startTurn(agent.turn(n));
+      yield* agent.settle;
+      yield* agent.say("Done.");
+      yield* agent.endPrompt();
+      if (n === 1) yield* agent.send(warning("Model replaced", "Using a different model."));
+    }
+    assert.deepEqual(notices(), [
+      ["run-1", "Configuration\n\nIgnored invalid config section [model]."],
+      ["run-1", "MCP server not connected\n\nProject search is unavailable."],
+      ["run-2", "Model replaced\n\nUsing a different model."],
+    ]);
+    assert.deepEqual(messages(agent.items()), ["Done.", "Done."]);
+    assert.deepEqual(agent.offers, []);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["before", "after"])(
+  "a session warning just %s a prompt starts cannot make an empty answer succeed",
+  (timing) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent({ program: "kimi-code" });
+      const warn = agent.send({
+        sessionUpdate: "notice",
+        severity: "warning",
+        title: "Model unavailable",
+      });
+      if (timing === "before") yield* warn;
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      if (timing === "after") yield* warn;
+      yield* agent.endPrompt();
+      assert.deepEqual(
+        agent.events.flatMap((event) => (event.type === "turn.terminal" ? [event.status] : [])),
+        ["failed"],
+      );
+      assert.lengthOf(
+        agent.items().filter((item) => item.type === "system_notice"),
+        1,
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["preparing", "queueing"] as const)(
+  "a steer cannot overtake a prompt while %s",
+  (stage) =>
+    Effect.gen(function* () {
+      const preparing = yield* Deferred.make<void>();
+      const queued = yield* Deferred.make<void>();
+      const send = yield* Deferred.make<void>();
+      const order: string[] = [];
+      const agent = yield* openAgent({
+        steeringExtension: true,
+        runtime: {
+          awaitPromptQueued: stage === "queueing" ? Deferred.await(queued) : Effect.void,
+          prompt: (_payload, options) =>
+            Effect.gen(function* () {
+              if (stage === "queueing") yield* Deferred.succeed(options!.dispatched!, undefined);
+              yield* Deferred.succeed(preparing, undefined);
+              yield* Deferred.await(send);
+              order.push("session/prompt");
+              if (stage === "preparing") yield* Deferred.succeed(options!.dispatched!, undefined);
+              yield* Deferred.succeed(queued, undefined);
+              return yield* Effect.never;
+            }),
+          request: (method) =>
+            Effect.sync(() => {
+              order.push(method);
+              return { outcome: "injected" };
+            }),
+        },
+      });
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* Deferred.await(preparing);
+      const steer = yield* agent
+        .steerFirstTurn(MessageId.make("early"))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(send, undefined);
+      yield* Fiber.join(steer);
+      assert.deepEqual(order, ["session/prompt", "_session/steering"]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each([
+  ["preparing", "Stop"],
+  ["queueing", "Stop"],
+  ["preparing", "a dead agent"],
+] as const)("a steer waiting behind a prompt that is %s is handed back by %s", ([stage, end]) =>
+  Effect.gen(function* () {
+    const preparing = yield* Deferred.make<void>();
+    const dead = yield* Deferred.make<never, EffectAcpErrors.AcpError>();
+    const sent: string[] = [];
+    const agent = yield* openAgent({
+      steeringExtension: true,
+      runtime: {
+        awaitPromptQueued: Deferred.await(dead).pipe(Effect.ignore),
+        prompt: (_payload, options) =>
+          Effect.gen(function* () {
+            if (stage === "queueing") yield* Deferred.succeed(options!.dispatched!, undefined);
+            yield* Deferred.succeed(preparing, undefined);
+            return yield* Deferred.await(dead);
+          }),
+        cancel: Effect.void,
+        request: (method) => Effect.sync(() => void sent.push(method)),
+      },
+    });
+    yield* agent.session.startTurn(agent.turn(1));
+    yield* Deferred.await(preparing);
+    const steer = yield* agent
+      .steerFirstTurn(MessageId.make("early"))
+      .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+    if (end === "Stop") {
+      const running = agent.events.findLast((event) => event.type === "provider_turn.updated")!;
+      yield* agent.session
+        .interruptTurn({
+          providerThread: agent.providerThread,
+          providerTurnId: running.providerTurn.id,
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+    } else
+      yield* Deferred.fail(
+        dead,
+        new EffectAcpErrors.AcpTransportError({ detail: "gone", cause: undefined }),
+      );
+    for (let step = 0; step < 40; step += 1) yield* TestClock.adjust("1 second");
+    const refused = yield* Fiber.join(steer);
+    assert.equal(refused._tag, "ProviderAdapterSteerRunUnsupportedError");
+    assert.deepEqual(sent, []);
+    assert.deepEqual(
+      agent.events.flatMap((event) => (event.type === "turn.terminal" ? [event.status] : [])),
+      [end === "Stop" ? "interrupted" : "failed"],
+    );
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
 it.effect("places a steer read before its acknowledgement between the two replies only once", () =>
@@ -663,7 +836,7 @@ it.effect.each(["devin", "kimi", "mistral-vibe", "qwen-code", "hermes", "antigra
       });
       const toolCallId = "read1";
       yield* agent.session.startTurn(agent.turn(1));
-      yield* agent.settle;
+      yield* agent.prompted;
       yield* agent.send({
         sessionUpdate: "tool_call",
         toolCallId,
@@ -676,7 +849,7 @@ it.effect.each(["devin", "kimi", "mistral-vibe", "qwen-code", "hermes", "antigra
       yield* TestClock.adjust("2 seconds");
       assert.isTrue(agent.events.some((event) => event.type === "turn.terminal"));
       yield* agent.session.startTurn(agent.turn(2));
-      yield* agent.settle;
+      yield* agent.prompted;
       yield* agent.send({
         sessionUpdate: "tool_call_update",
         toolCallId,
@@ -922,6 +1095,72 @@ it.effect("keeps a read when a later command starts with the same ACP id", () =>
       ],
     );
   }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each([
+  ["kimi-code", true, true],
+  ["kimi", false, false],
+  ["mistral-vibe", true, false],
+] as const)(
+  "sends native images with a follow-up only where supported (%s, images %s)",
+  ([program, imagePrompts, inline]) =>
+    Effect.gen(function* () {
+      const requests: unknown[] = [];
+      const agent = yield* openAgent({
+        program,
+        steeringExtension: true,
+        imagePrompts,
+        runtime: {
+          request: (method, payload) =>
+            Effect.sync(() => {
+              requests.push({ method, payload });
+              return { outcome: "injected" };
+            }),
+        },
+      });
+      const image = ChatImageAttachment.make({
+        id: ChatAttachmentId.make("screen"),
+        type: "image",
+        name: "screen.png",
+        mimeType: "image/png",
+        sizeBytes: 4,
+      });
+      const file = ChatFileAttachment.make({
+        id: ChatAttachmentId.make("spec"),
+        type: "file",
+        name: "spec.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 6,
+      });
+      const host = yield* ProviderHost.ProviderHost;
+      const path = host.resolveAttachmentPath(image)!;
+      yield* (yield* FileSystem.FileSystem).writeFile(path, new Uint8Array([137, 80, 78, 71]));
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.steerFirstTurn(MessageId.make("screenshot"), [image, file]);
+      assert.lengthOf(requests, 1);
+      assert.deepInclude(requests[0], {
+        method: "_session/steering",
+        payload: {
+          sessionId,
+          prompt: [
+            {
+              type: "text",
+              text:
+                'Also test.\n\n[Attached image "screen.png" is saved at: ' +
+                path +
+                ']\n\n[Attached file "spec.pdf" is saved at: ' +
+                host.resolveAttachmentPath(file) +
+                "]",
+            },
+            ...(inline ? [{ type: "image", mimeType: "image/png", data: "iVBORw==" }] : []),
+          ],
+          _meta: { steering: { idleBehavior: "promptRequired" } },
+        },
+      });
+      yield* agent.say("Done.");
+      yield* agent.endPrompt();
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
 it.effect.each([
@@ -1723,6 +1962,30 @@ it.live("a very long reply sent in one piece keeps its beginning", () =>
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 
+it.live.each(["agent_message_chunk", "agent_message"] as const)(
+  "keeps the start of a long text resource in %s",
+  (sessionUpdate) =>
+    Effect.gen(function* () {
+      const agent = yield* openAgent();
+      const text = `Summary\n${"x".repeat(80_000)}\nEnd`;
+      const content = {
+        type: "resource" as const,
+        resource: { uri: "file:///workspace/report.txt", text },
+      };
+      yield* agent.session.startTurn(agent.turn(1));
+      yield* agent.settle;
+      yield* agent.send(
+        sessionUpdate === "agent_message_chunk"
+          ? { sessionUpdate, content }
+          : { sessionUpdate, messageId: "report", content: [content] },
+      );
+      yield* agent.endPrompt();
+      const [shown] = messages(agent.items());
+      assert.equal(shown?.length, text.length);
+      assert.isTrue(shown === text);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.effect("a child that takes thousands of steps keeps showing its new ones", () =>
   Effect.gen(function* () {
     // As Antigravity: a child's work is read from its record, only the newest part each time.
@@ -2080,6 +2343,221 @@ it.effect("an agent that exits between turns takes its listed background command
       .onTermination(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
     yield* agent.settle;
     assert.deepEqual(roster(), []);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a snapshot cannot switch sessions under a running prompt", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      runtime: {
+        loadSession: (sessionId) =>
+          Effect.succeed({
+            sessionId,
+            initializeResult: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+            sessionSetupResult: { sessionId },
+            modelConfigId: undefined,
+          }),
+      },
+    });
+    const { session, providerThread } = agent;
+    yield* session.startTurn(agent.turn(1));
+    yield* agent.prompted;
+    const other = {
+      ...providerThread,
+      nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: "other" },
+    };
+    const read = yield* session.readThreadSnapshot({ providerThread: other }).pipe(Effect.result);
+    yield* agent.say("Still here");
+    yield* agent.endPrompt();
+    assert.deepEqual(agent.dialogue(), ["Still here"]);
+    assert.equal(read._tag, "Failure");
+    yield* session.readThreadSnapshot({ providerThread: other });
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a history read leaves a live background command able to finish", () =>
+  Effect.gen(function* () {
+    let finish: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    const agent = yield* openAgent({
+      runtime: {
+        loadSession: () =>
+          finish.pipe(
+            Effect.as({
+              sessionId,
+              initializeResult: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+              sessionSetupResult: { sessionId },
+              modelConfigId: undefined,
+            }),
+          ),
+      },
+      flavor: {
+        enablePostSettleContinuation: true,
+        isBackgroundCommand: (tool) => tool.kind === "execute" && tool.status === "inProgress",
+      },
+    });
+    const { session, providerThread } = agent;
+    yield* session.startTurn(agent.turn(1));
+    yield* agent.prompted;
+    yield* agent.say("First");
+    yield* agent.endPrompt();
+    yield* session.startTurn(agent.turn(2));
+    yield* agent.prompted;
+    yield* agent.send({
+      sessionUpdate: "tool_call",
+      toolCallId: "watch",
+      title: "watch",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "watch" },
+    });
+    yield* agent.say("Watching");
+    yield* agent.endPrompt();
+    assert.isTrue(yield* session.hasPendingBackgroundWork!);
+    finish = agent.send({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "watch",
+      status: "completed",
+      rawOutput: { exit_code: 0, output: "finished" },
+    });
+    const read = yield* session.readThreadSnapshot({ providerThread }).pipe(Effect.result);
+    if (read._tag === "Failure") yield* finish;
+    yield* agent.settle;
+    assert.equal(
+      agent.items().find((item) => item.nativeItemRef?.nativeId === "watch")?.status,
+      "completed",
+    );
+    assert.equal(read._tag, "Failure");
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect.each(["resume", "start"])(
+  "a failed session switch on %s keeps the other chat's replay out of the snapshot",
+  (action) =>
+    Effect.gen(function* () {
+      let partial: Effect.Effect<void, EffectAcpErrors.AcpError>;
+      const agent = yield* openAgent({
+        runtime: {
+          loadSession: () =>
+            partial.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new EffectAcpErrors.AcpTransportError({
+                    method: "session/load",
+                    detail: "cut",
+                    cause: undefined,
+                  }),
+                ),
+              ),
+            ),
+        },
+      });
+      const { session, providerThread } = agent;
+      yield* agent.say("Original history");
+      const other = {
+        ...providerThread,
+        nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: "other" },
+      };
+      partial = agent.send(
+        {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "Another chat" },
+        },
+        "other",
+      );
+      if (action === "resume")
+        yield* session.resumeThread({ providerThread: other }).pipe(Effect.flip);
+      else yield* session.startTurn({ ...agent.turn(1), providerThread: other }).pipe(Effect.flip);
+      const own = yield* session.readThreadSnapshot({ providerThread });
+      assert.deepEqual(
+        own.messages.map((message) => message.text),
+        ["Original history"],
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a failed history read cannot wake the chat with its replay tail", () =>
+  Effect.gen(function* () {
+    const agent = yield* openAgent({
+      flavor: { enablePostSettleContinuation: true },
+      runtime: {
+        loadSession: () =>
+          Effect.fail(
+            new EffectAcpErrors.AcpTransportError({
+              method: "session/load",
+              detail: "session/load timed out",
+              cause: undefined,
+            }),
+          ),
+      },
+    });
+    const { session, providerThread } = agent;
+    for (const ordinal of [1, 2]) {
+      yield* session.startTurn(agent.turn(ordinal));
+      yield* agent.prompted;
+      yield* agent.say("Reply");
+      yield* agent.endPrompt();
+    }
+    yield* session.readThreadSnapshot({ providerThread }).pipe(Effect.flip);
+    yield* agent.say("Late old answer");
+    assert.isFalse(yield* session.hasPendingBackgroundWork!);
+    assert.isEmpty(agent.offers);
+    yield* session.startTurn(agent.turn(3));
+    yield* agent.prompted;
+    yield* agent.say("Fresh answer");
+    yield* agent.endPrompt();
+    assert.deepEqual(agent.dialogue(), ["Reply", "Reply", "Fresh answer"]);
+    assert.isEmpty(agent.offers);
+  }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect("a load-only agent keeps the request replayed by a replacement process", () =>
+  Effect.gen(function* () {
+    let opening: Effect.Effect<void, EffectAcpErrors.AcpError> = Effect.void;
+    const agent = yield* openAgent({
+      flavor: { driver: ProviderDriverKind.make("grok"), enablePostSettleContinuation: true },
+      runtime: {
+        start: () =>
+          opening.pipe(
+            Effect.as({
+              sessionId,
+              initializeResult: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+              sessionSetupResult: { sessionId },
+              modelConfigId: undefined,
+            }),
+          ),
+      },
+    });
+    const { session, providerThread } = agent;
+    yield* session.startTurn(agent.turn(1));
+    yield* agent.prompted;
+    yield* agent.say("Previous answer");
+    yield* agent.endPrompt();
+    yield* agent
+      .runtimeInput()
+      .onTermination(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
+    opening = agent.say("Saved answer").pipe(
+      Effect.andThen(
+        agent.send({
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "Pending request" },
+        }),
+      ),
+    );
+    yield* session.resumeThread({ providerThread });
+    const snapshot = yield* session.readThreadSnapshot({ providerThread });
+    assert.deepEqual(
+      snapshot.messages.map((message) => message.text),
+      ["Saved answer", "Pending request"],
+    );
+    assert.isTrue(
+      yield* session.hasRestartPrompt!({
+        providerThread,
+        text: "Pending request",
+        turn: {} as never,
+      }),
+    );
+    assert.isFalse(yield* session.hasPendingBackgroundWork!);
+    assert.isEmpty(agent.offers);
   }).pipe(Effect.provide(layerTest), Effect.scoped),
 );
 

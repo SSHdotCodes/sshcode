@@ -256,7 +256,7 @@ function makeLocalCommandHarness(input: {
   readonly worktreePath?: string;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly previousNativeSession?: boolean;
-  readonly hasRestartPrompt?: () => Effect.Effect<boolean>;
+  readonly hasRestartPrompt?: () => Effect.Effect<boolean | undefined>;
   readonly background?: {
     entries: BackgroundCompactionService.BackgroundCompactions["Service"];
     enabled: boolean;
@@ -566,6 +566,7 @@ function makeLocalCommandHarness(input: {
                     ),
                   )
                 : input.overview ||
+                    input.startTurn !== undefined ||
                     input.failReadsAfterRunning === true ||
                     input.missedHistoryReadFailure === true
                   ? Effect.succeed({
@@ -620,7 +621,7 @@ function makeLocalCommandHarness(input: {
   const startRootRun = vi.fn<
     (input: RunExecutionService.RunExecutionServiceV2StartRootRunInput) => Effect.Effect<void>
   >(() =>
-    input.overview || input.failReadsAfterRunning === true
+    input.overview || input.startTurn !== undefined || input.failReadsAfterRunning === true
       ? Effect.void
       : Effect.die("A local command must not start a native turn."),
   );
@@ -2962,15 +2963,45 @@ effectIt.effect.each(["/compact", "/review the last commit"])(
     }),
 );
 
-effectIt.effect.each(["lost", "saved", "answered", "second restart"] as const)(
+effectIt.effect.each([
+  "lost",
+  "saved",
+  "answered",
+  "second restart",
+  "replacement lost",
+  "replacement saved",
+  "Codex lost",
+  "Codex saved",
+  "sent now lost",
+  "unclear",
+  "never asked",
+] as const)(
   "a restart checks whether a turn that looked running reached its provider (%s)",
   (state) =>
     Effect.gen(function* () {
+      const codex = state.startsWith("Codex");
+      // A message that restarted the turn comes back with the words of the continuation.
+      const sentNow = state === "sent now lost";
+      const continuation = codex
+        ? "Continue where you left off."
+        : sentNow
+          ? "Sent while you were working, possibly unread:\nCheck this map\n\nContinue the task"
+          : "Continue the task";
+      const inputs: string[] = [];
       const harness = makeLocalCommandHarness({
-        text: "Continue the task",
-        driver: ProviderDriverKind.make("grok"),
-        failReadsAfterRunning: true,
-        hasRestartPrompt: () => Effect.succeed(state === "saved"),
+        text: continuation,
+        driver: ProviderDriverKind.make(codex ? "codex" : "grok"),
+        failReadsAfterRunning: !codex,
+        ...(state === "never asked"
+          ? {}
+          : {
+              hasRestartPrompt: () =>
+                Effect.succeed(state === "unclear" ? undefined : state.endsWith("saved")),
+            }),
+        startTurn: (turn) =>
+          Effect.sync(() => {
+            if (turn.restartContinuationOfRunId === undefined) inputs.push(turn.message.text);
+          }),
       });
       const projection = harness.projection();
       const run = projection.runs[0]!;
@@ -2988,12 +3019,18 @@ effectIt.effect.each(["lost", "saved", "answered", "second restart"] as const)(
       const interrupted = {
         ...original,
         id: RunId.make("cut-again"),
-        activeAttemptId: null,
+        activeAttemptId: RunAttemptId.make("replacement-attempt"),
         userMessageId: MessageId.make("cut-again-message"),
         ordinal: 2,
         restartContinuationOfRunId: original.id,
       };
-      const earlier = state === "second restart" ? [original, interrupted] : [original];
+      // Either the original run or its replacement was cut before a provider turn existed.
+      const admitted = state.startsWith("replacement") ? interrupted : original;
+      const attempts = admitted === original ? [original] : [original, interrupted];
+      const earlier =
+        state === "second restart"
+          ? [original, { ...interrupted, activeAttemptId: null }]
+          : attempts;
       const request = {
         ...projection.messages[0]!,
         id: original.userMessageId,
@@ -3022,20 +3059,21 @@ effectIt.effect.each(["lost", "saved", "answered", "second restart"] as const)(
         runs: [...earlier, { ...run, ordinal: 3, restartContinuationOfRunId: earlier.at(-1)!.id }],
         messages: [request, ...projection.messages],
         attempts: [
-          {
+          ...attempts.map((source) => ({
             ...projection.attempts[0]!,
-            id: original.activeAttemptId,
-            runId: original.id,
-            status: "cancelled",
+            id: source.activeAttemptId,
+            runId: source.id,
+            status: "cancelled" as const,
+            ...(sentNow ? { reason: "steering_restart" as const } : {}),
             nativeThreadId: "saved",
-          },
+          })),
           ...projection.attempts,
         ],
         providerTurns: [
           {
             id: turnId,
             providerThreadId: thread.id,
-            runAttemptId: original.activeAttemptId,
+            runAttemptId: admitted.activeAttemptId,
             nodeId: run.rootNodeId!,
             nativeTurnRef: null,
             ordinal: 1,
@@ -3071,11 +3109,24 @@ effectIt.effect.each(["lost", "saved", "answered", "second restart"] as const)(
             : [],
       });
       yield* harness.start;
-      const sent = harness.startRootRun.mock.calls[0]![0].message;
-      const lost = state === "lost" || state === "second restart";
-      expect(sent.text.match(/Check this map/g) ?? []).toHaveLength(lost ? 1 : 0);
+      const start = harness.startRootRun.mock.calls[0]![0];
+      const sent = start.message;
+      // Nobody can tell whether it arrived: the agent gets it with a word about that.
+      const unclear = state === "unclear" || state === "never asked";
+      const lost = unclear || (!sentNow && (state.endsWith("lost") || state === "second restart"));
+      expect(sent.text.includes("may not have reached you")).toBe(unclear);
+      expect(sent.text.match(/Check this map/g) ?? []).toHaveLength(lost || sentNow ? 1 : 0);
       expect(sent.attachments).toEqual(lost ? request.attachments : []);
-      expect(sent.text).toContain("Continue the task");
+      expect(sent.text).toContain(continuation);
+      if (codex) {
+        yield* start.session.startTurn({
+          threadId: start.appThread.id,
+          runId: start.run.id,
+          restartContinuationOfRunId: original.id,
+          message: sent,
+        } as ProviderAdapter.ProviderAdapterV2TurnInput);
+        expect(inputs).toEqual(lost ? [sent.text] : []);
+      }
     }),
 );
 

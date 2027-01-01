@@ -205,3 +205,118 @@ it("shows that a paused bot held a routine for later", async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it.each([false, true])(
+  "follows a second window after a missed enabled=%s update",
+  async (enabled) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const initial = { ...task, enabled: !enabled, updatedAt: "2027-01-01T11:00:00Z" };
+    const picked = { ...task, enabled, updatedAt: "2027-01-01T11:00:01Z" };
+    const latest = { ...initial, updatedAt: "2027-01-01T11:00:02Z" };
+    const show = (stored: ScheduledTask) =>
+      act(async () =>
+        root.render(
+          <ScheduledTaskRow
+            environmentId={EnvironmentId.make("local")}
+            task={stored}
+            onHistory={() => {}}
+            onEdit={() => {}}
+          />,
+        ),
+      );
+    const control = () => host.querySelector<HTMLElement>('[role="switch"]')!;
+    try {
+      await show(initial);
+      toggle.mockResolvedValueOnce({ _tag: "Success", value: { task: picked } });
+      await act(async () => control().click());
+      expect(control().getAttribute("aria-checked")).toBe(String(enabled));
+      expect.soft(host.textContent?.includes("Paused")).toBe(!enabled);
+
+      // The list skipped the intermediate state, as it can after a reconnect.
+      await show(latest);
+      expect(control().getAttribute("aria-checked")).toBe(String(latest.enabled));
+      expect(host.textContent?.includes("Paused")).toBe(!latest.enabled);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("can reverse a confirmed pause before the next task list arrives", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    const initial = { ...task, updatedAt: "2027-01-01T11:00:00Z" };
+    const paused = { ...task, enabled: false, updatedAt: "2027-01-01T11:00:01Z" };
+    await act(async () =>
+      root.render(
+        <ScheduledTaskRow
+          environmentId={EnvironmentId.make("local")}
+          task={initial}
+          onHistory={() => {}}
+          onEdit={() => {}}
+        />,
+      ),
+    );
+    toggle
+      .mockResolvedValueOnce({ _tag: "Success", value: { task: paused } })
+      .mockResolvedValueOnce({
+        _tag: "Success",
+        value: { task: { ...initial, updatedAt: "2027-01-01T11:00:02Z" } },
+      });
+    const press = () =>
+      act(async () => host.querySelector<HTMLElement>('[role="switch"]')!.click());
+    await press();
+    await press();
+    expect(toggle.mock.lastCall?.[0].input.enabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("follows the list after the computer's clock was set back", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const show = (stored: ScheduledTask) =>
+    act(async () =>
+      root.render(
+        <ScheduledTaskRow
+          environmentId={EnvironmentId.make("local")}
+          task={stored}
+          onHistory={() => {}}
+          onEdit={() => {}}
+        />,
+      ),
+    );
+  const control = () => host.querySelector<HTMLElement>('[role="switch"]')!;
+  try {
+    const initial = { ...task, enabled: true, updatedAt: "2027-01-01T11:00:00.000Z" };
+    await show(initial);
+    // Saved while the clock ran an hour fast.
+    toggle.mockResolvedValueOnce({
+      _tag: "Success",
+      value: { task: { ...initial, enabled: false, updatedAt: "2027-01-01T12:00:00.000Z" } },
+    });
+    await act(async () => control().click());
+    expect(control().getAttribute("aria-checked")).toBe("false");
+    // A list sent before the change was saved does not take the switch back.
+    await show({ ...initial });
+    expect(control().getAttribute("aria-checked")).toBe("false");
+    // The clock is right again, and another window switched the task back on.
+    await show({ ...initial, title: "Renamed", updatedAt: "2027-01-01T11:01:00.000Z" });
+    expect(control().getAttribute("aria-checked")).toBe("true");
+    expect(host.textContent).toContain("Renamed");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+});

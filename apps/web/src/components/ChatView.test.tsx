@@ -82,11 +82,13 @@ vi.mock("./chat/ChatComposer", () => ({
   }: {
     queuedRunsControl: ReactNode;
     composerRef?: Ref<{
+      focus: () => void;
       focusAtEnd: () => void;
       resetCursorState: typeof composer.resetCursorState;
     }>;
   }) => {
     useImperativeHandle(composerRef, () => ({
+      focus: () => {},
       focusAtEnd: () => {},
       resetCursorState: composer.resetCursorState,
     }));

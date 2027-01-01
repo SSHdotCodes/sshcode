@@ -24,6 +24,8 @@ export const NEEDS_YOU_TRACKER_LIMIT = 50;
 
 export interface NeedsYouTrackerShape {
   readonly recordStoppedRun: (entry: StoppedRun) => void;
+  /** Hears of each stopped run as it is recorded. Returns how to stop listening. */
+  readonly onStoppedRun: (listener: (entry: StoppedRun) => void) => () => void;
   readonly recordDiedMonitor: (entry: DiedMonitor) => void;
   readonly stoppedRuns: () => ReadonlyArray<StoppedRun>;
   readonly diedMonitors: () => ReadonlyArray<DiedMonitor>;
@@ -48,8 +50,16 @@ const remember = <K, V>(map: Map<K, V>, key: K, value: V) => {
 export function makeNeedsYouTracker(): NeedsYouTrackerShape {
   const stopped = new Map<ThreadId, StoppedRun>();
   const monitors = new Map<string, DiedMonitor>();
+  const listeners = new Set<(entry: StoppedRun) => void>();
   return {
-    recordStoppedRun: (entry) => remember(stopped, entry.threadId, entry),
+    recordStoppedRun: (entry) => {
+      remember(stopped, entry.threadId, entry);
+      for (const listener of listeners) listener(entry);
+    },
+    onStoppedRun: (listener) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
     recordDiedMonitor: (entry) => remember(monitors, entry.monitorId, entry),
     stoppedRuns: () => [...stopped.values()],
     diedMonitors: () => [...monitors.values()],

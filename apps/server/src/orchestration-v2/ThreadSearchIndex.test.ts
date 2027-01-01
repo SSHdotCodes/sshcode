@@ -976,6 +976,44 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
+it.effect("paging over midnight keeps the day or week the first page ranked", () =>
+  Effect.gen(function* () {
+    const local = (date: string) =>
+      DateTime.makeZonedUnsafe(`${date}T00:00:00Z`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      });
+    const index = yield* openSearchIndex(":memory:");
+    const dates = ["2026-12-31", "2026-12-30", "2026-12-27"];
+    yield* index.syncThreads(
+      dates.map((date) => ({
+        threadId: date,
+        projectId: "project",
+        title: "Shuttle timetable",
+        archived: false,
+        activityAt: DateTime.formatIso(local(date)),
+      })),
+    );
+    for (const [query, midnight, firstDay] of [
+      ["shuttle yesterday", "2027-01-01", "2026-12-30"],
+      ["shuttle from yesterday", "2027-01-01", "2026-12-30"],
+      ["shuttle last week", "2027-01-04", "2026-12-27"],
+    ] as const) {
+      yield* TestClock.setTime(DateTime.toEpochMillis(local(midnight)) - 10_000);
+      const first = yield* index.keyword(query, 1);
+      assert.deepEqual(idsOf(first), [firstDay]);
+      yield* TestClock.adjust("20 seconds");
+      const more = yield* index.keyword(query, 5, first.nextCursor);
+      assert.deepEqual(
+        idsOf(more),
+        dates.filter((date) => date !== firstDay),
+        query,
+      );
+      assert.deepEqual(idsOf(yield* index.keyword(query, 1)), ["2026-12-31"], query);
+    }
+  }).pipe(Effect.scoped),
+);
+
 it.effect("a search that names yesterday keeps every chat across its pages", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-10-28T18:00:00.000Z"));

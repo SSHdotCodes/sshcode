@@ -14,29 +14,34 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function focusAddress(onSubmit: (url: string) => boolean, inputDisabled = false) {
+async function focusAddress(
+  onSubmit: (url: string) => boolean | Promise<boolean>,
+  inputDisabled = false,
+) {
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
-  await act(() =>
-    root.render(
-      <PreviewChromeRow
-        url="https://example.com/"
-        loading={false}
-        canGoBack={false}
-        canGoForward={false}
-        refreshDisabled={false}
-        inputDisabled={inputDisabled}
-        onBack={vi.fn()}
-        onForward={vi.fn()}
-        onRefresh={vi.fn()}
-        onSubmit={onSubmit}
-      />,
-    ),
-  );
+  const show = (disabled: boolean) =>
+    act(() =>
+      root.render(
+        <PreviewChromeRow
+          url="https://example.com/"
+          loading={false}
+          canGoBack={false}
+          canGoForward={false}
+          refreshDisabled={false}
+          inputDisabled={disabled}
+          onBack={vi.fn()}
+          onForward={vi.fn()}
+          onRefresh={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      ),
+    );
+  await show(inputDisabled);
   const field = container.querySelector<HTMLInputElement>("[data-preview-url-input]")!;
   await act(() => field.focus());
-  return { root, field };
+  return { root, field, show };
 }
 
 it("lets a viewer select and copy the address without submitting it", async () => {
@@ -129,3 +134,59 @@ it.each([true, false])(
     }
   },
 );
+
+it("keeps an unanswered address and ignores a late acceptance after another edit", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let answer!: (accepted: boolean) => void;
+  const submit = vi.fn(() => new Promise<boolean>((resolve) => (answer = resolve)));
+  const { root, field } = await focusAddress(submit);
+  const type = (value: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  const enter = () =>
+    act(() => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+  try {
+    await type("article notes");
+    await enter();
+    await enter();
+    await act(async () => answer(false));
+    expect(field.value).toBe("article notes");
+    expect(document.activeElement).toBe(field);
+    expect(submit).toHaveBeenCalledOnce();
+    await enter();
+    await type("newer search");
+    await act(async () => answer(true));
+    expect(field.value).toBe("newer search");
+    expect(document.activeElement).toBe(field);
+    await enter();
+    await act(async () => answer(true));
+    expect(document.activeElement).not.toBe(field);
+  } finally {
+    await act(() => root.unmount());
+  }
+});
+
+it("restores a half-typed search when control returns after a dropped connection", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { root, field, show } = await focusAddress(() => false);
+  try {
+    await act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field,
+        "garden notes",
+      );
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await show(true);
+    expect(field.readOnly).toBe(true);
+    expect(field.value).toBe("https://example.com/");
+    await show(false);
+    expect(field.value).toBe("garden notes");
+  } finally {
+    await act(() => root.unmount());
+  }
+});

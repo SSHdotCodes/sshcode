@@ -158,6 +158,9 @@ it("a subagent has its own usage limit pauses, and no part in what its lead is i
     agentSelectionAfterRunId: sourceRunId,
     agentSelectionAt: snoozedAt,
     lastSnoozeWakeAt: snoozedAt,
+    pinnedAt: snoozedAt,
+    pinOrderKey: "m",
+    pinnedMessages: [{ messageId: MessageId.make("message:lead"), pinnedAt: snoozedAt }],
   } satisfies Partial<OrchestrationV2AppThread>;
   const child = makeSubagentChildThread({
     parentThread: { ...makeParentThread(), ...ownState },

@@ -390,6 +390,15 @@ export function remarkCjkEmphasis(this: Processor) {
   (data.micromarkExtensions ??= []).push({ text: { [ASTERISK]: cjkEmphasis } });
 }
 
+/** A reply like "1." or "#" would render as an empty block. Keep actual Markdown intact. */
+export function withLiteralBareMarkers(text: string) {
+  if (/[^\d.)#+*> \t\r\n-]/.test(text)) return text;
+  for (const line of text.split(/\r\n?|\n/)) {
+    if (!/^(?: {0,3}(?:[-+*]|>+|#{1,6}|\d{1,9}[.)]))?[ \t]*$/.test(line)) return text;
+  }
+  return text.replace(/[-+*>#.)]+/g, "\\$&");
+}
+
 const WRITTEN_LIST_NUMBER = /[ \t]*(\d{1,9})[.)]/y;
 
 /**

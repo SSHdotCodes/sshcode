@@ -4,6 +4,7 @@ import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { deferred } from "../../test/deferred";
 
 const environment = {
   environmentId: "computer",
@@ -26,9 +27,11 @@ vi.mock("./SettingsScopeContext", () => ({
 }));
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => true,
+  readEnvironmentScope: () => true,
   useEnvironmentsWithScope: () => new Set(["computer"]),
 }));
-vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+const save = vi.hoisted(() => vi.fn());
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => save }));
 vi.mock("../../editorPreferences", () => ({ useOpenInPreferredEditor: () => vi.fn() }));
 
 import { useEscapeToGoBack } from "../../hooks/useNavigateBack";
@@ -36,6 +39,7 @@ import { KeybindingsSettingsPanel } from "./KeybindingsSettings";
 
 let root: Root;
 beforeEach(() => {
+  save.mockReset();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", () => Object.assign(new EventTarget(), { matches: false }));
   vi.stubGlobal(
@@ -105,6 +109,34 @@ function recordShortcut() {
 
 const saveButtons = () =>
   [...document.querySelectorAll("button")].filter((button) => button.textContent === "Save");
+
+it("keeps each shortcut locked until its own save finishes", async () => {
+  const first = deferred<{ _tag: "Success" }>();
+  const second = deferred<{ _tag: "Success" }>();
+  save
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise)
+    .mockResolvedValue({ _tag: "Success" });
+  act(() => root.render(<KeybindingsSettingsPanel />));
+  recordShortcut();
+  const one = saveButtons()[0]!;
+  act(() => one.click());
+  act(() => labelled("Edit shortcut for Notes: Open:").click());
+  act(() => {
+    labelled("Keybinding for Notes: Open").dispatchEvent(
+      new KeyboardEvent("keydown", { key: "u", ctrlKey: true, altKey: true, bubbles: true }),
+    );
+  });
+  const two = saveButtons()[0]!;
+  act(() => two.click());
+  expect.soft(one.disabled).toBe(true);
+  await act(async () => first.resolve({ _tag: "Success" }));
+  expect(one.disabled).toBe(false);
+  await act(async () => two.click());
+  expect(save).toHaveBeenCalledTimes(2);
+  await act(async () => second.resolve({ _tag: "Success" }));
+  expect(two.disabled).toBe(false);
+});
 
 it("keeps a shortcut being changed when another binding is saved", () => {
   act(() => root.render(<KeybindingsSettingsPanel />));

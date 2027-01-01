@@ -213,18 +213,6 @@ const openDevice = Effect.fnUntraced(function* (threadId: ThreadId, input: Devic
     hostId: target.hostId,
     deviceId: target.id,
   });
-  const session = yield* devices.open({
-    threadId,
-    hostId: target.hostId,
-    deviceId: target.id,
-    platform: target.platform,
-  });
-  const after = yield* devices.state;
-  const device =
-    after.devices.find(
-      (candidate) => candidate.hostId === session.hostId && candidate.id === session.deviceId,
-    ) ?? target;
-  const targetArgs = [...agentDeviceTargetArgs(device), ...agentArgs];
   const config = yield* ServerConfig.ServerConfig;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
@@ -244,6 +232,24 @@ const openDevice = Effect.fnUntraced(function* (threadId: ThreadId, input: Devic
     ),
   );
   const command = path.join(shimDir, platform === "win32" ? "agent-device.cmd" : "agent-device");
+  const session = yield* devices.open({
+    threadId,
+    hostId: target.hostId,
+    deviceId: target.id,
+    platform: target.platform,
+  });
+  const after = yield* devices.state.pipe(
+    Effect.onError(() =>
+      devices
+        .close({ threadId, hostId: session.hostId, deviceId: session.deviceId })
+        .pipe(Effect.ignoreCause),
+    ),
+  );
+  const device =
+    after.devices.find(
+      (candidate) => candidate.hostId === session.hostId && candidate.id === session.deviceId,
+    ) ?? target;
+  const targetArgs = [...agentDeviceTargetArgs(device), ...agentArgs];
   return {
     device: toolDevice(device),
     agentDevice: { command, targetArgs },
@@ -288,6 +294,35 @@ const makeDeviceOpen = AnswerSoon.make<DeviceToolOpenResult, DeviceToolError>({
   }),
 );
 
+/** Walks PNG chunk framing so a response cut off mid-IDAT or missing IDAT/IEND is rejected. */
+const isCompletePng = (png: Buffer): boolean => {
+  if (png.length < 45) return false;
+  let offset = 8;
+  let hasIdat = false;
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    if (length > 0x7fffffff || offset + 12 + length > png.length) return false;
+    for (let i = offset + 4; i < offset + 8; i++) {
+      const byte = png[i]!;
+      if (!((byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a))) return false;
+    }
+    const type = png.subarray(offset + 4, offset + 8).toString("latin1");
+    if (offset === 8 && (type !== "IHDR" || length !== 13)) return false;
+    if (type === "IDAT" && length > 0) hasIdat = true;
+    const next = offset + 12 + length;
+    if (type === "IEND") {
+      return (
+        hasIdat &&
+        length === 0 &&
+        png.readUInt32BE(offset + 8) === 0xae426082 &&
+        next === png.length
+      );
+    }
+    offset = next;
+  }
+  return false;
+};
+
 const takeScreenshot = Effect.fnUntraced(function* (
   threadId: ThreadId,
   input: DeviceToolTargetInput,
@@ -312,12 +347,18 @@ const takeScreenshot = Effect.fnUntraced(function* (
     });
   }
   const shot = yield* devices.screenshot(target);
+  const png = Buffer.from(shot.png.buffer, shot.png.byteOffset, shot.png.byteLength);
+  const dimensions = pngDimensions(png);
+  if (!dimensions.width || !dimensions.height || !isCompletePng(png))
+    return yield* new DeviceToolUnavailableError({
+      reason: "The device returned no usable PNG. Try device_screenshot again.",
+    });
   return {
     device: toolDevice(shot.device),
     screenshot: {
       mimeType: "image/png" as const,
-      data: Buffer.from(shot.png).toString("base64"),
-      ...pngDimensions(shot.png),
+      data: png.toString("base64"),
+      ...dimensions,
     },
   };
 });

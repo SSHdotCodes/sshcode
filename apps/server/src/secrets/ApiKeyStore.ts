@@ -56,6 +56,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -87,6 +88,8 @@ export class ApiKeyStore extends Context.Service<
     /** This computer has no second one: nothing is sent, waited for or said about another. */
     readonly alone?: true;
     readonly mirror?: Mirror;
+    /** Wakes the card worker when sync commits a change or restores a missing value. */
+    readonly awaitSyncChange?: Effect.Effect<void>;
     readonly browserPeer?: BrowserPeer;
     readonly browserImports?: MacBrowserImports;
     readonly gate?: ToolGate | undefined;
@@ -788,10 +791,19 @@ const make = (machine?: Writer, alone = false) =>
       Effect.asVoid,
       lock.withPermits(1),
     );
+    const changes = yield* Queue.sliding<void>(1);
     const peer: Peer | undefined = !machine
       ? undefined
       : writer
-        ? replica({ machine, lock, sweep: sweepUnlocked, vault, persist, finish: finishOrLater })
+        ? replica({
+            machine,
+            lock,
+            sweep: sweepUnlocked,
+            vault,
+            persist,
+            finish: finishOrLater,
+            changed: Queue.offer(changes, undefined).pipe(Effect.asVoid),
+          })
         : // Nothing to send, and nothing is taken in.
           {
             machine,
@@ -866,7 +878,10 @@ const make = (machine?: Writer, alone = false) =>
           : {}),
       ...(peer ? { peer } : {}),
       ...(peer && writer
-        ? { mirror: makeMirror(peer, vault, secrets, crypto, retirePrevious) }
+        ? {
+            awaitSyncChange: Queue.take(changes),
+            mirror: makeMirror(peer, vault, secrets, crypto, retirePrevious),
+          }
         : {}),
       ...(machine && !writer ? { alone: true as const } : {}),
       gate,

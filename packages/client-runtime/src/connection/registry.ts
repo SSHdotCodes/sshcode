@@ -316,6 +316,32 @@ export const make = Effect.gen(function* () {
         : Option.none();
     return { target, profile } satisfies ConnectionRoute;
   });
+  const loadEntry = Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* (
+    targets: ReadonlyArray<ConnectionTarget>,
+    enabled: boolean,
+  ) {
+    const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
+    // A learned route without its profile has no address to reach; it is
+    // learned again on the next connection. A paired route keeps its slot
+    // so its missing profile still surfaces as a connection error.
+    const seen = new Set<string>();
+    const usable = loaded.filter((route) => {
+      const id = connectionRouteId(route.target);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return !(id.startsWith("learned:") && Option.isNone(route.profile));
+    });
+    const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
+    const first = routes[0]!;
+    return entryWithRoutes({ target: first.target, profile: first.profile, enabled }, routes);
+  });
+  const loadSavedEntry = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+    const targets = (yield* storage.list).filter(
+      (target) => target.environmentId === environmentId,
+    );
+    if (targets.length === 0) return undefined;
+    return yield* loadEntry(targets, !(yield* storage.listDisabled).includes(environmentId));
+  });
   const loadSaved = Effect.gen(function* () {
     const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
     const persistedRoutesByEnvironment = new Map<EnvironmentId, Array<ConnectionTarget>>();
@@ -327,32 +353,10 @@ export const make = Effect.gen(function* () {
     return new Map<EnvironmentId, ConnectionCatalogEntry>(
       yield* Effect.forEach(
         persistedRoutesByEnvironment,
-        Effect.fn("EnvironmentRegistry.loadCatalogEntry")(function* ([environmentId, targets]) {
-          const loaded = yield* Effect.forEach(targets, loadRoute, { concurrency: "unbounded" });
-          // A learned route without its profile has no address to reach; it is
-          // learned again on the next connection. A paired route keeps its slot
-          // so its missing profile still surfaces as a connection error.
-          const seen = new Set<string>();
-          const usable = loaded.filter((route) => {
-            const id = connectionRouteId(route.target);
-            if (seen.has(id)) return false;
-            seen.add(id);
-            return !(id.startsWith("learned:") && Option.isNone(route.profile));
-          });
-          const routes = usable.length > 0 ? usable : loaded.slice(0, 1);
-          const first = routes[0]!;
-          return [
-            environmentId,
-            entryWithRoutes(
-              {
-                target: first.target,
-                profile: first.profile,
-                enabled: !disabledEnvironmentIds.has(environmentId),
-              },
-              routes,
-            ),
-          ] as const;
-        }),
+        ([environmentId, targets]) =>
+          loadEntry(targets, !disabledEnvironmentIds.has(environmentId)).pipe(
+            Effect.map((entry) => [environmentId, entry] as const),
+          ),
         { concurrency: "unbounded" },
       ),
     );
@@ -687,26 +691,79 @@ export const make = Effect.gen(function* () {
     yield* createServiceScope(entry);
   });
 
-  /** Adds the saved computers once their list can be read, after it could not be at the start. */
-  const restoreSaved = loadSaved.pipe(
-    Effect.retry(SAVED_LIST_RETRY),
-    Effect.flatMap(
-      Effect.forEach(
-        ([environmentId, entry]) =>
-          withLeaseLock(
-            environmentId,
-            Effect.gen(function* () {
-              // This computer, or one that was added meanwhile: what runs now is newer.
-              if ((yield* SubscriptionRef.get(entries)).has(environmentId)) return;
-              yield* Ref.update(persistedEnvironmentIds, (current) =>
-                new Set(current).add(environmentId),
-              );
+  /** Update the entry and its lease together. Acquiring a mismatched lease would restart it. */
+  const updateEntryLocked = Effect.fnUntraced(function* (entry: ConnectionCatalogEntry) {
+    const id = entry.target.environmentId;
+    const lease = (yield* SubscriptionRef.get(serviceScopes)).get(id);
+    if (lease !== undefined) {
+      yield* SubscriptionRef.update(serviceScopes, (current) =>
+        new Map(current).set(id, { ...lease, entry }),
+      );
+    }
+    yield* SubscriptionRef.update(entries, (current) => new Map(current).set(id, entry));
+    yield* lease?.supervisor.updateEntry?.(entry) ?? Effect.void;
+  });
+
+  const refreshSaved = Effect.fn("EnvironmentRegistry.refreshSaved")(function* (
+    signedIn?: ReadonlySet<EnvironmentId>,
+  ) {
+    yield* Effect.forEach(
+      new Set((yield* storage.list).map((target) => target.environmentId)),
+      (environmentId) =>
+        withLeaseLock(
+          environmentId,
+          Effect.gen(function* () {
+            if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) return;
+            const current = (yield* SubscriptionRef.get(entries)).get(environmentId);
+            if (current && !signedIn) return;
+            // Read under the lock: this window saves under it too, so this is never older
+            // than what runs here, and a computer removed meanwhile is gone from it.
+            const entry = yield* loadSavedEntry(environmentId);
+            if (!entry) return;
+            if (!current) {
+              yield* Ref.update(persistedEnvironmentIds, (ids) => new Set(ids).add(environmentId));
               yield* installEntryLocked(entry);
-            }),
-          ),
-        { concurrency: "unbounded", discard: true },
-      ),
-    ),
+              return;
+            }
+            // Keep local enablement and compatibility decisions. Only the
+            // confirmed removal notification can close another window's lease.
+            const { entry: next, addressesChanged } = withRoutes(current, connectionRoutes(entry));
+            if (!Equal.equals(current, next)) yield* updateEntryLocked(next);
+            if (!next.enabled) return;
+            const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+            if (!lease) return;
+            // An incompatible server had its connection switched off; this may be another one.
+            if (current.unsupportedReason !== undefined) {
+              if (addressesChanged) yield* lease.supervisor.connect;
+              return;
+            }
+            if (addressesChanged) {
+              const { phase } = yield* SubscriptionRef.get(lease.supervisor.state);
+              if (phase !== "connected" && phase !== "available") yield* lease.supervisor.retryNow;
+            } else if (
+              signedIn?.has(environmentId) ||
+              (yield* SubscriptionRef.get(lease.supervisor.state)).phase === "blocked"
+            ) {
+              // An attempt under way may still be refused with the old sign-in. A computer that
+              // waits for its owner gets one try too: a renewed pairing can look the same here.
+              yield* SubscriptionRef.changes(lease.supervisor.state).pipe(
+                Stream.filter((state) => state.phase !== "connecting"),
+                Stream.runHead,
+                Effect.flatMap((state) =>
+                  Option.isSome(state) && state.value.phase === "blocked"
+                    ? lease.supervisor.retryNow
+                    : Effect.void,
+                ),
+                Effect.forkIn(lease.scope),
+              );
+            }
+          }),
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+  });
+  const restoreSaved = refreshSaved().pipe(
+    Effect.retry(SAVED_LIST_RETRY),
     Effect.andThen(settle("saved")),
   );
 
@@ -741,6 +798,12 @@ export const make = Effect.gen(function* () {
     const { unsupportedReason: _reason, serverUpdateRequired: _update, ...rest } = next;
     return { entry: rest, addressesChanged: true };
   };
+
+  const withoutLabels = (entry: ConnectionCatalogEntry) =>
+    connectionRoutes(entry).map(({ target, profile }) => ({
+      target: { ...target, label: "" },
+      profile: Option.map(profile, (value) => ({ ...value, label: "" })),
+    }));
 
   const register = Effect.fn("EnvironmentRegistry.register")(function* (
     registration: ConnectionRegistration,
@@ -811,11 +874,30 @@ export const make = Effect.gen(function* () {
           }
           entry = next.entry;
         }
+        // A name change can arrive through the same command as a re-pair.
+        // A replacement credential must still open a fresh session, and so must
+        // a computer that is not connected: adding it again is asking to try.
+        const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+        const rename =
+          previous !== undefined &&
+          lease !== undefined &&
+          (yield* SubscriptionRef.get(lease.supervisor.state)).phase === "connected" &&
+          !Equal.equals(previous, entry) &&
+          Equal.equals(withoutLabels(previous), withoutLabels(entry)) &&
+          (registration._tag !== "BearerConnectionRegistration" ||
+            (yield* credentials.get(registration.target.connectionId).pipe(
+              Effect.map(
+                (stored) =>
+                  Option.isSome(stored) && Equal.equals(stored.value, registration.credential),
+              ),
+              Effect.orElseSucceed(() => false),
+            )));
         yield* registrations.register(registration, persistedRoutes(entry));
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
-        yield* installEntryLocked(entry);
+        if (rename) yield* updateEntryLocked(entry);
+        else yield* installEntryLocked(entry);
         return true;
       }),
     );
@@ -1116,6 +1198,13 @@ export const make = Effect.gen(function* () {
       return next;
     });
 
+  if (storage.changedElsewhere) {
+    yield* storage.changedElsewhere.pipe(
+      Stream.runForEach((signedIn) => refreshSaved(signedIn).pipe(Effect.ignore)),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+  }
+
   // Only the window that removed the computer changes storage. Close this window's
   // connection under the same lock as a registration, rechecking for a newer pairing.
   if (storage.removedElsewhere) {
@@ -1260,17 +1349,7 @@ export const make = Effect.gen(function* () {
           persistedRoutes(next),
           changedProfiles,
         );
-        // Update the lease in place: the live session already works, and
-        // `installEntryLocked` would replace it for a route list change.
-        const lease = (yield* SubscriptionRef.get(serviceScopes)).get(input.environmentId);
-        if (lease !== undefined) {
-          yield* SubscriptionRef.update(serviceScopes, (current) =>
-            new Map(current).set(input.environmentId, { ...lease, entry: next }),
-          );
-        }
-        yield* SubscriptionRef.update(entries, (current) =>
-          new Map(current).set(input.environmentId, next),
-        );
+        yield* updateEntryLocked(next);
         return Option.some(next);
       }),
     ).pipe(

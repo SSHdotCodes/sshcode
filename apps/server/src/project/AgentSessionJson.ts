@@ -46,6 +46,27 @@ export function createTranscriptJsonSelector(schema: { readonly ast: SchemaAST.A
 
 export class TranscriptJsonLimitError extends Error {}
 
+/** Skip only complete JSON string characters. Let the parser handle the closing quote,
+ * invalid input and escapes that continue in the next chunk. */
+function skipDiscardedText(chunk: string, start: number) {
+  // Images and other base64 strings often fill a chunk without a single escape.
+  if (!/["\\\p{Cc}]/u.test(chunk)) return chunk.length;
+  let i = start;
+  while (i < chunk.length) {
+    const code = chunk.charCodeAt(i);
+    if (code < 32 || code === 34) break;
+    if (code !== 92) {
+      i++;
+      continue;
+    }
+    const escape = chunk[i + 1];
+    if (escape === "u" && /^[\da-fA-F]{4}$/.test(chunk.slice(i + 2, i + 6))) i += 6;
+    else if (escape && '"\\/bfnrt'.includes(escape)) i += 2;
+    else break;
+  }
+  return i;
+}
+
 /**
  * Project a single JSONL record without materializing unselected string values.
  * The caller supplies a shared allocation budget for the entire transcript.
@@ -102,6 +123,7 @@ export function createTranscriptJsonReader(
   // the last value. Reconstructing paths can silently retain the first value.
   const stack: Array<{ path: JsonPath; key: string | number | null; selected: boolean }> = [];
   let selectedValue = false;
+  let discardingString = false;
   const startValue = () => {
     const parent = stack.at(-1);
     const path = parent?.selected ? [...parent.path, parent.key] : [];
@@ -138,10 +160,12 @@ export function createTranscriptJsonReader(
       case "startString":
       case "startNumber":
         selectedValue = startValue().selected;
+        discardingString = token.name === "startString" && !selectedValue;
         if (selectedValue) assemble(token);
         return;
       case "endString":
       case "endNumber":
+        discardingString = false;
         if (selectedValue) assemble(token);
         endValue();
         return;
@@ -156,10 +180,10 @@ export function createTranscriptJsonReader(
     }
   };
   const consume = (input: string | typeof none) => {
-    if (malformed) return;
+    if (malformed) return false;
     try {
       const tokens = tokenize(input);
-      if (tokens === none) return;
+      if (tokens === none) return false;
       for (const token of tokens.values) {
         if (token.name === "startObject" || token.name === "startArray") {
           if (++depth > (options?.maxDepth ?? 128))
@@ -181,16 +205,31 @@ export function createTranscriptJsonReader(
           selectToken(token);
         }
       }
+      return true;
     } catch (cause) {
       if (cause instanceof Error && cause.message.startsWith("Parser ")) {
         malformed = true;
+        return false;
       } else {
         throw cause;
       }
     }
   };
   return {
-    write: (chunk: string) => consume(chunk),
+    write(chunk: string) {
+      if (malformed) return;
+      let start = 0;
+      if (discardingString) {
+        // A split escape can still be in the tokenizer. Feed one character at a time
+        // until it produces a token, so no skipped character can complete that escape.
+        while (start < chunk.length) {
+          if (consume(chunk.charAt(start++))) break;
+          if (malformed) return;
+        }
+        if (discardingString) start = skipDiscardedText(chunk, start);
+      }
+      if (start < chunk.length) consume(chunk.slice(start));
+    },
     finish: (): unknown => {
       consume(none);
       if (malformed || !complete) return undefined;

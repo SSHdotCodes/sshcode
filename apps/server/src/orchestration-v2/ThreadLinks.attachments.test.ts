@@ -13,7 +13,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { chatsOwnerAttachedInRun } from "./ownerAttachedChats.ts";
+import { attachedLinkTargets } from "./ThreadLinks.ts";
 
 const run = RunId.make("run:live");
 const here = EnvironmentId.make("environment:here");
@@ -49,11 +49,11 @@ const message = (
   ...changes,
 });
 
-describe("chatsOwnerAttachedInRun", () => {
+describe("attachedLinkTargets", () => {
   it("finds the chats of every message the owner wrote in the run", () => {
     const other = { ...record, threadId: ThreadId.make("thread:second") };
     expect(
-      chatsOwnerAttachedInRun(
+      attachedLinkTargets(
         [
           message(),
           message({ id: MessageId.make("message:plain"), text: "Thanks", context: undefined }),
@@ -87,7 +87,7 @@ describe("chatsOwnerAttachedInRun", () => {
       contextId: ComposerContextId.make("thread_y"),
     };
     expect(
-      chatsOwnerAttachedInRun(
+      attachedLinkTargets(
         [
           message({
             text: "Report to [Notes](t3-context://v1/thread/thread_x) and [Notes](t3-context://v1/thread/thread_y)",
@@ -123,7 +123,7 @@ describe("chatsOwnerAttachedInRun", () => {
         createdAt: DateTime.makeUnsafe(at),
       });
     const since = (...messages: ReadonlyArray<OrchestrationV2ConversationMessage>) =>
-      chatsOwnerAttachedInRun([message(), ...messages], run).map((chat) => chat.peerWroteSince);
+      attachedLinkTargets([message(), ...messages], run).map((chat) => chat.peerWroteSince);
     expect(since(peer("2026-12-23T23:59:59.000Z"))).toEqual([false]);
     expect(since(peer("2026-12-24T00:00:01.000Z", RunId.make("run:next")))).toEqual([false]);
     // The same millisecond counts as since.
@@ -156,7 +156,7 @@ describe("chatsOwnerAttachedInRun", () => {
     ["a workflow", { creationSource: "workflows" }],
     ["a tool", { creationSource: "mcp" }],
     ["a provider", { creationSource: "provider" }],
-    ["a guest", { id: MessageId.make("guest-message-1") }],
+    ["a message with a reserved sender prefix", { id: MessageId.make("guest-message-1") }],
     ["a schedule or webhook", { scheduledTaskId: ScheduledTaskId.make("task:1") }],
     [
       "a linked peer",
@@ -194,6 +194,6 @@ describe("chatsOwnerAttachedInRun", () => {
       },
     ],
   ])("ignores a chat attached by or in %s", (_name, changes) => {
-    expect(chatsOwnerAttachedInRun([message(changes)], run)).toEqual([]);
+    expect(attachedLinkTargets([message(changes)], run)).toEqual([]);
   });
 });

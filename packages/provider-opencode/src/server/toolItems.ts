@@ -5,11 +5,12 @@
  */
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
-import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
+import {
+  formatReadToolLabel,
+  formatSearchToolLabel,
+  searchResultPreview,
+} from "@t3tools/shared/toolActivity";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
-
-// Search results stay on the timeline wire, so keep their text a preview.
-const SEARCH_PREVIEW_MAX_CHARS = 8_000;
 
 type ToolItemBase = Omit<
   Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>,
@@ -147,12 +148,19 @@ export function openCodeToolTurnItem(
   const { input, output } = tool;
   switch (openCodeToolProjectionKind(tool.name)) {
     case "command_execution": {
-      const exitCode = recordNumber(tool.completedMetadata, "exit", "exitCode");
+      const metadata = tool.completedMetadata;
+      const exitCode = recordNumber(metadata, "exit", "exitCode");
+      // OpenCode 2 can send tool.success for a timeout without an exit code.
+      const timedOut =
+        typeof metadata === "object" &&
+        metadata !== null &&
+        "timeout" in metadata &&
+        metadata.timeout === true;
       return {
         ...base,
         type: "command_execution",
         status:
-          base.status === "completed" && exitCode !== undefined && exitCode !== 0
+          base.status === "completed" && (timedOut || (exitCode !== undefined && exitCode !== 0))
             ? "failed"
             : base.status,
         input: recordString(input, "command", "cmd") ?? stableJson(input),
@@ -191,9 +199,7 @@ export function openCodeToolTurnItem(
         ...(!output?.trim() || searchRoot === undefined
           ? {}
           : {
-              results: [
-                { fileName: searchRoot, preview: output.slice(0, SEARCH_PREVIEW_MAX_CHARS) },
-              ],
+              results: [{ fileName: searchRoot, preview: searchResultPreview(output) }],
             }),
       };
     }
@@ -210,7 +216,7 @@ export function openCodeToolTurnItem(
               results: [
                 {
                   ...(url === undefined ? {} : { url }),
-                  snippet: output.slice(0, SEARCH_PREVIEW_MAX_CHARS),
+                  snippet: searchResultPreview(output),
                 },
               ],
             }),

@@ -592,7 +592,7 @@ it.effect("resolveTaskThreadReference treats blank decoded URIs as no match with
 );
 
 it.effect(
-  "allowedAttachmentThreadIdsForCaller includes same-tree parents, subagents, workflow siblings, and forks while excluding unrelated chats and isolating guest-shared forks",
+  "allowedAttachmentThreadIdsForCaller includes parents, subagents and forks in the same tree and excludes unrelated chats",
   () =>
     Effect.gen(function* () {
       const rootId = ThreadId.make("att-root");

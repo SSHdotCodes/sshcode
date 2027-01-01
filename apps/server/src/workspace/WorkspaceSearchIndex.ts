@@ -285,6 +285,7 @@ function codePointBefore(line: string, index: number): string | undefined {
 // fff reads leading folder, type and glob filters before the pattern.
 // A slash alone is text, but the '?' in an inline regex flag can turn it into a glob.
 function isGrepFilterWord(token: string): boolean {
+  if (token === "type:") return false;
   const word = token.replace(/^!+/, "");
   if (word !== token && Buffer.byteLength(token.slice(1)) >= 3 && /[\p{L}\p{N}]/u.test(word))
     return true;
@@ -325,7 +326,8 @@ function preserveRegexSpacing(query: string) {
 }
 
 function regexQuery(rawQuery: string, caseSensitive: boolean): string {
-  const query = preserveRegexSpacing(rawQuery);
+  // fff consumes an empty type filter even in a regex. Escape just the first letter.
+  const query = preserveRegexSpacing(rawQuery.replace(/(?<!\S)type:(?!\S)/g, "\\x74ype:"));
   const pattern = patternStart(query);
   // With `R` the end of a line, `$`, is also where a file has Windows line endings.
   const flags = `${caseSensitive ? "" : "i"}${query.includes("$") ? "R" : ""}`;
@@ -411,8 +413,8 @@ function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">)
   if (input.useRegex) {
     return { searchQuery: regexQuery(input.query, input.caseSensitive), regexMode: true };
   }
-  const preserveSpacing = /^ | $|  |\t|\\n/i.test(input.query);
-  if (input.wholeWord || preserveSpacing) {
+  const needsLiteral = /^ | $|  |\t|\\n|(?<!\S)type:(?!\S)/i.test(input.query);
+  if (input.wholeWord || needsLiteral) {
     const pattern = searchText(input.caseSensitive ? input.query : input.query.toLowerCase());
     if (pattern) {
       const { prefix, text, suffix } = pattern;
@@ -430,7 +432,7 @@ function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">)
             : {}),
         };
       }
-      if (preserveSpacing) {
+      if (needsLiteral) {
         return {
           searchQuery: prefix + FORCED_TEXT + literalPattern(text, input.caseSensitive) + suffix,
           regexMode: true,

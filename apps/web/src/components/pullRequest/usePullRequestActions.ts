@@ -10,6 +10,9 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
+  GitPreparePullRequestThreadResult,
+  ScopedProjectRef,
+  ThreadId,
   ProjectId,
   PullRequestAction,
   PullRequestDetail,
@@ -43,7 +46,13 @@ import {
   OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST,
   pullRequestCheckoutFailedToast,
 } from "./pullRequestCheckoutToast";
-import { handoffPrompt, handoffReviewComments, readableFailure } from "./pullRequestDetail.logic";
+import {
+  handoffPrompt,
+  handoffReviewComments,
+  readableFailure,
+  refusedPostToast,
+  unconfirmedPullRequestChange,
+} from "./pullRequestDetail.logic";
 import { pullRequestEntryKey, type EnvironmentPullRequestEntry } from "./pullRequestList.logic";
 import { playShowIfOn } from "../fun/shows";
 
@@ -208,17 +217,16 @@ export function usePullRequestActionRunner({
           ...(method ? { mergeMethod: method } : resolveMergeMethod ? { resolveMergeMethod } : {}),
         },
       });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      if (result._tag === "Failure") {
+        toastManager.add(
+          refusedPostToast(ACTION_FAILURE_LABELS[action], result, ACTION_FAILURE_HINTS[action]),
+        );
+        if (action === "merge") onMergeRefused?.();
+        return;
+      }
       toastManager.add({ type: "success", title: ACTION_SUCCESS_LABELS[action] });
       if (action === "merge") playShowIfOn("merge-confetti");
       onSuccess?.(action);
-    } catch (failure) {
-      toastManager.add({
-        type: "error",
-        title: ACTION_FAILURE_LABELS[action],
-        description: readableFailure(failure, ACTION_FAILURE_HINTS[action]),
-      });
-      if (action === "merge") onMergeRefused?.();
     } finally {
       pendingRef.current = false;
       setActionPending(false);
@@ -245,7 +253,8 @@ export function usePullRequestCloseBatch(onClosed: (entry: EnvironmentPullReques
       if (batch.length === 0) return;
       setClosingKeys(new Set(pending.current));
       let closed = 0;
-      const failures: string[] = [];
+      let unconfirmed = 0;
+      const failures: { readonly shown: string; readonly hidden: string }[] = [];
       await Promise.all(
         batch.map(async (entry) => {
           try {
@@ -259,26 +268,47 @@ export function usePullRequestCloseBatch(onClosed: (entry: EnvironmentPullReques
                 action: "close",
               },
             });
-            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+            if (result._tag === "Failure") {
+              if (unconfirmedPullRequestChange(result)) {
+                unconfirmed++;
+                const shown = `#${entry.number}: No reply. Check before trying again.`;
+                failures.push({ shown, hidden: shown });
+                return;
+              }
+              throw squashAtomCommandFailure(result);
+            }
             closed++;
             onClosed(entry);
           } catch (failure) {
-            failures.push(
-              `#${entry.number}: ${readableFailure(failure, ACTION_FAILURE_HINTS.close)}`,
-            );
+            failures.push({
+              shown: `#${entry.number}: ${readableFailure(failure, ACTION_FAILURE_HINTS.close)}`,
+              hidden: `#${entry.number}: Could not close.`,
+            });
           } finally {
             pending.current.delete(pullRequestEntryKey(entry));
             setClosingKeys(new Set(pending.current));
           }
         }),
       );
+      const describe = (which: "shown" | "hidden") =>
+        failures
+          .slice(0, 3)
+          .map((failure) => failure[which])
+          .join("\n");
       toastManager.add({
-        type: failures.length > 0 ? "error" : "success",
+        type: failures.length > unconfirmed ? "error" : unconfirmed > 0 ? "warning" : "success",
         title:
-          failures.length > 0
-            ? `Closed ${closed} of ${batch.length} pull requests`
-            : `Closed ${closed} pull request${closed === 1 ? "" : "s"}`,
-        ...(failures.length > 0 ? { description: failures.slice(0, 3).join("\n") } : {}),
+          unconfirmed > 0
+            ? `${closed} of ${batch.length} confirmed closed`
+            : failures.length > 0
+              ? `Closed ${closed} of ${batch.length} pull requests`
+              : `Closed ${closed} pull request${closed === 1 ? "" : "s"}`,
+        ...(failures.length > 0
+          ? {
+              description: describe("shown"),
+              data: { whenNamesHidden: { description: describe("hidden") } },
+            }
+          : {}),
       });
     },
     [onClosed, runAction],
@@ -289,6 +319,58 @@ export function usePullRequestCloseBatch(onClosed: (entry: EnvironmentPullReques
 export interface PullRequestThreadTask {
   prompt: string;
   reviewComments?: ReadonlyArray<ReviewCommentContext>;
+}
+
+/** Ask adds the pull request alone. Explain adds a suggested question as well. */
+export function showQuestionDraftToast(prompt: string) {
+  toastManager.add({
+    type: "success",
+    title: "Added to the composer",
+    description:
+      prompt.length > 0
+        ? "Review the question, then send it."
+        : "Type your question about the pull request, then send it.",
+  });
+}
+
+/** A second New chat would open a different draft as soon as the reader typed in the first. */
+export function checkoutForDraft(
+  project: ScopedProjectRef,
+  opened: { draftId: DraftId; threadId: ThreadId },
+) {
+  const { getDraftSession, setDraftThreadContext } = useComposerDraftStore.getState();
+  const before = getDraftSession(opened.draftId);
+  return (checkout: GitPreparePullRequestThreadResult, localWorktree: string | null) => {
+    const current = getDraftSession(opened.draftId);
+    if (!before || !current || current.promotedTo || current.threadId !== opened.threadId)
+      return false;
+    // An open draft also changes by itself: it gets the base of its new worktree, follows the
+    // project's branch, and can be balanced onto another computer. Only a pick makes it "manual".
+    const picked = current.environmentSelection === "manual";
+    const moved =
+      current.environmentId !== project.environmentId || current.projectId !== project.projectId;
+    const branchPicked =
+      current.branch !== before.branch &&
+      current.branch !== checkout.branch &&
+      picked &&
+      // After an earlier pick the app's own changes say "manual" too, but never replace a base.
+      (before.environmentSelection !== "manual" ||
+        (before.branch !== null && current.envMode === "worktree"));
+    if (
+      (moved && picked) ||
+      branchPicked ||
+      (!moved && current.worktreePath !== before.worktreePath) ||
+      current.envMode !== before.envMode
+    )
+      return false;
+    setDraftThreadContext(opened.draftId, {
+      projectRef: project,
+      branch: checkout.branch,
+      worktreePath: checkout.worktreePath ?? localWorktree,
+      envMode: checkout.worktreePath === null ? "local" : "worktree",
+    });
+    return true;
+  };
 }
 
 /** What a hand-off needs to know about the pull request it is handing over. */
@@ -395,16 +477,7 @@ export function usePullRequestHandoffs({
       });
       return;
     }
-    toastManager.add({
-      type: "success",
-      title: "Asked in a chat",
-      // "Ask" leaves the composer empty on purpose, so saying the question is in it would send
-      // the reader looking for something that is not there. The chips are what landed.
-      description:
-        task.prompt.length > 0
-          ? "The question is in the composer — read it over, then send."
-          : "The pull request is in the composer — type your question, then send.",
-    });
+    showQuestionDraftToast(task.prompt);
   };
 
   // Every handoff works the same way: check the pull request out into its own worktree, open a
@@ -451,6 +524,7 @@ export function usePullRequestHandoffs({
     }
     const chat = router.state.location;
     const draft = useComposerDraftStore.getState().getComposerDraft(opened.draftId);
+    const applyCheckout = checkoutForDraft(projectRef, opened);
     const prepared = await prepareThread.run({
       reference: detail.url,
       mode,
@@ -475,25 +549,15 @@ export function usePullRequestHandoffs({
         router.history.replace(pressedAt.href);
       return;
     }
-    // The same thread again, now that there is somewhere to point it at. A local checkout has
-    // no worktree of its own, so the thread runs where the repository already is.
-    const pointed = await newThread(projectRef, {
-      branch: prepared.value.branch,
-      worktreePath: prepared.value.worktreePath ?? localWorktree,
-      envMode: prepared.value.worktreePath === null ? "local" : "worktree",
-    }).then(
-      (session) => session !== null,
-      () => false,
-    );
-    if (!pointed) {
+    if (!applyCheckout(prepared.value, localWorktree)) {
       setHandoff(null);
       // The checkout is on disk; only the thread failed to move onto it. Writing the task now
       // would send the agent at whatever the thread was already open on — which is the one
       // outcome worth stopping for, since it reads as success and is not.
       toastManager.update(toastId, {
         type: "error",
-        title: "Checked out, but the chat stayed where it was",
-        description: `The checkout is ready on \`${prepared.value.branch}\`. Point a chat at it from the branch picker, then ask again.`,
+        title: "Checked out, but the chat changed",
+        description: "Choose the checkout in the branch picker, then ask again.",
       });
       return;
     }
@@ -526,7 +590,7 @@ export function usePullRequestHandoffs({
         ? {
             type: "success",
             title: "Checkout ready",
-            description: "The task is in the composer — read it over, then send.",
+            description: "Review the task in the draft for this checkout, then send it.",
           }
         : OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST,
     );

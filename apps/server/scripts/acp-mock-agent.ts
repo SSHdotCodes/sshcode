@@ -17,7 +17,7 @@ import * as AcpError from "effect-acp/errors";
 import * as AcpSchema from "effect-acp/schema";
 import type * as AcpCompat from "effect-acp/compat";
 
-import { QA_MODELS, qaConfigOptions } from "./qaFixture.ts";
+import { QA_MODELS, qaActionPrompt, qaConfigOptions } from "./qaFixture.ts";
 
 import { qaJobRequest, qaTeamRequest, qaTeamTasks } from "./qaTeam.ts";
 
@@ -1211,8 +1211,11 @@ const program = Effect.gen(function* () {
     }),
   );
 
-  yield* agent.handlePrompt((request) =>
+  yield* agent.handlePrompt((incoming) =>
     Effect.gen(function* () {
+      const request = qaFixture
+        ? { ...incoming, prompt: qaActionPrompt(incoming.prompt) }
+        : incoming;
       const requestedSessionId = String(request.sessionId ?? sessionId);
       if (rejectPromptUntilLoaded && sessionsLoading.has(requestedSessionId)) {
         return yield* new AcpError.AcpRequestError({
@@ -1809,6 +1812,32 @@ const program = Effect.gen(function* () {
             sessionUpdate: "tool_call_update",
             toolCallId: "antigravity-web-search-streamed",
             status: "completed",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "web-search-empty",
+            title: "Web search",
+            kind: "search",
+            status: "completed",
+            rawInput: { query: "boats" },
+            rawOutput: "No results matched the query.",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "web-search-failure",
+            title: "Running search_web",
+            kind: "search",
+            status: "failed",
+            rawInput: { query: "catalog" },
+            rawOutput: "The search timed out.",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "web-fetch-failure",
+            title: "Fetch",
+            kind: "fetch",
+            status: "failed",
+            content: [{ type: "content", content: { type: "text", text: "Page unavailable." } }],
           },
           {
             sessionUpdate: "compaction_update",
@@ -2838,6 +2867,33 @@ const program = Effect.gen(function* () {
         if (yield* qaDelays.cancelledDuring(requestedSessionId, "120 seconds")) {
           return yield* finishPrompt(requestedSessionId, "cancelled");
         }
+      }
+
+      // QA: "qa:tool" keeps one command running for two minutes, for its row and its time.
+      if (qaFixture && promptMentions(request.prompt, "qa:tool")) {
+        const toolCallId = `qa-tool-${promptCount}`;
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            title: "pnpm test --filter web",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { command: "pnpm test --filter web" },
+          },
+        });
+        const cancelled = yield* qaDelays.cancelledDuring(requestedSessionId, "120 seconds");
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            status: cancelled ? "failed" : "completed",
+            content: [{ type: "content", content: { type: "text", text: "182 passed" } }],
+          },
+        });
+        if (cancelled) return yield* finishPrompt(requestedSessionId, "cancelled");
       }
 
       // QA: "qa:images" reads the workspace's sheets/*.jpg one at a time, about a second

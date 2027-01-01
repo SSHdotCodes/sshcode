@@ -44,6 +44,7 @@ import {
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
   CHAT_MARKDOWN_REHYPE_PLUGINS,
   remarkKeepListNumbers,
+  withLiteralBareMarkers,
   rehypeFileLocations,
 } from "@t3tools/shared/markdownPipeline";
 import { useAtomValue } from "@effect/atom-react";
@@ -738,6 +739,48 @@ function copyTableToClipboard(table: HTMLTableElement, format: TableCopyFormat):
   return writeTextToClipboard(text, "table", html ? { "text/html": html } : undefined);
 }
 
+/**
+ * A check belongs to the latest click and the code that was on screen then. Code that only grows
+ * while an answer streams keeps it, or a copy would never be confirmed there.
+ */
+function useMarkdownCopy(source = "") {
+  const [copiedSource, setCopiedSource] = useState<string | null>(null);
+  const attempt = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      attempt.current++;
+      if (timer.current !== null) clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const copy = useCallback(
+    async (write: () => Promise<boolean>, context: MarkdownActionFailureContext) => {
+      const current = ++attempt.current;
+      setCopiedSource(null);
+      if (timer.current !== null) clearTimeout(timer.current);
+      try {
+        const written = await write();
+        if (current !== attempt.current) return;
+        if (!written) {
+          reportMarkdownCopyFailure(context, new Error("There is nothing to copy."));
+          return;
+        }
+        setCopiedSource(source);
+        timer.current = setTimeout(() => setCopiedSource(null), 1200);
+      } catch (error) {
+        if (current === attempt.current) {
+          reportMarkdownCopyFailure(context, isClipboardWriteError(error) ? error.cause : error);
+        }
+      }
+    },
+    [source],
+  );
+  const copied = copiedSource !== null && source.startsWith(copiedSource.replace(/\n$/, ""));
+  return { copied, copy };
+}
+
 function releaseTableWidths(table: HTMLTableElement) {
   for (const cell of table.tHead?.rows[0]?.cells ?? []) {
     cell.style.removeProperty("min-width");
@@ -754,8 +797,7 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
   const cellContext = useMemo(() => ({ skills, environmentId }), [skills, environmentId]);
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
-  const [copied, setCopied] = useState(false);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { copied, copy } = useMarkdownCopy();
   const expandLabel = expanded ? "Collapse table cells" : "Expand table cells";
   const copyLabel = copied ? "Copied" : "Copy table";
   const canCopyPng =
@@ -803,36 +845,13 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     return stop;
   }, [expanded]);
 
-  const handleCopy = useCallback(async (format: TableCopyFormat) => {
-    const table = tableRef.current;
-    if (!table) return;
-    try {
-      const didCopy = await copyTableToClipboard(table, format);
-      if (!didCopy) return;
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-      }
-      setCopied(true);
-      copiedTimerRef.current = setTimeout(() => {
-        setCopied(false);
-        copiedTimerRef.current = null;
-      }, 1200);
-    } catch (error) {
-      reportMarkdownCopyFailure(
-        { operation: "copy-table", format },
-        isClipboardWriteError(error) ? error.cause : error,
-      );
-    }
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
+  const handleCopy = useCallback(
+    (format: TableCopyFormat) => {
+      const table = tableRef.current;
+      if (table)
+        void copy(() => copyTableToClipboard(table, format), { operation: "copy-table", format });
     },
-    [],
+    [copy],
   );
 
   return (
@@ -1079,9 +1098,8 @@ function MarkdownCodeBlock({
   diagram?: boolean;
   children: ReactNode;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useMarkdownCopy(code);
   const [wrapped, setWrapped] = useState(readInitialWordWrapSetting);
-  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wrapLabel = wrapped ? "Disable line wrap" : "Wrap lines";
   const copyLabel = copied ? "Copied" : "Copy code";
   const command = code.trim();
@@ -1096,40 +1114,15 @@ function MarkdownCodeBlock({
     // make the rendered command differ from what the terminal would receive.
     !/[\p{Cc}\p{Cf}]/u.test(code.slice(0, -1));
 
-  const handleCopy = useCallback(async () => {
+  const handleCopy = useCallback(() => {
     // The fence's own closing newline is not part of the code.
     const copiedCode = code.endsWith("\n") ? code.slice(0, -1) : code;
-    try {
-      await writeTextToClipboard(terminalOutputPlainText(copiedCode), "code");
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-      }
-      setCopied(true);
-      copiedTimerRef.current = setTimeout(() => {
-        setCopied(false);
-        copiedTimerRef.current = null;
-      }, 1200);
-    } catch (cause) {
-      reportMarkdownCopyFailure(
-        {
-          operation: "copy-code-block",
-          language,
-          ...(fenceTitle ? { fenceTitle } : {}),
-        },
-        isClipboardWriteError(cause) ? cause.cause : cause,
-      );
-    }
-  }, [code, fenceTitle, language]);
-
-  useEffect(
-    () => () => {
-      if (copiedTimerRef.current != null) {
-        clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = null;
-      }
-    },
-    [],
-  );
+    return copy(() => writeTextToClipboard(terminalOutputPlainText(copiedCode), "code"), {
+      operation: "copy-code-block",
+      language,
+      ...(fenceTitle ? { fenceTitle } : {}),
+    });
+  }, [code, copy, fenceTitle, language]);
 
   const copyButton = (
     <Tooltip>
@@ -4504,7 +4497,9 @@ function ChatMarkdown({
         : withExtraPlugins(sharedRemarkPlugins, extraRemarkPlugins),
     [sharedRemarkPlugins, extraRemarkPlugins, incrementalParsing],
   );
-  const blocks = streamingBlocks ?? [renderedText];
+  const blocks = streamingBlocks ?? [
+    writtenListNumbers ? withLiteralBareMarkers(renderedText) : renderedText,
+  ];
 
   // react-markdown converts unparsed HTML nodes to text when skipHtml is false.
   // Keep that behavior explicit because literal mode depends on escaping the

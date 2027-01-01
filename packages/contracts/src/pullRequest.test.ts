@@ -6,9 +6,13 @@ import {
   PullRequestActionInput,
   PullRequestCapabilities,
   PullRequestFilesViewedResult,
+  PullRequestDiffFileContentsInput,
+  PullRequestOmittedFileStat,
   PullRequestListInput,
   PullRequestListResult,
   PullRequestReviewerRequestInput,
+  PullRequestReviewCommentDraft,
+  PullRequestReviewThread,
   PullRequestSetFilesViewedInput,
   pullRequestHostOf,
   resolvePullRequestAuthorFilter,
@@ -20,6 +24,10 @@ const decodeReviewerRequest = Schema.decodeUnknownSync(PullRequestReviewerReques
 const decodeAction = Schema.decodeUnknownSync(PullRequestActionInput);
 const decodeSetFilesViewed = Schema.decodeUnknownSync(PullRequestSetFilesViewedInput);
 const decodeFilesViewed = Schema.decodeUnknownSync(PullRequestFilesViewedResult);
+const decodeDiffFile = Schema.decodeUnknownSync(PullRequestDiffFileContentsInput);
+const decodeOmittedFile = Schema.decodeUnknownSync(PullRequestOmittedFileStat);
+const decodeDraft = Schema.decodeUnknownSync(PullRequestReviewCommentDraft);
+const decodeReviewThread = Schema.decodeUnknownSync(PullRequestReviewThread);
 
 const LIST_RESULT: PullRequestListResult = {
   viewers: { "github.com": "bilal", "gitlab.com": "bilal.hassan" },
@@ -303,6 +311,48 @@ describe("naming the reader as the author to narrow by", () => {
     expect(resolvePullRequestAuthorFilter("me", null)).toBe("me");
     expect(resolvePullRequestAuthorFilter("me", "  ")).toBe("me");
   });
+});
+
+it("requests context and counts lines for the exact paths shown in a review", () => {
+  const oldPath = " old.ts";
+  const newPath = "new.ts ";
+  const change = {
+    projectId: "p1",
+    repository: "group/project",
+    number: 7,
+    changeType: "rename-changed",
+    oldPath,
+    newPath,
+  };
+  expect(decodeDiffFile(change)).toMatchObject({
+    oldPath,
+    newPath,
+  });
+  expect(
+    decodeOmittedFile({
+      path: newPath,
+      additions: 2,
+      deletions: 1,
+    }).path,
+  ).toBe(newPath);
+});
+
+it("keeps both names of a renamed file in a review and the thread returned by the host", () => {
+  const path = " code/new.ts ";
+  const oldPath = "code/old.ts ";
+  const draft = { path, oldPath, position: { kind: "added", newLine: 2 }, body: "Check this." };
+  expect(decodeDraft(draft)).toEqual(draft);
+  expect(
+    decodeReviewThread({
+      id: "remark",
+      path,
+      line: 2,
+      side: "right",
+      isResolved: false,
+      isOutdated: false,
+      comments: [],
+    }).path,
+  ).toBe(path);
 });
 
 describe("naming the file a tick belongs to", () => {

@@ -4,6 +4,7 @@ import { privateNameNow, usePrivacyLabel, usePrivacyMode } from "../../hooks/use
 import { computerRecovery } from "../chat/EnvironmentRecovery";
 import { useConnectionIssue } from "~/state/presentation";
 import { formatConnectionTime, formatSettingsTime } from "./settingsTime";
+import { useTodayStartMs } from "../../hooks/useNowMinute";
 import { RemoteLinksSwitchSetting } from "./RemoteLinksSwitchSetting";
 import { SessionPermissions } from "./SessionPermissions";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
@@ -204,6 +205,7 @@ import {
 } from "~/state/environments";
 import { APP_VERSION } from "~/branding";
 import { requestConfirmDialog } from "~/confirmDialog";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
@@ -417,7 +419,8 @@ function parseRemotePairingFields(input: {
 
 function formatDesktopSshConnectionError(error: unknown): string {
   const fallback = "Could not connect over SSH. Try again.";
-  const rawMessage = error instanceof Error ? error.message : fallback;
+  const rawMessage =
+    typeof error === "string" ? error : error instanceof Error ? error.message : fallback;
   const withoutIpcPrefix = rawMessage.replace(
     /^Error invoking remote method 'desktop:ensure-ssh-environment':\s*/u,
     "",
@@ -1014,14 +1017,15 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
   const isLive = !stale && (clientSession.current || clientSession.connected);
   const needsSignIn = !stale && !isLive && expired;
   const last = clientSession.lastConnectedAt;
+  const today = useTodayStartMs();
   const status = isLive
     ? last
-      ? `Connected since ${formatConnectionTime(Date.parse(last))}`
+      ? `Connected since ${formatConnectionTime(Date.parse(last), today)}`
       : "Connected"
     : needsSignIn
-      ? `Sign-in expired ${formatConnectionTime(Date.parse(clientSession.expiresAt))}`
+      ? `Sign-in expired ${formatConnectionTime(Date.parse(clientSession.expiresAt), today)}`
       : last
-        ? `Last connected ${formatConnectionTime(Date.parse(last))}`
+        ? `Last connected ${formatConnectionTime(Date.parse(last), today)}`
         : stale
           ? "Status unknown"
           : "Not connected yet";
@@ -1588,6 +1592,8 @@ function useComputerStatus(environment: EnvironmentPresentation) {
   const name = usePrivacyLabel()("Computer", id, environment.label);
   const hideDetails = usePrivacyMode();
   const issue = useConnectionIssue(id);
+  const today = useTodayStartMs(!!issue);
+  const since = issue && `Since ${formatConnectionTime(issue.since, today)}`;
   const retry = useAtomCommand(environmentCatalog.retryNow);
   const recovery = computerRecovery({
     label: name,
@@ -1597,11 +1603,11 @@ function useComputerStatus(environment: EnvironmentPresentation) {
     hideDetails,
     onRetry: () => void retry(id),
   });
-  return { recovery, issue, name, hideDetails };
+  return { recovery, issue, since, name, hideDetails };
 }
 
 function PrimaryConnectionStatus({ environment }: { environment: EnvironmentPresentation }) {
-  const { recovery, issue } = useComputerStatus(environment);
+  const { recovery, issue, since } = useComputerStatus(environment);
   if (!recovery || (environment.connection.phase === "connecting" && !issue)) return null;
   return (
     <SettingsRow
@@ -1613,10 +1619,7 @@ function PrimaryConnectionStatus({ environment }: { environment: EnvironmentPres
           {recovery.title}
         </span>
       }
-      description={[
-        issue && `Since ${formatConnectionTime(issue.since)}`,
-        recovery.detail ?? "Saved chats are still available.",
-      ]
+      description={[since, recovery.detail ?? "Saved chats are still available."]
         .filter(Boolean)
         .join(" · ")}
       control={
@@ -1640,7 +1643,7 @@ function SavedBackendListRow({
   const [routesOpen, setRoutesOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const environmentId = environment.environmentId;
-  const { recovery, issue, name, hideDetails } = useComputerStatus(environment);
+  const { recovery, issue, since, name, hideDetails } = useComputerStatus(environment);
   const unsupported = environment.connection.phase === "unsupported";
   const enabled = environment.entry.enabled && !unsupported;
   const isConnected = environment.connection.phase === "connected";
@@ -1750,7 +1753,7 @@ function SavedBackendListRow({
     enabled && versionMismatch
       ? `Update available · ${serverVersion} → ${versionMismatch.clientVersion}`
       : null,
-    issue && showRecovery && !isConnected ? `Since ${formatConnectionTime(issue.since)}` : null,
+    showRecovery && !isConnected ? since : null,
     !needsPairing && (showRecovery || unsupported) && recovery?.kind === "failed"
       ? recovery.detail
       : null,
@@ -2348,6 +2351,7 @@ export function ConnectionsSettings() {
     string | null
   >(null);
   const [isRevokingOtherDesktopClients, setIsRevokingOtherDesktopClients] = useState(false);
+  const addDialogVersion = useRef(0);
   const [addBackendDialogOpen, setAddBackendDialogOpen] = useState(false);
   // Set when the dialog adds a route to a saved machine instead of a new one.
   const [routeTarget, setRouteTarget] = useState<EnvironmentPresentation | null>(null);
@@ -2749,9 +2753,36 @@ export function ConnectionsSettings() {
     }
   }, [primaryEnvironmentId]);
 
+  // The person can leave the form during a connection attempt. Always report the
+  // result, but never put its error in a different form opened in the meantime.
+  const reportAddFailure = useCallback(
+    (version: number, reason: string | null) => {
+      const message = reason ?? "Check your computers and routes before trying again.";
+      if (version === addDialogVersion.current) setSavedBackendError(message);
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title:
+            reason === null
+              ? routeTarget
+                ? "Route not confirmed"
+                : "Computer not confirmed"
+              : routeTarget
+                ? "Could not add route"
+                : "Could not add computer",
+          description: message,
+          data: {
+            whenNamesHidden: { description: reason === null ? message : "Error details hidden." },
+          },
+        }),
+      );
+    },
+    [routeTarget],
+  );
+
   // Shared by manual SSH submission and discovered-host selection.
   const connectSavedBackendSshTarget = useCallback(
-    async (target: DesktopSshEnvironmentTarget) => {
+    async (target: DesktopSshEnvironmentTarget, version: number) => {
       setIsAddingSavedBackend(true);
       setSavedBackendError(null);
       const result = await connectSshEnvironment({
@@ -2760,19 +2791,11 @@ export function ConnectionsSettings() {
         ...(routeTarget ? { expectedEnvironmentId: routeTarget.environmentId } : {}),
       });
       if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
-          const message = formatDesktopSshConnectionError(squashAtomCommandFailure(result));
-          setSavedBackendError(message);
-          // Connecting takes a while, so the dialog may be closed by now.
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Could not add computer",
-              description: message,
-              data: { whenNamesHidden: { description: "Error details hidden." } },
-            }),
-          );
-        }
+        const reason = commandFailureMessage(
+          result.cause,
+          "Could not connect over SSH. Try again.",
+        );
+        reportAddFailure(version, reason === null ? null : formatDesktopSshConnectionError(reason));
         setIsAddingSavedBackend(false);
         return;
       }
@@ -2783,7 +2806,7 @@ export function ConnectionsSettings() {
       setSavedBackendSshHost("");
       setSavedBackendSshUsername("");
       setSavedBackendSshPort("");
-      setAddBackendDialogOpen(false);
+      if (version === addDialogVersion.current) setAddBackendDialogOpen(false);
       toastManager.add({
         type: "success",
         title: routeTarget ? "Route added" : "Computer connected",
@@ -2800,10 +2823,11 @@ export function ConnectionsSettings() {
       });
       setIsAddingSavedBackend(false);
     },
-    [connectSshEnvironment, routeTarget],
+    [connectSshEnvironment, reportAddFailure, routeTarget],
   );
 
   const handleAddSavedBackend = useCallback(async () => {
+    const version = addDialogVersion.current;
     if (savedBackendMode === "ssh") {
       let target: DesktopSshEnvironmentTarget;
       try {
@@ -2817,7 +2841,7 @@ export function ConnectionsSettings() {
         return;
       }
 
-      await connectSavedBackendSshTarget(target);
+      await connectSavedBackendSshTarget(target, version);
       return;
     }
 
@@ -2832,15 +2856,7 @@ export function ConnectionsSettings() {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "The computer could not be added.";
-      setSavedBackendError(message);
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Could not add computer",
-          description: message,
-          data: { whenNamesHidden: { description: "Error details hidden." } },
-        }),
-      );
+      reportAddFailure(version, message);
       setIsAddingSavedBackend(false);
       return;
     }
@@ -2850,19 +2866,10 @@ export function ConnectionsSettings() {
       ...(routeTarget ? { expectedEnvironmentId: routeTarget.environmentId } : {}),
     });
     if (result._tag === "Failure") {
-      if (!isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        const message = error instanceof Error ? error.message : "The computer could not be added.";
-        setSavedBackendError(message);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not add computer",
-            description: message,
-            data: { whenNamesHidden: { description: "Error details hidden." } },
-          }),
-        );
-      }
+      reportAddFailure(
+        version,
+        commandFailureMessage(result.cause, "The computer could not be added."),
+      );
       setIsAddingSavedBackend(false);
       return;
     }
@@ -2873,7 +2880,7 @@ export function ConnectionsSettings() {
     setSavedBackendSshHost("");
     setSavedBackendSshUsername("");
     setSavedBackendSshPort("");
-    setAddBackendDialogOpen(false);
+    if (version === addDialogVersion.current) setAddBackendDialogOpen(false);
     toastManager.add(
       routeTarget
         ? {
@@ -2896,6 +2903,7 @@ export function ConnectionsSettings() {
   }, [
     routeTarget,
     connectPairing,
+    reportAddFailure,
     connectSavedBackendSshTarget,
     savedBackendHost,
     savedBackendMode,
@@ -2928,6 +2936,7 @@ export function ConnectionsSettings() {
     async (target: DesktopDiscoveredSshHost) => {
       if (isAddingSavedBackend || !desktopBridge) return;
 
+      const version = addDialogVersion.current;
       setIsAddingSavedBackend(true);
       setSavedBackendError(null);
       setSavedBackendSshHost(target.alias);
@@ -2935,15 +2944,15 @@ export function ConnectionsSettings() {
       try {
         resolved = await desktopBridge.resolveSshHost(target.alias);
       } catch (error) {
-        setSavedBackendError(formatDesktopSshConnectionError(error));
+        reportAddFailure(version, formatDesktopSshConnectionError(error));
         setIsAddingSavedBackend(false);
         return;
       }
       setSavedBackendSshUsername(resolved.username ?? "");
       setSavedBackendSshPort(resolved.port === null ? "" : String(resolved.port));
-      await connectSavedBackendSshTarget(resolved);
+      await connectSavedBackendSshTarget(resolved, version);
     },
-    [connectSavedBackendSshTarget, desktopBridge, isAddingSavedBackend],
+    [connectSavedBackendSshTarget, desktopBridge, isAddingSavedBackend, reportAddFailure],
   );
 
   const handleSavedBackendSshHostKeyDown = useCallback(
@@ -3218,6 +3227,8 @@ export function ConnectionsSettings() {
       : null;
   const addRelayRoute = async () => {
     if (relayRouteOffer === null || routeTarget === null) return;
+    const version = addDialogVersion.current;
+    setSavedBackendError(null);
     setIsAddingSavedBackend(true);
     const result = await registerEnvironment(
       new RelayConnectionRegistration({
@@ -3229,13 +3240,10 @@ export function ConnectionsSettings() {
     );
     setIsAddingSavedBackend(false);
     if (result._tag === "Failure") {
-      if (!isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        setSavedBackendError(error instanceof Error ? error.message : "Could not add the route.");
-      }
+      reportAddFailure(version, commandFailureMessage(result.cause, "Could not add the route."));
       return;
     }
-    setAddBackendDialogOpen(false);
+    if (version === addDialogVersion.current) setAddBackendDialogOpen(false);
     toastManager.add({
       type: "success",
       title: "Route added",
@@ -4397,6 +4405,7 @@ export function ConnectionsSettings() {
             <Dialog
               open={addBackendDialogOpen}
               onOpenChange={(open) => {
+                addDialogVersion.current++;
                 setAddBackendDialogOpen(open);
                 if (open) {
                   setRouteTarget(null);
@@ -4470,6 +4479,7 @@ export function ConnectionsSettings() {
             onRemove={handleRemoveSavedBackend}
             onAddRoute={(target) => {
               setSavedBackendMode("remote");
+              addDialogVersion.current++;
               setRouteTarget(target);
               setSavedBackendError(null);
               setAddBackendDialogOpen(true);

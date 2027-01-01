@@ -1,10 +1,13 @@
 "use client";
 
-import type { ToastManagerAddOptions } from "@base-ui/react/toast";
+import { Toast, type ToastManagerAddOptions } from "@base-ui/react/toast";
 import { CONNECTION_DROPPED_MESSAGE, UNCONFIRMED_CHANGE } from "@t3tools/client-runtime/errors";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 
 import type { ThreadToastData } from "./toast";
+
+// The clipboard hook can report errors without importing the toast that uses it.
+export const toastManager = Toast.createToastManager<ThreadToastData>();
 
 export type StackedThreadToastOptions = {
   type: "error" | "warning" | "success" | "info" | "loading";

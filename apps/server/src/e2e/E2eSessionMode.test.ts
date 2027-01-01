@@ -881,7 +881,7 @@ it.live(
         const client = yield* Effect.promise(() => connect(server.port, { session: login.login }));
         yield* Effect.addFinalizer(() => Effect.sync(client.close));
         expect(yield* Effect.promise(client.first)).toMatchObject({ t: "ready", require: false });
-        // Not for a login: which web address or guest link the owner allowed.
+        // Only the owner should see which web address they allowed.
         yield* server.store
           .updatePolicy(() => ({ allowedWebOrigins: ["https://fixture.example"] }))
           .pipe(Effect.orDie);

@@ -239,6 +239,7 @@ export function codexUsageLimitResetAt(
   return activeCodexUsageLimit(snapshot, now)?.resetAt ?? null;
 }
 
+const CODEX_RETRY_UTC = /[Tt]ry again at (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\./;
 const CODEX_RESET_TEXT =
   /[Tt]ry again at (?:([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) )?(\d{1,2}):(\d{2}) ([AP]M)\./;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -264,6 +265,17 @@ export function codexMessageResetAt(
   failedAt: DateTime.DateTime,
   zone: DateTime.TimeZone,
 ): string | null {
+  // Exhausted HTTP retries include seconds and UTC, so no local conversion or rounding.
+  const retry = CODEX_RETRY_UTC.exec(message);
+  if (retry) {
+    const iso = `${retry[1]}T${retry[2]}.000Z`;
+    const at = DateTime.make(iso);
+    return Option.isSome(at) &&
+      DateTime.formatIso(at.value) === iso &&
+      DateTime.isGreaterThan(at.value, failedAt)
+      ? iso
+      : null;
+  }
   const match = CODEX_RESET_TEXT.exec(message);
   if (!match) return null;
   const [, month, day, year, hour, minute, meridiem] = match;

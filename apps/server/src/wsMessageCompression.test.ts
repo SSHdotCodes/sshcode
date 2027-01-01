@@ -134,7 +134,7 @@ describe("WebSocket message compression", () => {
       const owner = ownerRpcSerializationLayerFor;
       assert.strictEqual(yield* serializationFor(plain, owner), sharedUpdatesJson);
       assert.strictEqual(yield* serializationFor(deflate, owner), deflatedSharedUpdatesJson);
-      // A guest's socket cleans each message's values before they leave, so it gets them as they are.
+      // Other sockets must be free to redact messages before encoding them.
       assert.strictEqual(yield* serializationFor(plain), RpcSerialization.json);
       assert.strictEqual(yield* serializationFor(deflate), deflatedJson);
     }),

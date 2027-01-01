@@ -33,6 +33,7 @@ vi.mock("../../state/use-atom-command", () => ({
 
 import { useNewProject } from "../../hooks/useNewProject";
 import { deferred } from "../../test/deferred";
+import { toastManager } from "../ui/toast";
 import { useBotActions, useBotCommand } from "./useBots";
 
 vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => async () => {} }));
@@ -126,4 +127,42 @@ it("asks for a new project under one id until an answer comes", async () => {
   expect(first).toBeTruthy();
   expect(again).toBe(first);
   expect(anew).not.toBe(first);
+});
+
+it.each([
+  { type: "send", botId: "bot", threadId: ThreadId.make("chat") },
+  { type: "memory", botId: "bot", replace: { id: "note", text: "New" } },
+  { type: "memory", botId: "bot", remove: "note" },
+] satisfies BotOperation[])("reports an unanswered bot change ($type)", async (operation) => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("warning");
+  try {
+    const run = await hook(useBotCommand);
+    server.answers = [lost()];
+    expect(await run(environmentId, operation, "Could not save")).toEqual({ ok: false });
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        description: expect.stringContaining("before trying again"),
+      }),
+    );
+  } finally {
+    add.mockRestore();
+  }
+});
+
+it("keeps the bot's name out of a recording when a pause is refused", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    const { setPaused } = await hook(useBotActions);
+    server.answers = [AsyncResult.failure(Cause.fail(new Error("Birch is busy.")))];
+    await setPaused(environmentId, { id: "bot-a", name: "Birch" } as Bot, true);
+    const notice = add.mock.calls[0]![0] as { title: string; data: { whenNamesHidden: object } };
+    expect(notice.title).toBe("Couldn't pause Birch");
+    expect({ ...notice, ...notice.data.whenNamesHidden }).toMatchObject({
+      title: expect.stringMatching(/^Couldn't pause Bot/),
+      description: "Error details hidden.",
+    });
+  } finally {
+    add.mockRestore();
+  }
 });

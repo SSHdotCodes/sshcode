@@ -19,6 +19,8 @@ const SECTION_TITLE_PATTERN = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|\*\*(?:[^*]|\*(?!\*))
 // An unindented ATX heading ends the paragraph or list above it, even with no
 // blank line between them. A bold line would continue the paragraph instead.
 const TOP_LEVEL_HEADING_PATTERN = /^#{1,6}(?:[ \t]|$)/;
+// The row of dashes that makes the line above it a table's header.
+const TABLE_DELIMITER_PATTERN = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?$/;
 
 /**
  * Splits buffered assistant text at the last blank line, closing code fence,
@@ -32,12 +34,22 @@ const TOP_LEVEL_HEADING_PATTERN = /^#{1,6}(?:[ \t]|$)/;
  *
  * A section title holds the boundary until a content line follows it, so a
  * title never lands alone and waits above a block that is still streaming.
+ *
+ * `rows` is where the last finished row of a table still being written ends,
+ * or 0. A table has no boundary of its own, and a long one takes a while.
  */
-export function splitBufferedAssistantText(text: string): { ready: string; rest: string } {
+export function splitBufferedAssistantText(text: string): {
+  ready: string;
+  rest: string;
+  rows: number;
+} {
   let openFence: { marker: string; indent: number } | null = null;
   let boundary = -1;
   let lineStart = 0;
   let titleAwaitingContent = false;
+  let lineAbove = "";
+  let inTable = false;
+  let rows = 0;
   for (;;) {
     const newline = text.indexOf("\n", lineStart);
     const line = text
@@ -55,6 +67,17 @@ export function splitBufferedAssistantText(text: string): { ready: string; rest:
       break;
     }
     const fenceMatch = MARKDOWN_FENCE_PATTERN.exec(line);
+    if (inTable && !fenceMatch && line.includes("|")) {
+      rows = newline + 1;
+    } else {
+      inTable =
+        openFence === null &&
+        line.includes("|") &&
+        lineAbove.includes("|") &&
+        TABLE_DELIMITER_PATTERN.test(line);
+      rows = 0;
+    }
+    lineAbove = line;
     if (fenceMatch) {
       const indent = fenceMatch[1]!.length;
       const marker = fenceMatch[2]!;
@@ -84,9 +107,9 @@ export function splitBufferedAssistantText(text: string): { ready: string; rest:
     lineStart = newline + 1;
   }
   if (boundary === -1) {
-    return { ready: "", rest: text };
+    return { ready: "", rest: text, rows };
   }
-  return { ready: text.slice(0, boundary), rest: text.slice(boundary) };
+  return { ready: text.slice(0, boundary), rest: text.slice(boundary), rows };
 }
 
 /**
@@ -124,11 +147,18 @@ function isBrowserComplete({ text, streaming }: { text: string; streaming: boole
   return BROWSER_COMPLETE_START.startsWith(line) || PARTIAL_BROWSER_COMPLETE_PATTERN.test(line);
 }
 
+// A short table lands whole. A longer one shows its finished rows, seldom enough that its columns
+// hardly move and the chat isn't stored again for every row.
+const TABLE_WAIT_MS = 3_000;
+const TABLE_ROWS_EVERY_MS = 2_000;
+
 export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
   const delivered = new Map<string, { text: string; at: number; released?: boolean }>();
   // The latest event of each message whose full text has not been delivered yet.
   const held = new Map<string, ProviderAdapter.ProviderAdapterV2Event>();
   const seenOtherItems = new Set<string>();
+  // When the finished rows of a message's open table may be shown.
+  const tableDueAt = new Map<string, number>();
   const filter = (
     event: ProviderAdapter.ProviderAdapterV2Event,
     now: number,
@@ -155,17 +185,24 @@ export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
     if (!message.streaming) {
       delivered.delete(key);
       held.delete(key);
+      tableDueAt.delete(key);
       return event;
     }
     if (mode === "turn") return null;
     held.set(key, event);
     const previous = delivered.get(key);
     if (previous && now - previous.at < 400) return null;
-    const { ready } = splitBufferedAssistantText(message.text);
-    // Text released ahead of a tool call may run past the last boundary; never step back.
+    const split = splitBufferedAssistantText(message.text);
+    const due = tableDueAt.get(key) ?? now + TABLE_WAIT_MS;
+    if (split.rows <= split.ready.length) tableDueAt.delete(key);
+    else tableDueAt.set(key, now >= due ? now + TABLE_ROWS_EVERY_MS : due);
+    const released = split.rows > split.ready.length && now >= due;
+    const ready = released ? message.text.slice(0, split.rows) : split.ready;
+    // Text released ahead of a tool call, and the rows of an open table, may run past the last
+    // boundary; never step back.
     if (!ready || ready === previous?.text) return null;
     if (previous?.released && extendsPrefix(previous.text, ready)) return null;
-    delivered.set(key, { text: ready, at: now });
+    delivered.set(key, { text: ready, at: now, released });
     if (ready === message.text) held.delete(key);
     if (event.type === "message.updated")
       return { ...event, message: { ...event.message, text: ready } };

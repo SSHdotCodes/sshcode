@@ -2570,3 +2570,93 @@ it("marks one reply read from the row without opening its chat", async () => {
   });
   expect(world.state.pathname).toBe("/");
 });
+
+it.each(["new", "rename"])(
+  "keeps a %s tab name once across interrupted computers",
+  async (action) => {
+    const { toastManager } = await import("./ui/toast");
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    try {
+      world.set({
+        threads: [inTab(chat("one"), "Work"), inTab(chat("two", { environmentId: TOWER }), "Work")],
+        menu: vi.fn(async () => "chat-tab:" + action),
+      });
+      await mount();
+      world.state.command.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+      if (action === "new") {
+        await click(rowOf(MAC + ":one"), MOD);
+        await click(rowOf(TOWER + ":two"), MOD);
+        await rightClick(MAC + ":one");
+      } else {
+        await act(async () => {
+          chatTab("Work").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+        });
+      }
+      const field = tabNameField()!;
+      await type(field, "My draft name");
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(world.state.command).toHaveBeenCalledTimes(2);
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]![0]).toMatchObject({
+        title: "Check the tabs before trying again",
+        description: "My draft name",
+        timeout: 0,
+        data: { whenNamesHidden: { description: "Tab name hidden." } },
+      });
+    } finally {
+      add.mockRestore();
+    }
+  },
+);
+
+it.each([
+  { name: "Evening", listFirst: false },
+  { name: "WORK", listFirst: false },
+  { name: "WORK", listFirst: true },
+])(
+  "no stale notice once the tab reads $name (list first: $listFirst)",
+  async ({ name, listFirst }) => {
+    const { toastManager } = await import("./ui/toast");
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    const close = vi.spyOn(toastManager, "close").mockReturnValue(undefined);
+    try {
+      world.set({
+        threads: [inTab(chat("one"), "Work")],
+        menu: vi.fn(async () => "chat-tab:rename"),
+      });
+      await mount();
+      let finish!: () => void;
+      world.state.command.mockReturnValue(
+        new Promise((resolve) => {
+          finish = () => resolve(AsyncResult.failure(Cause.interrupt()));
+        }),
+      );
+      await act(async () => {
+        chatTab("Work").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+      });
+      const field = tabNameField()!;
+      await type(field, name);
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      const showRename = () => update({ threads: [inTab(chat("one"), name)] });
+      if (listFirst) {
+        await showRename();
+        await act(async () => finish());
+        expect(add).not.toHaveBeenCalled();
+        return;
+      }
+      await act(async () => finish());
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(close).not.toHaveBeenCalled();
+      await showRename();
+      await mount();
+      expect(close).toHaveBeenCalledExactlyOnceWith("notice");
+    } finally {
+      add.mockRestore();
+      close.mockRestore();
+    }
+  },
+);

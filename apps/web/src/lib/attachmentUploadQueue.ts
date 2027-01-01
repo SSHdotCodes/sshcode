@@ -385,6 +385,7 @@ async function runUpload(job: UploadJob): Promise<void> {
   }
   const result = await runAttachmentUploadCycle({
     registry: appAtomRegistry,
+    connection: environmentCatalog.stateAtom(job.environmentId),
     createUploadUrl: attachmentEnvironment.createUploadUrl,
     remove: attachmentEnvironment.remove,
     environmentId: job.environmentId,
@@ -395,12 +396,15 @@ async function runUpload(job: UploadJob): Promise<void> {
       sizeBytes: file.size,
     },
     resolveUploadUrl,
-    transport: (url) =>
+    transport: (url, moved) =>
       uploadBytes({
         url,
         file,
         mimeType,
-        onProgress: (progress) => reportProgress(file.size * progress),
+        onProgress: (progress) => {
+          moved();
+          reportProgress(file.size * progress);
+        },
       }),
     onMinted: (attachmentId) => {
       if (job.cancelled && readEnvironmentScope(job.environmentId, AuthOrchestrationOperateScope)) {
@@ -423,17 +427,21 @@ async function runUpload(job: UploadJob): Promise<void> {
       reportProgress(file.size);
       const originalResult = await runAttachmentUploadCycle({
         registry: appAtomRegistry,
+        connection: environmentCatalog.stateAtom(job.environmentId),
         createUploadUrl: attachmentEnvironment.createUploadUrl,
         remove: attachmentEnvironment.remove,
         environmentId: job.environmentId,
         upload: { type: "original", attachmentId: result.attachmentId, ...original.metadata },
         resolveUploadUrl,
-        transport: (url) =>
+        transport: (url, moved) =>
           uploadBytes({
             url,
             file: original.file,
             mimeType: original.metadata.mimeType,
-            onProgress: (progress) => reportProgress(file.size + original.file.size * progress),
+            onProgress: (progress) => {
+              moved();
+              reportProgress(file.size + original.file.size * progress);
+            },
           }),
         onMinted: () => (job.cancelled ? "cancel" : "continue"),
         onTransferStart: (abort) => {

@@ -171,7 +171,7 @@ function PictureButtons({ report, onAgain }: { report: WrappedReport; onAgain: (
         disabled={busy}
         className={cn(button, "bg-white/12 text-year-light hover:bg-white/20")}
         onClick={() =>
-          void run("Picture saved", async () =>
+          void run("Download started", async () =>
             downloadBlob(await picture(), `sshcode-${report.year}.png`),
           )
         }

@@ -5,6 +5,7 @@
  * Use `--race SEED COUNT` for jumps, filters, pictures and queue edits across windows.
  * Use `--together SEED COUNT` to work in the same chat from two windows at once.
  * Use `--devices SEED COUNT` for two windows, a phone client and two computers.
+ * Use `--undo SEED COUNT` for a stale Undo against current and older computers.
  * Use `--open SEED COUNT` to start each day with sshcode open from a terminal.
  * A .json day from an earlier failure works in place of SEED. WINDOW_LOG=1 shows
  * each step. WINDOW_SHRINK=0 skips reducing failures. WINDOW_BUILD selects a dist.
@@ -45,7 +46,8 @@ const work = process.argv[2] === "--work";
 const terminal = process.argv[2] === "--open";
 const race = process.argv[2] === "--race";
 const together = process.argv[2] === "--together";
-const devices = process.argv[2] === "--devices";
+const undo = process.argv[2] === "--undo";
+const devices = process.argv[2] === "--devices" || undo;
 const [first = "1", count = "1"] = process.argv.slice(
   terminal || together || race || work || devices ? 3 : 2,
 );
@@ -59,7 +61,10 @@ if (
   throw new Error("Expected SEED [COUNT] or a day.json");
 if (devices && !replay) {
   const { playDeviceDays } = await import("./devices.ts");
-  await playDeviceDays(Array.from({ length: Number(count) }, (_, i) => Number(first) + i));
+  await playDeviceDays(
+    Array.from({ length: Number(count) }, (_, i) => Number(first) + i),
+    undo,
+  );
 }
 const standaloneDays = replay ? 1 : devices ? 0 : Number(count);
 for (let i = 0; i < standaloneDays; i++) {

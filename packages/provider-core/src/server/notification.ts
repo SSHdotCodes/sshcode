@@ -226,6 +226,25 @@ function delegatedCompletionNotification(
       summary: `Delegated task${label === undefined ? "" : ` "${label}"`} ${verb}`,
     };
   }
+  // Severity follows the worst result. Count only the tasks that had that result.
+  if (reports.some((report) => report.outcome !== outcome)) {
+    const total = Math.max(delegatedByRun, reports.length);
+    const groups = (["failed", "cancelled", "completed", "unknown"] as const).flatMap((state) => {
+      const group = reports.filter((report) => report.outcome === state);
+      if (!group.length) return [];
+      // Older clients hide everything after the first colon, even if a task is untitled.
+      const labels = group.map((report) => reportLabel(report.label) ?? "Untitled");
+      const action = state === "cancelled" ? "stopped" : state === "completed" ? "finished" : state;
+      return [{ count: group.length, detail: `${action}: ${labels.join(", ")}` }];
+    });
+    const summary = groups
+      .map(
+        ({ count, detail }, index) =>
+          `${count}${index === 0 ? ` of ${total} delegated tasks` : ""} ${detail}`,
+      )
+      .join(" · ");
+    return { source: { kind: "delegated_task", taskIds }, outcome, summary };
+  }
   const labels = reports.flatMap((report) => reportLabel(report.label) ?? []);
   const count =
     delegatedByRun > taskIds.length

@@ -1,4 +1,5 @@
 import { shouldShowPlanFollowUpPrompt } from "@t3tools/client-runtime/state/proposed-plan";
+import { presentPendingBackgroundWork } from "@t3tools/client-runtime/state/thread-execution";
 import {
   applyOrchestrationV2ProjectionEvent,
   replaceVisibleTurnItem,
@@ -96,6 +97,7 @@ import {
   deriveServerAcknowledgedUserMessageIds,
   backgroundLineStopsTurn,
   backgroundWorkDetails,
+  backgroundWorkTitle,
   mergeBackgroundTasks,
   resolveBackgroundWorkBannerStops,
   deriveComposerSendState,
@@ -1314,6 +1316,28 @@ it("counts a running child once when its turn card is outside the loaded history
   const tasks = mergeBackgroundTasks([child, sibling, native], [shell, updated]);
   expect([...tasks.values()]).toEqual([shell, sibling, updated]);
   expect(tasks.get(shell.taskId)).toBe(shell);
+});
+
+it("names a paused subagent once, keeping its reset time beside the chat link", () => {
+  const task = {
+    taskId: "audit",
+    kind: "subagent" as const,
+    description: "Audit",
+    usageLimitPause: { resetAt: "2026-10-27T22:00:00.000Z", planName: "Audit" },
+  };
+  const options = { formatClockTime: () => "18:00" };
+  const linked = presentPendingBackgroundWork([{ ...task, childThreadId: threadId }], options)!;
+  expect(backgroundWorkTitle(linked)).toEqual({
+    title: "Paused · Audit limit · resumes 18:00",
+    titleTail: null,
+  });
+  const unlinked = presentPendingBackgroundWork([task], options)!;
+  expect(backgroundWorkTitle(unlinked).title).toBe(unlinked.title);
+  const running = presentPendingBackgroundWork(
+    [{ ...task, childThreadId: threadId, usageLimitPause: undefined }],
+    { leadWorking: true },
+  )!;
+  expect(backgroundWorkTitle(running)).toEqual({ title: "Subagent", titleTail: " running" });
 });
 
 it("names the monitor in the title only once and keeps its stop beside it", () => {

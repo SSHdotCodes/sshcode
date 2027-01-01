@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, onTestFinished, vi } from "@effect/vitest";
 import {
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
@@ -13,6 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { EnvironmentFetchError, type EnvironmentFetch } from "../e2e/fetch.ts";
+import { gotNoAnswer } from "../errors/transport.ts";
 import type { AtomCommand } from "./runtime.ts";
 import {
   clampFileAttachmentUploadBytes,
@@ -108,6 +109,95 @@ describe("runAttachmentUploadCycle", () => {
 
     expect(result).toEqual({ status: "cancelled", attachmentId: "pending-cancelled" });
     expect(removeCalls).toEqual(["pending-cancelled"]);
+  });
+
+  it("keeps the fitted photo while its original switches addresses", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    removeCalls.length = 0;
+    const registry = AtomRegistry.make();
+    const connection = Atom.make(AsyncResult.success({ phase: "connected" }));
+    let origin = "https://first.test";
+    const started = Promise.withResolvers<void>();
+    const first = Promise.withResolvers<void>();
+    const tried: string[] = [];
+    let moved = () => {};
+    const uploading = runAttachmentUploadCycle({
+      registry,
+      connection,
+      createUploadUrl: makeCreateUploadUrl("pending-photo"),
+      remove,
+      environmentId,
+      upload: {
+        type: "original",
+        attachmentId: "pending-photo",
+        name: "picture.png",
+        sizeBytes: 3,
+        mimeType: "image/png",
+      },
+      resolveUploadUrl: (relative) => origin + relative,
+      transport: (url, onMoved) => {
+        moved = onMoved;
+        tried.push(new URL(url).origin);
+        started.resolve();
+        return {
+          done: tried.length === 1 ? first.promise : Promise.resolve(),
+          abort: () => first.reject(new Error("aborted")),
+        };
+      },
+    });
+    await started.promise;
+    origin = "https://next.test";
+    registry.set(connection, AsyncResult.success({ phase: "connected" }));
+    // The old address may work on. Its bytes start over only once they stop moving.
+    for (let second = 0; second < 20; second++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      moved();
+    }
+    expect(tried).toEqual(["https://first.test"]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await uploading).toEqual({ status: "uploaded", attachmentId: "pending-photo" });
+    expect(tried).toEqual(["https://first.test", "https://next.test"]);
+    expect(removeCalls).toEqual([]);
+    registry.dispose();
+  });
+
+  it("gets a photo through a slow line whose address keeps changing", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const registry = AtomRegistry.make();
+    onTestFinished(() => registry.dispose());
+    const connection = Atom.make(AsyncResult.success({ phase: "connected" }));
+    let turns = 0;
+    const tries: Array<{ left: number; readonly done: PromiseWithResolvers<void> }> = [];
+    const results: unknown[] = [];
+    void runAttachmentUploadCycle({
+      registry,
+      connection,
+      createUploadUrl: makeCreateUploadUrl("pending-slow"),
+      remove,
+      environmentId,
+      upload: { name: "photo.jpg", sizeBytes: 400_000, mimeType: "image/jpeg" },
+      resolveUploadUrl: (relative) => `https://${turns % 2 ? "relay" : "home"}.test${relative}`,
+      transport: (_url, moved) => {
+        // The system takes every byte at once, and then needs 12 seconds to get them across.
+        const done = Promise.withResolvers<void>();
+        tries.push({ left: 12, done });
+        moved();
+        return { done: done.promise, abort: () => done.reject(new Error("aborted")) };
+      },
+    }).then((value) => results.push(value));
+    for (let second = 1; second <= 120 && results.length === 0; second++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      const current = tries.at(-1)!;
+      if (--current.left === 0) current.done.resolve();
+      if (second % 8 === 0) {
+        turns++;
+        registry.set(connection, AsyncResult.success({ phase: "connected" }));
+      }
+    }
+    expect(results).toEqual([{ status: "uploaded", attachmentId: "pending-slow" }]);
+    expect(tries.length).toBeLessThanOrEqual(3);
   });
 
   it("keeps the minted id on transfer failure so the caller can retry or release", async () => {
@@ -351,10 +441,31 @@ describe("sendAttachmentBytes", () => {
       server.state.offline = true;
       const lost = yield* sendAttachmentBytes(transfer).pipe(Effect.flip, Effect.forkChild);
       yield* TestClock.adjust("3 minutes");
-      expect(yield* Fiber.join(lost)).toMatchObject({
+      const failure = yield* Fiber.join(lost);
+      // The socket may be back by the time the old upload gives up. The
+      // outbox must still retry the photo before the next message.
+      expect(gotNoAnswer(failure)).toBe(true);
+      expect(failure).toMatchObject({
         message: "The connection was lost during the upload. Try again.",
       });
     }),
+  );
+
+  it.effect.each([
+    { sizeBytes: 3_000_000, again: true },
+    { sizeBytes: 20_000_000, again: false },
+  ])(
+    "sends a file that can't resume again later: $sizeBytes bytes, $again",
+    ({ sizeBytes, again }) =>
+      Effect.gen(function* () {
+        const lost = yield* sendAttachmentBytes({
+          sizeBytes,
+          send: () => Promise.reject(new Error("cut off")),
+          received: async () => null,
+        }).pipe(Effect.flip, Effect.forkChild);
+        yield* TestClock.adjust("3 minutes");
+        expect(gotNoAnswer(yield* Fiber.join(lost))).toBe(again);
+      }),
   );
 
   it.effect("reports a refused or unreadable file at once", () =>
@@ -367,7 +478,9 @@ describe("sendAttachmentBytes", () => {
       });
       server.state.status = undefined;
       const gone = transferOf(server.fetch, () => Promise.reject(new Error("ENOENT /private")));
-      expect(yield* sendAttachmentBytes(gone).pipe(Effect.flip)).toMatchObject({
+      const unreadable = yield* sendAttachmentBytes(gone).pipe(Effect.flip);
+      expect(gotNoAnswer(unreadable)).toBe(false);
+      expect(unreadable).toMatchObject({
         message: "The attachment changed or can no longer be read.",
       });
       expect(server.state.stored).toEqual([]);

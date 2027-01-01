@@ -11,7 +11,6 @@
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
@@ -60,6 +59,7 @@ import {
   moveEntry,
   restoreEntry,
 } from "./entryChanges.ts";
+import { diskFiles as NodeFSP, type FileHandle } from "./diskFiles.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
@@ -68,7 +68,7 @@ const revisionOf = (contents: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(contents).digest("base64url");
 
 /** Include one byte past the recorded size to detect a file growing during the read. */
-async function fileRevision(handle: NodeFSP.FileHandle, size: number, prefix?: Uint8Array) {
+async function fileRevision(handle: FileHandle, size: number, prefix?: Uint8Array) {
   const hash = NodeCrypto.createHash("sha256");
   if (prefix) hash.update(prefix);
   for await (const chunk of handle.createReadStream({
@@ -229,7 +229,7 @@ async function stillAtPath(target: string, opened: NodeFS.BigIntStats) {
 
 // An editor can write in place while the failed save unwinds. Remove only a
 // prefix of our own write, still at the same path and unchanged during the read.
-async function removeFailedCreation(target: string, handle: NodeFSP.FileHandle, text: Uint8Array) {
+async function removeFailedCreation(target: string, handle: FileHandle, text: Uint8Array) {
   const opened = await handle.stat({ bigint: true });
   if (opened.size > text.byteLength) return;
   const partial = Buffer.alloc(Number(opened.size));
@@ -340,7 +340,7 @@ function pendingUploadPath(attachmentsDir: string, attachmentId: string) {
 async function copyUpload(
   attachmentsDir: string,
   upload: NonNullable<SaveUpload["upload"]>,
-  output: NodeFSP.FileHandle,
+  output: FileHandle,
 ) {
   const { attachmentId, sizeBytes } = upload;
   const source = pendingUploadPath(attachmentsDir, attachmentId);
@@ -870,7 +870,7 @@ export const make = Effect.gen(function* () {
     filePath: string,
     expectedSize?: number,
   ): Promise<string | null> => {
-    let handle: NodeFSP.FileHandle | undefined;
+    let handle: FileHandle | undefined;
     try {
       handle = await NodeFSP.open(
         filePath,

@@ -242,6 +242,12 @@ const SEPARATE_LISTENERS: Readonly<
         "test-only fake link host for the dialer tests: loopback, never imported by the server",
     },
   ],
+  "orchestration-v2/testkit/worstMoments.ts": [
+    {
+      site: "const listener = NodeNet.createServer((socket) => {",
+      reason: "test-only loopback socket that pauses a scripted provider until EOF",
+    },
+  ],
   "packages/shared/src/Net.ts": [
     { site: "NodeNet.createServer();", reason: "port probe: listens and closes" },
     { site: "NodeNet.createServer();", reason: "port probe: listens and closes" },
@@ -518,6 +524,15 @@ describe("route registry source scan", () => {
     },
   ])("flags $name", ({ file, source }) => {
     expect(scanSource(file, source)).not.toHaveLength(0);
+  });
+
+  it("counts a second identical listener in a test fixture", () => {
+    const source = "const listener = NodeNet.createServer((socket) => { socket.end(); });";
+    const findings = scanSource(
+      "orchestration-v2/testkit/worstMoments.ts",
+      `{ ${source} }\n{ ${source} }`,
+    );
+    expect(findings.map(({ line }) => line)).toEqual([2]);
   });
 
   it("allows the router calls that add no route", () => {

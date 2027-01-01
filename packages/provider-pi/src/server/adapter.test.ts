@@ -7613,6 +7613,72 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each(["pi", "stepCode"])(
+    "recovers a silent %s turn only when its prompt is missing from the resumed branch",
+    (driver) =>
+      Effect.gen(function* () {
+        const open = (fake: FakePi) =>
+          openRuntime(
+            fake,
+            "default",
+            THREAD_ID,
+            SESSION_ID,
+            undefined,
+            undefined,
+            driver === "stepCode" ? { policy: runtimePolicy } : undefined,
+          );
+        const cut = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const fake = yield* makeFakePi;
+            const { runtime, takeEvent } = yield* open(fake);
+            const selection = { instanceId: runtime.instanceId, model: "default" };
+            const providerThread = yield* runtime.ensureThread({
+              threadId: THREAD_ID,
+              modelSelection: selection,
+              runtimePolicy,
+            });
+            yield* startTurn(runtime, providerThread, "default", [], "Look", selection);
+            const first = yield* fake.takeRequest("prompt");
+            const prompt =
+              first.message === "/plan off" ? yield* fake.takeRequest("prompt") : first;
+            assert.equal(prompt.message, "Look");
+            const event = yield* takeEvent((event) => event.type === "provider_turn.updated");
+            if (event.type !== "provider_turn.updated") throw new Error("Missing turn");
+            return { providerThread, turn: event.providerTurn, text: "Look" };
+          }),
+        );
+        const fake = yield* makeFakePi;
+        const { runtime } = yield* open(fake);
+        const resumed = yield* runtime.resumeThread({ providerThread: cut.providerThread });
+        const check = (head: string | null) =>
+          runtime.hasRestartPrompt!({
+            ...cut,
+            providerThread: {
+              ...resumed,
+              nativeConversationHeadRef:
+                head === null
+                  ? null
+                  : {
+                      driver: runtime.driver,
+                      nativeId: head,
+                      strength: "strong",
+                    },
+            },
+          });
+        fake.queueEntries({ entries: [], leafId: null });
+        assert.isFalse(yield* check(null));
+        // A prompt from an abandoned branch does not count.
+        fake.queueEntries({ entries: TURN_ONE_ENTRIES, leafId: "a1" });
+        assert.isFalse(yield* check("a1"));
+        fake.queueEntries({ entries: TURN_ONE_ENTRIES, leafId: "a1b" });
+        assert.isTrue(yield* check("a1"));
+        fake.queueEntries({ entries: TURN_ONE_ENTRIES, leafId: "a1b" });
+        assert.isUndefined(yield* check("another-branch"));
+        fake.queueEntries({ entries: [] });
+        assert.isUndefined(yield* check(null));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("reads a thread snapshot from pi's active branch", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;

@@ -3,10 +3,12 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as DateTime from "effect/DateTime";
+import { classifyProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { vibeSessionLaunch } from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
-import { HarnessTimeoutError } from "./HarnessRollout.ts";
+import { HarnessTimeoutError, lastWords, outOfProcesses } from "./HarnessRollout.ts";
 import type { HarnessTool } from "./InstalledHarness.ts";
 import { object } from "./NativePreferences.ts";
 
@@ -30,7 +32,7 @@ const acpArgs: Partial<Record<ProbeKind, string[]>> = {
 
 /** Not signed in is as far as a check without the owner's accounts can get. */
 const SIGN_IN =
-  /\b(?:auth\w*|unauthori[sz]ed|credentials?|log[\s-]?in|sign[\s-]?in|api[\s_-]?key)\b/iu;
+  /\b(?:(?:please|must|need to|to continue,?|run) (?:[\w-]+ )?(?:sign|log)[ -]?in|(?:sign|log)[ -]?in (?:first|to)|no (?:valid )?credentials?\b|(?:api[ _-]?key|credentials?) (?:is |are )?(?:required|not (?:set|found|configured)))\b/iu;
 
 /**
  * Why a program that starts can't open a chat, or null when it can. A release with a missing part,
@@ -47,7 +49,14 @@ function sessionProblem(kind: ProbeKind, answer: Record<string, unknown>) {
   const details = typeof data === "string" ? data : object(data).details;
   const said = [message, details].filter((text) => typeof text === "string" && text !== "");
   // Only ACP reserves this code for authentication. Codex uses it for other failures too.
-  if ((!codex && code === -32000) || SIGN_IN.test(said.join(" "))) return null;
+  // A missing module like auth.js or a broken credentials database is a startup failure.
+  const text = said.join(" ");
+  if (
+    (!codex && code === -32000) ||
+    classifyProviderFailure(text, null) === "authentication_error" ||
+    SIGN_IN.test(text)
+  )
+    return null;
   return "It can't open a chat: " + (said.at(-1) ?? "no reason given");
 }
 
@@ -69,10 +78,10 @@ export function handshake(kind: ProbeKind, home = "/") {
         "",
       ],
       input: { type: "control_request", request_id: "check", request: { subtype: "initialize" } },
-      accepts: (v: Record<string, unknown>) =>
-        v.type === "control_response" &&
-        object(v.response).request_id === "check" &&
-        object(v.response).subtype === "success",
+      answers: (v: Record<string, unknown>) =>
+        v.type === "control_response" && object(v.response).request_id === "check",
+      accepts: (v: Record<string, unknown>) => object(v.response).subtype === "success",
+      refusal: (v: Record<string, unknown>) => object(v.response).error,
     };
   if (kind === "stepCode" || kind === "@earendil-works/pi-coding-agent")
     return {
@@ -93,12 +102,10 @@ export function handshake(kind: ProbeKind, home = "/") {
           : []),
       ],
       input: { type: "get_state", id: "check" },
+      answers: (v: Record<string, unknown>) => v.type === "response" && v.id === "check",
       accepts: (v: Record<string, unknown>) =>
-        v.type === "response" &&
-        v.id === "check" &&
-        v.command === "get_state" &&
-        v.success === true &&
-        !!v.data,
+        v.command === "get_state" && v.success === true && !!v.data,
+      refusal: (v: Record<string, unknown>) => v.error,
     };
   const codex = kind === "@openai/codex";
   const args = codex ? ["app-server"] : acpArgs[kind];
@@ -114,12 +121,14 @@ export function handshake(kind: ProbeKind, home = "/") {
         ? { clientInfo, capabilities: {} }
         : { clientInfo, protocolVersion: 1, clientCapabilities: {} },
     },
+    // The program numbers its own requests from 1 as well.
+    answers: (v: Record<string, unknown>) => v.id === 1 && v.method === undefined,
     accepts: (v: Record<string, unknown>) =>
-      v.id === 1 &&
       !v.error &&
       (codex
         ? typeof object(v.result).userAgent === "string"
         : object(v.result).protocolVersion === 1),
+    refusal: (v: Record<string, unknown>) => object(v.error).message,
     /** Then an empty chat, without a message. The others open theirs before they answer. */
     session: codex
       ? [
@@ -145,6 +154,8 @@ export function handshake(kind: ProbeKind, home = "/") {
 const HOME_PREFIX = "sshcode-handshake-";
 /** On a busy server healthy programs needed up to two minutes, most of it before their first answer. */
 const START_MS = 5 * 60_000;
+/** For the last words of a program that ends, or that only closed its input. */
+const LAST_WORDS_MS = 1000;
 /** Well past the time a check may take. */
 const LEFTOVER_MS = 10 * 60_000;
 
@@ -164,8 +175,8 @@ async function removeLeftoverHomes(root: string) {
 
 /**
  * Starts the program and opens an empty chat, never with a prompt. Ignores unrelated notifications,
- * noise, provider output and stderr. Limits bytes as well as time, including when a probe spawns
- * helpers.
+ * noise and provider output. Limits bytes as well as time, including when a probe spawns helpers.
+ * Only a program that says nothing takes too long: a "no" or an early end is an answer.
  */
 export async function verifyStartup(
   kind: ProbeKind,
@@ -243,12 +254,13 @@ export async function verifyStartup(
     await new Promise<void>((resolve, reject) => {
       signal.throwIfAborted();
       const proc = NodeChildProcess.spawn(launcher.command, launcher.args, {
-        stdio: ["pipe", "pipe", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
         cwd: home,
         env,
         detached: true,
       });
       let buffer = "",
+        complaint = "",
         size = 0,
         opening = false,
         done = false;
@@ -256,6 +268,7 @@ export async function verifyStartup(
         if (done) return;
         done = true;
         signal.removeEventListener("abort", abort);
+        proc.stderr?.destroy();
         if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
           try {
             signalProcessGroup(proc.pid, "SIGKILL");
@@ -266,19 +279,41 @@ export async function verifyStartup(
         if (problem) reject(problem);
         else resolve();
       };
-      const abort = () =>
-        stop(signal.aborted ? new HarnessTimeoutError() : new Error("Harness handshake failed."));
+      const abort = () => {
+        const said = lastWords(complaint);
+        stop(
+          signal.aborted
+            ? new HarnessTimeoutError()
+            : new Error(said ? `It stopped while starting: ${said}` : "It stopped while starting."),
+        );
+      };
       const send = (messages: ReadonlyArray<object>) =>
         proc.stdin.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
+      const soon = (act: () => void) =>
+        void NodeTimersPromises.setTimeout(LAST_WORDS_MS, undefined, { ref: false }).then(act);
       signal.addEventListener("abort", abort, { once: true });
-      proc.on("error", abort);
+      proc.on("error", (error: NodeJS.ErrnoException) =>
+        stop(
+          outOfProcesses(error.code)
+            ? new HarnessTimeoutError()
+            : new Error(`It could not start${error.code ? ` (${error.code})` : ""}.`),
+        ),
+      );
+      // Not started, so it may have no streams either. The error follows.
+      if (proc.pid === undefined) return;
       proc.on("close", abort);
+      // A helper that lives on may hold the error output open.
+      proc.on("exit", () => soon(() => proc.stderr.destroy()));
       proc.stdout.on("error", abort);
-      proc.stdin.on("error", abort);
+      proc.stdin.on("error", () => soon(abort));
+      proc.stderr.on("error", () => {});
+      proc.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        complaint = (complaint + chunk).slice(-16 * 1024);
+      });
       proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
         size += chunk.length;
         // An opened chat lists every model.
-        if (size > 4 * 1024 * 1024) return abort();
+        if (size > 4 * 1024 * 1024) return stop(new Error("It printed too much while starting."));
         const lines = (buffer + chunk).split("\n");
         buffer = lines.pop() ?? "";
         for (const raw of lines) {
@@ -293,7 +328,17 @@ export async function verifyStartup(
             const problem = sessionProblem(kind, message);
             return stop(problem === null ? undefined : new Error(problem));
           }
-          if (!spec.accepts(message)) continue;
+          if (!spec.answers(message)) continue;
+          if (!spec.accepts(message)) {
+            const refusal = spec.refusal(message);
+            return stop(
+              new Error(
+                typeof refusal === "string" && refusal.trim()
+                  ? `It refused to start: ${refusal}`
+                  : "It speaks another version of the protocol than SSHCode.",
+              ),
+            );
+          }
           if (!("session" in spec)) return stop();
           opening = true;
           send(spec.session);

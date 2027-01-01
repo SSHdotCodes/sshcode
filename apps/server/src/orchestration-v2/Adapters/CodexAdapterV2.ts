@@ -178,6 +178,7 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { makeProgramMoved } from "@t3tools/provider-core/server/programMoved";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
 import * as ProgramReplaced from "../../provider/programReplaced.ts";
 import {
@@ -2089,7 +2090,10 @@ export interface CodexAppServerClientFactoryShape {
     };
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"] & {
+      /** Its file is gone, and with it the helpers a turn may need. */
       readonly programReplaced?: Effect.Effect<boolean>;
+      /** A new start runs another version, and this one still has all its files. */
+      readonly programMoved?: Effect.Effect<boolean>;
       readonly hooksToReview?: (cwd: string) => Effect.Effect<string | null>;
     },
     ProviderAdapter.ProviderAdapterOpenSessionError,
@@ -2628,6 +2632,10 @@ export const layerAppServerClientFactory: Layer.Layer<
             ),
             env: environment,
           }).pipe(Effect.provideService(AgentScope, agentScope));
+          const programMoved = yield* makeProgramMoved(
+            input.settings.binaryPath || "codex",
+            environment,
+          );
           const handle = yield* spawner.spawn(command).pipe(
             Effect.provideService(Scope.Scope, scope),
             Effect.mapError(
@@ -2661,6 +2669,7 @@ export const layerAppServerClientFactory: Layer.Layer<
           return {
             ...client,
             hooksToReview: (cwd: string) => codexHooksToReview(client, cwd),
+            programMoved,
             programReplaced: yield* ProgramReplaced.make(handle.pid, "codex", spawner),
           };
         }),
@@ -5566,6 +5575,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             startedAt,
             completedAt,
             updatedAt,
+            ...(item.status === "declined" ? { toolNonExecutionKind: "declined" } : {}),
             type: "command_execution",
             input: item.command,
             ...(item.aggregatedOutput === null || item.aggregatedOutput === undefined
@@ -10130,7 +10140,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             ),
           releaseOnNetworkChange: Effect.succeed(true),
-          ...(client.programReplaced ? { programReplaced: client.programReplaced } : {}),
+          // All chats of an account share this process. Without this, one that always has work
+          // would run the old version, also for new chats, until the server restarts.
+          programReplaced: Effect.gen(function* () {
+            if (client.programMoved && (yield* client.programMoved)) return true;
+            return client.programReplaced ? yield* client.programReplaced : false;
+          }),
           ensureThread: (threadInput) =>
             ensureInitialized.pipe(
               Effect.andThen(
@@ -10951,6 +10966,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             ),
           mcpApps,
+          hasRestartPrompt: ({ providerThread, turn, previousNativeTurnId }) =>
+            Effect.gen(function* () {
+              // Codex saves a turn just before the message that started it, so a kill can leave
+              // a turn without one. Restarts add more of those, and a resumed turn never has a
+              // message: look for the newest turn that does.
+              // An older or unrelated history is not proof that this prompt was lost.
+              const id = turn.nativeTurnRef?.nativeId;
+              if (!id || providerThread.nativeConversationHeadRef !== null) return;
+              const threadId = yield* getNativeThreadId(providerThread);
+              const page = yield* client.request("thread/turns/list", {
+                threadId,
+                cursor: null,
+                limit: 5,
+                sortDirection: "desc",
+                itemsView: "summary",
+              });
+              for (const saved of page.data) {
+                if (saved.id === previousNativeTurnId) return false;
+                if (saved.items.some((item) => item.type === "userMessage"))
+                  return saved.id === id ? true : undefined;
+                if (saved.itemsView !== "summary" && saved.itemsView !== "full") return;
+                if (saved.id === id) return false;
+              }
+              if (page.nextCursor == null && turn.ordinal === 1) return false;
+            }).pipe(
+              Effect.timeout("5 seconds"),
+              Effect.orElseSucceed(() => undefined),
+            ),
           readThreadSnapshot: (threadInput) =>
             Effect.gen(function* () {
               const threadId = yield* getNativeThreadId(threadInput.providerThread);

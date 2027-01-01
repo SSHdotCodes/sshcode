@@ -17,6 +17,7 @@ import { collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import type * as Acp from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -47,12 +48,8 @@ function wireToolName(tool: AcpToolCallState): string | undefined {
   return typeof title === "string" ? /^([a-z_][a-z_0-9]*)(?::|$)/u.exec(title)?.[1] : undefined;
 }
 
-/**
- * Hermes fails a turn with a bare `admitted_turn_failed` and explains it in the reply, where the
- * provider's own words follow "Provider said:" or "Details:", or stand behind the HTTP status.
- */
-export function hermesTurnFailureMessage(message: string, replyText: string | undefined) {
-  if (message !== "admitted_turn_failed") return undefined;
+/** Older Hermes versions explain a failed turn only in the reply. */
+function hermesTurnFailureMessage(replyText: string | undefined) {
   const reason =
     /^(?:Provider said|Details): *(\S.*)$/mu.exec(replyText ?? "")?.[1] ??
     /^.*\bHTTP [45]\d{2}: *\S.*$/mu.exec(replyText ?? "")?.[0];
@@ -62,6 +59,64 @@ export function hermesTurnFailureMessage(message: string, replyText: string | un
       ? "Hermes could not finish this turn. Its last message says why."
       : "Hermes could not finish this turn, so try again.")
   );
+}
+
+export function hermesTurnFailure(
+  request: EffectAcpErrors.AcpRequestError,
+  replyText: string | undefined,
+  observedAtMs: number | undefined,
+) {
+  const surface = record(record(request.data)?.error_surface);
+  const code = String(request.code);
+  const usageWindow = surface?.layer === "billing" && surface.code === "usage_window";
+  const limited = usageWindow || (surface?.layer === "provider" && surface.code === "rate_limit");
+  // Hermes clears the reset time when a tool may already have acted. Parsing
+  // the reply again could schedule a second run on reset or reconnect.
+  if (surface?.tools_may_have_run === true) {
+    const message = limited
+      ? "Hermes reached a limit. The reset time is not known. Check what ran before trying again."
+      : "Hermes may have used tools. Check what ran before trying again.";
+    return makeProviderFailure({
+      code,
+      class: limited ? "usage_limit" : "provider_error",
+      message,
+      summary: message,
+      retryable: false,
+    });
+  }
+  if (limited) {
+    // Hermes reports epoch seconds, including fractions. Reject a millisecond
+    // timestamp rather than putting the chat to sleep for thousands of years.
+    const seconds = surface.resets_at;
+    const resetAt =
+      surface.retryable === true &&
+      typeof seconds === "number" &&
+      seconds < 10_000_000_000 &&
+      seconds * 1_000 > (observedAtMs ?? 0)
+        ? DateTime.formatIso(DateTime.makeUnsafe(seconds * 1_000))
+        : null;
+    const limit = usageWindow ? "Hermes reached its plan limit." : "Hermes reached a rate limit.";
+    const message = resetAt === null ? `${limit} The reset time is not known.` : limit;
+    return makeProviderFailure({
+      code,
+      class: "usage_limit",
+      message,
+      summary: message,
+      resetAt,
+    });
+  }
+  if (surface?.layer === "billing" && surface.code === "billing")
+    return makeProviderFailure({
+      code,
+      class: "billing_error",
+      message: "The provider reported a billing problem to Hermes.",
+    });
+  return makeProviderFailure({
+    cause: request,
+    code,
+    class: "provider_error",
+    message: hermesTurnFailureMessage(replyText),
+  });
 }
 
 const HERMES_WAIT_REPORT_MILLIS = 5 * 60_000;
@@ -465,7 +520,7 @@ export function hermesBackgroundFailureMessage(replyText: string | undefined): s
     text.includes("Your request was not processed.") ||
     (/\bhermes doctor\b/u.test(text) && /^(?:Provider said|Details):/mu.test(text));
   if (!isErrorReply) return undefined;
-  return hermesTurnFailureMessage("admitted_turn_failed", text);
+  return hermesTurnFailureMessage(text);
 }
 
 /**

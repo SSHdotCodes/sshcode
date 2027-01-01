@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- The dispatcher only re-enters visible tools; their own McpToolAccess checks still run.
 import { McpSchema, McpServer } from "effect/ai";
@@ -26,6 +27,7 @@ import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { withCompactAgentCatalog } from "./EagerAgentToolCatalog.ts";
 import { refreshesLinkFilesCatalog as refreshesToolList } from "./LinkFilesCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { isProgramArgument } from "./repairToolInput.ts";
 
 // Includes every identifiable Muse call in the sample and 57% of the broader
 // T3 calls. The small search and preview schemas keep the full fixture below 10 KB.
@@ -156,9 +158,19 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
     yield* server.addTool({
       tool: dispatcher,
       annotations: Context.empty(),
-      handle: (payload) =>
+      handle: (payload: unknown) =>
         Effect.withFiber((fiber) =>
           Effect.gen(function* () {
+            // A retry key beside input would be discarded before reaching the tool.
+            if (
+              Predicate.isObject(payload) &&
+              payload.input != null &&
+              Object.keys(payload).some(
+                (key) =>
+                  key !== "name" && key !== "input" && key !== "_meta" && !isProgramArgument(key),
+              )
+            )
+              return errorResult("Put all tool arguments inside input.");
             const args = decodeArguments(readT3McpDispatch(payload));
             if (Option.isNone(args))
               return errorResult("Provide a tool name and optional input object.");

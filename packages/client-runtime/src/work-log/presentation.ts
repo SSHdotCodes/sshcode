@@ -139,6 +139,11 @@ function workEntryToolName(
 ): string | undefined {
   const item = entry.structuredPayload;
   if (item?.type === "dynamic_tool" && item.toolName) return item.toolName;
+  // Grok's native X search is a web_search. Its query arrives only when it finishes.
+  if (item?.type === "web_search") {
+    const query = item.patterns?.[0];
+    return item.title === (query ? `X search: ${query}` : "X search") ? "search_x" : undefined;
+  }
   const data = asRecord(entry.toolData);
   if (typeof data?.server === "string" && typeof data.tool === "string") {
     return `${data.server}.${data.tool}`;
@@ -151,6 +156,7 @@ function workEntryToolInput(
   entry: Pick<WorkLogPresentationEntry, "toolData" | "structuredPayload">,
 ): unknown {
   const item = entry.structuredPayload;
+  if (item?.type === "web_search") return { query: item.patterns?.[0] };
   const data = asRecord(entry.toolData);
   return item?.type === "dynamic_tool"
     ? item.input
@@ -437,9 +443,8 @@ function workEntryIndicatesToolFailureFromOutput(
   }
   const item = entry.structuredPayload;
   if (item?.type === "command_execution") {
-    if (item.outputIndicatesFailure || (item.exitCode !== undefined && item.exitCode !== 0)) {
-      return true;
-    }
+    if (item.exitCode !== undefined && item.exitCode !== 0) return true;
+    if (item.outputIndicatesFailure !== undefined) return item.outputIndicatesFailure;
     // Older servers/caches can still carry output. Read only the previous
     // preview-sized prefix for status, without exposing it in the row detail.
     if (item.output && toolOutputIndicatesFailure(item.output, 32_768)) {

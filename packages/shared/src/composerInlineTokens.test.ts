@@ -290,6 +290,31 @@ describe("collectComposerInlineTokens", () => {
     ]);
   });
 
+  it.each([
+    ["看[app.ts](未完成，", "src/app.ts"],
+    ["[draft.md](wip,", "src/app.ts"],
+    ["[draft.md](wip,", "src/two words.ts"],
+    ["文[a.md](草稿、".repeat(5_000), "src/app.ts"],
+  ])("keeps the next file link after an unfinished destination (case %#)", (before, path) => {
+    const link = serializeComposerFileLink(path);
+    expect(collectComposerInlineTokens(before + link + " ")).toEqual([
+      {
+        type: "mention",
+        value: path,
+        source: link,
+        start: before.length,
+        end: before.length + link.length,
+      },
+    ]);
+  });
+
+  it("keeps literal brackets and parentheses in a pasted destination", () => {
+    const link = "[app.ts](docs/表、[draft](v2%29/app.ts)";
+    expect(collectComposerInlineTokens(link + " ")).toMatchObject([
+      { type: "mention", value: "docs/表、[draft](v2)/app.ts", source: link },
+    ]);
+  });
+
   it("leaves a context reference link alone", () => {
     expect(
       collectComposerInlineTokens("see [checkout.png](t3-context://v1/image/ctx_abc) ok"),

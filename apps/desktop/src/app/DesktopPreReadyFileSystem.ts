@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Effect's Node FileSystem is async, and pre-ready startup must not yield before the Clerk bridge registers its privileged scheme.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -35,7 +37,7 @@ const syncFs = <A>(method: string, path: string, run: () => A) =>
 /**
  * A synchronous FileSystem for startup work that runs before Electron's ready.
  * Electron emits ready as soon as startup yields to the event loop. Only the
- * operations profile initialization needs are implemented.
+ * operations profile initialization and the Linux portal need are implemented.
  *
  * @public Service construction is part of the canonical Effect module API.
  */
@@ -52,6 +54,15 @@ export const make = FileSystem.makeNoop({
       ),
     ),
   readFileString: (path) => syncFs("readFileString", path, () => NodeFS.readFileSync(path, "utf8")),
+  readLink: (path) => syncFs("readLink", path, () => NodeFS.readlinkSync(path)),
+  realPath: (path) => syncFs("realPath", path, () => NodeFS.realpathSync(path)),
+  makeTempDirectory: (options) => {
+    const directory = options?.directory ?? NodeOS.tmpdir();
+    return syncFs("makeTempDirectory", directory, () =>
+      NodeFS.mkdtempSync(NodePath.join(directory, options?.prefix ?? "tmp-")),
+    );
+  },
+  rename: (from, to) => syncFs("rename", from, () => NodeFS.renameSync(from, to)),
   makeDirectory: (path, options) =>
     syncFs("makeDirectory", path, () => {
       NodeFS.mkdirSync(path, {

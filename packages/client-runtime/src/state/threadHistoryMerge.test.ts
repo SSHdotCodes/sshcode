@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
+import { RunId, type OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
@@ -534,6 +534,89 @@ describe("threadHistoryMerge", () => {
         keepOlderHistory(window(8, 9), 9, { projection: window(1, 2, 3), history }),
       ).toBeNull();
       expect(keepOlderHistory(window(), 9, { projection: window(1), history })).toBeNull();
+    });
+
+    it("reloads older pages when a reset cannot identify every newly hidden turn", () => {
+      const lastId = RunId.make("previously-hidden");
+      const previous = {
+        projection: { ...window(1, 2, 3), rolledBackRuns: { count: 1, lastId } },
+        history,
+      };
+      // A repair hid an earlier turn, or the reader missed two undos.
+      for (const rolledBackRuns of [
+        { count: 2, lastId },
+        { count: 3, lastId: RunId.make("another") },
+      ]) {
+        expect(keepOlderHistory({ ...window(3, 4), rolledBackRuns }, 5, previous)).toBeNull();
+      }
+    });
+
+    it("drops exactly the undone turns the server names, however many", () => {
+      const [first, second, good] = ["first", "second", "good"].map((id) => RunId.make(id));
+      const of = (index: number, runId: RunId) => ({
+        ...row(index),
+        item: { ...row(index).item, runId },
+      });
+      const previous = window(1, 2, 3, 4);
+      const kept = keepOlderHistory(
+        {
+          ...window(4, 5),
+          rolledBackRuns: { count: 2, lastId: second!, runIds: [first!, second!] },
+        },
+        6,
+        {
+          projection: {
+            ...previous,
+            visibleTurnItems: [of(0, good!), of(1, first!), of(2, second!), row(3), row(4)],
+          },
+          history,
+        },
+      );
+      expect(ids(kept!.projection)).toEqual(["item-0", "item-3", "item-4", "item-5"]);
+      expect(kept!.history.historyCursor).toBe("older-cursor");
+    });
+
+    describe("a subagent that another chat took over while disconnected", () => {
+      const card = (index: number): OrchestrationV2ProjectedTurnItem => ({
+        ...row(index),
+        sourceItemId: "card" as never,
+        item: {
+          ...row(index).item,
+          id: "card",
+          type: "subagent",
+          subagentId: "task",
+        } as never,
+      });
+      const notice = (index: number): OrchestrationV2ProjectedTurnItem => ({
+        ...row(index),
+        item: {
+          ...row(index).item,
+          type: "system_notice",
+          message: "Moved 1 subagent.",
+          movedSubagents: { threadId: "other", taskIds: ["task"] },
+        } as never,
+      });
+      const chat = (...rows: OrchestrationV2ProjectedTurnItem[]) => ({
+        ...v2Projection,
+        turnItems: rows.map((entry) => entry.item),
+        visibleTurnItems: rows.map((entry, position) => ({ ...entry, position })),
+      });
+      const previous = { projection: chat(row(1), card(2), row(3), row(4)), history };
+
+      it("leaves with its card", () => {
+        const kept = keepOlderHistory(chat(row(3), row(4), notice(5)), 6, previous);
+        expect(ids(kept!.projection)).toEqual(["item-1", "item-3", "item-4", "item-5"]);
+        expect(kept!.projection.turnItems.map((item) => item.id)).not.toContain("card");
+      });
+
+      it("shows its card once, at the new place, when it came back", () => {
+        const kept = keepOlderHistory(chat(row(3), row(4), notice(5), card(6)), 7, previous);
+        expect(ids(kept!.projection)).toEqual(["item-1", "item-3", "item-4", "item-5", "card"]);
+      });
+
+      it("does not take the returned card for the place where both windows meet", () => {
+        expect(keepOlderHistory(chat(card(6), row(7)), 8, previous)).toBeNull();
+      });
     });
 
     it("settles an older step that ended while disconnected", () => {

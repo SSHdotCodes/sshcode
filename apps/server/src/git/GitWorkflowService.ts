@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -28,10 +29,12 @@ import {
   type VcsStatusInput,
   type VcsStatusLocalResult,
   type VcsStatusResult,
+  type WorktreeRepositories,
 } from "@t3tools/contracts";
 
+import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import * as Settings from "../serverSettings.ts";
-import { keptWorktreePath } from "./keptWorktreePath.ts";
+import * as WorktreeChecks from "./worktreeChecks.ts";
 import * as GitActionRuns from "./GitActionRuns.ts";
 import * as GitManager from "./GitManager.ts";
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
@@ -127,6 +130,7 @@ export class GitWorkflowService extends Context.Service<
         looseCommits: number;
         ignoredEntries?: string[];
         moreIgnored?: boolean;
+        nestedRepositories?: WorktreeRepositories | null;
         keptPath?: string;
       },
       GitCommandError
@@ -203,7 +207,8 @@ export const make = Effect.gen(function* () {
   const warm = yield* Effect.serviceOption(WarmWorktreePool.WarmWorktreePool);
 
   const settings = yield* Settings.ServerSettingsService;
-  const keptPath = Effect.fn("GitWorkflowService.keptPath")(function* (cwd: string) {
+  const checks = yield* WorktreeChecks.make;
+  const checkWorktree = Effect.fn("GitWorkflowService.checkWorktree")(function* (cwd: string) {
     const current = yield* settings.getSettings.pipe(
       Effect.mapError(
         (cause) =>
@@ -216,9 +221,15 @@ export const make = Effect.gen(function* () {
           }),
       ),
     );
-    return yield* keptWorktreePath(cwd, current.storageCleanup.keptPaths).pipe(
-      Effect.provideService(Path.Path, path),
+    const kept = yield* checks.keptPath(cwd, current);
+    // If the checkout is already gone, let the driver clear its stale registration.
+    const nestedRepositories = yield* fileSystem.exists(cwd).pipe(
+      Effect.flatMap((exists) =>
+        exists ? checks.nestedRepositories(cwd, current) : Effect.undefined,
+      ),
+      Effect.orElseSucceed(() => null),
     );
+    return { kept, nestedRepositories };
   });
 
   const actionRuns = yield* GitActionRuns.make;
@@ -480,45 +491,62 @@ export const make = Effect.gen(function* () {
       ensureGitCommand("GitWorkflowService.resolveCommit", input.cwd).pipe(
         Effect.andThen(git.resolveCommit(input)),
       ),
-    removeWorktree: (input, options) =>
-      ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd).pipe(
-        Effect.andThen(
-          withCheckoutLease(
-            path.resolve(input.cwd, input.path),
-            Effect.gen(function* () {
-              // A checkout given up while it was being made holds only copies.
-              if (!options?.abandon && (yield* keptPath(path.resolve(input.cwd, input.path)))) {
-                return yield* new GitCommandError({
-                  operation: "GitWorkflowService.removeWorktree",
-                  command: "git worktree remove",
-                  cwd: input.cwd,
-                  detail: "This worktree contains a kept file. Check Settings → Storage.",
-                });
-              }
-              // Git checks for edits on an ordinary removal, but only the app
-              // knows whether another chat has started using the checkout.
-              if (!options?.abandon && Option.isSome(warm)) {
-                const outcome = yield* warm.value.recycle({
-                  ...input,
-                  path: path.resolve(input.cwd, input.path),
-                });
-                if (outcome === "recycled") return;
-                if (outcome === "in-use")
-                  return yield* new GitCommandError({
-                    operation: "GitWorkflowService.removeWorktree",
-                    command: "git worktree remove",
-                    cwd: input.cwd,
-                    detail: "A chat or a running task still uses this worktree.",
-                  });
-              }
-              yield* git.removeWorktree({ ...input, path: path.resolve(input.cwd, input.path) });
-            }),
-          ),
-        ),
-      ),
+    removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(function* (input, options) {
+      yield* ensureGitCommand("GitWorkflowService.removeWorktree", input.cwd);
+      const folder = path.resolve(input.cwd, input.path);
+      const target = { cwd: input.cwd, path: folder, force: input.force };
+      return yield* withCheckoutLease(
+        folder,
+        Effect.gen(function* () {
+          // A checkout given up while it was being made holds only copies.
+          if (options?.abandon) return yield* git.removeWorktree(target);
+          const { kept, nestedRepositories } = yield* checkWorktree(folder);
+          if (kept)
+            return yield* new GitCommandError({
+              operation: "GitWorkflowService.removeWorktree",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: "This worktree contains a kept file. Check Settings → Storage.",
+            });
+          // Older windows send force for ordinary edits. Only a window that showed
+          // the repositories can agree to lose them, including on a clean checkout.
+          if (
+            nestedRepositories === null ||
+            (nestedRepositories && !Equal.equals(nestedRepositories, input.confirmedRepositories))
+          ) {
+            const other =
+              nestedRepositories?.paths.find(
+                (entry) => !input.confirmedRepositories?.paths.includes(entry),
+              ) ?? nestedRepositories?.paths[0];
+            return yield* new GitCommandError({
+              operation: "GitWorkflowService.nestedRepositories",
+              command: "git worktree remove",
+              cwd: input.cwd,
+              detail: other
+                ? `The worktree was kept because it contains another Git repository in ${quoteGitPatchPath(other)}.`
+                : "SSHCode could not check the worktree for other Git repositories.",
+            });
+          }
+          // Git checks for edits on an ordinary removal, but only the app
+          // knows whether another chat has started using the checkout.
+          if (Option.isSome(warm)) {
+            const outcome = yield* warm.value.recycle(target);
+            if (outcome === "recycled") return;
+            if (outcome === "in-use")
+              return yield* new GitCommandError({
+                operation: "GitWorkflowService.removeWorktree",
+                command: "git worktree remove",
+                cwd: input.cwd,
+                detail: "A chat or a running task still uses this worktree.",
+              });
+          }
+          yield* git.removeWorktree(target);
+        }),
+      );
+    }),
     worktreeLosses: Effect.fn("GitWorkflowService.worktreeLosses")(function* (input) {
       yield* ensureGitCommand("GitWorkflowService.worktreeLosses", input.cwd);
-      const [looseCommits, ignored, kept] = yield* Effect.all(
+      const [looseCommits, ignored, { kept, nestedRepositories }] = yield* Effect.all(
         [
           git.countLooseCommits(input).pipe(Effect.orElseSucceed(() => 0)),
           git
@@ -536,7 +564,7 @@ export const make = Effect.gen(function* () {
               maxOutputBytes: 256 * 1024,
             })
             .pipe(Effect.orElseSucceed(() => null)),
-          keptPath(input.cwd),
+          checkWorktree(input.cwd),
         ],
         { concurrency: "unbounded" },
       );
@@ -555,6 +583,7 @@ export const make = Effect.gen(function* () {
             }
           : {}),
         ...(kept ? { keptPath: kept } : {}),
+        ...(nestedRepositories !== undefined ? { nestedRepositories } : {}),
       };
     }),
     pruneWorktrees: (input) =>

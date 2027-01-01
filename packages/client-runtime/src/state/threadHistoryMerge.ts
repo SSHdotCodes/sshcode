@@ -484,8 +484,8 @@ function isUnsettled(
 /**
  * A fresh bounded snapshot holds only the newest turns. Rows the client already
  * has from before that window are still right, and may be what is on screen, so
- * they stay in front of it along with the cursor that continues them. Null when
- * the two do not meet: the client missed more than the window covers.
+ * they stay in front of it along with the cursor that continues them. A rollback
+ * or replay repair can hide older rows even when the two windows still meet.
  */
 export function keepOlderHistory(
   snapshot: OrchestrationV2ThreadProjection,
@@ -502,9 +502,38 @@ export function keepOlderHistory(
   if (first === undefined) return null;
   const rows = previous.projection.visibleTurnItems;
   const key = projectedItemKey(first);
-  const start = rows.findIndex((row) => projectedItemKey(row) === key);
+  // A subagent's card that came back from another chat is in a new place, so the two do not meet there.
+  const start = rows.findIndex(
+    (row) => projectedItemKey(row) === key && row.item.ordinal === first.item.ordinal,
+  );
   if (start <= 0) return null;
-  const older = settleMissedItems(rows.slice(0, start), snapshot.nodes);
+  // What another chat took over since is gone here. What came back has a new place.
+  const current = new Set(snapshot.visibleTurnItems.map(projectedItemKey));
+  const moved = new Set<string>(
+    snapshot.turnItems.flatMap((item) =>
+      item.type === "system_notice" ? (item.movedSubagents?.taskIds ?? []) : [],
+    ),
+  );
+  let prefix = rows
+    .slice(0, start)
+    .filter(
+      (row) =>
+        !current.has(projectedItemKey(row)) &&
+        !(row.item.type === "subagent" && moved.has(row.item.subagentId)),
+    );
+  const before = previous.projection.rolledBackRuns;
+  const after = snapshot.rolledBackRuns;
+  if (after?.runIds) {
+    const undone = new Set(after.runIds);
+    prefix = prefix.filter(({ item }) => item.runId === null || !undone.has(item.runId));
+  } else if (before?.count !== after?.count || before?.lastId !== after?.lastId) {
+    // Rollbacks only accumulate. Keep the other rows if one new id
+    // accounts for the entire difference. Otherwise page back afresh.
+    if (!after || after.count !== (before?.count ?? 0) + 1 || after.lastId === before?.lastId)
+      return null;
+    prefix = prefix.filter((row) => row.item.runId !== after.lastId);
+  }
+  const older = settleMissedItems(prefix, snapshot.nodes);
   const olderCheckpointIds = new Set(
     older.flatMap(({ item }) => (item.type === "checkpoint" ? [item.checkpointId] : [])),
   );

@@ -228,7 +228,6 @@ it.effect(
           getOwnSubagentIds: () => Effect.die("unused getOwnSubagentIds"),
           getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
           getSignedOutStops: () => Effect.die("unused getSignedOutStops"),
-          getPhoneAlertBaseline: () => Effect.die("unused getPhoneAlertBaseline"),
           getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
           getThreadWorkspaces: () => Effect.die("unused getThreadWorkspaces"),
           getChatFolders: () => Effect.die("unused getChatFolders"),

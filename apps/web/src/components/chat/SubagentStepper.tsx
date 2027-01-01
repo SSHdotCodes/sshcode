@@ -165,6 +165,8 @@ export const SubagentStepper = memo(function SubagentStepper({
       </Tooltip>
     );
   };
+  // A finished chat keeps its place between working siblings for navigation only.
+  const betweenWorkers = !reading && steps.count > working.length;
   const controls = (
     <span
       data-subagent-steps
@@ -174,7 +176,7 @@ export const SubagentStepper = memo(function SubagentStepper({
     >
       {step(steps.previous, "Previous")}
       <span className="@max-[16rem]/trail:sr-only">
-        {steps.position} of {steps.count}
+        {betweenWorkers ? working.length : `${steps.position} of ${steps.count}`}
         {reading ? "" : " working"}
       </span>
       <span
@@ -185,7 +187,7 @@ export const SubagentStepper = memo(function SubagentStepper({
             : "hidden @min-[7rem]/trail:@max-[16rem]/trail:inline"
         }
       >
-        {steps.position}/{steps.count}
+        {betweenWorkers ? working.length : `${steps.position}/${steps.count}`}
       </span>
       {step(steps.next, "Next")}
     </span>

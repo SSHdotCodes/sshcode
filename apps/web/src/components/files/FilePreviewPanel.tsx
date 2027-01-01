@@ -1738,15 +1738,11 @@ export default function FilePreviewPanel({
                     </code>
                   </p>
                 ) : null}
-                {!isHostFile ? (
+                {!isHostFile && file.readError ? (
                   <p className="text-muted-foreground">
                     Workspace folder:{" "}
                     <code className="break-all font-mono select-all">
-                      {privateLabel(
-                        "Folder",
-                        file.readError?.cwd ?? cwd,
-                        file.readError?.cwd ?? cwd,
-                      )}
+                      {privateLabel("Folder", file.readError.cwd ?? cwd, file.readError.cwd ?? cwd)}
                     </code>
                     . Check the link's path or locate the file in Files.
                   </p>

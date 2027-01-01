@@ -42,6 +42,7 @@ import * as ServerConfig from "../config.ts";
 import { unfinishedWorkMarks } from "../git/unfinishedGitWork.ts";
 import { showSignatures } from "../testUtils/signedCommits.ts";
 import { sideBySide } from "../testUtils/sideBySide.ts";
+import { removeScratchFolder } from "../workspace/folderRemoval.ts";
 import { gitCommandDuration } from "../observability/Metrics.ts";
 import {
   classifyGitFailure,
@@ -2653,6 +2654,60 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
       }),
     );
 
+    it.effect("an edit during a slow count cannot change the saved totals for a staged file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["checkout", "-b", "topic"]);
+        yield* Effect.forEach(
+          Array.from({ length: 300 }, (_, index) => index),
+          (index) => writeTextFile(cwd, `added/${index}.txt`, "on the branch\n"),
+          { concurrency: 16, discard: true },
+        );
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "many changes"]);
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        let edited = false;
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (
+            !edited &&
+            ChildProcess.isStandardCommand(command) &&
+            command.args.includes("--numstat") &&
+            command.args.includes(":(top,literal)README.md")
+          ) {
+            edited = true;
+            return fs
+              .writeFileString(path.join(cwd, "README.md"), "working\ncopy\n")
+              .pipe(Effect.andThen(delegate.spawn(command)));
+          }
+          return delegate.spawn(command);
+        });
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const preview = driver
+          .getReviewDiffPreview({ cwd, baseRef: initialBranch })
+          .pipe(
+            Effect.map(({ sources }) => sources.find((source) => source.kind === "branch-range")!),
+          );
+        yield* preview;
+        yield* writeTextFile(cwd, "README.md", "staged\n");
+        yield* git(cwd, ["add", "README.md"]);
+        const working = yield* preview;
+        assert.isTrue(edited);
+        assert.equal(working.files!.find((file) => file.path === "README.md")?.additions, 2);
+        yield* git(cwd, ["restore", "README.md"]);
+        const staged = yield* preview;
+        assert.equal(staged.files!.find((file) => file.path === "README.md")?.additions, 1);
+        assert.include(staged.diff, "+staged");
+        assert.include(staged.diff, "+on the branch");
+      }),
+    );
+
     it.effect("loads repository-relative files from a nested project directory", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -4102,7 +4157,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
 
         assert.deepEqual(status.workingTree.files, [
           { path: "café notes.md", insertions: 1, deletions: 0 },
-          { path: "src/new.ts", insertions: 1, deletions: 0 },
+          { path: "src/new.ts", renamedFrom: "src/old.ts", insertions: 1, deletions: 0 },
           { path: "src/old.ts", insertions: 0, deletions: 0 },
         ]);
         assert.equal(status.workingTree.renames, 1);
@@ -4764,6 +4819,23 @@ it.layer(layerTest)("GitVcsDriver core integration", (one) => {
         assert.equal(status.workingTree.insertions, 2);
         assert.equal(status.workingTree.deletions, 0);
         assert.equal(yield* git(cwd, ["show", ":first.txt"]), "staged");
+      }),
+    );
+
+    it.effect("counts staged lines in a Windows subfolder before the first commit", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* git(cwd, ["init"]);
+        yield* writeTextFile(cwd, "pkg/file.txt", "first\nsecond\n");
+        yield* git(cwd, ["add", "."]);
+        // Git resolves a NUL argument relative to the subfolder, where no such file exists.
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const folder = (yield* Path.Path).join(cwd, "pkg");
+        const status = yield* driver
+          .statusDetailsLocal(folder)
+          .pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        assert.equal(status.workingTree.insertions, 2);
+        assert.equal(status.workingTree.files[0]?.path, "pkg/file.txt");
       }),
     );
 
@@ -6584,6 +6656,200 @@ fi
           completed,
           completed.toSorted((a, b) => a - b),
         );
+      }),
+    );
+
+    it.effect("removes a worktree whole when a folder in it is read-only", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const worktreePath = pathService.join(yield* makeTmpDir("git-worktrees-"), "read-only");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/read-only",
+        });
+        yield* fileSystem.writeFileString(pathService.join(cwd, ".git/info/exclude"), "mod/\n");
+        const modules = pathService.join(worktreePath, "mod");
+        yield* fileSystem.makeDirectory(modules);
+        yield* fileSystem.writeFileString(pathService.join(modules, "go.mod"), "module\n");
+        yield* fileSystem.chmod(modules, 0o555);
+        yield* Effect.addFinalizer(() => fileSystem.chmod(modules, 0o755).pipe(Effect.ignore));
+        yield* driver.removeWorktree({ cwd, path: worktreePath });
+        assert.equal(yield* fileSystem.exists(worktreePath), false);
+      }),
+    );
+
+    it.effect("refuses to force-remove another checkout through a substituted link", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const path = `${yield* makeTmpDir()}/tmp`;
+        yield* git(cwd, ["worktree", "add", "--detach", path]);
+        yield* writeTextFile(path, "draft", "mine");
+        yield* git(cwd, ["worktree", "move", path, path + "-moved"]);
+        NodeFS.symlinkSync(path + "-moved", path, "junction");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const result = yield* Effect.result(driver.removeWorktree({ cwd, path, force: true }));
+        assert.equal(NodeFS.readFileSync(`${path}-moved/draft`, "utf8"), "mine");
+        assert.isTrue(Result.isFailure(result));
+      }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+      "keeps a worktree with a disk mounted inside it, and what is on the disk",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const folder = yield* makeTmpDir();
+          const path = `${folder}/mounted`;
+          yield* git(cwd, ["worktree", "add", "--detach", path]);
+          const disk = `${path}/Other disk`;
+          NodeFS.mkdirSync(disk);
+          const hdiutil = (...args: string[]) =>
+            NodeChildProcess.execFileSync("/usr/bin/hdiutil", args, { stdio: "pipe" });
+          const image = `${folder}/disk.sparseimage`;
+          hdiutil(
+            "create",
+            "-type",
+            "SPARSE",
+            "-size",
+            "2m",
+            "-fs",
+            "HFS+",
+            "-volname",
+            "x",
+            image,
+          );
+          yield* Effect.acquireRelease(
+            Effect.sync(() => hdiutil("attach", "-nobrowse", "-mountpoint", disk, image)),
+            () => Effect.sync(() => hdiutil("detach", "-force", disk)),
+          );
+          NodeFS.writeFileSync(`${disk}/draft`, "mine");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const error = yield* driver.removeWorktree({ cwd, path, force: true }).pipe(Effect.flip);
+          assert.equal(NodeFS.readFileSync(`${disk}/draft`, "utf8"), "mine");
+          assert.include(error.message, "another disk or folder is mounted inside it");
+          // Scratch cleanup can also encounter the mount as the root of its walk.
+          yield* Effect.flip(Effect.tryPromise(() => removeScratchFolder(disk)));
+          assert.equal(NodeFS.readFileSync(`${disk}/draft`, "utf8"), "mine");
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+      "leaves only a file locked in Finder of a worktree, not all that Git had not reached",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const path = `${yield* makeTmpDir()}/locked`;
+          yield* git(cwd, ["worktree", "add", "--detach", path]);
+          yield* writeTextFile(cwd, ".git/info/exclude", "mod*/\n");
+          for (let folder = 0; folder < 20; folder++) {
+            NodeFS.mkdirSync(`${path}/mod${folder}`);
+            yield* writeTextFile(path, `mod${folder}/file`, "package");
+          }
+          const locked = `${path}/mod7/file`;
+          const chflags = (flag: string) =>
+            NodeChildProcess.execFileSync("/usr/bin/chflags", [flag, locked]);
+          yield* Effect.acquireRelease(
+            Effect.sync(() => chflags("uchg")),
+            () => Effect.sync(() => chflags("nouchg")),
+          );
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* driver.removeWorktree({ cwd, path, force: true }).pipe(Effect.flip);
+          assert.deepEqual(NodeFS.readdirSync(path), ["mod7"]);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect("removes a worktree whole when files in its read-only folder share their data", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const path = `${yield* makeTmpDir()}/linked`;
+        yield* git(cwd, ["worktree", "add", "--detach", path]);
+        yield* writeTextFile(cwd, ".git/info/exclude", "mod/\n");
+        NodeFS.mkdirSync(`${path}/mod`);
+        yield* writeTextFile(path, "mod/a", "package");
+        // As pnpm does with a package that is installed twice.
+        for (const name of ["b", "c"]) NodeFS.linkSync(`${path}/mod/a`, `${path}/mod/${name}`);
+        NodeFS.chmodSync(`${path}/mod`, 0o555);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (NodeFS.existsSync(`${path}/mod`)) NodeFS.chmodSync(`${path}/mod`, 0o755);
+          }),
+        );
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.removeWorktree({ cwd, path, force: true });
+        assert.isFalse(NodeFS.existsSync(path));
+      }),
+    );
+
+    it.effect("keeps a dirty checkout even when its name starts a new error line", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const path = `${yield* makeTmpDir()}/name\nerror: failed to delete 'x'`;
+        yield* git(cwd, ["worktree", "add", "--detach", path]);
+        yield* writeTextFile(path, "draft", "mine");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const result = yield* Effect.result(driver.removeWorktree({ cwd, path }));
+        assert.equal(NodeFS.readFileSync(`${path}/draft`, "utf8"), "mine");
+        assert.isTrue(Result.isFailure(result));
+      }),
+    );
+
+    it.effect(
+      "never deletes a local folder when Git resolves a short worktree name elsewhere",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const path = `${yield* makeTmpDir()}/other`;
+          yield* git(cwd, ["worktree", "add", "--detach", path]);
+          yield* writeTextFile(cwd, ".git/info/exclude", "mod/\n");
+          NodeFS.mkdirSync(`${path}/mod`);
+          yield* writeTextFile(path, "mod/file", "cache");
+          NodeFS.chmodSync(`${path}/mod`, 0o555);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              if (NodeFS.existsSync(`${path}/mod`)) NodeFS.chmodSync(`${path}/mod`, 0o755);
+            }),
+          );
+          NodeFS.mkdirSync(`${cwd}/other`);
+          yield* writeTextFile(cwd, "other/draft", "mine");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          yield* Effect.result(driver.removeWorktree({ cwd, path: "other" }));
+          assert.equal(NodeFS.readFileSync(`${cwd}/other/draft`, "utf8"), "mine");
+        }),
+    );
+
+    it.effect("keeps edits in a worktree whose path holds the words Git fails with", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const pathService = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const worktreePath = pathService.join(
+          yield* makeTmpDir("git-worktrees-"),
+          "error: failed to delete 'it'",
+        );
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/words",
+        });
+        const edited = pathService.join(worktreePath, "notes.txt");
+        yield* fileSystem.writeFileString(edited, "mine\n");
+        yield* driver.removeWorktree({ cwd, path: worktreePath }).pipe(Effect.flip);
+        assert.equal(yield* fileSystem.readFileString(edited), "mine\n");
       }),
     );
 
@@ -9306,6 +9572,38 @@ echo later >README.md
       }),
     );
 
+    it.effect.each(["topic", "fork/main"])(
+      "publishes %s to the branch remote even without a merge ref",
+      (branch) =>
+        Effect.gen(function* () {
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const cwd = yield* makeTmpDir();
+          const origin = yield* makeTmpDir("git-origin-");
+          const fork = yield* makeTmpDir("git-fork-");
+          yield* initRepoWithCommit(cwd);
+          yield* initBareRepo(origin);
+          yield* initBareRepo(fork);
+          yield* git(cwd, ["remote", "add", "origin", origin]);
+          yield* git(cwd, ["remote", "add", "fork", fork]);
+          yield* git(cwd, ["checkout", "-b", branch]);
+          yield* git(cwd, ["config", "push.default", "current"]);
+          yield* git(cwd, ["config", `branch.${branch}.remote`, "fork"]);
+          // A locally known remote branch still needs its upstream recorded for Pull.
+          if (branch === "topic") yield* git(cwd, ["push", "fork", "topic"]);
+
+          yield* driver.pushCurrentBranch(cwd, null);
+          assert.equal(yield* git(origin, ["for-each-ref"]), "");
+          assert.equal(
+            yield* git(fork, ["rev-parse", `refs/heads/${branch}`]),
+            yield* git(cwd, ["rev-parse", "HEAD"]),
+          );
+          assert.equal(
+            yield* git(cwd, ["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            `fork/${branch}`,
+          );
+        }),
+    );
+
     it.effect("pushes new commits after the remote branch was deleted", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
@@ -11211,6 +11509,75 @@ it.layer(layerTest)("GitVcsDriver status index refresh", (one) => {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
     });
+
+  it.effect.each([false, true])(
+    "a save inside a submodule after status belongs to the next refresh (parent edited: %s)",
+    (edited) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const child = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          yield* initRepoWithCommit(child);
+          yield* git(cwd, [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            child,
+            "nested",
+          ]);
+          yield* git(cwd, ["commit", "-m", "add submodule"]);
+          const fs = yield* FileSystem.FileSystem;
+          const driver = yield* makeDriverChangingAfterRead(
+            fs.writeFileString(`${cwd}/nested/README.md`, "saved after status\n"),
+            (args) => args.includes("status"),
+          );
+          if (edited) yield* writeTextFile(cwd, "README.md", "already changed\n");
+          const first = yield* driver.statusDetailsLocal(cwd, { includeBranchChanges: true });
+          assert.equal(first.hasWorkingTreeChanges, edited);
+          assert.deepStrictEqual(
+            first.workingTree.files,
+            edited ? [{ path: "README.md", insertions: 1, deletions: 1 }] : [],
+          );
+          assert.equal(first.branchChanges?.files, edited ? 1 : 0);
+
+          yield* writeTextFile(cwd, "README.md", "changed here too\n");
+          const next = yield* driver.statusDetailsLocal(cwd, { includeBranchChanges: true });
+          assert.isTrue(next.hasWorkingTreeChanges);
+          assert.equal(next.branchChanges?.files, 2);
+          assert.deepInclude(next.workingTree.files, {
+            path: "nested",
+            insertions: 0,
+            deletions: 0,
+          });
+          assert.deepInclude(next.workingTree.files, {
+            path: "README.md",
+            insertions: 1,
+            deletions: 1,
+          });
+          yield* git(`${cwd}/nested`, [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-am",
+            "edit",
+          ]);
+          assert.deepInclude((yield* driver.statusDetailsLocal(cwd)).workingTree.files, {
+            path: "nested",
+            insertions: 1,
+            deletions: 1,
+          });
+          yield* git(cwd, ["config", "--file", ".gitmodules", "submodule.nested.ignore", "all"]);
+          assert.notInclude(
+            (yield* driver.statusDetailsLocal(cwd)).workingTree.files.map((file) => file.path),
+            "nested",
+          );
+        }),
+      ),
+  );
 
   it.effect("keeps a file staged while status is refreshing its private index", () =>
     Effect.scoped(

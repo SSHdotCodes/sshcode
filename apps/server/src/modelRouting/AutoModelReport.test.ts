@@ -145,7 +145,6 @@ it.effect(
       yield* job(coding, start, {}, "child");
       yield* job(coding, start, {}, "earlier-child");
       yield* job(coding, start, { remote: { originalTaskId: "earlier" } }, "away-child");
-      yield* job(coding, start, { remote: { neverRan: true } });
       yield* job(pick("one"));
       yield* job(pick("one", { work: "coding", picked: false }));
       yield* job(undefined);

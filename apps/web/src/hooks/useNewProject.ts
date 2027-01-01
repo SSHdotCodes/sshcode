@@ -3,10 +3,8 @@ import {
   getNewProjectRepository,
   type NewProjectPublishTarget,
 } from "@t3tools/client-runtime/operations/projects";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useCallback } from "react";
 
@@ -56,22 +54,33 @@ export function useNewProject() {
         },
       });
       if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: `Could not create the ${label} repository`,
-              description: `${errorMessage(squashAtomCommandFailure(result))} Use Publish Repository in the Git menu to try again.`,
-            }),
-          );
-        }
+        toastManager.add(
+          stackedThreadToast(
+            isUnconfirmed(result)
+              ? {
+                  type: "warning",
+                  title: `Could not confirm publication on ${label}`,
+                  description: `Check ${label} before trying again.`,
+                }
+              : {
+                  type: "error",
+                  title: `Could not publish to ${label}`,
+                  description: errorMessage(squashAtomCommandFailure(result)),
+                  data: { whenNamesHidden: { description: "Error details hidden." } },
+                },
+          ),
+        );
         return;
       }
+      const pushed = result.value.status === "pushed";
       toastManager.add(
         stackedThreadToast({
           type: "success",
-          title: `Published to ${label}`,
-          description: result.value.repository.nameWithOwner,
+          title: pushed ? `Published to ${label}` : `Repository created on ${label}`,
+          description: pushed
+            ? result.value.repository.nameWithOwner
+            : "Make a commit and push it to share your code.",
+          ...(pushed ? { data: { whenNamesHidden: { description: "" } } } : {}),
         }),
       );
     },
@@ -90,15 +99,22 @@ export function useNewProject() {
         (clientRequestId) => createNew({ environmentId, input: { name, clientRequestId } }),
       );
       if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Could not create the project",
-              description: errorMessage(squashAtomCommandFailure(result)),
-            }),
-          );
-        }
+        toastManager.add(
+          stackedThreadToast(
+            isUnconfirmed(result)
+              ? {
+                  type: "warning",
+                  title: "Could not confirm project creation",
+                  description: "Check the sidebar before trying again.",
+                }
+              : {
+                  type: "error",
+                  title: "Could not create the project",
+                  description: errorMessage(squashAtomCommandFailure(result)),
+                  data: { whenNamesHidden: { description: "Error details hidden." } },
+                },
+          ),
+        );
         return false;
       }
 

@@ -8,6 +8,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { diskFiles, namesArchive } from "../workspace/diskFiles.ts";
+
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
   cause: Schema.Defect(),
@@ -51,10 +53,16 @@ export interface OpenMediaFile {
   readonly info: NodeFS.BigIntStats;
 }
 
-const realpathLikeFileSystem = (filePath: string) =>
-  new Promise<string>((resolve, reject) => {
+// Match QuickFiles when saving an archive. The identity checks and the download
+// must all refer to the same file on disk, even while it is still being built.
+const filesAt = (filePath: string) => (namesArchive(filePath) ? diskFiles : NodeFSP);
+
+const realpathLikeFileSystem = (filePath: string) => {
+  if (namesArchive(filePath)) return diskFiles.realpath(filePath);
+  return new Promise<string>((resolve, reject) => {
     NodeFS.realpath(filePath, (error, resolved) => (error ? reject(error) : resolve(resolved)));
   });
+};
 
 /** Resolve readable files on drives where the native Windows resolver reports ENOENT. */
 export const realPathWithoutNativeResolver = (filePath: string) =>
@@ -122,7 +130,8 @@ export const openMediaFile = Effect.fn("openMediaFile")(function* (
   return yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: async () => {
-        const before = await NodeFSP.lstat(filePath, { bigint: true });
+        const fs = filesAt(filePath);
+        const before = await fs.lstat(filePath, { bigint: true });
         if (!before.isFile() || before.ino === 0n) return null;
         if (
           identity &&
@@ -132,7 +141,7 @@ export const openMediaFile = Effect.fn("openMediaFile")(function* (
         }
 
         // Windows lacks these flags; the descriptor/path identity checks still apply.
-        const handle = await NodeFSP.open(
+        const handle = await fs.open(
           filePath,
           NodeFS.constants.O_RDONLY |
             (NodeFS.constants.O_NOFOLLOW ?? 0) |
@@ -153,7 +162,7 @@ export const openMediaFile = Effect.fn("openMediaFile")(function* (
           // on Windows also expands 8.3 short names, so a path that is already
           // canonical by the caller's rules would still look swapped here.
           if ((await realpathLikeFileSystem(filePath)) !== filePath) return null;
-          const after = await NodeFSP.lstat(filePath, { bigint: true });
+          const after = await fs.lstat(filePath, { bigint: true });
           if (!after.isFile() || info.dev !== after.dev || info.ino !== after.ino) return null;
           accepted = true;
           return { handle, info } satisfies OpenMediaFile;
@@ -258,7 +267,7 @@ export const statFilePath = Effect.fn("statFilePath")(function* (filePath: strin
 /** Lstats a path with bigint inode and timestamps without following symlinks. */
 export const lstatFilePath = Effect.fn("lstatFilePath")(function* (filePath: string) {
   return yield* Effect.tryPromise({
-    try: () => NodeFSP.lstat(filePath, { bigint: true }),
+    try: () => filesAt(filePath).lstat(filePath, { bigint: true }),
     catch: (cause) => new MediaFileStatError({ path: filePath, cause }),
   });
 });

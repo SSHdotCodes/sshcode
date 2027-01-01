@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -64,6 +65,9 @@ import {
   respondToConfirmDialog,
 } from "../confirmDialog";
 import { CommandPalette } from "./CommandPaletteHost";
+import { ComposerPendingUserInputPanel } from "./chat/ComposerPendingUserInputPanel";
+
+vi.mock("./ChatMarkdown", () => ({ default: () => null }));
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 
 let root: Root;
@@ -178,6 +182,56 @@ it("opens Notes when Command-Shift-I is pressed on a child control inside the ri
     );
   });
   expect(navigate).toHaveBeenCalledExactlyOnceWith({ to: "/notes" });
+});
+
+it("keeps digits from answering a question while the palette loads and gives them back on close", async () => {
+  const choose = vi.fn();
+  await act(() =>
+    root.render(
+      <CommandPalette>
+        <ComposerPendingUserInputPanel
+          pendingUserInputs={[
+            {
+              requestId: RuntimeRequestId.make("loading"),
+              createdAt: "2026-10-31T00:00:00.000Z",
+              dismissible: false,
+              responseCapability: "live",
+              questions: [
+                {
+                  id: "ship",
+                  header: "Release",
+                  question: "When?",
+                  options: [{ label: "Today", description: "Ship today" }],
+                  multiSelect: true,
+                },
+              ],
+            },
+          ]}
+          cwd={undefined}
+          threadRef={{ environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("chat") }}
+          respondingRequestIds={[]}
+          answers={{}}
+          questionIndex={0}
+          onToggleOption={choose}
+          onAdvance={vi.fn()}
+          onDismiss={vi.fn()}
+        />
+      </CommandPalette>,
+    ),
+  );
+  const digit = () =>
+    act(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }),
+      );
+    });
+  await act(() => openCommandPalette());
+  expect(document.querySelector("[data-command-palette]")).toBeNull();
+  await digit();
+  expect(choose).not.toHaveBeenCalled();
+  await act(() => dismissCommandPalette());
+  await digit();
+  expect(choose).toHaveBeenCalledOnce();
 });
 
 it("can be left with Escape before its chunk arrives, and takes the keyboard once it does", async () => {

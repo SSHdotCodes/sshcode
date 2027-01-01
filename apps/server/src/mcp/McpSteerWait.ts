@@ -1,4 +1,6 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { type OrchestrationV2TurnItem, OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -28,7 +30,43 @@ const watchCallerSteer = Effect.fnUntraced(function* (scope: McpInvocationScope)
       scope.thread.providerInstanceId
   )
     return Effect.never;
-  return threads
+  const lead =
+    shell?.lineage.relationshipToParent === "subagent" ? shell.lineage.parentThreadId : null;
+  const userSteer = (item: OrchestrationV2TurnItem) =>
+    item.type === "user_message" &&
+    item.runId === runId &&
+    (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&
+    // To a subagent, its lead is the user. Other agents' messages wait for the next step.
+    (item.remoteSenderThreadId !== undefined ||
+      (item.senderThreadId === undefined
+        ? item.createdBy === "user" && item.creationSource !== "mcp"
+        : item.senderThreadId === lead)) &&
+    item.scheduledTaskId === undefined &&
+    item.steerDeliveryRunId === undefined &&
+    (item.status === "pending" || item.status === "completed");
+
+  // A tool can start after its caller was steered but before the provider read the message.
+  // A provider missing its receipt must not end all later waits for the rest of the turn.
+  const pending = Effect.gen(function* () {
+    const { turnItems } = yield* threads.getThreadRecords(threadId, ["turnItems"], {
+      turnItemRunId: runId,
+      turnItemTypes: ["user_message"],
+      turnItemStatuses: ["pending"],
+    });
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      !turnItems.some(
+        (item) =>
+          userSteer(item) &&
+          item.status === "pending" &&
+          item.startedAt !== null &&
+          DateTime.toEpochMillis(item.startedAt) <= now &&
+          now - DateTime.toEpochMillis(item.startedAt) < 60_000,
+      )
+    )
+      return yield* Effect.never;
+  }).pipe(Effect.catchCause(() => Effect.never));
+  const arriving = threads
     .streamStoredEventsFrom({ threadId, afterSequence, eventType: "turn-item.updated" })
     .pipe(
       Stream.mapError(watchError),
@@ -37,10 +75,7 @@ const watchCallerSteer = Effect.fnUntraced(function* (scope: McpInvocationScope)
           sequence > afterSequence &&
           event.threadId === threadId &&
           event.type === "turn-item.updated" &&
-          event.payload.type === "user_message" &&
-          event.payload.runId === runId &&
-          (event.payload.inputIntent === "steer" ||
-            event.payload.inputIntent === "promoted_queued_to_steer"),
+          userSteer(event.payload),
       ),
       Stream.runHead,
       // Ending a stream without a matching message must not end the tool's wait.
@@ -48,6 +83,7 @@ const watchCallerSteer = Effect.fnUntraced(function* (scope: McpInvocationScope)
       // Nor may losing the watch: the wait then simply goes on unwatched.
       Effect.catch(() => Effect.never),
     );
+  return Effect.raceFirst(arriving, pending);
 });
 
 /**

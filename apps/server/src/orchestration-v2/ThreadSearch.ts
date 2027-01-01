@@ -42,6 +42,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "../config.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import { logFailureStreak } from "../failureStreak.ts";
 import { CURSOR_FILE, parseCursor } from "./EventLogCompaction.ts";
 import * as EventSink from "./EventSink.ts";
 import { hiddenChatMessage } from "./hiddenMessages.ts";
@@ -263,11 +264,16 @@ export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number
     m.role AS source, ${messageText(sql)} AS text,
     m.created_at AS "createdAt", m.updated_at AS "updatedAt", ${hiddenChatMessage(sql)} AS hidden
   FROM orchestration_v2_projection_messages m
-  CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
-  CROSS JOIN projection_projects p ON p.project_id = t.project_id
   WHERE m.rowid > ${cursor} AND m.streaming = 0 AND m.role IN ('user', 'assistant')
     AND m.message_id NOT GLOB ${boardNotePattern}
-    AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleSearchThread(sql)}
+    -- Check visibility by key. Joining here can build a Bloom filter from
+    -- every chat's JSON for each hundred-message batch.
+    AND EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_threads t
+      CROSS JOIN projection_projects p ON p.project_id = t.project_id
+      WHERE t.thread_id = m.thread_id
+        AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleSearchThread(sql)}
+    )
   ORDER BY m.rowid LIMIT ${BACKFILL_ROWS}
 `;
 
@@ -408,13 +414,24 @@ export const make = Effect.gen(function* () {
       Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(SearchActivityRow))),
       Effect.flatMap(([row]) => (row ? index.updateActivity(row) : Effect.void)),
     );
-  const buildSearchThreads = (rows: ReadonlyArray<SearchThreadRow>) =>
+  // A repository lookup can finish during startup's full read. Its notification
+  // needn't reopen every chat if the index already has that identity (including
+  // no repository). A partial update with a different identity invalidates the root.
+  type IndexedRepositories = Map<
+    string,
+    ProjectEnrichmentService.ProjectEnrichment["repositoryIdentity"]
+  >;
+  let indexedRepositories: IndexedRepositories = new Map();
+  const buildSearchThreads = (rows: ReadonlyArray<SearchThreadRow>, full?: IndexedRepositories) =>
     Effect.gen(function* () {
       const visible = rows.filter((t) => !isExcludedSearchThreadId(t.threadId));
       const repositoryByRoot = new Map<string, string[]>();
       if (Option.isSome(enrichment)) {
         for (const root of new Set(visible.map((row) => row.workspaceRoot))) {
           const { repositoryIdentity } = yield* enrichment.value.getAvailable(root);
+          full?.set(root, repositoryIdentity);
+          if (indexedRepositories.get(root) !== repositoryIdentity)
+            indexedRepositories.delete(root);
           if (repositoryIdentity) {
             repositoryByRoot.set(
               root,
@@ -460,9 +477,8 @@ export const make = Effect.gen(function* () {
       | { readonly kind: "threads"; readonly threadIds: ReadonlyArray<string> }
       | { readonly kind: "projects"; readonly projectIds: ReadonlyArray<string> }
       | { readonly kind: "workspaceRoots"; readonly workspaceRoots: ReadonlyArray<string> },
-  ) =>
-    read(
-      sql`SELECT t.thread_id AS "threadId", t.project_id AS "projectId", t.title,
+  ) => {
+    const query = sql`SELECT t.thread_id AS "threadId", t.project_id AS "projectId", t.title,
         t.archived_at IS NOT NULL AS archived, ${searchActivityColumns(sql)},
         p.title AS projectTitle, p.workspace_root AS workspaceRoot,
         json_object(
@@ -488,8 +504,13 @@ export const make = Effect.gen(function* () {
                 ? sql`AND p.workspace_root IN ${sql.in(scope.workspaceRoots)}`
                 : sql``
         }
-        ${scope.kind === "all" ? sql`ORDER BY activityAt DESC` : sql``}`,
-    ).pipe(Effect.flatMap(decodeThreads));
+        ${scope.kind === "all" ? sql`ORDER BY activityAt DESC` : sql``}`;
+    // A plain statement gives up its reader slot as soon as it is sent. Reserve
+    // the worker during a full refresh so startup recovery can use another one.
+    return read(scope.kind === "all" ? sql.withTransaction(query) : query).pipe(
+      Effect.flatMap(decodeThreads),
+    );
+  };
   const applyThreadPatch = (
     visible: ReadonlyArray<SearchThreadRow>,
     searchThreads: Parameters<typeof index.syncThreads>[0],
@@ -545,9 +566,17 @@ export const make = Effect.gen(function* () {
       }
       yield* applyThreadPatch(visible, searchThreads, removed);
     });
-  const refreshWorkspaceRoots = (workspaceRoots: ReadonlyArray<string>) =>
+  const refreshWorkspaceRoots = (
+    changes: ReadonlyArray<ProjectEnrichmentService.ProjectEnrichmentChange>,
+  ) =>
     Effect.gen(function* () {
-      const targets = [...new Set(workspaceRoots)];
+      const roots = new Set<string>();
+      for (const { workspaceRoot, enrichment } of changes) {
+        if (indexedRepositories.get(workspaceRoot) !== enrichment.repositoryIdentity) {
+          roots.add(workspaceRoot);
+        }
+      }
+      const targets = [...roots];
       if (targets.length === 0) return;
       const rows = yield* selectThreadRows({ kind: "workspaceRoots", workspaceRoots: targets });
       const { visible, searchThreads } = yield* buildSearchThreads(rows);
@@ -556,8 +585,10 @@ export const make = Effect.gen(function* () {
   const refreshThreads = Effect.gen(function* () {
     const sequence = yield* latestSequence;
     const rows = yield* selectThreadRows({ kind: "all" });
-    const { visible, searchThreads } = yield* buildSearchThreads(rows);
+    const repositories: IndexedRepositories = new Map();
+    const { visible, searchThreads } = yield* buildSearchThreads(rows, repositories);
     yield* index.syncThreads(searchThreads);
+    indexedRepositories = repositories;
     const nextThreads = new Set(visible.map((t) => String(t.threadId)));
     if (repairSequence !== undefined)
       for (const id of nextThreads) if (!knownThreads.has(id)) restoredThreads.add(id);
@@ -615,6 +646,7 @@ export const make = Effect.gen(function* () {
     lastFullRefreshAt = undefined;
     savedProgress = "";
     knownThreads.clear();
+    indexedRepositories.clear();
     hiddenThreads.clear();
     threadProjectIds.clear();
     movedChats = new Map();
@@ -1200,6 +1232,7 @@ export const make = Effect.gen(function* () {
         fullRefreshSequence = undefined;
         lastFullRefreshAt = 0;
         knownThreads.clear();
+        indexedRepositories.clear();
         hiddenThreads.clear();
         threadProjectIds.clear();
         movedChats = new Map();
@@ -1242,12 +1275,9 @@ export const make = Effect.gen(function* () {
         yield* Stream.fromSubscription(changes).pipe(
           Stream.filter((change) => change.repositoryIdentityResolved),
           Stream.groupedWithin(256, Duration.millis(250)),
-          Stream.runForEach((batch) => {
-            const roots = [...new Set(batch.map((change) => change.workspaceRoot))];
-            return roots.length === 0
-              ? Effect.void
-              : mutex.withPermits(1)(refreshWorkspaceRoots(roots)).pipe(Effect.ignore);
-          }),
+          Stream.runForEach((batch) =>
+            mutex.withPermits(1)(refreshWorkspaceRoots(batch)).pipe(Effect.ignore),
+          ),
           Effect.forkScoped,
         );
       }
@@ -1266,8 +1296,12 @@ export const make = Effect.gen(function* () {
       // then: nothing tells when the processor has time again, or what a failed batch left behind.
       const rest = (signal: Queue.Dequeue<void>) =>
         Queue.take(signal).pipe(Effect.timeoutOption(IDLE_CHECK_INTERVAL));
+      const fillLogged = logFailureStreak("chat search could not read stored messages");
+      const embedLogged = logFailureStreak("chat search could not index by meaning");
+      const repairLogged = logFailureStreak("chat search could not catch up with changes");
       yield* Effect.forever(
         backfillBatch.pipe(
+          fillLogged,
           Effect.orElseSucceed(() => false),
           Effect.flatMap((more) => (more ? Effect.sleep("250 millis") : rest(fill))),
         ),
@@ -1277,6 +1311,7 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if ((yield* Clock.currentTimeMillis) - lastSearchAt >= SEARCH_QUIET_MS) {
             const [took, more] = yield* embedBatch.pipe(
+              embedLogged,
               Effect.orElseSucceed(() => false),
               Effect.timed,
             );
@@ -1295,7 +1330,7 @@ export const make = Effect.gen(function* () {
       // Startup scans repair persisted caches; subsequent passes visit only
       // messages changed since that scan and refresh project/thread visibility.
       yield* Effect.forever(
-        Effect.sleep("30 seconds").pipe(Effect.andThen(repair), Effect.ignore),
+        Effect.sleep("30 seconds").pipe(Effect.andThen(repair.pipe(repairLogged)), Effect.ignore),
       ).pipe(Effect.forkScoped);
     });
   return ThreadSearch.of({

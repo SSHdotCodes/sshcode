@@ -21,9 +21,12 @@ import type { RpcSession } from "./session.ts";
 
 // Only the server can check at the instant of the write. Older computers discard these
 // fields, so read again on the very socket about to send it, including on a replay.
-const checksEdits = (session: RpcSession) =>
+const checksEdits = (
+  session: RpcSession,
+  capability: "checkedEdits" | "checkedSettleUndo" = "checkedEdits",
+) =>
   session.initialConfig.pipe(
-    Effect.map((config) => config.environment.capabilities.checkedEdits === true),
+    Effect.map((config) => config.environment.capabilities[capability] === true),
     Effect.orElseSucceed(() => false),
   );
 
@@ -47,6 +50,20 @@ const checkWorkflow = Effect.fnUntraced(function* (
     });
 });
 
+const MAX_SENT_UNSETTLE_COMMANDS = 200;
+// Remember unsettle Undo commands that already passed the check, so a replay after a
+// lost reply can still reach the server receipt while a fresh Undo of an already-unsettled
+// chat is refused before restoring pins or snoozes.
+const sentUnsettleCommands = new Set<string>();
+function noteSentUnsettleCommand(commandId: string) {
+  if (sentUnsettleCommands.has(commandId)) return;
+  sentUnsettleCommands.add(commandId);
+  if (sentUnsettleCommands.size > MAX_SENT_UNSETTLE_COMMANDS) {
+    const oldest = sentUnsettleCommands.values().next().value;
+    if (oldest !== undefined) sentUnsettleCommands.delete(oldest);
+  }
+}
+
 export const legacyEditChecks: {
   readonly [Tag in EnvironmentUnaryRpcTag]?: (
     session: RpcSession,
@@ -54,34 +71,58 @@ export const legacyEditChecks: {
   ) => Effect.Effect<void, EnvironmentRpcFailure<Tag>>;
 } = {
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: Effect.fnUntraced(function* (session, input) {
-    if (
-      (input.type !== "thread.delete" && input.type !== "thread.unarchive") ||
-      input.expectedArchivedAt === undefined ||
-      (yield* checksEdits(session))
-    )
-      return;
     const refused = (message: string) =>
       new OrchestrationV2DispatchCommandError({
         commandId: input.commandId,
         commandType: input.type,
         message,
       });
+    if (
+      input.type !== "thread.delete" &&
+      input.type !== "thread.unarchive" &&
+      input.type !== "thread.unsettle"
+    )
+      return;
+    const undoSettle = input.type === "thread.unsettle";
+    const expected = undoSettle ? input.expectedSettledAt : input.expectedArchivedAt;
+    if (
+      expected === undefined ||
+      (yield* checksEdits(session, undoSettle ? "checkedSettleUndo" : "checkedEdits"))
+    )
+      return;
     const row = yield* session.client[ORCHESTRATION_V2_WS_METHODS.getThreadShell]({
       threadId: input.threadId,
     }).pipe(
       Effect.catchTags({
         OrchestrationV2GetShellSnapshotError: () =>
-          Effect.fail(refused("Could not check the archive. Try again.")),
+          Effect.fail(
+            refused(
+              undoSettle
+                ? "Could not check the chat. Try again."
+                : "Could not check the archive. Try again.",
+            ),
+          ),
       }),
     );
     // A retry must reach the command receipt even when the first send already took effect.
-    if (!row || row.deletedAt !== null || (input.type === "thread.unarchive" && !row.archivedAt))
-      return;
-    if (
-      !row.archivedAt ||
-      DateTime.toEpochMillis(row.archivedAt) !== DateTime.toEpochMillis(input.expectedArchivedAt)
-    )
-      return yield* refused("This chat changed. Check the archive and try again.");
+    if (!row || row.deletedAt !== null) return;
+    const current = undoSettle ? row.settledAt : row.archivedAt;
+    if (!current) {
+      if (input.type === "thread.unarchive") return;
+      if (undoSettle && sentUnsettleCommands.has(input.commandId)) return;
+      return yield* refused(
+        undoSettle
+          ? "This chat changed. Check it and try again."
+          : "This chat changed. Check the archive and try again.",
+      );
+    }
+    if (DateTime.toEpochMillis(current) !== DateTime.toEpochMillis(expected))
+      return yield* refused(
+        undoSettle
+          ? "This chat changed. Check it and try again."
+          : "This chat changed. Check the archive and try again.",
+      );
+    if (undoSettle) noteSentUnsettleCommand(input.commandId);
   }),
   [WS_METHODS.botsMutate]: Effect.fnUntraced(function* (session, input) {
     if (input.type !== "update" && input.type !== "delete") return;

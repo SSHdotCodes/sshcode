@@ -1,7 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Transcript reducer initialization is synchronous.
 import * as NodePath from "node:path";
 
-import type { AcpRegistrySettings } from "@t3tools/provider-acp-registry/settings";
+import {
+  type AcpRegistrySettings,
+  isKimiRegistryAgent,
+} from "@t3tools/provider-acp-registry/settings";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   tokenCount,
@@ -136,14 +139,15 @@ export const kimiUsageReader: ProviderUsageReader<AcpRegistrySettings, Path.Path
   provider: "kimi",
   format: kimiUsageFormat,
   directories: Effect.fn("kimiUsageReader.directories")(function* ({ config, environment }) {
-    if (config?.agentId !== "kimi") return [];
+    if (!isKimiRegistryAgent(config?.agentId)) return [];
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
-    // Kimi CLI 1.x keeps its history in KIMI_SHARE_DIR or ~/.kimi, Kimi Code 2.x in KIMI_CODE_HOME
-    // or ~/.kimi-code. The settings do not say which of them an instance runs.
-    const rawConfigured = [environment.KIMI_SHARE_DIR, environment.KIMI_CODE_HOME].flatMap(
-      (value) => (value?.trim() ? [value.trim()] : []),
-    );
+    // Only the older registry id can refer to Kimi CLI 1.x.
+    const legacy = config?.agentId === "kimi";
+    const rawConfigured = [
+      legacy ? environment.KIMI_SHARE_DIR : undefined,
+      environment.KIMI_CODE_HOME,
+    ].flatMap((value) => (value?.trim() ? [value.trim()] : []));
     const homes =
       rawConfigured.length > 0
         ? new Set(
@@ -152,7 +156,7 @@ export const kimiUsageReader: ProviderUsageReader<AcpRegistrySettings, Path.Path
               .filter((candidate) => path.isAbsolute(candidate) && !candidate.includes("\0"))
               .map((candidate) => path.normalize(candidate)),
           )
-        : [path.join(home, ".kimi"), path.join(home, ".kimi-code")];
+        : [...(legacy ? [path.join(home, ".kimi")] : []), path.join(home, ".kimi-code")];
     return Array.from(homes, (kimiHome) => ({
       dir: path.join(kimiHome, "sessions"),
       fileName: "wire.jsonl",

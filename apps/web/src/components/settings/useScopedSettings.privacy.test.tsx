@@ -1,13 +1,29 @@
 import { DEFAULT_SERVER_SETTINGS, EnvironmentId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { act } from "react";
 import { create } from "react-test-renderer";
-import { afterEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ toast: vi.fn(), save: vi.fn(), away: false }));
-vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast } }));
+const state = vi.hoisted(() => ({
+  toast: vi.fn().mockReturnValue("notice"),
+  close: vi.fn(),
+  save: vi.fn(),
+  away: false,
+  settings: new Map<string, unknown>(),
+}));
+vi.mock("../../state/server", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../state/server")>();
+  return {
+    ...original,
+    serverEnvironment: {
+      ...original.serverEnvironment,
+      settingsValueAtom: (id: string) => state.settings.get(id),
+    },
+  };
+});
+vi.mock("../ui/toast", () => ({ toastManager: { add: state.toast, close: state.close } }));
 vi.mock("../../hooks/usePendingSettings", () => ({ useSaveServerSettings: () => state.save }));
 vi.mock("../../state/session", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/session")>()),
@@ -43,6 +59,7 @@ import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
 } from "../../hooks/useSettings";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useUpdateScopedSettings } from "./useScopedSettings";
 
 function Probe() {
@@ -57,8 +74,13 @@ async function saveSetting() {
   await act(async () => view.unmount());
 }
 
+beforeEach(() => {
+  for (const id of ["one", "two"])
+    state.settings.set(id, Atom.make(DEFAULT_SERVER_SETTINGS).pipe(Atom.keepAlive));
+});
 afterEach(() => {
   state.away = false;
+  state.close.mockClear();
   state.toast.mockClear();
   __resetClientSettingsPersistenceForTests();
   vi.unstubAllGlobals();
@@ -114,4 +136,53 @@ it("names a computer that is away only while names are shown, also in a message 
       },
     },
   });
+});
+
+it("keeps a typed setting once for Copy, without showing it while names are hidden", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.save.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+  const words = "List tests first.\nMention the affected files.";
+  function Editor() {
+    const update = useUpdateScopedSettings((patch) => patch.reviewGuideInstructions);
+    return <button onClick={() => update({ reviewGuideInstructions: words })}>Save</button>;
+  }
+  let view!: ReturnType<typeof create>;
+  await act(async () => void (view = create(<Editor />)));
+  await act(async () => view.root.findByType("button").props.onClick());
+  await act(async () => view.unmount());
+  expect(state.toast).toHaveBeenCalledOnce();
+  const notice = state.toast.mock.calls[0]![0];
+  expect(notice.description).toContain(words);
+  expect(notice.timeout).toBe(0);
+  expect(notice.data.whenNamesHidden.description).not.toMatch(
+    /List tests|affected files|Real name/,
+  );
+  expect(notice.data.whenNamesHidden.description).toContain("Check the setting");
+});
+
+it("takes the notice with the typed words away once every computer shows them", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.save.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+  function Editor() {
+    const update = useUpdateScopedSettings((patch) => patch.reviewGuideInstructions);
+    return (
+      <button onClick={() => update({ reviewGuideInstructions: "Tests first." })}>Save</button>
+    );
+  }
+  let view!: ReturnType<typeof create>;
+  await act(async () => void (view = create(<Editor />)));
+  await act(async () => view.root.findByType("button").props.onClick());
+  await act(async () => view.unmount());
+  const arrives = async (id: string) => {
+    const atom = state.settings.get(id) as Atom.Writable<typeof DEFAULT_SERVER_SETTINGS>;
+    appAtomRegistry.set(atom, {
+      ...DEFAULT_SERVER_SETTINGS,
+      reviewGuideInstructions: "Tests first.",
+    });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  };
+  await arrives("one");
+  expect(state.close).not.toHaveBeenCalled();
+  await arrives("two");
+  expect(state.close).toHaveBeenCalledExactlyOnceWith("notice");
 });

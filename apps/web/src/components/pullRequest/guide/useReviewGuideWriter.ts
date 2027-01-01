@@ -70,6 +70,7 @@ export function useReviewGuideWriter({
           squashAtomCommandFailure(result),
           "Check the review guide model in Settings › Source control.",
         ),
+        data: { whenNamesHidden: { description: "Error details hidden." } },
       });
     }
   };

@@ -265,6 +265,7 @@ export const make = Effect.gen(function* () {
         previousPath: entry.previousPath,
         status: entry.status,
         oldId: shortId(entry.oldId),
+        gitId: entry.newId,
         newId: file.id,
         key: keyOf(shortId(entry.oldId), file.id, entry.path),
         settled: file.settled,
@@ -399,11 +400,19 @@ export const make = Effect.gen(function* () {
       for (const path of paths) chars += path.length;
       if (paths.size > MAX_PARTIAL_PATHS || chars > MAX_PARTIAL_PATH_CHARS) return null;
       const partial = yield* runDiff(
-        [...(searchRenames ? [] : ["--no-renames"]), "--numstat"],
+        [...(searchRenames ? [] : ["--no-renames"]), "--raw", "--no-abbrev", "--numstat"],
         [...paths].map(literalPathspec),
       );
       if (partial.exitCode !== 0) return null;
-      for (const file of parseReviewNumstat(partial.stdout)) found.set(file.path, file);
+      // A save or checkout between the two Git reads would cache the new counts under
+      // the earlier blob, even for other worktrees. Count everything together then.
+      const counted = parseRawDiff(partial.stdout);
+      for (const entry of counted.entries) {
+        // Rename detection can fill in a missing ID for a working file keyed by stat.
+        const earlier = byPath.get(entry.path);
+        if (!earlier || (!isZeros(earlier.gitId) && entry.newId !== earlier.gitId)) return null;
+      }
+      for (const file of parseReviewNumstat(counted.numstat)) found.set(file.path, file);
       for (const path of uncounted) if (!found.has(path)) return null;
       // Files outside this read may only be left out while the known renames still hold.
       if (searchRenames) {

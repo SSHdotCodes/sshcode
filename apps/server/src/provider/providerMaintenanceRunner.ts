@@ -1,5 +1,6 @@
 import {
   HarnessUpdateDeferredError,
+  healsByItself,
   installRelease,
   lastUpdate,
   recoverUpdate,
@@ -20,6 +21,10 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
@@ -50,6 +55,7 @@ import {
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import { ScheduledCatalogRefresh } from "@t3tools/provider-core/server/managedProvider";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import type { ProviderInstallation } from "@t3tools/provider-core/server/maintenance";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 
@@ -298,25 +304,41 @@ function isStillInstalled(provider: ServerProvider): boolean {
   return provider.installed;
 }
 
-export function checkedState(record: RecordOfUpdate, name: string): ServerProviderUpdateState {
+const UNREADABLE_RECORD =
+  "SSHCode couldn't read the last update record. Check the installation before updating again.";
+const TRIED_AGAIN = / and is tried again later$/;
+/** `automatic`: SSHCode installs this agent's updates by itself, so it also comes back to this one. */
+export function checkedState(
+  record: RecordOfUpdate,
+  name: string,
+  automatic = false,
+): ServerProviderUpdateState {
   const { phase, at, from, to } = record;
   const ok = phase === "updated" || phase === "undone";
   const proof = sourceCheckLabel(record);
   // The recorded cause beats a generic guess: a refused stage is not always a bad signature.
-  const because = record.reason ? `: ${record.reason.replace(/\.$/, "")}.` : ".";
+  const reason = record.reason?.replace(/\.$/, "").replace(TRIED_AGAIN, automatic ? "$&" : "");
+  const because = reason ? `: ${reason}.` : ".";
+  const next = !automatic
+    ? "."
+    : !record.retryFetch
+      ? " until the next version."
+      : /again/.test(reason ?? "")
+        ? "."
+        : ". SSHCode tries again by itself.";
   const message =
     phase === "updated"
       ? `Updated ${name} to ${to}${proof ? " · " + proof : ""}`
       : phase === "undone"
         ? `Restored ${name} ${from}`
         : phase === "restored"
-          ? `${name} ${to} failed verification${because} Restored ${from}.`
+          ? `${name} ${to} failed verification${because} Restored ${from}${next}`
           : phase === "failed" && record.reason
-            ? `Couldn't install ${name} ${to}${because} Kept ${from}.`
+            ? `Couldn't install ${name} ${to}${because} Kept ${from}${next}`
             : record.sourceRefused
-              ? `Couldn’t verify the source or signing identity for ${name} ${to}. Kept ${from}.`
+              ? `Couldn’t verify the source or signing identity for ${name} ${to}. Kept ${from}${next}`
               : phase === "failed"
-                ? `Couldn't install ${name} ${to}. Kept ${from}.`
+                ? `Couldn't install ${name} ${to}. Kept ${from}${next}`
                 : `Could not verify ${name} after the update${because} Check the installation.`;
   return {
     status: ok ? "succeeded" : "failed",
@@ -497,6 +519,23 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       });
     }
 
+    const lastRecord = (installation: ProviderInstallation) =>
+      Effect.tryPromise({
+        try: () => lastUpdate(installation),
+        catch: (cause) =>
+          new ProviderMaintenanceCommandError({
+            message: UNREADABLE_RECORD,
+            cause,
+          }),
+      });
+    // Read before this request may have to wait for another account's update of the same program.
+    const lastWhenAsked = update.installation
+      ? yield* lastRecord(update.installation).pipe(
+          Effect.map((record) => record?.id),
+          Effect.orElseSucceed(() => undefined),
+        )
+      : undefined;
+
     const setUpdateState = (state: ServerProviderUpdateState | null) =>
       providerRegistry.setProviderMaintenanceActionState({
         instanceId,
@@ -561,6 +600,15 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 installation.root !== update.installation.root ||
                 installation.key !== update.installation.key)
             ) {
+              if (undoId)
+                return yield* finish(
+                  makeUpdateState({
+                    status: "failed",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: "The installation changed. This update can no longer be undone.",
+                  }),
+                );
               // Accounts that share one install (e.g. two accounts on one CLI) are updated one after
               // the other: the first one's update replaced it. Current now means done.
               const { verifiedProviders } = yield* verifyRefreshedProvider(
@@ -583,9 +631,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                 }),
               );
             }
-            const name =
-              (yield* providerRegistry.getProviders).find((p) => p.instanceId === instanceId)
-                ?.displayName ?? provider;
+            const self = providerRegistry.getProviders.pipe(
+              Effect.map((all) => all.find((p) => p.instanceId === instanceId)),
+            );
+            const name = (yield* self)?.displayName ?? provider;
             const publish = (record: RecordOfUpdate) =>
               Effect.gen(function* () {
                 const checked = yield* providerRegistry
@@ -601,15 +650,18 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   );
                 yield* refreshModels(instanceId);
                 // The regular check brings the other accounts on this program along by itself.
-                if (!automatic) yield* refreshSiblings;
-                return yield* finish({ ...checkedState(record, name), startedAt });
+                if (!automatic) yield* refreshSiblings(record).pipe(Effect.ignoreCause);
+                const updatesItself = (yield* self)?.automaticUpdates === true;
+                if ((automatic || recoverId) && updatesItself && healsByItself(record))
+                  return { providers: yield* setUpdateState(null) };
+                return yield* finish({ ...checkedState(record, name, updatesItself), startedAt });
               });
             const refreshModels = (id: ProviderInstanceId) =>
               providerRegistry.refreshHarnessModels
                 ? providerRegistry.refreshHarnessModels(id)
                 : providerRegistry.refreshInstance(id).pipe(Effect.ignore);
             /** Their cards show the new version now, and its models as soon as they are read. */
-            const refreshSiblings = Effect.gen(function* () {
+            const refreshSiblings = Effect.fnUntraced(function* (record: RecordOfUpdate) {
               for (const sibling of yield* providerRegistry.getProviders) {
                 if (
                   sibling.instanceId === instanceId ||
@@ -624,6 +676,19 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   );
                 const shared = theirs.update?.installation;
                 if (!shared || shared.entry !== installation?.entry) continue;
+                // The same Undo on another account was just consumed or superseded.
+                if (
+                  sibling.updateState?.undoId &&
+                  (record.phase !== "updated" || sibling.updateState.undoId !== record.id)
+                )
+                  yield* providerRegistry.setProviderMaintenanceActionState({
+                    instanceId: sibling.instanceId,
+                    action: "update",
+                    state:
+                      record.phase === "updated"
+                        ? checkedState(record, sibling.displayName ?? provider)
+                        : null,
+                  });
                 if (providerRegistry.noteRelease)
                   yield* providerRegistry.noteRelease(
                     sibling.instanceId,
@@ -635,19 +700,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   Effect.forkIn(serviceScope),
                 );
               }
-            }).pipe(Effect.ignoreCause);
+            });
             // A cut switch can look current even when the new program cannot start. Finish it
             // first. Recovery may change the selected version, invalidating this request's Undo base.
-            const last = installation
-              ? yield* Effect.tryPromise({
-                  try: () => lastUpdate(installation),
-                  catch: (cause) =>
-                    new ProviderMaintenanceCommandError({
-                      message: "Could not read the last update. Check the installation.",
-                      cause,
-                    }),
-                })
-              : undefined;
+            const last = installation ? yield* lastRecord(installation) : undefined;
             if (recoverId || last?.phase === "checking" || last?.phase === "blocked") {
               if (!installation)
                 return yield* finish(
@@ -786,12 +842,18 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   }),
                 );
               }
-              if (
-                !previousVersion ||
-                !candidateVersion ||
-                targetVersion ||
-                !isNewRelease(fresh, previousVersion, candidateVersion)
-              ) {
+              if (!previousVersion || !candidateVersion)
+                return yield* finish(
+                  makeUpdateState({
+                    status: "failed",
+                    startedAt,
+                    finishedAt: yield* nowIso,
+                    message: !previousVersion
+                      ? "SSHCode couldn't check the installed version. Check the installation."
+                      : "SSHCode couldn't check the latest version. Try again later.",
+                  }),
+                );
+              if (targetVersion || !isNewRelease(fresh, previousVersion, candidateVersion)) {
                 return yield* finish(
                   makeUpdateState({
                     status: "unchanged",
@@ -801,6 +863,15 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   }),
                 );
               }
+              // Another account asked for the same release, and it failed while this request waited.
+              if (
+                !automatic &&
+                last &&
+                last.id !== lastWhenAsked &&
+                last.to === candidateVersion &&
+                (last.phase === "failed" || last.phase === "restored")
+              )
+                return yield* publish(last);
               yield* setRunningMessage(`Checking ${name} ${candidateVersion}`);
               // A skipped release was logged when it failed.
               if (automatic && last && skipRelease(last, candidateVersion))
@@ -1149,9 +1220,41 @@ export const checkInstalledHarnesses = (
         // An interrupted activation may itself be why this provider is offline.
         // Recover its previous launcher before considering a publisher update.
         const update = capabilities.update;
-        const record = update?.installation
-          ? yield* Effect.tryPromise(() => lastUpdate(update.installation!))
+        const installation = update?.installation;
+        const record = installation
+          ? yield* Effect.tryPromise(() => lastUpdate(installation)).pipe(
+              Effect.tapError(() =>
+                Effect.gen(function* () {
+                  // One damaged receipt can block every account on this installation.
+                  if (seen.has(installation.entry)) return;
+                  seen.add(installation.entry);
+                  const state = provider.updateState;
+                  if (
+                    state?.message === UNREADABLE_RECORD ||
+                    state?.status === "running" ||
+                    state?.status === "queued"
+                  )
+                    return;
+                  yield* registry.setProviderMaintenanceActionState({
+                    instanceId: id,
+                    action: "update",
+                    state: makeUpdateState({
+                      status: "failed",
+                      startedAt: null,
+                      finishedAt: yield* nowIso,
+                      message: UNREADABLE_RECORD,
+                    }),
+                  });
+                }),
+              ),
+            )
           : undefined;
+        if (provider.updateState?.message === UNREADABLE_RECORD)
+          yield* registry.setProviderMaintenanceActionState({
+            instanceId: id,
+            action: "update",
+            state: null,
+          });
         if (record?.phase === "checking" || record?.phase === "blocked") {
           yield* runner.updateProvider({
             provider: provider.driver,
@@ -1188,6 +1291,7 @@ export const checkInstalledHarnesses = (
         if (!update?.installation) return;
         if (
           stands &&
+          !(automatic && healsByItself(record)) &&
           told?.status !== "running" &&
           told?.status !== "queued" &&
           told?.finishedAt !== record.at
@@ -1195,7 +1299,7 @@ export const checkInstalledHarnesses = (
           yield* registry.setProviderMaintenanceActionState({
             instanceId: id,
             action: "update",
-            state: checkedState(record, provider.displayName ?? provider.driver),
+            state: checkedState(record, provider.displayName ?? provider.driver, automatic),
           });
         }
         if (
@@ -1247,7 +1351,14 @@ export const checkInstalledHarnesses = (
               yield* registry.noteRelease(sibling.instanceId, other, latest);
           }
         }
-      }).pipe(Effect.catchCause(() => Effect.logDebug("Couldn't check one installed harness.")));
+      }).pipe(
+        // The others go on. Without this line, one that never gets updates looks like one that is current.
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : Effect.logWarning("Could not check an agent for updates", { instanceId: id, cause }),
+        ),
+      );
     }
     return deferred;
   });
@@ -1305,6 +1416,58 @@ export const refreshHarnessCatalogs = (
     }
   });
 
-/** One server lifetime. The caller also gives this exact runner to every
- * Settings session, so manual and unattended requests share the install lock. */
-export const startAutoUpdates = (runner: ProviderMaintenanceRunnerShape) => Effect.void;
+/** Check for releases in the Mac app. Only a manual request can install a new version. */
+export const startProviderUpdateChecks = (runner: ProviderMaintenanceRunnerShape) =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    if (
+      config.mode !== "desktop" ||
+      config.devUrl ||
+      (yield* HostProcess.Platform) !== "darwin" ||
+      (yield* HostProcess.Environment).T3CODE_QA_SANDBOX
+    )
+      return;
+    const registry = yield* ProviderRegistry.ProviderRegistry;
+    const manifest = yield* ModelManifest.ModelManifest;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const enabled = settings.getSettings.pipe(
+      Effect.map((s) => s.enableProviderUpdateChecks !== false),
+      Effect.orElseSucceed(() => false),
+    );
+    const releases = observeHarnessReleases();
+    const options = {
+      enabled,
+      automatic: Effect.succeed(false),
+      observeRelease: releases.note,
+    };
+    const pass = Effect.gen(function* () {
+      if (!(yield* enabled)) return;
+      yield* manifest.forceRefresh;
+      const refreshed = new Set<ProviderInstanceId>();
+      yield* checkInstalledHarnesses(registry, runner, { ...options, refreshed });
+      const released = releases.changed();
+      if (yield* enabled) yield* refreshHarnessCatalogs(registry, refreshed);
+      if (released && (yield* enabled)) {
+        // A new release can be followed by related SDK releases. Check once more.
+        yield* checkInstalledHarnesses(registry, runner, options);
+        releases.changed();
+      }
+      if (registry.refreshModelMetadata && (yield* enabled)) yield* registry.refreshModelMetadata;
+    });
+    // Use elapsed time so a clock correction cannot postpone the next check.
+    const elapsedMs = Clock.monotonicTimeNanos.pipe(Effect.map((ns) => Number(ns / 1_000_000n)));
+    yield* Effect.gen(function* () {
+      yield* Effect.sleep("30 seconds");
+      while (true) {
+        const due = (yield* elapsedMs) + harnessCheckInterval;
+        yield* pass.pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : Effect.logWarning("The regular check of the agents broke off", { cause }),
+          ),
+        );
+        yield* Effect.sleep(Math.max(1000, due - (yield* elapsedMs)));
+      }
+    }).pipe(Effect.forkScoped);
+  });

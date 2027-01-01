@@ -37,6 +37,7 @@ import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
@@ -613,7 +614,31 @@ describe("UsageService", () => {
           }
         }
         const service = yield* UsageService.make;
-        const summary = yield* service.readSummary(WINDOW);
+        const reads: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+        const observe: Statement.Transformer = (statement) =>
+          Effect.gen(function* () {
+            const compiled = statement.compile();
+            if (compiled[0].includes("FROM orchestration_v2_projection_run_attempts a")) {
+              // A transaction keeps the busy worker from taking a chat read behind this scan.
+              assert.isTrue(Option.isSome(yield* Effect.serviceOption(sql.transactionService)));
+              reads.push(compiled);
+            }
+            return statement;
+          });
+        const summary = yield* service
+          .readSummary(WINDOW)
+          .pipe(Effect.provideService(Statement.CurrentTransformer, observe));
+        // The session on an attempt is usually complete. Only fallbacks should
+        // visit provider threads or read a run outside the account index.
+        const [read] = reads;
+        assert.isDefined(read);
+        const plan = yield* sql.unsafe<{ detail: string }>(
+          `EXPLAIN QUERY PLAN ${read[0]}`,
+          read[1],
+        );
+        const steps = plan.map((row) => row.detail).join("\n");
+        assert.notInclude(steps, "LEFT-JOIN");
+        assert.include(steps, "SEARCH r USING INDEX orchestration_v2_projection_runs_instance_idx");
         const merged = mergeUsage(
           [{ environmentId: EnvironmentId.make("test"), label: "Test", summary }],
           USAGE_CONTRACT_VERSION,
@@ -727,7 +752,11 @@ describe("UsageService", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("asks for prices once a minute while they cannot be reached, not on every read", () =>
+  it.effect.each([
+    { answer: "nothing", offline: () => new Response("", { status: 503 }) },
+    // Their file in another shape, or something else that answers in their place.
+    { answer: "no prices", offline: () => Response.json({ models: [] }) },
+  ])("asks for prices once a minute while it gets $answer, not on every read", ({ offline }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
       const { transcript, settings, home } = yield* setup;
@@ -749,7 +778,7 @@ describe("UsageService", () => {
                   ? Response.json({
                       "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
                     })
-                  : new Response("", { status: 503 }),
+                  : offline(),
               );
             }),
           ),
@@ -762,8 +791,8 @@ describe("UsageService", () => {
       // A day later, without internet. Each try can take ten seconds, and reads wait in line for it.
       online = false;
       yield* TestClock.adjust(Duration.hours(25));
-      const offline = yield* service.readSummary(WINDOW);
-      assert.strictEqual(offline.pricing.status, "cached");
+      const later = yield* service.readSummary(WINDOW);
+      assert.strictEqual(later.pricing.status, "cached");
       yield* service.readSummary(NARROW_WINDOW);
       yield* service.readThreadRecords;
       assert.strictEqual(requests, 2);
@@ -3764,7 +3793,8 @@ describe("UsageService", () => {
       assert.strictEqual(scans, 1);
 
       yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
-      yield* TestClock.adjust("16 seconds");
+      // Past the minute in which a price table without prices is not asked for again.
+      yield* TestClock.adjust("61 seconds");
       const stale = yield* service.readSummary(WINDOW, options);
       assert.strictEqual(stale.readAt, original.readAt);
       assert.strictEqual(totalOutputTokens(stale), 5);
@@ -3935,8 +3965,9 @@ describe("UsageService", () => {
       assert.strictEqual(ratesFetches, 1);
 
       // A later request is fresh work again, not a stale cached answer.
-      yield* service.readSummary(WINDOW);
-      assert.strictEqual(ratesFetches, 2);
+      yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+      assert.strictEqual(totalOutputTokens(first), 5);
+      assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
     }).pipe(Effect.scoped),
   );
 

@@ -11,6 +11,7 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { useDiffPanelStore, selectThreadDiffPanelSelection } from "../diffPanelStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import type { TurnDiffSummary } from "../types";
+import { Dialog, DialogPopup, DialogTrigger } from "./ui/dialog";
 
 const environmentId = EnvironmentId.make("environment");
 const threadId = ThreadId.make("thread");
@@ -155,7 +156,14 @@ vi.mock("../state/query", () => {
   };
 });
 vi.mock("./GitActionsControl", () => ({
-  default: ({ gitCwd }: { gitCwd: string }) => <button type="button">Commit in {gitCwd}</button>,
+  default: ({ gitCwd }: { gitCwd: string }) => (
+    <Dialog>
+      <DialogTrigger>Commit in {gitCwd}</DialogTrigger>
+      <DialogPopup aria-label="Commit">
+        <textarea aria-label="Commit message" />
+      </DialogPopup>
+    </Dialog>
+  ),
 }));
 vi.mock("../state/use-atom-command", () => ({ useAtomCommand: () => async () => ({}) }));
 
@@ -320,25 +328,43 @@ it("follows the Changes count and branch when another program edits the checkout
   expect(button("Comment on other.ts")).toBeDefined();
 });
 
+const showWithGitActions = (showGitActions: boolean) =>
+  act(async () =>
+    root.render(
+      <DiffPanel
+        composerDraftTarget={threadRef}
+        workspaceMutationId={null}
+        visible
+        showGitActions={showGitActions}
+      />,
+    ),
+  );
+
+it("keeps an open commit dialog when a wider chat takes back the Git controls", async () => {
+  page.changes = patch("a.ts", "one");
+  page.files = [{ path: "a.ts", previousPath: null, additions: 1, deletions: 0 }];
+  await showWithGitActions(true);
+  await click("Commit in /w");
+  const message = document.querySelector<HTMLTextAreaElement>('[aria-label="Commit message"]')!;
+  message.value = "Save this";
+  await act(async () => message.focus());
+  await showWithGitActions(false);
+  expect(document.activeElement === message).toBe(true);
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>('[data-slot="dialog-close"]')!.click(),
+  );
+  expect(button("Commit in /w")).toBeUndefined();
+  expect(message.isConnected).toBe(false);
+});
+
 it("can commit what it shows, but not the changes of one turn", async () => {
   page.changes = patch("a.ts", "one");
   page.files = [{ path: "a.ts", previousPath: null, additions: 1, deletions: 0 }];
   page.turns = [turn(1)];
   page.turnDiffs = { 1: patch("a.ts", "one") };
-  const open = (showGitActions: boolean) =>
-    act(async () =>
-      root.render(
-        <DiffPanel
-          composerDraftTarget={threadRef}
-          workspaceMutationId={null}
-          visible
-          showGitActions={showGitActions}
-        />,
-      ),
-    );
-  await open(false);
+  await showWithGitActions(false);
   expect(button("Commit in /w")).toBeUndefined();
-  await open(true);
+  await showWithGitActions(true);
   expect(button("Commit in /w")).toBeDefined();
   const { selectTurn } = useDiffPanelStore.getState();
   await act(async () => selectTurn(threadRef, RunId.make("run-1")));

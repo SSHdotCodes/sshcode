@@ -55,6 +55,25 @@ export function trimAsciiWhitespace(value: string): string {
   return end - start === value.length ? value : value.slice(start, end);
 }
 
+const isNonBlankGitRefName = Schema.makeFilter(
+  (value: string) => trimAsciiWhitespace(value).length > 0,
+  {
+    expected: "a non-blank string",
+    toJsonSchema: () => [{ minLength: 1 }, true],
+    arbitraryConstraint: { minLength: 1 },
+  },
+);
+/** A branch, ref or remote name. Unlike `TrimmedNonEmptyString`, it keeps Unicode whitespace. */
+export const GitRefName = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.String,
+    SchemaTransformation.transformEffect({
+      decode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+      encode: (value) => Effect.succeed(trimAsciiWhitespace(value)),
+    }),
+  ),
+).check(isNonBlankGitRefName);
+
 export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));

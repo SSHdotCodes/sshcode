@@ -564,6 +564,11 @@ describe("orchestration V2 wire projection", () => {
     expect(projected).not.toHaveProperty("output");
     expect(projected).toMatchObject({ outputIndicatesFailure: true });
     expect(projectTurnItemForWire(projected)).toEqual(projected);
+    const quoted = { ...item, input: "cat build.log", outputIndicatesFailure: false };
+    expect(projectTurnItemForWire(quoted)).toMatchObject({ outputIndicatesFailure: false });
+    expect(projectTurnItemForWire({ ...quoted, exitCode: 2 })).toMatchObject({
+      outputIndicatesFailure: true,
+    });
     expect(projectTurnItemForWire({ ...item, output: "", exitCode: 2 })).toMatchObject({
       outputIndicatesFailure: true,
       exitCode: 2,

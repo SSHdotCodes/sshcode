@@ -9,6 +9,7 @@ import {
   AuthSourceControlWriteScope,
   sessionGrantsScope,
 } from "@t3tools/contracts";
+import type { McpApp } from "./mcpApps";
 
 /** This is a UI gate. The existing server commands still authorize every change and approval. */
 export function resolveMcpGate(input: {
@@ -78,6 +79,13 @@ export function suggestedMcpAccess(
     signIn.requestedAt < preference.expiresAt
     ? preference.access
     : "approval-required";
+}
+
+/** The server supplies URL.host. Strip its port, then compare the whole hostname. */
+export function mcpDestinationMismatch(app: McpApp, destination: string): boolean {
+  if (app.expectedDestinations === undefined) return false;
+  const hostname = destination.replace(/:\d+$/, "").toLowerCase();
+  return !app.expectedDestinations.includes(hostname);
 }
 
 /** Owner approval alone is not a completed OAuth login; wait for a newly issued MCP session. */

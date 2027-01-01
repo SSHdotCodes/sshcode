@@ -54,6 +54,21 @@ describe("chat composer connection notice", () => {
     onOpenConnections: vi.fn(),
   });
 
+  it("keeps the start of an outage clear on an open chat after midnight", async () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 31, 23, 59, 50) });
+    try {
+      const input = failed("unreachable");
+      input.issue.since = new Date(2026, 11, 31, 23, 42).getTime();
+      expect(await show(<EnvironmentRecoveryScreen {...input} />)).toContain("Since 11:42 PM");
+      await act(() => {
+        vi.advanceTimersByTime(20_000);
+      });
+      expect(container.textContent).toContain("Since Dec 31, 2026, 11:42 PM");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("names T3 Connect only for a known service failure and explains the saved copy", async () => {
     const input = failed("relay");
     const item = environmentRecoveryBannerItem(input)!;

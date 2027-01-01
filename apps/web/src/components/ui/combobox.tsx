@@ -4,6 +4,7 @@ import { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import { ChevronsUpDownIcon, SearchIcon, XIcon } from "lucide-react";
 import * as React from "react";
 
+import { PopupPortalRef } from "~/lib/popupLayout";
 import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { Input } from "~/components/ui/input";
@@ -177,7 +178,7 @@ function ComboboxPopup({
 
   const viewHidden = useKeptViewHidden();
   return (
-    <ComboboxPrimitive.Portal hidden={viewHidden}>
+    <ComboboxPrimitive.Portal ref={React.use(PopupPortalRef)} hidden={viewHidden}>
       <ComboboxPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

@@ -1,4 +1,6 @@
-import { localDateTimeFormatter } from "@t3tools/shared/dayTime";
+import { localDateTimeFormatter, localShortDateFormatter } from "@t3tools/shared/dayTime";
+import { useState } from "react";
+import { useTodayStartMs } from "../../hooks/useNowMinute";
 
 // Made on first use, so settings times follow the viewer's time zone at that moment.
 let settingsTimeFormat: Intl.DateTimeFormat | undefined;
@@ -21,10 +23,19 @@ export function formatSettingsTime(value: string): string {
 
 const time = { hour: "numeric", minute: "2-digit", hour12: true } as const;
 const connectionTime = localDateTimeFormatter("en-US", time);
-const connectionDate = localDateTimeFormatter("en-US", { month: "short", day: "numeric", ...time });
+const connectionDate = localShortDateFormatter("en-US", time);
 
 /** A moment on the viewer's own clock: "6:44 PM" today, "Dec 26, 6:44 PM" for another day. */
 export function formatConnectionTime(ms: number, now = Date.now()): string {
-  const today = new Date(ms).toDateString() === new Date(now).toDateString();
-  return (today ? connectionTime : connectionDate).format(ms);
+  const date = new Date(ms);
+  const today = new Date(now);
+  return date.toDateString() === today.toDateString()
+    ? connectionTime.format(date)
+    : connectionDate(date, today.getFullYear());
+}
+
+/** A notice can stay open for days while the computer is offline. */
+export function useFirstSeenTime() {
+  const [noticedAt] = useState(Date.now);
+  return formatConnectionTime(noticedAt, useTodayStartMs());
 }

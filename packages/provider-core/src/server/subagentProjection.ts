@@ -87,8 +87,15 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
+  // A pinned lead, and the replies pinned in it, say nothing about this chat.
+  const {
+    pinnedAt: _pinnedAt,
+    pinOrderKey: _pinOrderKey,
+    pinnedMessages: _pinnedMessages,
+    ...lead
+  } = threadWithoutOwnState(input.parentThread);
   return {
-    ...threadWithoutOwnState(input.parentThread),
+    ...lead,
     // The lead's picture file is its own: a copied reference would let this chat's cleanup delete it.
     appearance: undefined,
     detectedPicture: undefined,

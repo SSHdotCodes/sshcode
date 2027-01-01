@@ -167,14 +167,15 @@ export function ComposerEmojiMenu({
     if (!editor || disabled) return;
     const range = pickerOpen ? pickerSelection.current : trigger;
     if (!range) return;
+    const docSize = editor.state.doc.content.size;
+    const target =
+      range.from >= 0 && range.from <= range.to && range.to <= docSize
+        ? { from: range.from, to: range.to }
+        : { from: editor.state.selection.from, to: editor.state.selection.to };
     setRecents(rememberEmoji(emojiName(entry)));
     setPickerOpen(false);
     setTrigger(null);
-    editor
-      .chain()
-      .focus()
-      .insertContentAt({ from: range.from, to: range.to }, { type: "text", text: entry[0] })
-      .run();
+    editor.chain().focus().insertContentAt(target, { type: "text", text: entry[0] }).run();
   };
   const onMenuKey = (event: KeyboardEvent | ReactKeyboardEvent) => {
     if (

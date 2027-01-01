@@ -79,6 +79,7 @@ import {
   TurnItemId,
   type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2StoredEvent,
   type WorkflowsError,
   type OrchestrationV2Subagent,
   type OrchestrationV2SubagentRole,
@@ -244,10 +245,13 @@ import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { subagentLabel } from "../orchestration-v2/NotificationMailbox.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { linkedSenderLabel } from "@t3tools/provider-core/server/linkedPeerText";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { forkParked } from "../serverActivation.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import {
@@ -269,6 +273,7 @@ import {
   requireAttachedChatOpen,
   requireOwnerAttachedChat,
   resolveTaskThreadReference,
+  sendFailure,
   LINKED_CREATE_THREAD_DENIED,
   LINKED_SCHEDULED_TASK_DENIED,
   LINKED_WEBHOOK_DENIED,
@@ -310,7 +315,9 @@ import { PROVIDER_DISABLED } from "./agentAnswers.ts";
 import { compactAge } from "./compactAge.ts";
 import {
   addHeldMessage,
+  heldBatches,
   combineHeldMessages,
+  clipsHeldText,
   HELD_PARENT_MESSAGE_MAX_WAIT,
   hasSteerableTurn,
   type HeldParentMessage,
@@ -329,8 +336,9 @@ const decodeTaskGrade = Schema.decodeUnknownOption(
 
 // How long startup waits for the settings that shape agent rules.
 const SETTINGS_SNAPSHOT_WAIT = Duration.seconds(5);
-const HELD_NOTICE =
-  "Delivery within 2m unless out of quota, then on the next turn. Restart loses held notes.";
+const heldNotice = (text: string) =>
+  (clipsHeldText(text) ? "Only the end fit. " : "") +
+  "Tries within 2m or next turn if out of quota.";
 const WORKFLOW_START = "workflow-start:";
 const REUSED_SEND_KEY =
   "clientRequestId already sent another message, so this one was not sent. Use a new one.";
@@ -579,6 +587,13 @@ const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManageme
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
 }
+
+/** The delegation has a receipt. Only the status lookup or wait failed. */
+const acceptedTaskUnavailable = (id: NodeId) =>
+  failure(
+    "orchestration_error",
+    `Accepted ${taskReference(id)}. Status unknown. Check task_status.`,
+  );
 
 export const delegateAsLead = (
   service: OrchestratorMcpServiceShape,
@@ -1733,6 +1748,7 @@ const make = Effect.gen(function* () {
   const localFiles = yield* LocalFiles.LocalFileAttachments;
   const createThreadLock = yield* KeyedLock.make<CommandId>();
   const questionLock = yield* KeyedLock.make<string>();
+  const sendCommandLock = yield* KeyedLock.make<CommandId>();
 
   // Settings' grading switch: off drops the rule from agent instructions and
   // ignores grades from clients that still have the field cached.
@@ -1788,16 +1804,25 @@ const make = Effect.gen(function* () {
     );
   }
 
-  // Subagent updates held for an idle parent, kept in memory: they are only
-  // progress notes, and each task's result still wakes the parent durably.
-  const heldByParent = new Map<ThreadId, ReadonlyArray<HeldParentMessage>>();
+  // The outbox owns accepted notes. These queues also include the batch awaiting
+  // confirmation, so a retry during a slow dispatch sees its original receipt.
+  const outbox = Option.getOrUndefined(yield* Effect.serviceOption(EffectOutbox.EffectOutboxV2));
+  const threadLocks = Option.getOrUndefined(
+    yield* Effect.serviceOption(ThreadCommandExecutor.ThreadCommandExecutor),
+  );
+  const heldId = (id: MessageId) => `effect:held-update:${id}`;
+  type WaitingNote = HeldParentMessage & { readonly due: number };
+  const heldByParent = new Map<ThreadId, ReadonlyArray<WaitingNote>>();
   const watchedParents = new Set<ThreadId>();
-  const sendingHeldByParent = new Map<ThreadId, ReadonlyMap<MessageId, HeldParentMessage>>();
   // Accepted held-message receipts keyed by requestNamespace (bounded LRU) so retries
   // carrying a fresh value-equal scope still deduplicate without unbounded growth.
   const MAX_ACCEPTED_HELD_NAMESPACES = 256;
   const MAX_ACCEPTED_HELD_PER_NAMESPACE = 128;
-  type AcceptedNote = { readonly targetId: ThreadId; readonly textDigest?: string };
+  type AcceptedNote = {
+    readonly targetId: ThreadId;
+    readonly textDigest?: string;
+    readonly direct?: Pick<OrchestratorMcpThreadSendResult, "delivery" | "runId" | "taskId">;
+  };
   const acceptedHeldByNamespace = new Map<string, Map<MessageId, AcceptedNote>>();
   // One-message-per-owner-attachment grants for linked chats, keyed by
   // callerThreadId + runId + ownerMessageId + target, bounded LRU.
@@ -1829,19 +1854,70 @@ const make = Effect.gen(function* () {
     crypto
       .digest("SHA-256", new TextEncoder().encode(encodeJsonText(message)))
       .pipe(Effect.map(Hex.encode), Effect.orDie);
-  const checkHeldRetry = (
+  // After a restart a delivered update has no in-memory receipt. Replay its
+  // original command instead of sending it again under a new batch ID.
+  const alreadyDispatched = (threadId: ThreadId, commandId: CommandId) =>
+    threadManagement
+      .withIntakeReceipt({ threadId, commandId, type: "message.dispatch" }, (accepted) =>
+        Effect.succeed(accepted),
+      )
+      .pipe(
+        Effect.mapError((error) =>
+          typeof error.cause === "string" && error.cause.includes("belongs to another thread")
+            ? failure("invalid_request", REUSED_SEND_KEY)
+            : threadManagementFailure(error),
+        ),
+      );
+  const findPendingHeld = (messageId: MessageId): HeldParentMessage | undefined => {
+    for (const messages of heldByParent.values()) {
+      const match = messages.find((message) => message.messageId === messageId);
+      if (match !== undefined) return match;
+    }
+    return undefined;
+  };
+  const checkHeldRetry = Effect.fnUntraced(function* (
     messageId: MessageId,
     { namespace, targetId, textDigest }: NonNullable<HeldParentMessage["receipt"]>,
-  ) => {
-    const pending =
-      sendingHeldByParent.get(targetId)?.get(messageId) ??
-      heldByParent.get(targetId)?.find((message) => message.messageId === messageId);
-    const accepted = acceptedHeldByNamespace.get(namespace)?.get(messageId);
-    const previous = pending?.receipt ?? (accepted?.targetId === targetId ? accepted : undefined);
+    held: OrchestratorMcpThreadSendResult,
+    text: string,
+  ) {
+    const pending = findPendingHeld(messageId);
+    let accepted = acceptedHeldByNamespace.get(namespace)?.get(messageId);
+    if (!pending && !accepted && outbox) {
+      const saved = yield* outbox
+        .get(heldId(messageId))
+        .pipe(Effect.mapError(threadManagementFailure));
+      if (Option.isSome(saved) && saved.value.request.type === "subagent-update.held") {
+        if (saved.value.status === "cancelled")
+          return yield* failure("thread_not_sendable", "The held note could not be delivered.");
+        if (saved.value.status === "succeeded") accepted = saved.value.request.message.receipt;
+      }
+    }
+    if (accepted !== undefined && accepted.targetId !== targetId)
+      return yield* failure("invalid_request", REUSED_SEND_KEY);
+    if (pending?.receipt !== undefined && pending.receipt.targetId !== targetId)
+      return yield* failure("invalid_request", REUSED_SEND_KEY);
+    const previous = accepted ?? pending?.receipt;
     if (previous?.textDigest !== undefined && previous.textDigest !== textDigest)
-      return Effect.fail(failure("invalid_request", REUSED_SEND_KEY));
-    return Effect.succeed(pending !== undefined || previous !== undefined);
-  };
+      return yield* failure("invalid_request", REUSED_SEND_KEY);
+    if (accepted === undefined) return pending ? held : undefined;
+    // Replay the delivery receipt, never an old run status or another two-minute promise.
+    return (
+      accepted.direct
+        ? {
+            threadId: targetId,
+            messageId,
+            ...accepted.direct,
+            status: null,
+            notice: "Already sent.",
+          }
+        : {
+            ...held,
+            notice:
+              "Already sent from held updates." + (clipsHeldText(text) ? " Only the end fit." : ""),
+          }
+    ) satisfies OrchestratorMcpThreadSendResult;
+  });
   const recordAcceptedHeldReceipt = (
     namespace: string,
     messageId: MessageId,
@@ -1876,65 +1952,80 @@ const make = Effect.gen(function* () {
     { runId: RunId; count: number }
   >();
 
+  const heldRetry = Schedule.min([Schedule.exponential("5 seconds"), Schedule.spaced("5 minutes")]);
   const isPermanentHeldParentError = (error: { readonly _tag: string }) =>
     error._tag === "ThreadManagementThreadNotFoundError" ||
-    error._tag === "ThreadManagementThreadArchivedError" ||
-    error._tag === "ThreadManagementProviderInstanceDisabledError";
+    error._tag === "OrchestratorThreadAboveModeLimitError";
+
+  /** A crash is tried again too: it would end the watcher, and with it every later note. */
+  const crashAsError = Effect.catchDefect((cause: unknown) =>
+    Effect.fail(new EffectOutbox.EffectOutboxError({ operation: "deliver-held", cause })),
+  );
+
+  /** The chat that leads a note's sender by now, where another one took that subagent over. */
+  const newLeadOf = (parentThreadId: ThreadId, note: HeldParentMessage) =>
+    Effect.gen(function* () {
+      const sender = yield* threadManagement.getThreadShell(note.senderThreadId);
+      if (sender === null || sender.lineage.parentEnvironmentId !== undefined) return null;
+      const leadId = sender.lineage.parentThreadId;
+      if (leadId == null || leadId === parentThreadId) return null;
+      const lead = yield* threadManagement.getThreadShell(leadId);
+      return lead === null || lead.deletedAt !== null
+        ? null
+        : { threadId: lead.id, projectId: lead.projectId };
+    });
+
+  /** Hands over the notes of subagents that another chat leads by now. */
+  const passOnHeld = (parentThreadId: ThreadId) =>
+    Effect.gen(function* () {
+      const leads = new Map<ThreadId, { threadId: ThreadId; projectId: ProjectId } | null>();
+      for (const message of heldByParent.get(parentThreadId) ?? []) {
+        const sender = message.senderThreadId;
+        if (!leads.has(sender)) leads.set(sender, yield* newLeadOf(parentThreadId, message));
+        const lead = leads.get(sender);
+        if (lead == null) continue;
+        // Saved for the new lead, it must also wait there: the next turn can interrupt this.
+        yield* Effect.gen(function* () {
+          if (outbox)
+            yield* outbox.groupHeldUpdates(
+              [heldId(message.messageId)],
+              lead.threadId,
+              message.commandId,
+              lead.projectId,
+            );
+          const rest = (heldByParent.get(parentThreadId) ?? []).filter(
+            (candidate) => candidate !== message,
+          );
+          if (rest.length === 0) heldByParent.delete(parentThreadId);
+          else heldByParent.set(parentThreadId, rest);
+          yield* watchNote(lead.threadId, { ...message, projectId: lead.projectId });
+        }).pipe(Effect.uninterruptible);
+      }
+    });
+
+  /** What changes who gets the held notes: a takeover, or the end of the lead. */
+  const changesLead = ({ event }: OrchestrationV2StoredEvent) =>
+    event.type === "thread.deleted" ||
+    (event.type === "turn-item.updated" &&
+      event.payload.type === "system_notice" &&
+      event.payload.movedSubagents !== undefined);
 
   const deliverHeld = (parentThreadId: ThreadId) =>
     Effect.gen(function* () {
-      // A subagent another chat took over since: its notes go to that chat instead.
-      const parentOf = new Map<ThreadId, { threadId: ThreadId; projectId: ProjectId } | null>();
-      for (const message of heldByParent.get(parentThreadId) ?? []) {
-        if (!parentOf.has(message.senderThreadId)) {
-          const sender = yield* threadManagement
-            .getThreadShell(message.senderThreadId)
-            .pipe(Effect.orElseSucceed(() => null));
-          const moved = sender?.lineage.parentThreadId;
-          const lead =
-            sender === null ||
-            moved == null ||
-            moved === parentThreadId ||
-            sender.lineage.parentEnvironmentId !== undefined
-              ? null
-              : yield* threadManagement
-                  .getThreadShell(moved)
-                  .pipe(Effect.orElseSucceed(() => null));
-          parentOf.set(
-            message.senderThreadId,
-            lead === null || lead.deletedAt !== null
-              ? null
-              : { threadId: lead.id, projectId: lead.projectId },
-          );
-        }
-        const lead = parentOf.get(message.senderThreadId);
-        if (lead == null) continue;
-        const rest = (heldByParent.get(parentThreadId) ?? []).filter(
-          (candidate) => candidate !== message,
-        );
-        if (rest.length === 0) heldByParent.delete(parentThreadId);
-        else heldByParent.set(parentThreadId, rest);
-        yield* holdForParent(lead.threadId, { ...message, projectId: lead.projectId });
-      }
+      yield* passOnHeld(parentThreadId);
       const held = heldByParent.get(parentThreadId) ?? [];
-      const members = new Map(held.map((message) => [message.messageId, message]));
-      sendingHeldByParent.set(parentThreadId, members);
-      const clearBatch = () => {
-        const remaining = (heldByParent.get(parentThreadId) ?? []).filter(
-          (message) => !members.has(message.messageId),
-        );
-        if (remaining.length === 0) heldByParent.delete(parentThreadId);
-        else heldByParent.set(parentThreadId, remaining);
-      };
-      yield* Effect.gen(function* () {
-        const delivery = yield* combineHeldMessages(parentThreadId, held).pipe(
+      for (const messages of heldBatches(held)) {
+        const delivery = yield* combineHeldMessages(parentThreadId, messages).pipe(
           Effect.provideService(Crypto.Crypto, crypto),
         );
-        if (delivery === null) return;
+        if (delivery === null) continue;
+        const ids = messages.map(({ messageId }) => heldId(messageId));
+        let commandId = delivery.commandId;
+        if (outbox) yield* outbox.groupHeldUpdates(ids, parentThreadId, commandId);
         const send = (mode: "auto" | "queue") =>
           threadManagement.sendToThread({
             projectId: delivery.projectId,
-            commandId: delivery.commandId,
+            commandId,
             threadId: parentThreadId,
             ...(delivery.senderThreadId === undefined
               ? {}
@@ -1948,48 +2039,128 @@ const make = Effect.gen(function* () {
           });
         // A held note was already accepted. Queue it if the parent opened a
         // question before delivery so it survives a long wait for the answer.
-        yield* Effect.suspend(() => send("auto")).pipe(
+        const dispatch = Effect.suspend(() => send("auto")).pipe(
           Effect.catchTags({ OrchestratorSteerBlockedByQuestionError: () => send("queue") }),
+        );
+        let tries = 0;
+        let refusals = 0;
+        /** "again" once the lead has to be looked at anew: nothing of this batch arrived. */
+        const attempt = Effect.gen(function* () {
+          const arrived = Effect.suspend(() => alreadyDispatched(parentThreadId, commandId));
+          if (tries++ > 0) {
+            if (yield* arrived) return true;
+            for (const message of new Map(messages.map((m) => [m.senderThreadId, m])).values())
+              if ((yield* newLeadOf(parentThreadId, message)) !== null) return "again";
+          }
+          while (true) {
+            const afterSequence = yield* threadManagement.getThreadEventSequence(parentThreadId);
+            // Read from before dispatch so even an immediate unarchive is seen.
+            const waitUntil = (eventType: "thread.unarchived" | "provider-turn.updated") =>
+              Effect.gen(function* () {
+                // The answer of an earlier try can be lost although the lead took the batch.
+                if (yield* arrived) return true;
+                yield* threadManagement
+                  .streamStoredEventsFrom({ threadId: parentThreadId, afterSequence })
+                  .pipe(
+                    Stream.filter(
+                      (stored) => stored.event.type === eventType || changesLead(stored),
+                    ),
+                    Stream.take(1),
+                    Stream.runDrain,
+                  );
+                return "again" as const;
+              });
+            const delivered = yield* dispatch.pipe(
+              Effect.as(true),
+              Effect.catchTags({
+                ThreadManagementThreadArchivedError: () => waitUntil("thread.unarchived"),
+                ThreadManagementProviderInstanceDisabledError: () =>
+                  waitUntil("provider-turn.updated"),
+                OrchestratorCommandPreviouslyRejectedError: () =>
+                  Effect.succeed("refused" as const),
+              }),
+            );
+            if (delivered !== "refused") return delivered;
+            // A refused command stays refused, also once its reason is gone: the lead was
+            // archived just then, or a read failed. It never arrived, so another one may.
+            commandId = CommandId.make(`${delivery.commandId}:again:${++refusals}`);
+            if (outbox) yield* outbox.groupHeldUpdates(ids, parentThreadId, commandId);
+          }
+        });
+        const delivered = yield* attempt.pipe(
+          crashAsError,
           Effect.tapError((error) =>
             isPermanentHeldParentError(error)
               ? Effect.void
               : Effect.logWarning("Retrying held subagent updates", { threadId: parentThreadId }),
           ),
           Effect.retry({
-            schedule: Schedule.spaced("5 seconds"),
-            times: 11,
+            schedule: heldRetry,
             while: (error) => !isPermanentHeldParentError(error),
           }),
+          Effect.catchTags({
+            ThreadManagementThreadNotFoundError: () => Effect.succeed(false),
+            OrchestratorThreadAboveModeLimitError: () => Effect.succeed(false),
+          }),
         );
-        // New updates can arrive during dispatch; acknowledge only this accepted batch.
-        for (const { receipt, messageId } of held) {
-          if (receipt) recordAcceptedHeldReceipt(receipt.namespace, messageId, receipt);
+        if (delivered === "again") return;
+        // New updates can arrive during dispatch; acknowledge only this accepted group.
+        if (delivered) {
+          for (const { receipt, messageId } of messages) {
+            if (receipt) recordAcceptedHeldReceipt(receipt.namespace, messageId, receipt);
+          }
         }
-      }).pipe(Effect.ensuring(Effect.sync(clearBatch)));
+        if (outbox)
+          yield* outbox
+            .settleHeldUpdates(ids, delivered)
+            .pipe(Effect.retry(Schedule.spaced("5 seconds")));
+        const members = new Set(messages.map((message) => message.messageId));
+        const remaining = (heldByParent.get(parentThreadId) ?? []).filter(
+          (message) => !members.has(message.messageId),
+        );
+        if (remaining.length === 0) heldByParent.delete(parentThreadId);
+        else heldByParent.set(parentThreadId, remaining);
+      }
     }).pipe(
-      Effect.ensuring(Effect.sync(() => sendingHeldByParent.delete(parentThreadId))),
-      Effect.catchCause((cause) =>
-        Effect.logWarning("delivering held subagent updates failed", {
-          threadId: parentThreadId,
-          cause,
-        }),
+      crashAsError,
+      Effect.tapError(() =>
+        Effect.logWarning("Retrying held subagent updates", { threadId: parentThreadId }),
       ),
+      Effect.retry(heldRetry),
     );
 
   // Check at the deadline: a parent can exhaust its quota while updates are held.
   // Only the next live turn should then flush the batch. A reset alone is not consent to resume.
-  const idleWake = (parentThreadId: ThreadId) =>
+  /** True once the lead is to be woken, false once its notes have to be looked at again. */
+  const idleWake = (parentThreadId: ThreadId, afterSequence: number) =>
     Effect.gen(function* () {
-      yield* Effect.sleep(HELD_PARENT_MESSAGE_MAX_WAIT);
+      const due = heldByParent.get(parentThreadId)?.[0]?.due;
+      if (due === undefined) return false;
+      const remaining = due - (yield* Clock.currentTimeMillis);
+      if (remaining > 0) yield* Effect.sleep(remaining);
       const parent = yield* threadManagement.getThreadShell(parentThreadId);
       if (
-        parent?.status === "failed" &&
-        parent.lastErrorClass === "usage_limit" &&
-        parent.usageLimitResetAt &&
-        Date.parse(parent.usageLimitResetAt) > (yield* Clock.currentTimeMillis)
-      ) {
-        return yield* Effect.never;
-      }
+        parent?.deletedAt !== null ||
+        parent.status !== "failed" ||
+        parent.lastErrorClass !== "usage_limit" ||
+        !parent.usageLimitResetAt ||
+        Date.parse(parent.usageLimitResetAt) <= (yield* Clock.currentTimeMillis)
+      )
+        return true;
+      yield* passOnHeld(parentThreadId);
+      if (!heldByParent.has(parentThreadId)) return false;
+      const events = (eventType: "turn-item.updated" | "thread.deleted") =>
+        threadManagement.streamStoredEventsFrom({
+          threadId: parentThreadId,
+          afterSequence,
+          eventType,
+        });
+      yield* Stream.merge(events("turn-item.updated"), events("thread.deleted")).pipe(
+        Stream.filter(changesLead),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      return false;
     });
 
   const watchParent = (parentThreadId: ThreadId) =>
@@ -2000,51 +2171,95 @@ const make = Effect.gen(function* () {
         "runs",
         "providerTurns",
       ]);
-      if (!hasSteerableTurn(parent)) {
-        yield* threadManagement
-          .streamStoredEventsFrom({
-            threadId: parentThreadId,
-            afterSequence,
-            eventType: "provider-turn.updated",
-          })
-          .pipe(
-            Stream.filter(
-              (stored) =>
-                stored.event.type === "provider-turn.updated" &&
-                stored.event.payload.status === "running",
-            ),
-            Stream.take(1),
-            Stream.runDrain,
-            Effect.raceFirst(idleWake(parentThreadId)),
-          );
-      }
+      if (hasSteerableTurn(parent)) return true;
+      return yield* threadManagement
+        .streamStoredEventsFrom({
+          threadId: parentThreadId,
+          afterSequence,
+          eventType: "provider-turn.updated",
+        })
+        .pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "provider-turn.updated" &&
+              stored.event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.as(true),
+          Effect.raceFirst(idleWake(parentThreadId, afterSequence)),
+        );
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("watching for a parent's next turn failed", {
           threadId: parentThreadId,
           cause,
-        }),
+        }).pipe(Effect.as(true)),
       ),
-      Effect.andThen(deliverHeld(parentThreadId)),
+      Effect.flatMap((wake) => (wake ? deliverHeld(parentThreadId) : Effect.void)),
     );
 
-  const holdForParent = (
-    parentThreadId: ThreadId,
-    message: HeldParentMessage,
-  ): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      heldByParent.set(
-        parentThreadId,
-        addHeldMessage(heldByParent.get(parentThreadId) ?? [], message),
-      );
-      if (watchedParents.has(parentThreadId)) return;
+  const startWatch = (parentThreadId: ThreadId): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (watchedParents.has(parentThreadId)) return Effect.void;
       watchedParents.add(parentThreadId);
-      yield* watchParent(parentThreadId).pipe(
+      return watchParent(parentThreadId).pipe(
         Effect.repeat({ while: () => heldByParent.has(parentThreadId) }),
-        Effect.ensuring(Effect.sync(() => watchedParents.delete(parentThreadId))),
+        // A note that came between the last look and here found this watcher still listed.
+        Effect.ensuring(
+          Effect.suspend(() => {
+            watchedParents.delete(parentThreadId);
+            return heldByParent.has(parentThreadId) ? startWatch(parentThreadId) : Effect.void;
+          }),
+        ),
         Effect.forkIn(layerScope),
       );
     });
+
+  const addWaiting = (parentThreadId: ThreadId, message: WaitingNote) => {
+    heldByParent.set(parentThreadId, [...(heldByParent.get(parentThreadId) ?? []), message]);
+  };
+
+  const watchNote = (parentThreadId: ThreadId, message: WaitingNote): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      addWaiting(parentThreadId, message);
+      return startWatch(parentThreadId);
+    });
+
+  const holdForParent = (parentThreadId: ThreadId, message: HeldParentMessage) => {
+    const hold = Effect.gen(function* () {
+      const note = addHeldMessage([], message)[0]!;
+      const availableAt = DateTime.addDuration(yield* DateTime.now, HELD_PARENT_MESSAGE_MAX_WAIT);
+      if (outbox) {
+        // Serialize acceptance with archiving and deletion of the lead.
+        const shell = yield* threadManagement.getThreadShell(parentThreadId);
+        if (
+          !shell ||
+          shell.deletedAt !== null ||
+          shell.archivedAt !== null ||
+          shell.movedTo ||
+          shell.moveImport
+        )
+          return yield* failure("thread_not_sendable", "This chat can no longer receive updates.");
+        yield* outbox.enqueue([
+          {
+            id: heldId(note.messageId),
+            threadId: parentThreadId,
+            commandId: note.commandId,
+            request: { type: "subagent-update.held", message: note },
+            availableAt,
+          },
+        ]);
+      }
+      yield* watchNote(parentThreadId, { ...note, due: DateTime.toEpochMillis(availableAt) });
+    }).pipe(
+      Effect.mapError((error) =>
+        error._tag === "OrchestratorMcpFailure" ? error : threadManagementFailure(error),
+      ),
+      Effect.uninterruptible,
+    );
+    return threadLocks ? threadLocks.withLock(parentThreadId, hold) : hold;
+  };
 
   /** A caller-named project, which must exist before anything is recorded against it. */
   const requireProject = (projectId: ProjectId) =>
@@ -5331,8 +5546,11 @@ const make = Effect.gen(function* () {
       callerSteer?: Effect.Effect<void, OrchestratorMcpFailure>,
       callDeadlineMs?: number,
       deferAcknowledgement?: DeferAcknowledgement,
-      /** Models Auto leaves alone here, as other council members run on them. */
-      autoWithout?: ReadonlySet<string>,
+      council?: {
+        readonly autoWithout: ReadonlySet<string> | undefined;
+        readonly ready: Effect.Effect<void>;
+        readonly accepted: (taskId: NodeId) => void;
+      },
     ) =>
       Effect.gen(function* () {
         const callStartedAtMs = yield* Clock.currentTimeMillis;
@@ -5451,7 +5669,7 @@ const make = Effect.gen(function* () {
                         }),
                       };
                     }),
-                  autoWithout,
+                  council?.autoWithout,
                 );
             const { runtimeMode } = target;
             const interactionMode = isRetryOfAcceptedDelegation
@@ -5579,6 +5797,7 @@ const make = Effect.gen(function* () {
               // only needed if the parent settled first (timeout, disconnect).
               completionWake: input.mode === "wait" ? "settled_only" : "always",
             } satisfies Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }>;
+            if (council) yield* council.ready;
             const result = yield* withLocalAttachments(
               admittedAttachments ? undefined : input.attachmentPaths,
               parent,
@@ -5612,13 +5831,30 @@ const make = Effect.gen(function* () {
                       }),
                     ),
                     Effect.uninterruptible,
-                    Effect.mapError((error) =>
-                      error._tag === "ThreadManagementProviderInstanceDisabledError"
-                        ? threadManagementFailure(error)
-                        : failure(
-                            "orchestration_error",
-                            `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                          ),
+                    Effect.catch((error) =>
+                      Effect.gen(function* () {
+                        if (
+                          !isRetryOfAcceptedDelegation &&
+                          error._tag === "OrchestratorDispatchError" &&
+                          (yield* threadManagement.hasReceipt(commandId, {
+                            acceptedOnly: true,
+                            threadId: scope.thread.threadId,
+                          }))
+                        ) {
+                          const acceptedId = derive.delegatedTaskNode({ commandId });
+                          council?.accepted(acceptedId);
+                          if (input.mode === "wait") {
+                            yield* upgradeTaskWake(scope, acceptedId, key).pipe(Effect.ignoreCause);
+                          }
+                          return yield* acceptedTaskUnavailable(acceptedId);
+                        }
+                        return yield* error._tag === "ThreadManagementProviderInstanceDisabledError"
+                          ? threadManagementFailure(error)
+                          : failure(
+                              "orchestration_error",
+                              `Unable to create delegated task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                            );
+                      }),
                     ),
                   );
                 }),
@@ -5674,6 +5910,7 @@ const make = Effect.gen(function* () {
               !matchesTaskWorkspace(input, childRunEvent.event.payload.workspacePreparation)
             )
               return yield* changedTaskWorkspace(taskReference(taskId));
+            council?.accepted(taskId);
             if (
               committedSnapshot !== undefined &&
               (workspaceStrategy?.type !== "worktree" ||
@@ -5711,7 +5948,16 @@ const make = Effect.gen(function* () {
               notice === undefined && target.notice === undefined
                 ? result
                 : { ...result, notice: [target.notice, notice].filter(Boolean).join(" ") };
-            return withNotice(yield* readTask(scope, taskId, false, deferAcknowledgement ?? true));
+            return withNotice(
+              yield* readTask(scope, taskId, false, deferAcknowledgement ?? true).pipe(
+                Effect.catch(() =>
+                  (input.mode === "wait"
+                    ? upgradeTaskWake(scope, taskId, key).pipe(Effect.ignoreCause)
+                    : Effect.void
+                  ).pipe(Effect.andThen(Effect.fail(acceptedTaskUnavailable(taskId)))),
+                ),
+              ),
+            );
           }).pipe(Effect.scoped);
         // Unordered reads skip a whole-thread sort. Only when several workflow-bearing user
         // messages share the active run is their order needed, to pick the latest steer.
@@ -5791,12 +6037,15 @@ const make = Effect.gen(function* () {
           Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
         // The finalizer runs uninterruptibly, so a cancel right after the wait returns still upgrades.
         const readMember = (timedOut = false) =>
-          readTask(scope, taskId, timedOut, deferAcknowledgement ?? true);
+          readTask(scope, taskId, timedOut, deferAcknowledgement ?? true).pipe(
+            Effect.mapError(() => acceptedTaskUnavailable(taskId)),
+          );
         const waitEffect =
           timeoutMs === 0
             ? Effect.succeed(Option.none())
             : waitForTask(scope, taskId, timeoutMs, readMember());
         const outcome = yield* raceWithSteer(waitEffect, steer).pipe(
+          Effect.mapError(() => acceptedTaskUnavailable(taskId)),
           Effect.onExit((exit) =>
             Exit.isSuccess(exit) && Option.isSome(exit.value) && delivered(exit.value.value)
               ? Effect.void
@@ -6701,6 +6950,36 @@ const make = Effect.gen(function* () {
             "invalid_request",
             "Use itemId for one item or afterPosition for the next page.",
           );
+        // Reject conflicts before spending an Overview page or contacting another computer.
+        const onlyUser = input.view === "user";
+        if (
+          onlyUser &&
+          (input.afterPosition !== undefined ||
+            input.fromEnd === false ||
+            input.itemId !== undefined)
+        )
+          return yield* failure(
+            "invalid_request",
+            "For user messages page back with beforePosition, or omit view to read one item.",
+          );
+        const query = input.query?.trim();
+        if (query === "")
+          return yield* failure("invalid_request", "Send search words or omit query.");
+        const backwardPage = input.fromEnd === true || input.beforePosition !== undefined;
+        if (input.afterPosition !== undefined && (backwardPage || query !== undefined))
+          return yield* failure(
+            "invalid_request",
+            query !== undefined
+              ? "Replace afterPosition with beforePosition to page search results."
+              : input.fromEnd === true
+                ? "Omit fromEnd when paging forward with afterPosition."
+                : "Send afterPosition to read forward or beforePosition to read back.",
+          );
+        if (input.itemId !== undefined && (backwardPage || query !== undefined))
+          return yield* failure(
+            "invalid_request",
+            "For one item, send itemId without query, beforePosition or fromEnd.",
+          );
         if (scope.thread !== undefined && isOverviewThreadId(scope.thread.threadId)) {
           const runId = yield* activeCallerRunId(scope);
           if (runId === undefined)
@@ -6723,7 +7002,6 @@ const make = Effect.gen(function* () {
               : {}),
           };
         }
-        const onlyUser = input.view === "user";
         const runLimit = input.runLimit ?? (onlyUser ? 0 : DEFAULT_THREAD_RUN_LIMIT);
         const { parent, target, shell } = yield* loadReadableThread(
           scope,
@@ -6731,17 +7009,6 @@ const make = Effect.gen(function* () {
           runLimit,
         );
         const view = input.view === "activity" ? "activity" : "messages";
-        if (
-          onlyUser &&
-          (input.afterPosition !== undefined ||
-            input.fromEnd === false ||
-            input.itemId !== undefined)
-        ) {
-          return yield* failure(
-            "invalid_request",
-            "For user messages, page backward with beforePosition=prevPosition. For full item text omit view.",
-          );
-        }
         // Agents read the newest items unless they ask for the start; clients (the CLI) page forward.
         const fromEnd =
           input.fromEnd ??
@@ -6754,18 +7021,7 @@ const make = Effect.gen(function* () {
         const backwards = fromEnd === true || input.beforePosition !== undefined;
         // Reuse the bounded search path for feedback. An empty list matches
         // any human message and, like search, never acknowledges a child result.
-        const words =
-          input.query?.trim().toLowerCase().split(/\s+/u) ?? (onlyUser ? [] : undefined);
-        if (
-          (words !== undefined && words[0] === "") ||
-          (input.afterPosition !== undefined && (backwards || words !== undefined)) ||
-          (input.itemId !== undefined && (backwards || words !== undefined))
-        ) {
-          return yield* failure(
-            "invalid_request",
-            "Use a non-empty query. Do not combine afterPosition with backward/search reads, or itemId with query/backward reads.",
-          );
-        }
+        const words = query?.toLowerCase().split(/\s+/u) ?? (onlyUser ? [] : undefined);
         const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
         const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
         const snippets = new Map<number, string>();
@@ -7145,7 +7401,7 @@ const make = Effect.gen(function* () {
           runId: null,
           status: null,
           delivery: "held",
-          notice: `${HELD_NOTICE} Queue mode sends now.`,
+          notice: `${heldNotice(input.message)} Queue mode sends now.`,
         } satisfies OrchestratorMcpThreadSendResult;
         const targetId = target.thread.id;
         const localSubagentParentNote =
@@ -7183,102 +7439,143 @@ const make = Effect.gen(function* () {
                 targetId,
                 textDigest: yield* noteDigest(input.message),
               };
-        if (receipt !== undefined && (yield* checkHeldRetry(messageId, receipt))) return heldResult;
-        if (
-          parent !== undefined &&
-          shouldHoldForParent({
-            mode,
-            caller: parent,
-            target,
-            attachmentPaths: input.attachmentPaths,
-          })
-        ) {
-          yield* holdForParent(targetId, {
-            projectId: target.thread.projectId,
-            senderThreadId: parent.thread.id,
-            senderTitle: parent.thread.title,
-            messageId,
-            commandId: stableCommandId({ scope, requestKey: key, operation: "thread-send" }),
-            text: input.message,
-            ...(receipt === undefined ? {} : { receipt }),
-          });
-          return heldResult;
-        }
         const commandId = stableCommandId({ scope, requestKey: key, operation: "thread-send" });
-        const result = yield* withLocalAttachments(
-          input.attachmentPaths,
-          parent,
-          targetId,
-          {
-            commandId,
-            threadId: targetId,
-            type: "message.dispatch",
-          },
-          (attachments) => {
-            const send = (sendMode: typeof mode) =>
-              threadManagement.sendToThread({
+        return yield* sendCommandLock.withLock(
+          commandId,
+          Effect.gen(function* () {
+            if (receipt !== undefined) {
+              const retry = yield* checkHeldRetry(messageId, receipt, heldResult, input.message);
+              if (retry) return retry;
+            }
+            if (
+              parent !== undefined &&
+              shouldHoldForParent({
+                mode,
+                caller: parent,
+                target,
+                attachmentPaths: input.attachmentPaths,
+              }) &&
+              (receipt === undefined || !(yield* alreadyDispatched(targetId, commandId)))
+            ) {
+              yield* holdForParent(targetId, {
                 projectId: target.thread.projectId,
-                commandId,
-                threadId: target.thread.id,
-                ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
-                ...(notifySenderOnCompletion && { notifySenderOnCompletion: true }),
-                ...(linkedPeer === undefined ? {} : { linkedPeer }),
+                senderThreadId: parent.thread.id,
+                senderTitle: parent.thread.title,
                 messageId,
+                commandId,
                 text: input.message,
-                attachments,
-                mode: sendMode,
-                createdBy: "agent",
-                creationSource: "mcp",
+                ...(receipt === undefined ? {} : { receipt }),
               });
-            return send(mode)
-              .pipe(
-                // A turn that ended before the steer arrived still gets the message,
-                // as a new turn; `delivery: "started"` tells the caller.
-                Effect.catchTags({
-                  ThreadManagementNoSteerableRunError: (error) =>
-                    error.mode === "steer" ? send("auto") : Effect.fail(error),
-                }),
-              )
-              .pipe(
-                Effect.mapError((error) =>
-                  isThreadManagementError(error)
-                    ? threadManagementFailure(error)
-                    : error._tag === "OrchestratorSteerBlockedByQuestionError"
-                      ? failure("thread_not_sendable", error.message)
-                      : failure(
-                          "orchestration_error",
-                          `Unable to send to thread ${target.thread.id}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                        ),
-                ),
-              );
-          },
+              return heldResult;
+            }
+            const alreadyAcceptedBefore =
+              input.clientRequestId === undefined
+                ? false
+                : yield* threadManagement.hasReceipt(commandId, {
+                    acceptedOnly: true,
+                    threadId: targetId,
+                  });
+            if (
+              input.clientRequestId !== undefined &&
+              !alreadyAcceptedBefore &&
+              (yield* threadManagement.hasReceipt(commandId, { acceptedOnly: true }))
+            ) {
+              return yield* failure("invalid_request", REUSED_SEND_KEY);
+            }
+            const result = yield* withLocalAttachments(
+              input.attachmentPaths,
+              parent,
+              targetId,
+              {
+                commandId,
+                threadId: targetId,
+                type: "message.dispatch",
+              },
+              (attachments) => {
+                const send = (sendMode: typeof mode) =>
+                  threadManagement.sendToThread({
+                    projectId: target.thread.projectId,
+                    commandId,
+                    threadId: target.thread.id,
+                    ...(parent === undefined ? {} : { senderThreadId: parent.thread.id }),
+                    ...(notifySenderOnCompletion && { notifySenderOnCompletion: true }),
+                    ...(linkedPeer === undefined ? {} : { linkedPeer }),
+                    messageId,
+                    text: input.message,
+                    attachments,
+                    mode: sendMode,
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                  });
+                return send(mode)
+                  .pipe(
+                    // A turn that ended before the steer arrived still gets the message,
+                    // as a new turn; `delivery: "started"` tells the caller.
+                    Effect.catchTags({
+                      ThreadManagementNoSteerableRunError: (error) =>
+                        error.mode === "steer" ? send("auto") : Effect.fail(error),
+                    }),
+                  )
+                  .pipe(
+                    Effect.catch((error) =>
+                      sendFailure(
+                        threadManagement,
+                        commandId,
+                        error,
+                        isThreadManagementError(error)
+                          ? threadManagementFailure(error)
+                          : error._tag === "OrchestratorSteerBlockedByQuestionError"
+                            ? failure("thread_not_sendable", error.message)
+                            : failure(
+                                "orchestration_error",
+                                `Unable to send to thread ${target.thread.id}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                              ),
+                        {
+                          threadId: targetId,
+                          alreadyAcceptedBefore,
+                          retryWith:
+                            input.clientRequestId === undefined
+                              ? `clientRequestId "${key}"`
+                              : "the same clientRequestId",
+                        },
+                      ),
+                    ),
+                  );
+              },
+            );
+            // A used key replays its first message.
+            if (input.clientRequestId !== undefined && result.message.text !== input.message)
+              return yield* failure("invalid_request", REUSED_SEND_KEY);
+            const run =
+              result.run.delegatedTaskId === undefined
+                ? { runId: result.run.id }
+                : { taskId: taskReference(result.run.delegatedTaskId) };
+            if (receipt !== undefined && localSubagentParentNote) {
+              recordAcceptedHeldReceipt(receipt.namespace, messageId, {
+                ...receipt,
+                direct: { ...run, delivery: result.delivery },
+              });
+            }
+            const notice = [
+              result.queueNotice,
+              result.message.linkedPeer !== undefined
+                ? LINK_PEER_REPLY_NOTICE
+                : result.message.notifySenderOnCompletion
+                  ? "You’ll wake when this run ends."
+                  : undefined,
+            ]
+              .filter(Boolean)
+              .join(" ");
+            return {
+              threadId: target.thread.id,
+              messageId,
+              ...(notice ? { notice } : {}),
+              ...run,
+              status: result.run.status,
+              delivery: result.delivery,
+            } satisfies OrchestratorMcpThreadSendResult;
+          }),
         );
-        // A used key replays its first message.
-        if (input.clientRequestId !== undefined && result.message.text !== input.message)
-          return yield* failure("invalid_request", REUSED_SEND_KEY);
-        if (receipt !== undefined && localSubagentParentNote) {
-          recordAcceptedHeldReceipt(receipt.namespace, messageId, receipt);
-        }
-        const notice = [
-          result.queueNotice,
-          result.message.linkedPeer !== undefined
-            ? LINK_PEER_REPLY_NOTICE
-            : result.message.notifySenderOnCompletion
-              ? "You’ll wake when this run ends."
-              : undefined,
-        ]
-          .filter(Boolean)
-          .join(" ");
-        return {
-          threadId: target.thread.id,
-          messageId,
-          ...(notice ? { notice } : {}),
-          ...(result.run.delegatedTaskId === undefined
-            ? { runId: result.run.id }
-            : { taskId: taskReference(result.run.delegatedTaskId) }),
-          status: result.run.status,
-          delivery: result.delivery,
-        } satisfies OrchestratorMcpThreadSendResult;
       }),
     waitForThread: (scope, input) =>
       Effect.gen(function* () {
@@ -7492,7 +7789,16 @@ const make = Effect.gen(function* () {
         });
         // A cancelled council has not returned any of its early answers.
         // Retain the exact observations, without re-reading a later follow-up.
+        const accepted: Array<NodeId | undefined> = [];
         const acknowledgements: Array<TaskAcknowledgement | undefined> = [];
+        // Each member resolves its model just once, with the usual receipt check on retries.
+        // A refusal before the last one is ready interrupts the others before any dispatch.
+        const allReady = yield* Deferred.make<void>();
+        let remaining = input.members.length;
+        const ready = Effect.gen(function* () {
+          if (--remaining === 0) yield* Deferred.succeed(allReady, undefined);
+          else yield* Deferred.await(allReady);
+        });
         const answers = yield* Effect.forEach(
           input.members,
           (member, index) =>
@@ -7515,26 +7821,43 @@ const make = Effect.gen(function* () {
                 (acknowledge) => {
                   acknowledgements[index] = acknowledge;
                 },
-                autoWithout[index],
+                {
+                  autoWithout: autoWithout[index],
+                  ready,
+                  accepted: (id) => {
+                    accepted[index] = taskReference(id);
+                  },
+                },
               );
             }).pipe(
               Effect.map(councilAnswer),
-              // One member failing to start leaves the others' answers usable.
-              Effect.catch((error) =>
-                Effect.succeed<OrchestratorMcpCouncilResult["answers"][number]>({
+              Effect.catch((error) => {
+                if (remaining > 0)
+                  return Effect.fail(
+                    error.code === "model_unavailable"
+                      ? failure(
+                          error.code,
+                          `Choose an available model for council member ${index + 1} from orchestrator_capabilities.`,
+                        )
+                      : error,
+                  );
+                // Once dispatch begins, keep the answers even if one provider fails.
+                return Effect.succeed<OrchestratorMcpCouncilResult["answers"][number]>({
                   providerInstanceId: member.providerInstanceId ?? null,
                   model: member.model,
-                  taskId: null,
-                  status: "failed",
+                  taskId: accepted[index] ?? null,
+                  status: accepted[index] === undefined ? "failed" : "unknown",
                   answer: null,
                   waitTimedOut: false,
                   error: error.message,
-                }),
-              ),
+                });
+              }),
             ),
           { concurrency: "unbounded" },
         );
-        const pendingAnswers = answers.filter(
+        const known = answers.filter((answer) => answer.status !== "unknown");
+        const unknown = answers.length - known.length;
+        const pendingAnswers = known.filter(
           (answer) =>
             !["completed", "failed", "cancelled", "interrupted", "no_answer"].includes(
               answer.status,
@@ -7545,7 +7868,7 @@ const make = Effect.gen(function* () {
         const paused = pendingAnswers.filter((answer) => answer.status === "paused");
         const working = pendingAnswers.length - asking.length - paused.length;
         const answered = answers.filter((answer) => answer.answer !== null).length;
-        const missing = answers.length - answered - pendingAnswers.length;
+        const missing = known.length - answered - pendingAnswers.length;
         const pendingTaskIds = pendingAnswers.flatMap((answer) =>
           answer.taskId === null || asking.includes(answer) || paused.includes(answer)
             ? []
@@ -7586,13 +7909,21 @@ const make = Effect.gen(function* () {
             ...(missing > 0
               ? [`${members(missing, "gave", "gave")} no answer; tell the user which.`]
               : []),
+            ...(unknown > 0
+              ? [`${members(unknown, "has", "have")} unknown status; check task_status.`]
+              : []),
           ].join(" "),
         };
         yield* Effect.forEach(
           response.answers,
           (answer, index) => {
             const ack = acknowledgements[index];
-            if (!ack || answer.taskId === null || pendingAnswers.includes(answer))
+            if (
+              !ack ||
+              answer.taskId === null ||
+              answer.status === "unknown" ||
+              pendingAnswers.includes(answer)
+            )
               return Effect.void;
             return ack.pipe(
               Effect.catchCause((cause) =>
@@ -7625,6 +7956,48 @@ const make = Effect.gen(function* () {
     };
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => registerWorkflowsDelegate(null)));
+  if (outbox) {
+    // Resolve a lost confirmation before grouping any overdue notes with later arrivals.
+    // Notes that cannot be read now stay saved for the next start: the server starts without them.
+    const pending = yield* outbox.heldUpdates.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("could not read the held subagent updates", { cause }).pipe(
+          Effect.as([]),
+        ),
+      ),
+    );
+    const latestDue =
+      (yield* Clock.currentTimeMillis) + Duration.toMillis(HELD_PARENT_MESSAGE_MAX_WAIT);
+    for (const group of Map.groupBy(pending, (row) => row.commandId).values()) {
+      const first = group[0]!;
+      yield* Effect.gen(function* () {
+        if (yield* alreadyDispatched(first.threadId, first.commandId))
+          return yield* outbox.settleHeldUpdates(
+            group.map((row) => row.id),
+            true,
+          );
+        for (const row of group) {
+          if (row.request.type === "subagent-update.held")
+            addWaiting(row.threadId, {
+              ...row.request.message,
+              // The clock can have gone back since.
+              due: Math.min(Date.parse(row.availableAt), latestDue),
+            });
+        }
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("could not check held subagent updates", {
+            threadId: first.threadId,
+            cause,
+          }),
+        ),
+      );
+    }
+    // Recovery first ends the turns the restart cut: until then their lead looks busy. And a
+    // start that is given up before it is ready must not have sent anything.
+    if (heldByParent.size > 0)
+      yield* forkParked(Effect.forEach([...heldByParent.keys()], startWatch, { discard: true }));
+  }
   return OrchestratorMcpService.of(service);
 });
 

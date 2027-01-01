@@ -2,6 +2,7 @@ import * as Result from "effect/Result";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildReviewThreads,
   decodeCommentsJson,
   decodeCommitsJson,
   decodeConflictsJson,
@@ -251,13 +252,14 @@ describe("decodeCommentsJson", () => {
             id: 5,
             content: { raw: "Rename this." },
             created_on: "2026-05-15T02:00:00+00:00",
-            inline: { path: "src/app.ts" },
+            inline: { path: " src/app.ts " },
           },
         ]),
       ),
     );
 
-    expect(decoded.comments[0]).toMatchObject({ kind: "review-comment", path: "src/app.ts" });
+    expect(buildReviewThreads(decoded.entries)[0]?.path).toBe(" src/app.ts ");
+    expect(decoded.comments[0]).toMatchObject({ kind: "review-comment", path: " src/app.ts " });
   });
 });
 

@@ -16,6 +16,8 @@ import {
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { xPostLinkMatches } from "@t3tools/shared/xPostLinks";
 import { ExternalLinkIcon, GitBranchIcon, ArchiveRestoreIcon } from "lucide-react";
 import { memo, type ReactNode, Suspense, use, useMemo } from "react";
 
@@ -34,7 +36,7 @@ import ChatMarkdown, { ChatMarkdownAssetImage } from "../ChatMarkdown";
 import { InlineDiff } from "./lazyPanels";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
-import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
+import { resolveExternalWebLinkHref, webSearchPatternHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
 import { ToolOutputText } from "./ToolOutputText";
@@ -166,10 +168,12 @@ interface ToolOutputState {
   readonly pending: boolean;
   readonly error: string | null;
   readonly empty: boolean;
+  readonly xPostThread?: ScopedThreadRef | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
 }
 
 function ToolOutput(props: ToolOutputState) {
+  const privateLabel = usePrivacyLabel();
   const images = props.images.map((resource) => (
     <ChatMarkdownAssetImage
       key={resource.index}
@@ -179,8 +183,14 @@ function ToolOutput(props: ToolOutputState) {
       onImageExpand={props.onImageExpand}
     />
   ));
-  const text = props.output ? (
-    <ToolOutputText text={props.output} />
+  const { output, xPostThread } = props;
+  const text = output ? (
+    <ToolOutputText
+      text={output}
+      renderText={(visible) =>
+        xPostThread ? linkedPosts(output, visible, xPostThread, privateLabel) : visible
+      }
+    />
   ) : props.pending ? (
     <div className="text-muted-foreground italic">Loading output…</div>
   ) : props.error ? (
@@ -215,7 +225,38 @@ export function FetchedToolOutput(props: {
   );
 }
 
-/** A tool call's body: the call itself in the foreground, its result muted below. */
+function linkedPosts(
+  output: string,
+  visible: string,
+  threadRef: ScopedThreadRef,
+  privateLabel: ReturnType<typeof usePrivacyLabel>,
+) {
+  const parts: ReactNode[] = [];
+  let offset = 0;
+  // Matching only the preview could turn a cut-off post ID into a different link.
+  for (const match of xPostLinkMatches(output)) {
+    if (match.index >= visible.length) break;
+    const end = match.index + match[0].length;
+    if (end > visible.length) {
+      // A partial address still contains the account name.
+      parts.push(
+        visible.slice(offset, match.index),
+        privateLabel("Site", match[0], visible.slice(match.index)),
+      );
+      return parts;
+    }
+    parts.push(
+      visible.slice(offset, match.index),
+      <WebSearchResultLink key={match.index} href={match[0]} threadRef={threadRef}>
+        {privateLabel("Site", match[0], match[0])}
+      </WebSearchResultLink>,
+    );
+    offset = end;
+  }
+  parts.push(visible.slice(offset));
+  return parts;
+}
+
 function WebSearchResultLink(props: {
   readonly href: string;
   readonly threadRef: ScopedThreadRef;
@@ -229,7 +270,7 @@ function WebSearchResultLink(props: {
       href={props.href}
       target="_blank"
       rel="noreferrer"
-      className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
+      className="inline-flex max-w-full items-center gap-1 font-medium text-foreground hover:underline"
       onClick={(event) => {
         if (
           resolveLinkTarget({
@@ -251,6 +292,7 @@ function WebSearchResultLink(props: {
   );
 }
 
+/** A tool call's body: the call itself in the foreground, its result muted below. */
 function ToolCallBody(
   props: ToolOutputState & {
     readonly command?: string;
@@ -262,6 +304,7 @@ function ToolCallBody(
   },
 ) {
   const call = toolCallLines({ command: props.command, args: props.args });
+  const privateLabel = usePrivacyLabel();
   return (
     <div className={cn("space-y-1.5", monoClassName)}>
       {call.command ? <ShellCommandBlock command={call.command} /> : null}
@@ -272,6 +315,8 @@ function ToolCallBody(
               <span className="text-muted-foreground">{key} </span>
               {key === "code" && isJavaScriptReplTool(props.toolName) ? (
                 <StructuredValue value={value} language="typescript" />
+              ) : key === "url" && props.xPostThread ? (
+                privateLabel("Site", value, value)
               ) : (
                 value
               )}
@@ -308,6 +353,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
   const fetched = useFetchedTurnItem(props.projectedItem, props.environmentId, streamsOutput);
   const item = fetched.item;
   const outputState = fetched.output;
+  const toolId = item.type === "dynamic_tool" ? resolveT3McpToolId(item.toolName) : null;
   const support = useV2ItemSupport({
     environmentId: props.environmentId,
     sourceThreadId: props.projectedItem.sourceThreadId,
@@ -403,9 +449,30 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <div className={cn("text-foreground/85", monoClassName)}>{item.pattern}</div>
       ) : null}
 
-      {item.type === "web_search" && item.patterns?.length ? (
-        <div className={cn("text-foreground/85", monoClassName)}>{item.patterns.join("\n")}</div>
-      ) : null}
+      {item.type === "web_search" &&
+        item.patterns?.map((pattern) => {
+          const href = webSearchPatternHref(pattern);
+          // A fetch often has the same address as its only result. Show the link once.
+          if (href && item.results?.some((result) => result.url === pattern && !result.title))
+            return null;
+          return (
+            <div key={pattern} className={cn("text-foreground/85", monoClassName)}>
+              {href ? (
+                <WebSearchResultLink
+                  href={href}
+                  threadRef={{
+                    environmentId: props.environmentId,
+                    threadId: props.projectedItem.sourceThreadId,
+                  }}
+                >
+                  {privateLabel("Site", pattern, pattern)}
+                </WebSearchResultLink>
+              ) : (
+                pattern
+              )}
+            </div>
+          );
+        })}
 
       {item.type === "file_search" && item.results?.length ? (
         <ul className="space-y-1">
@@ -428,7 +495,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <ul className="space-y-1.5">
           {item.results.map((result) => {
             const safeHref = resolveExternalWebLinkHref(result.url);
-            const title = result.title ?? result.url;
+            const title = result.title?.trim() || result.url;
             const shown = title == null ? null : privateLabel("Site", result.url ?? title, title);
             return (
               <li key={JSON.stringify(result)}>
@@ -442,10 +509,14 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                   >
                     {shown}
                   </WebSearchResultLink>
-                ) : (
+                ) : shown || !result.snippet ? (
                   <p className="font-medium text-foreground">{shown ?? "Search result"}</p>
-                )}
-                {result.snippet ? <p className="text-muted-foreground">{result.snippet}</p> : null}
+                ) : null}
+                {result.snippet ? (
+                  <p className="whitespace-pre-wrap break-words text-muted-foreground">
+                    {result.snippet}
+                  </p>
+                ) : null}
               </li>
             );
           })}
@@ -456,6 +527,11 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <ToolCallBody
           toolName={item.toolName}
           args={item.input}
+          xPostThread={
+            toolId === "search_x" || toolId === "read_x_post"
+              ? { environmentId: props.environmentId, threadId: props.projectedItem.sourceThreadId }
+              : undefined
+          }
           {...outputState}
           onImageExpand={props.onImageExpand}
         />

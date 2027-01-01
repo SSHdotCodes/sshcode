@@ -99,6 +99,44 @@ it("searches a long chat of plain replies without parsing thousands of Markdown 
   expect(spent()).toBeLessThan(250);
 });
 
+it.each([
+  "test file_io::read_data::case_42 ... ok",
+  "task42\tfinished\tclean\t124 ms",
+  "Dec 31 17:00:01 host compiler[42]: finished job in 124 ms",
+])("searches pasted reports like %s without parsing Markdown for every row", (line) => {
+  const report = Array.from({ length: 200 }, (_, i) => line.replace("42", String(i))).join("\n");
+  const spent = startCpuTimer();
+  let rows = 0;
+  for (let i = 0; i < 250; i++) rows += assistantSegments(report)!.length;
+  expect(rows).toBe(50_000);
+  expect(spent()).toBeLessThan(250);
+});
+
+it("keeps intraword underscores while searching emphasized identifiers by their visible text", () => {
+  expect(assistantSegments("test file_io::read_data ... ok")).toEqual([
+    "test file_io::read_data ... ok",
+  ]);
+  expect(assistantSegments("_file_io_ and __read_data__")).toEqual(["file_io and read_data"]);
+  expect(assistantSegments("(_word_)")).toEqual(["(word)"]);
+});
+
+it("distinguishes log labels from links, references and directives", () => {
+  expect(assistantSegments("host tool[42]: ready")).toEqual(["host tool[42]: ready"]);
+  expect(assistantSegments("host [42](target)")).toEqual(["host 42"]);
+  expect(assistantSegments("host [42]\n\n  [42]: target")).toEqual(["host 42"]);
+  expect(assistantSegments('Try :codex-followup[retry]{prompt="again"}')).toEqual(["Try retry"]);
+});
+
+it.each(["user", "assistant"] as const)(
+  "keeps tabs in %s text while respecting indentation",
+  (role) => {
+    const segments = (text: string) => searchableMessageSegments({ role, text, streaming: false });
+    expect(segments("one\t\tthree\nnext\trow")).toEqual(["one\t\tthree", " next\trow"]);
+    expect(segments("  \tcommand\targ")).toEqual(["command\targ\n"]);
+    expect(segments("1.\tfirst")).toEqual(["first"]);
+  },
+);
+
 it.each(["assistant", "user"] as const)(
   "keeps %s line breaks, paragraphs and list markers distinct",
   (role) => {

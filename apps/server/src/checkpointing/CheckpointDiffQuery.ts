@@ -307,7 +307,7 @@ export const make = Effect.gen(function* () {
         ignoreWhitespace,
       };
       // Leave out files that a pull, merge, or rebase brought in, matching the turn's file summary.
-      // Owner reads can fall back; guest reads require a successful lookup. A
+      // A restricted caller needs a successful lookup. A
       // successful null means HEAD did not move, so all paths belong to this turn.
       const authoredResult = yield* checkpointStore
         .listAuthoredPaths(comparison)

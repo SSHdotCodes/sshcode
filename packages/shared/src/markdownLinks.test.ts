@@ -56,6 +56,11 @@ describe("inlineCodeFilePathCandidate", () => {
     ["src\\main.ts", "src/main.ts"],
     ["C:\\Users\\demo\\image.png", "C:\\Users\\demo\\image.png"],
     ["\\\\server\\share\\image.png", "\\\\server\\share\\image.png"],
+    ["\\.ts", null],
+    ["\\.env", null],
+    ["\\w+\\.ts", null],
+    ["\\foo:42", null],
+    ["\\src\\app.ts", null],
     ["conf.d/nginx.conf", "conf.d/nginx.conf"],
     ["script.pl:10", "script.pl:10"],
     ["src/a.ts:12-20", "src/a.ts:12-20"],
@@ -491,6 +496,17 @@ describe("resolveMarkdownFileLinkTarget", () => {
       "/Users/julius/project/AGENTS.md",
     );
   });
+
+  it.each(["#L12–L16", "#L12%E2%80%9316", "#L12C3–L16C1"])(
+    "opens the first line of %s and keeps the range for the label",
+    (anchor) => {
+      const href = "src/report.ts" + anchor;
+      expect(parseMarkdownFileLink(href)).toMatchObject({ line: 12, endLine: 16 });
+      expect(resolveMarkdownFileLinkTarget(href, "/repo")).toBe(
+        anchor.includes("C3") ? "/repo/src/report.ts:12:3" : "/repo/src/report.ts:12",
+      );
+    },
+  );
 
   it("maps #L line anchors to editor line suffixes", () => {
     expect(resolveMarkdownFileLinkTarget("/Users/julius/project/src/main.ts#L42C7")).toBe(

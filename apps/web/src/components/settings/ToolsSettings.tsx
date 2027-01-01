@@ -15,10 +15,7 @@ import {
   groupAgentToolDescriptors,
   agentToolSummary,
 } from "@t3tools/client-runtime/agent-tools";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 import type {
   AgentToolPolicy,
   AgentToolsState,
@@ -347,12 +344,12 @@ function ToolsEnvironmentSettings({
         });
         if (result._tag === "Failure") {
           setOptimistic(previousPolicy);
-          if (!isAtomCommandInterrupted(result)) {
-            const error = squashAtomCommandFailure(result);
-            setSaveError(
-              error instanceof Error ? error.message : "The tool settings were not saved.",
-            );
-          }
+          const reason = settingSaveFailure(result.cause);
+          setSaveError(
+            reason === null
+              ? "Save not confirmed. Check the tools before trying again."
+              : `Tool settings were not saved: ${reason}`,
+          );
         } else {
           setOptimistic(result.value.agentToolPolicy);
           setBulk(
@@ -460,7 +457,7 @@ function ToolsEnvironmentSettings({
           ) : null}
           {saveError ? (
             <p role="alert" className="text-xs text-destructive">
-              Tool settings were not saved: {saveError}
+              {saveError}
             </p>
           ) : null}
           {!canWrite ? (

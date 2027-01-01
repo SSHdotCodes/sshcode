@@ -138,6 +138,8 @@ import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
 import { sourceControlEnvironment } from "~/state/sourceControl";
 import { threadEnvironment } from "~/state/threads";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { vcsActionManager, vcsEnvironment } from "~/state/vcs";
 import { prepareOnHover } from "~/lib/prepareOnHover";
@@ -211,6 +213,20 @@ function showFailureToast(
   const toastId = toastManager.add(stackedThreadToast(toast));
   failureToasts.set(scopeKey, shown.set(toast.title, toastId));
   return toastId;
+}
+
+/** The server never answered, so it may have happened. Kept with the failures of its chat. */
+function showUnconfirmedToast(
+  scopeKey: string,
+  description: string,
+  data: Parameters<typeof stackedThreadToast>[0]["data"],
+) {
+  showFailureToast(scopeKey, {
+    type: "warning",
+    title: "Could not confirm the change",
+    description,
+    ...(data ? { data } : {}),
+  });
 }
 
 function closeFailureToasts(scopeKey: string) {
@@ -448,6 +464,27 @@ function workingTreeCount(paths: VcsStatusResult["workingTree"]["files"], rename
   return renames ? `${count} · ${renames.toLocaleString()} renamed` : count;
 }
 
+function commitSelectionCount(
+  files: VcsStatusResult["workingTree"]["files"],
+  checked: ReadonlySet<string>,
+  renames: number,
+) {
+  let selected = checked.size;
+  let total = files.length;
+  if (renames) {
+    for (const { path, renamedFrom } of files) {
+      if (!renamedFrom) continue;
+      // With just one side picked, the selection only makes sense in paths.
+      if (checked.has(path) !== checked.has(renamedFrom)) {
+        return `${checked.size} of ${files.length} paths selected`;
+      }
+      total--;
+      if (checked.has(path)) selected--;
+    }
+  }
+  return `${selected} of ${total} selected`;
+}
+
 /** Kept apart from the message: thousands of rows must not be drawn again for each letter. */
 const CommitFiles = memo(function CommitFiles({
   files,
@@ -468,6 +505,7 @@ const CommitFiles = memo(function CommitFiles({
   const needle = query.trim().toLowerCase();
   const shown = needle ? files.filter((file) => file.path.toLowerCase().includes(needle)) : files;
   const checked = new Set(selected.map((file) => file.path));
+  const selectionCount = commitSelectionCount(files, checked, renames);
   const allShown = shown.length > 0 && shown.every((file) => checked.has(file.path));
   const toggle = (paths: typeof files, include: boolean) => {
     const next = new Set(checked);
@@ -499,7 +537,7 @@ const CommitFiles = memo(function CommitFiles({
             ? `${shown.length} matching`
             : selected.length === files.length
               ? workingTreeCount(files, renames)
-              : `${selected.length} of ${files.length} selected`}
+              : selectionCount}
         </span>
         {files.length > 0 && (
           <Button variant="ghost" size="xs" onClick={() => setEditing(!editing)}>
@@ -536,11 +574,7 @@ const CommitFiles = memo(function CommitFiles({
           </div>
         )}
         <div className="ms-auto flex items-center gap-3 tabular-nums">
-          {needle && (
-            <span>
-              {selected.length} of {files.length} selected
-            </span>
-          )}
+          {needle && <span>{selectionCount}</span>}
           <span className="font-mono">
             <LineCounts files={selected} />
           </span>
@@ -897,7 +931,12 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
       });
 
       if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
+        if (isUnconfirmed(result)) {
+          toastCommandFailure(result, "Publish failed", {
+            unconfirmed:
+              "Check whether the repository was created or pushed before publishing again.",
+          });
+        } else {
           const description = gitFailureDescription(squashAtomCommandFailure(result));
           if (openRef.current) setPublishError(description);
           else {
@@ -1777,7 +1816,16 @@ export default function GitActionsControl({
       });
 
       if (result._tag === "Failure") {
-        if (isAtomCommandInterrupted(result)) {
+        if (isUnconfirmed(result)) {
+          showUnconfirmedToast(
+            successScopeKey,
+            action === "create_pr" || action === "commit_push_pr"
+              ? "Check the commits and pull requests before trying again."
+              : action === "commit"
+                ? "Check the latest commit before committing again."
+                : "Check the commits on the remote before pushing again.",
+            scopedToastData,
+          );
           return;
         }
 
@@ -1937,7 +1985,13 @@ export default function GitActionsControl({
       persistThreadBranchSync(result.value.refName, true);
       return result.value.refName;
     }
-    if (!isAtomCommandInterrupted(result)) {
+    if (isUnconfirmed(result)) {
+      showUnconfirmedToast(
+        successScopeKey,
+        "Check the current branch. The push did not start.",
+        threadToastData,
+      );
+    } else {
       showFailureToast(successScopeKey, {
         type: "error",
         title: "Could not make the branch",
@@ -2035,7 +2089,14 @@ export default function GitActionsControl({
         : {}),
     });
     if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) return;
+      if (isUnconfirmed(result)) {
+        showUnconfirmedToast(
+          successScopeKey,
+          "Check the last commit before using Undo again.",
+          threadToastData,
+        );
+        return;
+      }
       showFailureToast(successScopeKey, {
         type: "error",
         title: "Could not undo the commit",
@@ -2048,10 +2109,12 @@ export default function GitActionsControl({
     closeFailureToasts(successScopeKey);
     const { message } = result.value;
     // What is already being written for the next commit goes before the old words.
-    if (!useCommitDrafts.getState()[successScopeKey]?.message.trim())
-      editCommitDraft(successScopeKey, { message, undone: message });
+    const hasDraft = Boolean(useCommitDrafts.getState()[successScopeKey]?.message.trim());
+    if (!hasDraft) editCommitDraft(successScopeKey, { message, undone: message });
     const title = "Commit undone";
-    const description = "Changes and message are kept";
+    const description = hasDraft
+      ? "Changes kept. Your draft message is unchanged."
+      : "Changes and message are kept";
     if (isPanel) {
       setInlineSuccess({
         title,
@@ -2068,7 +2131,12 @@ export default function GitActionsControl({
     setInlineSuccess(null);
     const result = await pullAction.run({ joinDiverged });
     if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) {
+      if (isUnconfirmed(result)) {
+        showUnconfirmedToast(
+          successScopeKey,
+          "Check the branch for new commits or conflicts before trying again.",
+          threadToastData,
+        );
         return;
       }
       const error = squashAtomCommandFailure(result);
@@ -2675,6 +2743,7 @@ export default function GitActionsControl({
                 onChange={(event) => setDialogCommitMessage(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   event.preventDefault();
                   if (canWriteSourceControl && !commitBlocked && !event.repeat)
                     runDialogAction(false);

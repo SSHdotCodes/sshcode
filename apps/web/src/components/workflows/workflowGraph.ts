@@ -317,13 +317,6 @@ function contentKey(node: WorkflowNode): string {
 // ---------------------------------------------------------------------------
 // Runs
 
-/** A lead can finish its turn without starting every required agent. */
-export function isWorkflowIncomplete(run: Pick<WorkflowRun, "status" | "diagnostics">) {
-  return (
-    run.status === "completed" && run.diagnostics?.some((item) => item.kind === "missing") === true
-  );
-}
-
 export interface RunBox {
   readonly node: WorkflowAgentNode;
   /** Agents filling this box, by slot. Empty while the box is still planned. */

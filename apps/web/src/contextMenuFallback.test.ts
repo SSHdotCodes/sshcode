@@ -182,10 +182,14 @@ class FakeDocument {
     }
   }
 
-  press(key: string) {
+  press(key: string, repeat = false) {
+    const event = new FakeDomEvent("keydown", { key, repeat });
+    const focused = this.activeElement;
     for (const listener of this.listeners.get("keydown") ?? []) {
-      listener(new FakeDomEvent("keydown", { key }));
+      listener(event);
     }
+    // Enter on a focused button activates it on each uncancelled keydown.
+    if (key === "Enter" && !event.defaultPrevented) focused?.click();
   }
 
   querySelectorAll(tagName: string) {
@@ -317,6 +321,60 @@ describe("showContextMenuFallback", () => {
     childButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 
     await expect(selectionPromise).resolves.toBe("rename:project-b");
+  });
+
+  it.each(["action", "submenu"] as const)(
+    "Enter cannot choose a scrolled-away %s and keyboard navigation still works",
+    async (kind) => {
+      const doc = document as unknown as FakeDocument;
+      const selection = showContextMenuFallback([
+        {
+          id: "remove",
+          label: "Remove",
+          ...(kind === "submenu" ? { children: [{ id: "all", label: "All files" }] } : {}),
+        },
+        { id: "keep", label: "Keep" },
+      ]);
+      const first = findButton("Remove")!;
+      const panel = first.parent!;
+      if (kind === "submenu") doc.press("ArrowRight");
+      first.style.top = "-28px";
+      panel.dispatchEvent(new FakeDomEvent("scroll"));
+      doc.press("Enter");
+      doc.press("End");
+      doc.press("Enter");
+      await expect(selection).resolves.toBe("keep");
+    },
+  );
+
+  it("keeps Enter on a choice still visible after scrolling", async () => {
+    const doc = document as unknown as FakeDocument;
+    const selection = showContextMenuFallback([{ id: "keep", label: "Keep" }]);
+    const button = findButton("Keep")!;
+    button.style.top = "60px";
+    button.parent!.dispatchEvent(new FakeDomEvent("scroll"));
+    doc.press("Enter");
+    await expect(selection).resolves.toBe("keep");
+  });
+
+  it("holding Enter opens a submenu without choosing its first action", async () => {
+    const doc = document as unknown as FakeDocument;
+    const selection = showContextMenuFallback([
+      {
+        id: "snooze",
+        label: "Snooze",
+        children: [
+          { id: "hour", label: "One hour" },
+          { id: "day", label: "Tomorrow" },
+        ],
+      },
+    ]);
+    doc.press("Enter");
+    expect(doc.activeElement?.textContent).toBe("One hour");
+    doc.press("Enter", true);
+    doc.press("ArrowDown", true);
+    doc.press("Enter");
+    await expect(selection).resolves.toBe("day");
   });
 
   it("jumps to the first and last enabled choices in the current menu", async () => {

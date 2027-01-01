@@ -263,11 +263,19 @@ export function parseElicitationForm(
   }
   // An optional `<id>__other` or `<id>_other` text field is the free-text answer to optional
   // single choice `<id>`: ask them as one question and send custom text to the companion.
-  // Multi-select keeps both fields, since it can answer with options and text.
+  // Kimi 2.12 and Vibe 3.2.10 also pair an unconstrained multi-select with qN_other.
+  // Both accept text alone or in addition to a selection.
   const companions = new Map<string, string>();
   for (const [id, field] of fields) {
-    if (field.kind !== "choice" || required.has(id)) continue;
-    const companionId = [`${id}__other`, `${id}_other`].find(
+    if (required.has(id)) continue;
+    const multiple =
+      field.kind === "multiChoice" &&
+      field.minItems === 0 &&
+      field.maxItems === Infinity &&
+      /^q\d+$/u.test(id);
+    if (field.kind !== "choice" && !multiple) continue;
+    const candidates = multiple ? [`${id}_other`] : [`${id}__other`, `${id}_other`];
+    const companionId = candidates.find(
       (candidate) => fields.get(candidate)?.kind === "text" && !required.has(candidate),
     );
     if (companionId !== undefined) {
@@ -275,17 +283,21 @@ export function parseElicitationForm(
     }
   }
   const folded = new Set(companions.values());
+  const visible = parsedFields.filter(({ id }) => !folded.has(id));
   const numbered =
     options?.questionsInMessage &&
-    parsedFields.every((_, index) => {
+    visible.every((_, index) => {
       const key = `q${index}`;
       const kind = fields.get(key)?.kind;
-      return required.has(key) && (kind === "choice" || kind === "multiChoice");
+      return (
+        (required.has(key) || companions.has(key)) && (kind === "choice" || kind === "multiChoice")
+      );
     });
-  const prompts = numbered ? numberedQuestions(message, fields.size, options.toolInput) : undefined;
+  const prompts = numbered
+    ? numberedQuestions(message, visible.length, options.toolInput)
+    : undefined;
   const questions: OrchestrationV2UserInputQuestion[] = [];
-  for (const { id, property, options: questionOptions } of parsedFields) {
-    if (folded.has(id)) continue;
+  for (const { id, property, options: questionOptions } of visible) {
     const kind = fields.get(id)?.kind;
     const title = text(property.title);
     const description = text(property.description);
@@ -326,6 +338,13 @@ export function parseElicitationForm(
         const answer = Object.hasOwn(answers, id) ? answers[id] : undefined;
         const typed = answer === undefined ? undefined : typedAnswer(field, answer);
         const companionId = companions.get(id);
+        if (companionId !== undefined && field.kind === "multiChoice" && Array.isArray(answer)) {
+          // Clients append the user's own words to the exact option values.
+          const custom = answer.filter(
+            (value) => typeof value === "string" && value.trim() && !field.values.has(value),
+          );
+          if (custom.length) entries.push([companionId, custom.join("\n")]);
+        }
         if (typed !== undefined) entries.push([id, typed]);
         else if (companionId !== undefined && typeof answer === "string") {
           entries.push([companionId, answer]);

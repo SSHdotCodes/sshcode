@@ -31,6 +31,7 @@ const h = vi.hoisted(() => ({
         accountPick?: boolean,
       ) => void)
     | null,
+  issue: null as null | { kind: string },
   sameName: false,
   isRepo: true as boolean | null,
   branches: [] as string[],
@@ -92,6 +93,10 @@ vi.mock("../../state/vcs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/vcs")>()),
   vcsEnvironment: { listRefs: ({ input }: { input: { query?: string } }) => input },
 }));
+vi.mock("../../state/presentation", async (original) => ({
+  ...(await original<typeof import("../../state/presentation")>()),
+  useConnectionIssue: () => h.issue,
+}));
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: (query: unknown) => {
     const tasks = useSyncExternalStore(
@@ -101,6 +106,7 @@ vi.mock("../../state/query", () => ({
       },
       () => h.tasks,
     );
+    if (query === null) return { data: null, error: null, refresh: vi.fn() };
     if (query && typeof query === "object" && "cwd" in query) {
       const search = "query" in query ? String(query.query) : "";
       const limit = "limit" in query ? Number(query.limit) : h.branches.length;
@@ -282,6 +288,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   h.sameName = false;
+  h.issue = null;
+  h.computer.connection.phase = "connected";
   h.isRepo = true;
   h.branches = [];
   h.providers = null;
@@ -427,6 +435,29 @@ it.each([
   expect(h.save.mock.lastCall?.[0].input.workspaceStrategy.baseRef).toBe(base);
 });
 
+it("explains an expired sign-in while scheduling a new chat and keeps the task", async () => {
+  await dismiss();
+  await press("New task");
+  await write("scheduled-task-prompt", "Review the guide");
+  h.computer.connection.phase = "error";
+  h.issue = { kind: "expired" };
+  await serverHas([task]);
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Sign in again");
+  expect(document.body.textContent).not.toContain("Reconnect");
+  h.issue = { kind: "cloud-sign-in" };
+  await serverHas([task]);
+  expect(document.body.textContent).toContain("Sign in to T3 Connect again");
+  h.computer.connection.phase = "offline";
+  h.issue = { kind: "offline" };
+  await serverHas([task]);
+  expect(document.body.textContent).toContain("Reconnect this computer before saving.");
+  h.computer.connection.phase = "connected";
+  h.issue = null;
+  await serverHas([task]);
+  await press("Create task");
+  expect(h.save.mock.lastCall?.[0].input.prompt).toBe("Review the guide");
+});
+
 it("shows where a new task runs when its folder has no Git repository", async () => {
   h.isRepo = false;
   await dismiss();
@@ -525,6 +556,28 @@ it("does not start a task again that was paused elsewhere while it was edited", 
   });
 });
 
+it("keeps a later pause when the editor's switch was changed back", async () => {
+  await act(async () => enabled().click());
+  await act(async () => enabled().click());
+  await write("scheduled-task-prompt", "Check incoming orders");
+  await serverHas([{ ...task, enabled: false, editMark: "after-pause" }]);
+  expect.soft(enabled().getAttribute("aria-checked")).toBe("false");
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    prompt: "Check incoming orders",
+    enabled: false,
+    expectedEditMark: "after-pause",
+  });
+});
+
+it("follows a later resume after another window saved the same pause", async () => {
+  await act(async () => enabled().click());
+  await serverHas([{ ...task, enabled: false, editMark: "paused" }]);
+  await serverHas([{ ...task, enabled: true, editMark: "resumed" }]);
+  await dismiss();
+  expect(h.confirm).not.toHaveBeenCalled();
+});
+
 it("keeps the choice made in the dialog", async () => {
   await act(async () => enabled().click());
   await serverHas([{ ...task, title: "Renamed elsewhere" }]);
@@ -621,6 +674,39 @@ it("keeps a new prompt and schedule from another window while renaming a task", 
     prompt: "New prompt",
     schedule,
   });
+});
+
+it("keeps the opening name typed again after a conflicting rename", async () => {
+  const remote = { ...task, title: "Morning report", editMark: "renamed" };
+  await write("scheduled-task-title", "Team report");
+  await serverHas([remote]);
+  await write("scheduled-task-title", task.title);
+  await serverHas([{ ...remote, runCount: 1 }]);
+  expect(document.querySelector<HTMLInputElement>("#scheduled-task-title")?.value).toBe(task.title);
+  expect(document.body.textContent).toContain("changed elsewhere");
+  await saveTask();
+  expect(h.save).not.toHaveBeenCalled();
+  h.confirm.mockResolvedValueOnce(false);
+  await dismiss();
+  expect(h.confirm).toHaveBeenCalledOnce();
+
+  // Choosing the other window's name resolves the conflict and lets other fields merge.
+  await write("scheduled-task-title", remote.title);
+  await serverHas([{ ...remote, prompt: "Updated prompt", editMark: "next" }]);
+  await saveTask();
+  expect(h.save.mock.lastCall?.[0].input).toMatchObject({
+    title: remote.title,
+    prompt: "Updated prompt",
+    expectedEditMark: "next",
+  });
+});
+
+it("keeps a disputed time when it is put back to its original value", async () => {
+  await write("scheduled-task-time", "12:30");
+  await serverHas([{ ...task, schedule: { type: "fixed_time", timeOfDay: "11:00" } }]);
+  await write("scheduled-task-time", "09:00");
+  expect(document.querySelector<HTMLInputElement>("#scheduled-task-time")?.value).toBe("09:00");
+  expect(document.body.textContent).toContain("changed elsewhere");
 });
 
 it("does not overwrite a different edit of the same prompt", async () => {
@@ -1289,4 +1375,21 @@ it("keeps deleted-chat wording when duplicating a task and when its chat was del
   await duplicate();
   expect(document.body.textContent).toContain("This chat was deleted.");
   expect(document.body.textContent).not.toContain("Chat unavailable.");
+});
+
+it("keeps an interrupted edit and explains why Save left the task open", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("warning");
+  try {
+    h.save.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    await write("scheduled-task-prompt", "Keep this edit");
+    await saveTask();
+    expect(document.querySelector<HTMLTextAreaElement>("#scheduled-task-prompt")?.value).toBe(
+      "Keep this edit",
+    );
+    expect(add).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("confirm") }),
+    );
+  } finally {
+    add.mockRestore();
+  }
 });

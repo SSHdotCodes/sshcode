@@ -2584,14 +2584,17 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     // The RPC server waits for the client's ack after each chunk, so every chunk
     // of the prefix costs a round trip. Everything up to the completion marker
     // goes out as one chunk.
-    const completionItems =
-      input.requestCompletionMarker === true ? [{ kind: "synchronized" as const }] : [];
+    const completionItems = (serverTimeMs: number) =>
+      input.requestCompletionMarker === true
+        ? [{ kind: "synchronized" as const, serverTimeMs }]
+        : [];
     const initialSnapshotItems = (
       loaded: {
         readonly snapshot: OrchestrationV2ShellSnapshot;
         readonly resolvedRepositoryIdentityRoots: ReadonlyArray<string>;
       },
       deleted: ReadonlyArray<LiveShellDelta>,
+      serverTimeMs: number,
     ) =>
       rpcInitialItems([
         ...deleted,
@@ -2600,7 +2603,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
           projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
         }),
-        ...completionItems,
+        ...completionItems(serverTimeMs),
       ]);
 
     // Initial unmarked (+ optional same-load marked) always drains first.
@@ -2618,7 +2621,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                 throughSequence: loaded.snapshot.snapshotSequence,
               });
         return composeShellStreamWithEnrichment({
-          initial: initialSnapshotItems(loaded, deleted),
+          initial: initialSnapshotItems(loaded, deleted, yield* Clock.currentTimeMillis),
           tail: liveFrom(loaded.snapshot.snapshotSequence),
           enrichment: metadataRefreshes,
         });
@@ -2687,7 +2690,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           ...resumeMetadataItems,
           ...replay,
           ...patches,
-          ...completionItems.map((item) => ({
+          ...completionItems(yield* Clock.currentTimeMillis).map((item) => ({
             ...item,
             decorationCursor: decorationChanges.cursor,
             throughSequence: highWater,
@@ -3201,7 +3204,7 @@ export const layerWsRpc = (
               otlpLogsEnabled: config.otlpLogsUrl !== undefined,
             },
             settings,
-            // Private icons never enter a read-only/guest config or a public asset route.
+            // Private icons never enter a read-only config or a public asset route.
             ...(currentSession.scopes.includes(AuthOrchestrationOperateScope)
               ? { chatTabs: chatTabs.list() }
               : {}),
@@ -3504,7 +3507,7 @@ export const layerWsRpc = (
                         )
                       : Effect.void,
                   ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
+                  Effect.map((result) => ThreadMessageIntake.dispatchResult(command, result)),
                   Effect.mapError((cause) => ThreadMessageIntake.dispatchError(command, cause)),
                 ),
             ),
@@ -3959,13 +3962,12 @@ export const layerWsRpc = (
                   setRequire: e2eRequireSwitch.value.setRequire,
                   reset: e2eRequireSwitch.value.reset,
                   impact: Effect.gen(function* () {
-                    const [activeSessions, activeLinks, currentSettings, taskList, cloudCount] =
+                    const [activeSessions, activeLinks, currentSettings, taskList] =
                       yield* Effect.all([
                         sessions.listActive().pipe(Effect.orElseSucceed(() => [])),
                         bootstrapCredentials.listActive().pipe(Effect.orElseSucceed(() => [])),
                         serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null)),
                         scheduledTasks.list().pipe(Effect.orElseSucceed(() => ({ tasks: [] }))),
-                        Effect.succeed(0),
                       ]);
                     const mcpSessions = activeSessions.filter((s) => s.subject === "mcp-client");
                     const otherSessions = activeSessions.filter((s) => {
@@ -3986,13 +3988,6 @@ export const layerWsRpc = (
                         link.subject !== "cloud-connect" &&
                         link.subject !== EnvironmentAuth.INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
                     ).length;
-                    const liveShares: ReadonlyArray<{ readonly kind?: string }> = [];
-                    const guestShareCount = liveShares.filter((s) => s.kind !== "link").length;
-                    const guestSessionFallback = activeSessions.filter((s) =>
-                      s.subject.startsWith("guest:"),
-                    ).length;
-                    const guestLinks = Math.max(guestShareCount, guestSessionFallback > 0 ? 1 : 0);
-                    const remoteLinks = liveShares.filter((s) => s.kind === "link").length;
                     const unsignedWebhooks = taskList.tasks.filter(
                       (task) =>
                         task.enabled &&
@@ -4004,11 +3999,9 @@ export const layerWsRpc = (
                     return {
                       otherSessions,
                       pairingLinks,
-                      guestLinks,
-                      remoteLinks,
+                      remoteLinks: 0,
                       unsignedWebhooks,
                       outsideAgents,
-                      cloudSessions: cloudCount,
                     };
                   }),
                 },
@@ -5110,7 +5103,7 @@ export const layerWsRpc = (
                       })),
                     )
                   : Stream.empty;
-              // Invite availability changes rarely (guest address setup, encryption require):
+              // Invite availability changes rarely (address setup, encryption policy):
               // a fresh snapshot carries it.
               // So does the owner's switch: the capability comes and goes with it.
               const remoteLinkInviteUpdates = Option.isSome(remoteLinkInvites)
@@ -5320,7 +5313,7 @@ export const layer = Layer.unwrap(
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const maintenance = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
-    yield* ProviderMaintenanceRunner.startAutoUpdates(maintenance);
+    yield* ProviderMaintenanceRunner.startProviderUpdateChecks(maintenance);
     const pullRequests = yield* PullRequestService.PullRequestService;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const sql = yield* SqlClient.SqlClient;

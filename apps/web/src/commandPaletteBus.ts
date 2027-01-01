@@ -17,7 +17,7 @@ export function dismissCommandPalette() {
 }
 
 export interface CommandPaletteOpenDetail {
-  readonly open?: "add-project" | "new-thread-in";
+  readonly open?: "add-project" | "new-thread-in" | "pinned-messages";
   readonly query?: string;
   readonly linkedThreads?: CommandPaletteLinkedThreads;
 }
@@ -43,20 +43,20 @@ export function onOpenCommandPalette(
   };
 }
 
-let mountedPopups = 0;
+let openMarkers = 0;
 
-/** Called from inside the popup, so it counts exactly while the popup element is in the DOM. */
-export function useCommandPalettePopupMount(): void {
-  // Every keydown listener asks whether the popup is on screen; a counter kept at commit time spares them a document query per keystroke.
+/** The host covers lazy loading, the mounted popup covers its closing animation. */
+export function useCommandPalettePopupMount(active = true): void {
   useLayoutEffect(() => {
-    mountedPopups += 1;
+    if (!active) return;
+    openMarkers += 1;
     return () => {
-      mountedPopups -= 1;
+      openMarkers -= 1;
     };
-  }, []);
+  }, [active]);
 }
 
-/** True while the palette popup is on screen, including its closing animation. */
+/** True while the palette owns the keyboard, including loading and closing. */
 export function isCommandPaletteOpen(): boolean {
-  return mountedPopups > 0;
+  return openMarkers > 0;
 }

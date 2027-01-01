@@ -184,11 +184,9 @@ const phone = (id: string, label: string): OwnerPhoneRecord => ({
 const emptyImpact = {
   otherSessions: 0,
   pairingLinks: 0,
-  guestLinks: 0,
   remoteLinks: 0,
   unsignedWebhooks: 0,
   outsideAgents: false,
-  cloudSessions: 0,
 };
 
 const render = (canReadAccess = true) => {
@@ -436,11 +434,9 @@ describe("OwnerPhonesSection (web)", () => {
       impact: {
         otherSessions: 2,
         pairingLinks: 0,
-        guestLinks: 1,
-        remoteLinks: 0,
+        remoteLinks: 1,
         unsignedWebhooks: 2,
         outsideAgents: true,
-        cloudSessions: 0,
       },
     };
     state.setEncryptedOnly.mockResolvedValue({
@@ -457,12 +453,10 @@ describe("OwnerPhonesSection (web)", () => {
     expect(dialog?.textContent).toContain("Only allow encrypted connections to Studio Mac?");
     expect(dialog?.textContent).toContain("Your phone keeps working.");
     expect(dialog?.textContent).toContain("2 browsers will be signed out");
-    expect(dialog?.textContent).toContain("1 guest link will stop");
+    expect(dialog?.textContent).toContain("1 linked chat will stop");
     expect(dialog?.textContent).toContain("2 unsigned webhooks will stop");
     expect(dialog?.textContent).toContain("Outside agents will stop");
     expect(dialog?.textContent).not.toContain("pairing link");
-    expect(dialog?.textContent).not.toContain("linked chat");
-    expect(dialog?.textContent).not.toContain("cloud session");
     expect(dialog?.textContent).not.toMatch(/\bE2E\b|plaintext|require mode/i);
     expect(state.setEncryptedOnly).not.toHaveBeenCalled();
 

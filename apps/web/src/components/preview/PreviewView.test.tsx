@@ -19,7 +19,7 @@ const mocks = vi.hoisted(() => ({
   readEnvironmentScope: vi.fn(() => true),
   setAnnotationSendEnabled: vi.fn(async (): Promise<void> => undefined),
   cancelPickElement: vi.fn(async () => undefined),
-  submittedUrl: null as ((url: string) => boolean) | null,
+  submittedUrl: null as ((url: string) => boolean | Promise<boolean>) | null,
   openExternal: vi.fn(async (_url: string): Promise<void> => undefined),
   openInBrowser: null as (() => void) | null,
   openDownload: null as (() => void) | null,
@@ -48,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   pickPressed: false,
   pictureInPicture: false,
   showEmptyState: false,
+  noTab: false,
   loading: false,
   serverEpoch: null as string | null,
   recordingTabIds: new Set<string>(),
@@ -129,7 +130,7 @@ vi.mock("~/previewStateStore", () => ({
   rememberPreviewUrl: mocks.rememberPreviewUrl,
   updatePreviewServerSnapshot: vi.fn(),
   useThreadPreviewState: () => ({
-    activeTabId: "tab-1",
+    activeTabId: mocks.noTab ? null : "tab-1",
     serverEpoch: mocks.serverEpoch,
     desktopByTabId: {
       "tab-1": {
@@ -286,7 +287,7 @@ vi.mock("./previewBridge", () => ({
 
 vi.mock("./PreviewChromeRow", () => ({
   PreviewChromeRow: (props: {
-    onSubmit: (url: string) => boolean;
+    onSubmit: (url: string) => boolean | Promise<boolean>;
     onOpenInBrowser?: () => void;
     onPickElement?: () => void;
     pickActive?: boolean;
@@ -478,6 +479,7 @@ describe("PreviewView navigation", () => {
     mocks.openBrowser.mockClear();
     mocks.pictureInPicture = false;
     mocks.showEmptyState = false;
+    mocks.noTab = false;
     mocks.loading = false;
     mocks.serverEpoch = null;
     mocks.recordingTabIds = new Set();
@@ -570,6 +572,42 @@ describe("PreviewView navigation", () => {
       },
       expected,
     );
+  });
+
+  it("hands the page the focus at once while it is still loading", () => {
+    renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+    // The desktop app answers only when the page has finished loading.
+    mocks.navigate.mockReturnValue(new Promise(() => {}));
+    try {
+      expect(mocks.submittedUrl?.("https://slow.example/")).toBe(true);
+      expect(mocks.submittedUrl?.("https://slow.example/")).toBe(true);
+      expect(mocks.navigate).toHaveBeenCalledTimes(2);
+    } finally {
+      mocks.navigate.mockReset();
+      mocks.navigate.mockResolvedValue(undefined);
+    }
+  });
+
+  it("keeps the address editable if opening the browser goes unanswered", async () => {
+    const document = installTestDom();
+    const { createRoot } = await import("react-dom/client");
+    const root = createRoot(document.createElement("div") as unknown as Element);
+    mocks.showEmptyState = true;
+    mocks.noTab = true;
+    mocks.openSession.mockResolvedValue({ _tag: "Failure", cause: Cause.interrupt() });
+    try {
+      await act(() => root.render(<PreviewView threadRef={TEST_THREAD_REF} visible />));
+      const accepted = await mocks.submittedUrl!("news today");
+      expect(mocks.openSession).toHaveBeenCalledOnce();
+      expect(accepted).toBe(false);
+      expect(mocks.recordVisitForThread).not.toHaveBeenCalled();
+      expect(toastManager.add).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ type: "warning" }),
+      );
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 
   it("reports an invalid address without navigating or closing the edit", () => {
@@ -857,6 +895,12 @@ describe("PreviewView navigation", () => {
     await vi.waitFor(() => expect(toastManager.add).toHaveBeenCalled());
     mocks.moveTab?.();
     expect(mocks.openSession).toHaveBeenCalledTimes(2);
+    vi.mocked(toastManager.add).mockClear();
+    await act(async () => opened[1]!({ _tag: "Failure", cause: Cause.interrupt() }));
+    expect(toastManager.add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "warning" }),
+    );
+    expect(mocks.openBrowser).not.toHaveBeenCalled();
   });
 
   it("opens another computer's own page at that computer's address in the system browser", () => {

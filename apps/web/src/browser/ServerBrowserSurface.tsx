@@ -48,6 +48,7 @@ import { CommandBlock } from "~/components/CommandBlock";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { toastManager } from "~/components/ui/toast";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { ignoreSecondClick } from "~/lib/secondClick";
 import { cn } from "~/lib/utils";
 import {
@@ -59,7 +60,7 @@ import { observeResize } from "~/lib/observeResize";
 
 /** Chrome-row controls for a server tab; commands require current ownership. */
 export interface ServerBrowserHandle {
-  readonly navigate: (url: string) => void;
+  readonly navigate: (url: string) => boolean;
   readonly history: (delta: -1 | 1) => void;
   readonly reload: (options?: { readonly ignoreCache?: boolean }) => void;
   readonly stopLoading: () => void;
@@ -128,18 +129,21 @@ const pressedButtonOf = (buttons: number): PreviewStreamMouseButton =>
   buttons & 1 ? "left" : buttons & 2 ? "right" : buttons & 4 ? "middle" : "none";
 
 /** Browsers may refuse a write that arrives after the key press; a toast button is a fresh gesture. */
-async function copyPageText(text: string) {
+async function copyPageText(text: string, clicked = false) {
   try {
-    await navigator.clipboard.writeText(text);
+    // Only use the plain HTTP fallback on a click here, never on a remote event.
+    if (clicked && text) await writeTextToClipboard(text, "page text");
+    else await navigator.clipboard.writeText(text);
   } catch {
     const id = toastManager.add({
-      type: "info",
-      title: "The page copied text",
+      type: clicked ? "error" : "info",
+      title: clicked ? "Could not copy" : "The page wants to copy text",
+      data: { hideCopyButton: true },
       actionProps: {
-        children: "Copy",
+        children: clicked ? "Try again" : "Copy",
         onClick: () => {
           toastManager.close(id);
-          void navigator.clipboard.writeText(text).catch(() => undefined);
+          void copyPageText(text, true);
         },
       },
     });
@@ -485,8 +489,9 @@ export function ServerBrowserSurface(props: {
     ref,
     () => ({
       navigate: (url) => {
-        if (clientRef.current?.send({ type: "navigate", url }))
-          statusRef.current?.focus({ preventScroll: true });
+        if (!clientRef.current?.send({ type: "navigate", url })) return false;
+        statusRef.current?.focus({ preventScroll: true });
+        return true;
       },
       history: (delta) => send({ type: "history", delta }),
       reload: (options) =>

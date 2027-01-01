@@ -9,11 +9,7 @@ import {
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { normalizePreviewUrl } from "@t3tools/shared/preview";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import {
   BugIcon,
   FlaskConicalIcon,
@@ -36,7 +32,9 @@ import {
   decodeProjectScriptKeybindingRule,
 } from "~/lib/projectScriptKeybindings";
 import { keybindingFromKeyboardEvent } from "~/components/settings/KeybindingsSettings.logic";
-import { commandForProjectScript, nextProjectScriptId } from "~/projectScripts";
+import * as Equal from "effect/Equal";
+import { settingSaveFailure } from "~/state/settingSaveNotice";
+import { buildProjectScript, commandForProjectScript, nextProjectScriptId } from "~/projectScripts";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useComposerMenuState } from "./chat/useComposerMenuState";
 import {
@@ -188,6 +186,11 @@ export function ProjectScriptEditorDialog({
   const [validationError, setValidationError] = useState<string | { detail: string } | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useComposerMenuState(!canEditActions);
   const [savingRequest, setSavingRequest] = useState<ProjectScriptEditorRequest | null>(null);
+  const lastAdd = useRef<{
+    request: ProjectScriptEditorRequest;
+    script: ProjectScript;
+    previous: ProjectScript | null;
+  } | null>(null);
   const pendingSubmissionRef = useRef<{ request: ProjectScriptEditorRequest } | null>(null);
 
   const hidden = usePrivacyMode();
@@ -203,6 +206,7 @@ export function ProjectScriptEditorDialog({
   // A save completion must not affect a replacement request or an unmounted editor.
   useLayoutEffect(
     () => () => {
+      if (lastAdd.current?.request === request) lastAdd.current = null;
       if (pendingSubmissionRef.current?.request === request) {
         pendingSubmissionRef.current = null;
       }
@@ -274,10 +278,19 @@ export function ProjectScriptEditorDialog({
     }
 
     setValidationError(null);
+    // In chat the action and shortcut save separately. After a lost reply the list
+    // can already contain this Add. Settings handles its own multi-computer retry.
+    const retry = lastAdd.current?.request === request ? lastAdd.current.script : null;
+    const saved = retry && scripts.find((script) => script.id === retry.id);
+    if (saved && !Equal.equals(saved, retry) && !Equal.equals(saved, lastAdd.current?.previous)) {
+      setValidationError("This action changed. Check it before saving again.");
+      return;
+    }
+    const scriptId = request.scriptId ?? saved?.id ?? null;
     let payload: NewProjectScriptInput;
     try {
       const scriptIdForValidation =
-        request.scriptId ??
+        scriptId ??
         nextProjectScriptId(
           trimmedName,
           scripts.map((script) => script.id),
@@ -308,6 +321,12 @@ export function ProjectScriptEditorDialog({
         previewUrl: trimmedPreviewUrl.length > 0 ? trimmedPreviewUrl : null,
         autoOpenPreview: trimmedPreviewUrl.length > 0 ? autoOpenPreview : false,
       } satisfies NewProjectScriptInput;
+      if (request.scriptId === null && editScope === AuthOrchestrationOperateScope)
+        lastAdd.current = {
+          request,
+          script: buildProjectScript(scriptIdForValidation, payload),
+          previous: saved ?? null,
+        };
     } catch (error) {
       setValidationError(
         error instanceof Error ? { detail: error.message } : "Could not save action.",
@@ -320,15 +339,15 @@ export function ProjectScriptEditorDialog({
     setSavingRequest(request);
     setIconPickerOpen(false);
     try {
-      const result = await onSubmit(request.scriptId, payload);
+      const result = await onSubmit(scriptId, payload);
       if (pendingSubmissionRef.current === submission) {
         if (result._tag === "Failure") {
-          if (!isAtomCommandInterrupted(result)) {
-            const error = squashAtomCommandFailure(result);
-            setValidationError(
-              error instanceof Error ? { detail: error.message } : "Could not save action.",
-            );
-          }
+          const reason = settingSaveFailure(result.cause);
+          setValidationError(
+            reason === null
+              ? "Check the action and its shortcut before saving again."
+              : { detail: reason },
+          );
         } else {
           close();
         }

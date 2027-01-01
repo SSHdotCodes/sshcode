@@ -6,6 +6,7 @@
  * @module provider/opencode2/OpenCode2Server
  */
 import type { OpenCodeClient } from "@opencode/client/effect";
+import { makeProgramMoved } from "@t3tools/provider-core/server/programMoved";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -26,6 +27,8 @@ export interface OpenCode2Connection extends OpenCode2Client.OpenCode2Api {
   readonly version: string;
   /** Lifetime of a server spawned here. External servers have bounded retries. */
   readonly processExit?: Effect.Effect<void>;
+  /** A server started now would run another version than this one, which T3 spawned. */
+  readonly programMoved?: Effect.Effect<boolean>;
   readonly external: boolean;
   /** What a server T3 started inherits. An external one has its own. */
   readonly environment: NodeJS.ProcessEnv;
@@ -213,18 +216,24 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
   const password = yield* generatePassword;
   // By URL: after a retire the old server stays lent out while a new one starts.
   const verified = new Map<string, OpenCode2Connection>();
+  // The owner asks for the environment just before each start.
+  let programMoved: Effect.Effect<boolean> = Effect.succeed(false);
   const owner = yield* OpenCodeServerOwner.make({
     binaryPath: input.binaryPath,
     directory: input.directory,
-    environment: Effect.map(input.disableBackgroundCompaction ?? Effect.succeed(false), (disable) =>
-      serverEnvironment(input.environment, password, disable),
-    ),
+    programMoved: Effect.suspend(() => programMoved),
+    environment: Effect.gen(function* () {
+      const disable = yield* input.disableBackgroundCompaction ?? Effect.succeed(false);
+      const environment = serverEnvironment(input.environment, password, disable);
+      programMoved = yield* makeProgramMoved(input.binaryPath, environment);
+      return environment;
+    }),
     verify: (url) =>
       connectTo(url, password, false).pipe(
         Effect.tap((connection) =>
           Effect.sync(() => {
             if (verified.size >= 4) verified.delete(verified.keys().next().value!);
-            verified.set(connection.url, connection);
+            verified.set(connection.url, { ...connection, programMoved });
           }),
         ),
         Effect.flatMap(remember),

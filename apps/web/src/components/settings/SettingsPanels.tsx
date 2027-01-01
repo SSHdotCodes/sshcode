@@ -513,8 +513,7 @@ function AboutVersionSection() {
   const buttonLabel =
     actionLabel[action] ?? statusLabel[updateState?.status ?? ""] ?? "Check for Updates";
   const description = waiting
-    ? (workflowWait ??
-      `Installs when chats finish (${formatWorkingChats(waiting.working)} working).`)
+    ? (workflowWait ?? `Installs when chats finish (${formatWorkingChats(waiting)}).`)
     : action === "install"
       ? updateState?.downloadedVersion
         ? `Update ${updateState.downloadedVersion} downloaded and ready to install.`
@@ -2084,7 +2083,7 @@ function OverviewSettingsRow() {
 export function GeneralSettingsPanel() {
   const canWriteSettings = useScopedSettingsWriteAllowed();
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const updateSettings = useUpdateScopedSettings((patch) => patch.addProjectBaseDirectory);
   const navigate = useNavigate();
   const { scope, environment, connectedEnvironments, target, targets } = useSettingsScope();
   // The representative environment supplies the provider list for pickers;
@@ -3397,7 +3396,7 @@ export function ChatsSettingsPanel() {
         <SettingsRow
           serverScoped
           {...searchableSetting("auto-resume-limited-threads")}
-          description="Resume chats stopped by a usage limit at the reset time, or by a sign-out once the account works again. Each chat can cancel its own."
+          description="Resume chats stopped by a usage limit at the reset time, or by a sign-out if the account works again within a day. Each chat can cancel its own."
           settingKeys={["autoResumeLimitedThreads"]}
           control={
             <ScopedSwitch

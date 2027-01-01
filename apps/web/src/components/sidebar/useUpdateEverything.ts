@@ -168,7 +168,17 @@ export function useUpdateEverything(localUpdateVersion: string | null) {
         restartAt: null,
         machines: Array.from(machinesById.values()),
       }));
-      const providerFailures = new Map<UpdateRunMachine["environmentId"], string>();
+      const providerFailures = new Map<
+        UpdateRunMachine["environmentId"],
+        { readonly lines: string[]; readonly names: string[] }
+      >();
+      const providerFailureOf = (environmentId: UpdateRunMachine["environmentId"]) => {
+        const failures = providerFailures.get(environmentId);
+        return {
+          providerFailure: failures?.lines.join("\n") ?? null,
+          failedProviders: failures?.names ?? [],
+        };
+      };
       const finishedServers: Array<{ label: string; outcome: ServerUpdateOutcome }> = [];
       try {
         const outcome = await runUpdateEverything({
@@ -179,19 +189,24 @@ export function useUpdateEverything(localUpdateVersion: string | null) {
               const runOutcome = getProviderUpdateRunOutcome(run);
               // An interrupted update did not finish either, so its row is not "done".
               if (runOutcome.status !== "updated") {
-                providerFailures.set(
-                  run.environmentId,
-                  runOutcome.status === "failed" ? runOutcome.line : "Provider update interrupted",
+                const failures = providerFailures.get(run.environmentId) ?? {
+                  lines: [],
+                  names: [],
+                };
+                failures.lines.push(
+                  runOutcome.status === "failed"
+                    ? runOutcome.line
+                    : `${run.providerName}: update interrupted`,
                 );
+                failures.names.push(run.providerName);
+                providerFailures.set(run.environmentId, failures);
               }
               return runOutcome;
             });
             for (const machine of machinesById.values()) {
               if (machine.server === null) {
-                settleUpdateRunMachine(
-                  machine.environmentId,
-                  providerFailures.get(machine.environmentId) ?? null,
-                );
+                const failures = providerFailureOf(machine.environmentId);
+                settleUpdateRunMachine(machine.environmentId, failures.providerFailure, failures);
               }
             }
             const serversStartedAt = Date.now();
@@ -210,11 +225,11 @@ export function useUpdateEverything(localUpdateVersion: string | null) {
           updateServers: async () => {
             const runs = servers.map(async (server) => {
               const serverOutcome = await updateServer(server, { quiet: true });
-              const providerFailure = providerFailures.get(server.environmentId) ?? null;
+              const failures = providerFailureOf(server.environmentId);
               settleUpdateRunMachine(
                 server.environmentId,
-                serverUpdateFailure(serverOutcome) ?? providerFailure,
-                { serverUpdated: serverOutcome.status === "updated", providerFailure },
+                serverUpdateFailure(serverOutcome) ?? failures.providerFailure,
+                { serverUpdated: serverOutcome.status === "updated", ...failures },
               );
               const finished = { label: server.serverLabel, outcome: serverOutcome };
               finishedServers.push(finished);

@@ -83,6 +83,7 @@ const A_SCHEDULE = { taskid: "scheduledTaskId", id: "scheduledTaskId" };
 const A_REQUEST = { taskid: "threadId", id: "requestId" };
 const A_PROMPT = { message: "prompt", task: "prompt", text: "prompt" };
 const A_PROVIDER = { provider: "providerInstanceId", instanceid: "providerInstanceId" };
+const A_DEVICE = { id: "deviceId", udid: "deviceId", serial: "deviceId" };
 
 /**
  * What an argument is called elsewhere: in another tool of ours, in an answer that names it, or in
@@ -129,6 +130,7 @@ const ARGUMENT_NAMES: Words<string> = {
     search: "query",
   },
   t3_thread_search: { search: "query", text: "query", q: "query" },
+  t3_project_list: { nextcursor: "cursor" },
   t3_thread_list: {
     status: "statuses",
     state: "statuses",
@@ -181,6 +183,10 @@ const ARGUMENT_NAMES: Words<string> = {
   search_x: { q: "query", search: "query" },
   read_x_post: { link: "url", post: "url" },
   debug_log: { session: "sessionId", id: "sessionId", nextcursor: "cursor" },
+  device_open: A_DEVICE,
+  device_screenshot: A_DEVICE,
+  device_close: A_DEVICE,
+  qa_sandbox: { cwd: "repositoryPath", sandboxid: "id" },
   preview_act: { ref: "locator" },
   preview_wait_for: { ref: "locator", url: "urlIncludes" },
   preview_set_appearance: { appearance: "colorScheme", theme: "colorScheme", mode: "colorScheme" },
@@ -206,7 +212,7 @@ const NUMBER_OVER_YES = new Set(["task_status.team"]);
 
 /** An argument that says, with this value, what others of ours say. `*` is any value, and stays. */
 const IMPLIED: Words<Readonly<Record<string, unknown>>> = {
-  "delegate_task.worktree": { true: { isolation: "worktree" } },
+  "delegate_task.worktree": { true: { isolation: "worktree" }, false: { isolation: "shared" } },
   "delegate_task.wait": { true: { mode: "wait" }, false: { mode: "async" } },
   "delegate_task.background": { true: { mode: "async" }, false: { mode: "wait" } },
   "delegate_task.runinbackground": { true: { mode: "async" }, false: { mode: "wait" } },
@@ -236,6 +242,12 @@ const PROGRAM_ARGUMENTS = new Set([
   "waitmsbeforeasync",
   "explanation",
 ]);
+
+/** Some models fill in every field a tool has, those they don't use with nothing. */
+export const isBlank = (value: unknown) =>
+  value == null || value === "" || (typeof value === "object" && Object.keys(value).length === 0);
+
+export const isProgramArgument = (name: string) => PROGRAM_ARGUMENTS.has(nameKey(name) ?? "");
 
 const own = <A>(
   table: Readonly<Record<string, A>> | undefined,
@@ -316,6 +328,7 @@ const CAPPED_FIELDS = new Set([
 ]);
 
 interface Options {
+  problem?: string;
   /** Off where `timeoutMs` ends the work instead of the wait. */
   readonly cap: boolean;
   /** Collects, by the object they were sent in, the arguments that mean nothing there. */
@@ -373,20 +386,30 @@ const coerce = (schema: Schema, value: unknown, path: string, options: Options):
 };
 
 /** Gives every sent field the name it has here; what has none stays in `left`. */
-const nameFields = (schema: Schema, input: Record<string, unknown>, path: string) => {
+const nameFields = (
+  schema: Schema,
+  input: Record<string, unknown>,
+  path: string,
+  options: Options,
+) => {
   const properties = propertiesOf(schema);
   const fields = new Map<string, unknown>();
   const left = new Map<string, unknown>();
   for (const [sent, value] of Object.entries(input))
     if (Object.hasOwn(properties, sent)) fields.set(sent, value);
-    else if (!PROGRAM_ARGUMENTS.has(nameKey(sent) ?? "")) left.set(sent, value);
+    else if (!isProgramArgument(sent)) left.set(sent, value);
   const take = (sent: string, name: string) => {
     fields.set(name, left.get(sent));
     left.delete(sent);
   };
   for (const sent of left.keys()) {
     const key = nameKey(sent);
-    const name = Object.keys(properties).find((candidate) => nameKey(candidate) === key);
+    // Keep a pending card's own requestId. On start/send tools this names the retry key.
+    const name =
+      Object.keys(properties).find((candidate) => nameKey(candidate) === key) ??
+      (key === "requestid" && Object.hasOwn(properties, "clientRequestId")
+        ? "clientRequestId"
+        : undefined);
     if (name !== undefined && !fields.has(name)) take(sent, name);
   }
   for (const [alias, name] of Object.entries(own(ARGUMENT_NAMES, path) ?? {})) {
@@ -394,8 +417,8 @@ const nameFields = (schema: Schema, input: Record<string, unknown>, path: string
     if (sent === undefined || !Object.hasOwn(properties, name)) continue;
     const replacesYes =
       NUMBER_OVER_YES.has(`${path}.${name}`) &&
-      fields.get(name) === true &&
-      typeof left.get(sent) === "number";
+      repair(properties[name], fields.get(name), `${path}.${name}`, options) === true &&
+      typeof repair(properties[name], left.get(sent), `${path}.${name}`, options) === "number";
     if (!fields.has(name) || replacesYes) take(sent, name);
   }
   for (const [name, value] of [...left, ...fields]) {
@@ -404,8 +427,18 @@ const nameFields = (schema: Schema, input: Record<string, unknown>, path: string
     const implied = said ?? own(meanings, "*");
     if (implied === undefined) continue;
     if (said !== undefined) (left.has(name) ? left : fields).delete(name);
-    for (const [other, meant] of Object.entries(implied))
-      if (!fields.has(other)) fields.set(other, meant);
+    for (const [other, meant] of Object.entries(implied)) {
+      const existing = fields.get(other);
+      if (existing == null || existing === "") fields.set(other, meant);
+      else if (
+        said !== undefined &&
+        repair(properties[other], existing, `${path}.${other}`, options) !== meant
+      )
+        options.problem =
+          other === "mode"
+            ? "Conflicting wait options, send only mode (async or wait)."
+            : `${name} conflicts with ${other}, so change ${name} or set ${other} to ${JSON.stringify(meant)}.`;
+    }
   }
   // `model` beside `target` instead of in it.
   for (const [sent, value] of left) {
@@ -447,7 +480,7 @@ const repairFields = (
   if (!isRecord(schema.properties)) return input;
   const properties = schema.properties;
   const required = requiredOf(schema);
-  const { fields, left } = nameFields(schema, input, path);
+  const { fields, left } = nameFields(schema, input, path, options);
   // The advertised schema combines all triggers. One-shot tasks always catch up.
   if (
     path === "schedule_task.schedule" &&
@@ -456,6 +489,7 @@ const repairFields = (
   ) {
     left.delete("runMissed");
   }
+  for (const [sent, value] of left) if (isBlank(value)) left.delete(sent);
   const nameless = [...left.keys()].filter((sent) => !sent.startsWith("_"));
   if (nameless.length > 0) {
     // Entries of one list share a path, so each name is told once.
@@ -488,7 +522,15 @@ const repairFields = (
       ],
     ];
   });
-  return Object.fromEntries([...known, ...left]);
+  const repaired = Object.fromEntries([...known, ...left]);
+  // Fixed time without weekdays means every day. A weekly request needs an explicit day.
+  if (
+    path === "schedule_task.schedule" &&
+    nameKey(fields.get("type")) === "weekly" &&
+    (!Array.isArray(repaired.weekdays) || repaired.weekdays.length === 0)
+  )
+    options.problem = "For a weekly schedule, send weekdays such as [1] for Monday.";
+  return repaired;
 };
 
 /**
@@ -577,6 +619,8 @@ const repair = (schema: unknown, sent: unknown, path: string, options: Options):
 
 export interface ToolInput {
   readonly input: unknown;
+  /** A short correction for a call that would otherwise run only in part. */
+  readonly problem?: string;
   /** Names what the call sent that this tool has no argument for, and what it does take. */
   readonly note?: string;
 }
@@ -585,19 +629,24 @@ export interface ToolInput {
 export const toolInputReader = (tool: Tool.Any): ((sent: unknown) => ToolInput) => {
   const schema = Tool.getJsonSchema(tool);
   return (sent) => {
-    const unknown: Options["unknown"] = new Map();
-    const repaired = repair(schema, sent, tool.name, {
-      cap: tool.name !== "monitor_start",
-      unknown,
-    });
+    const options: Options = { cap: tool.name !== "monitor_start", unknown: new Map() };
+    const repaired = repair(schema, sent, tool.name, options);
     // The app draws a card from the call as the model wrote it: one that is only right once
     // repaired would be reported as shown and never appear.
     const input = tool.name === "show_card" ? sent : repaired;
-    if (unknown.size === 0) return { input };
-    const notes = [...unknown].map(
+    if (options.problem !== undefined) return { input, problem: options.problem };
+    if (options.unknown.size === 0) return { input };
+    const entries = [...options.unknown];
+    const [path, { sent: names, takes }] = entries[0]!;
+    const field = JSON.stringify([...names][0]!.slice(0, 60));
+    const problem =
+      takes.length <= 48
+        ? `Replace ${field} in ${path} with one of its arguments (${takes}).`
+        : `Remove or correct ${field} in ${path} before retrying.`;
+    const notes = entries.map(
       ([path, { sent: names, takes }]) =>
         `Not an argument: ${[...names].join(", ")}. ${path} takes ${takes}.`,
     );
-    return { input, note: notes.join(" ") };
+    return { input, problem, note: notes.join(" ") };
   };
 };

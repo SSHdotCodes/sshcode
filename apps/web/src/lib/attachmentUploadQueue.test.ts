@@ -535,6 +535,48 @@ describe("attachmentUploadQueue", () => {
     },
   );
 
+  it("finishes a photo on the new route when the old upload stays silent", async () => {
+    vi.useFakeTimers();
+    try {
+      const image = makeImage("changing-path");
+      let grants = 0;
+      mocks.runAtomCommand.mockImplementation(async (_registry, command) => {
+        if (command !== mocks.createUploadUrl) return { _tag: "Success", value: undefined };
+        const attachmentId = `photo-${++grants}`;
+        return { _tag: "Success", value: { attachmentId, relativeUrl: `/upload/${attachmentId}` } };
+      });
+      startAttachmentUpload({ environmentId: firstEnvironment, image });
+      await vi.advanceTimersByTimeAsync(0);
+      const uploaded = awaitAttachmentUploads([image.id]);
+      setConnected(firstEnvironment, false);
+      setConnected(firstEnvironment, true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(TestXmlHttpRequest.requests).toHaveLength(1);
+
+      // A spare can win without any "disconnected" state in between.
+      mocks.readPreparedConnection.mockReturnValue({ httpBaseUrl: "https://other.test/" });
+      setConnected(firstEnvironment, true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(TestXmlHttpRequest.requests.map((request) => request.url)).toEqual([
+        "https://environment.test/upload/photo-1?offset=0",
+        "https://other.test/upload/photo-2?offset=0",
+      ]);
+      expect(mocks.runAtomCommand).toHaveBeenCalledWith(
+        appAtomRegistry,
+        mocks.removeUpload,
+        { environmentId: firstEnvironment, input: { attachmentId: "photo-1" } },
+        expect.anything(),
+      );
+      TestXmlHttpRequest.requests[1]!.complete();
+      await uploaded;
+      expect(
+        getUploadedAttachments({ environmentId: firstEnvironment, images: [image] })?.[0]?.id,
+      ).toBe("photo-2");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("waits for the second try of a file that failed just after a reconnect", async () => {
     const image = makeFile("sent-while-reconnecting");
     startAttachmentUpload({ environmentId: firstEnvironment, image });

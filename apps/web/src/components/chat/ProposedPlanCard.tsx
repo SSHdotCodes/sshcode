@@ -10,10 +10,9 @@ import {
 import { memo, useCallback, useState, useId, useRef } from "react";
 import { useFindRevealRef } from "./markdownFindContext";
 import { usePersistentDisclosure } from "./usePersistentDisclosure";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import {
   AuthFilesystemWriteScope,
   ProjectWriteFileError,
@@ -188,22 +187,17 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
         });
         return;
       }
-      if (!isAtomCommandInterrupted(result)) {
-        savePathRef.current?.focus();
-        const error = squashAtomCommandFailure(result);
-        if (isWriteFileError(error) && error.failure === "file_changed") {
-          setTakenPath(relativePath);
-          return;
-        }
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not save plan",
-            data: { whenNamesHidden: { description: "Error details hidden." } },
-            description: error instanceof Error ? error.message : "An error occurred while saving.",
-          }),
-        );
+      savePathRef.current?.focus();
+      const error = squashAtomCommandFailure(result);
+      if (isWriteFileError(error) && error.failure === "file_changed") {
+        setTakenPath(relativePath);
+        return;
       }
+      // A replacement may already have landed. Check for a file again on retry.
+      if (isUnconfirmed(result)) setTakenPath(null);
+      toastCommandFailure(result, "Could not save plan", {
+        unconfirmed: "Check the file before saving the plan again.",
+      });
     })();
   };
 
@@ -356,7 +350,10 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
             </Button>
             <Button
               size="sm"
-              onClick={() => void handleSaveToWorkspace()}
+              onClick={(event) => {
+                // Save and Replace share a button. The second click cannot confirm an overwrite.
+                if (event.detail <= 1) handleSaveToWorkspace();
+              }}
               disabled={!canWriteFiles || isSavingToWorkspace || (isPathTaken && hidden)}
             >
               {isSavingToWorkspace ? "Saving…" : isPathTaken ? "Replace" : "Save"}

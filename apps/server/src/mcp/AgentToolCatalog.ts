@@ -215,6 +215,8 @@ const discoveryTools = [
     ? []
     : descriptorsFrom("models", ModelRoutingExtensionToolkit)),
 ];
+export const agentToolNames: ReadonlySet<string> = new Set(discoveryTools.map(({ name }) => name));
+
 export const agentToolDiscoveryCatalog = (visible: (name: string) => boolean) =>
   discoveryTools
     .filter(({ name }) => visible(name))

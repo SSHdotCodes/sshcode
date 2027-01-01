@@ -21,6 +21,33 @@ describe("resolveAddressBarInput", () => {
     expect(resolveAddressBarInput("192.168.1.5:3000")).toBe("http://192.168.1.5:3000/");
   });
 
+  it.each([
+    "3.14",
+    "1.2.3-beta",
+    "0.8.0",
+    "1.2.3-rc.1",
+    "1.2.3+build",
+    "library@1.2.3",
+    // After a package name even 10.x is a version, not a private address.
+    "pnpm@10.4.1",
+  ])("searches for a bare version or decimal %s", (text) => {
+    expect(resolveAddressBarInput(text)).toBe(
+      `https://duckduckgo.com/?q=${encodeURIComponent(text)}`,
+    );
+  });
+
+  it.each([
+    ["127.1", "http://127.0.0.1/"],
+    ["10.0.1", "http://10.0.0.1/"],
+    ["127.1/notes?day=1", "http://127.0.0.1/notes?day=1"],
+    ["1.2.3:8080", "https://1.2.0.3:8080/"],
+    ["1.2.3/view", "https://1.2.0.3/view"],
+    ["1.2-beta.example", "https://1.2-beta.example/"],
+    ["1.2.3-beta/view", "https://1.2.3-beta/view"],
+  ])("keeps the address %s out of search", (address, url) => {
+    expect(resolveAddressBarInput(address)).toBe(url);
+  });
+
   it("searches for text that is not an address", () => {
     expect(resolveAddressBarInput("weather")).toBe("https://duckduckgo.com/?q=weather");
     expect(resolveAddressBarInput("how to center a div")).toBe(

@@ -654,7 +654,7 @@ describe("UsagePage left open", () => {
   let container: HTMLDivElement;
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime("2026-12-24T14:10:00.000Z");
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     container = document.createElement("div");
@@ -674,6 +674,36 @@ describe("UsagePage left open", () => {
       .findLast((window) => window.resolution === "hour")
       ?.untilTime?.slice(0, 16);
 
+  it("rolls the chart and model suggestions forward at local midnight without a click", async () => {
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 50));
+    saveUsagePagePreferences({ metric: "tokens", windowDays: 7 });
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    const periods = new Set<string>();
+    testState.useUsage.mockImplementation((window: UsageSummaryInput) => {
+      periods.add(`${window.sinceDay} to ${window.untilDay}`);
+      const merged = {
+        ...mergeUsage([], USAGE_CONTRACT_VERSION),
+        totalTokens: window.untilDay === "2026-12-31" ? 100 : 150,
+      };
+      return {
+        merged,
+        environments,
+        selectedEnvironments: environments,
+        shown: { merged, window },
+      };
+    });
+    const total = () => container.querySelector("section .text-4xl")!.textContent;
+    await act(() => renderer.render(<UsagePage />));
+    expect(total()).toBe("100");
+    expect(periods).toContain("2026-12-02 to 2026-12-31");
+    await act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(total()).toBe("150");
+    expect(periods).toContain("2026-12-26 to 2027-01-01");
+    expect(periods).toContain("2026-12-03 to 2027-01-01");
+  });
+
   it("counts the past 24 hours from now when Limits was open since the morning", async () => {
     saveUsagePagePreferences({ metric: "limits", windowDays: 1 });
     await act(() => renderer.render(<UsagePage />));
@@ -682,6 +712,37 @@ describe("UsagePage left open", () => {
     vi.setSystemTime("2026-12-24T22:20:00.000Z");
     await act(() => container.querySelector<HTMLElement>('[data-value="cost"]')!.click());
     expect(until()).toBe("2026-12-24T22:20");
+  });
+
+  it("moves Past 24h on the hour and catches up from sleep on focus", async () => {
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 50));
+    saveUsagePagePreferences({ metric: "cost", windowDays: 1 });
+    await act(() => renderer.render(<UsagePage />));
+    const minute = (hour: number) => new Date(2027, 0, 1, hour).toISOString().slice(0, 16);
+    await act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(until()).toBe(minute(0));
+    vi.setSystemTime(new Date(2027, 0, 1, 8));
+    await act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(until()).toBe(minute(8));
+  });
+
+  it("ends Past 24h at every full hour, also the first one after opening", async () => {
+    vi.setSystemTime(new Date(2026, 11, 31, 14, 30));
+    saveUsagePagePreferences({ metric: "cost", windowDays: 1 });
+    testState.useUsage.mockClear();
+    await act(() => renderer.render(<UsagePage />));
+    for (const hour of [15, 16]) {
+      const at = new Date(2026, 11, 31, hour).getTime();
+      await act(() => vi.advanceTimersByTime(at - Date.now()));
+      expect(until()).toBe(new Date(at).toISOString().slice(0, 16));
+    }
+    // Nothing is asked in the minutes between.
+    const asked = testState.useUsage.mock.calls.map(([window]) => window as UsageSummaryInput);
+    expect(new Set(asked.filter(({ resolution }) => resolution === "hour")).size).toBe(3);
   });
 
   it("keeps the filter another tab chose when a metric is picked here", async () => {

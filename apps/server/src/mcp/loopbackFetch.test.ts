@@ -63,7 +63,7 @@ describe("loopbackFetch", () => {
   it.live("carries the session, streamed answers and refusals of the own endpoint", () =>
     Effect.gen(function* () {
       const seen: Array<ReadonlyArray<string | undefined>> = [];
-      const open: Array<NodeHttp.ServerResponse> = [];
+      const closed: Array<Promise<unknown>> = [];
       const { endpoint } = yield* makeServer((request, response) => {
         let body = "";
         request.setEncoding("utf8");
@@ -82,7 +82,7 @@ describe("loopbackFetch", () => {
           });
           response.write(`data: ${JSON.stringify({ jsonrpc: "2.0", id, result: "é" })}\n\n`);
           // Left open: an answer must arrive while the server still holds the stream.
-          open.push(response);
+          closed.push(once(response, "close"));
         });
       });
       const bridge = yield* makeBridge(endpoint);
@@ -99,10 +99,9 @@ describe("loopbackFetch", () => {
         ["refused", "Bearer bridge-test", "session-1"],
       ]);
 
-      // Stopping the bridge lets go of the calls it still had open.
-      const closed = Promise.all(open.map((response) => once(response, "close")));
+      // Each answer releases its own socket while the bridge can still take calls.
+      expect(yield* Effect.promise(() => Promise.all(closed))).toHaveLength(2);
       yield* Fiber.interrupt(bridge.fiber);
-      expect(yield* Effect.promise(() => closed)).toHaveLength(2);
     }).pipe(Effect.scoped),
   );
 
@@ -114,6 +113,10 @@ describe("loopbackFetch", () => {
       expect(yield* bridge.ask({ id: 1, method: "tools/list" })).toMatchObject({
         id: 1,
         error: { message: expect.stringContaining("ECONNREFUSED") },
+      });
+      expect(yield* bridge.ask({ id: 2, method: "tools/call" })).toMatchObject({
+        id: 2,
+        error: { message: "Could not connect to the MCP server." },
       });
     }).pipe(Effect.scoped),
   );

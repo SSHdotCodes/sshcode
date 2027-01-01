@@ -29,7 +29,13 @@ const h = vi.hoisted(() => {
     openExternal: vi.fn(),
   };
 });
-vi.mock("../../hooks/usePrivacyMode", () => ({ usePrivacyMode: () => h.hideNames }));
+vi.mock("../../hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    usePrivacyMode: () => h.hideNames,
+    usePrivacyLabel: () => privacyLabel.bind(null, h.hideNames),
+  };
+});
 vi.mock("../../state/session", () => ({
   useEnvironmentScope: () => true,
   useOwnerActionsRefusal: () => null,
@@ -77,7 +83,7 @@ vi.mock("./settingsLayout", () => ({
 }));
 vi.mock("./ChatGptAccountPicker", () => ({ ChatGptAccountPicker: () => null }));
 
-import { CodexSetupSection } from "./CodexSetupSection";
+import { CodexManagedRuntimeFields, CodexSetupSection } from "./CodexSetupSection";
 
 const PAGE = "https://auth.openai.com/oauth/authorize?state=one";
 const provider: ServerProvider = {
@@ -150,6 +156,33 @@ function desktopApp() {
   } as unknown as NonNullable<Window["desktopBridge"]>;
   return waits;
 }
+
+it("hides the paths and titles of the managed runtime fields together", async () => {
+  const executablePath = "/private-dir/bin/agent";
+  const runtimePaths = { homePath: "/private-dir/home", shadowHomePath: "/private-dir/shadow" };
+  await say({ installation: { data: { executablePath } } });
+  const render = async (hidden: boolean) => {
+    h.hideNames = hidden;
+    await act(() =>
+      root.render(
+        <CodexManagedRuntimeFields
+          environmentId={EnvironmentId.make("local")}
+          instanceId={provider.instanceId}
+          provider={{ ...provider, runtimePaths }}
+        />,
+      ),
+    );
+    return [...document.querySelectorAll("input")].map(({ value, title }) => [value, title]);
+  };
+  const paths = [executablePath, runtimePaths.homePath, runtimePaths.shadowHomePath];
+  expect(await render(false)).toEqual(paths.map((path) => [path, path]));
+  const masked = await render(true);
+  for (const [name, title] of masked) {
+    expect(name).toMatch(/^(?:File|Folder) /);
+    expect(title).toBe(name);
+  }
+  expect(await render(false)).toEqual(paths.map((path) => [path, path]));
+});
 
 it("explains how to update an old Codex during setup", async () => {
   const message = "Codex is too old for SSHCode. Update it in Settings › Providers.";

@@ -7,7 +7,7 @@
  * sends it first makes it, and it goes away with the update.
  *
  * The bytes are the ones `RpcSerialization.json` makes. Only the server's own live updates are
- * remembered: they are never changed once made, and an update redacted for a guest is another
+ * remembered: they are never changed once made, and a redacted update is another
  * object with its own text.
  *
  * @module wsSharedEncoding

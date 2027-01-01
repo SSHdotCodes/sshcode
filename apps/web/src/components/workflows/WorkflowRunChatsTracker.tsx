@@ -5,12 +5,16 @@ import type {
   WorkflowRunId,
   WorkflowRunStatus,
 } from "@t3tools/contracts";
+import { isWorkflowIncomplete } from "@t3tools/client-runtime/workflow-run";
 import { workflowHiddenThreadIds } from "@t3tools/shared/workflows";
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 
-import { forgetMissingWorkflowProposals, unsavedDrawings } from "./workflowProposals";
-import { isWorkflowIncomplete } from "./workflowGraph";
+import {
+  forgetMissingWorkflowTexts,
+  forgetMissingWorkflowProposals,
+  unsavedDrawings,
+} from "./pendingWorkflows";
 import { useEnvironments } from "../../state/environments";
 import { useWorkflowsState } from "./useWorkflows";
 import { useWorkflowsBeta } from "./workflowsBeta";
@@ -167,6 +171,9 @@ function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: 
   useEffect(() => {
     if (ready) forgetMissingWorkflowProposals(environmentId, state.workflows, canEdit);
   }, [canEdit, environmentId, ready, state.workflows]);
+  useEffect(() => {
+    if (ready) forgetMissingWorkflowTexts(environmentId, state);
+  }, [environmentId, ready, state]);
   useEffect(() => {
     if (ready) update({ environmentId, chats });
   }, [chats, environmentId, ready, update]);

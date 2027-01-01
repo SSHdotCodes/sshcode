@@ -140,6 +140,14 @@ export const installScriptCliLauncher = Effect.fn("installScriptCliLauncher")(fu
       "#!/bin/sh",
       'if [ "${T3CODE_HOME+x}" ]; then export T3CODE_SHIM_PRIOR_T3CODE_HOME="$T3CODE_HOME"; else export T3CODE_SHIM_UNSET_T3CODE_HOME=1; fi',
       `export T3CODE_HOME=${shellWord(input.baseDir)}`,
+      // The desktop launcher may be unavailable. Like it, let heavy restore the caller's flag.
+      ...(process.versions.electron
+        ? [
+            "unset T3CODE_SHIM_PRIOR_ELECTRON_RUN_AS_NODE T3CODE_SHIM_UNSET_ELECTRON_RUN_AS_NODE",
+            'if [ "${ELECTRON_RUN_AS_NODE+x}" ]; then export T3CODE_SHIM_PRIOR_ELECTRON_RUN_AS_NODE="$ELECTRON_RUN_AS_NODE"; else export T3CODE_SHIM_UNSET_ELECTRON_RUN_AS_NODE=1; fi',
+            "export ELECTRON_RUN_AS_NODE=1",
+          ]
+        : []),
       `exec ${shellWord(node)} ${shellWord(path.resolve(entry))} "$@"`,
       "",
     ].join("\n"),

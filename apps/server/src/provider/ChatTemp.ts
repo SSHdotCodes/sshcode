@@ -12,6 +12,8 @@ import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as ServerConfig from "../config.ts";
+import { removeScratchFolder } from "../workspace/folderRemoval.ts";
+import { changedSince } from "../retention/checkoutUse.ts";
 import * as Settings from "../serverSettings.ts";
 
 export const chatTempName = (threadId: string) =>
@@ -60,18 +62,6 @@ const prepareFolder = async (root: string, directory: string) => {
   await closeFolder(directory, "chat temp directory");
 };
 
-/** The first change found after `since`, or undefined when nothing in the tree is newer. */
-const modifiedAfter = async (path: string, since: number): Promise<number | undefined> => {
-  const info = await NodeFSP.lstat(path);
-  if (info.mtimeMs > since) return info.mtimeMs;
-  if (!info.isDirectory() || info.isSymbolicLink()) return undefined;
-  for (const entry of await NodeFSP.readdir(path)) {
-    const found = await modifiedAfter(NodePath.join(path, entry), since);
-    if (found !== undefined) return found;
-  }
-  return undefined;
-};
-
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* Settings.ServerSettingsService;
@@ -89,6 +79,7 @@ const make = Effect.gen(function* () {
   // A sweep follows every agent process that ends, and one scratch folder can hold a whole
   // checkout. A change seen in it keeps it for `keepIdleMs`, so it is not walked again before.
   const keptUntil = new Map<string, number>();
+  const failedAt = new Map<string, number>();
   let nextRevision = 0;
   const released = yield* PubSub.unbounded<void>();
   yield* Effect.addFinalizer(() => PubSub.shutdown(released));
@@ -105,6 +96,7 @@ const make = Effect.gen(function* () {
           name,
           Effect.tryPromise(async () => {
             await prepareFolder(root, directory);
+            failedAt.delete(name);
             leases.set(name, (leases.get(name) ?? 0) + 1);
             revisions.set(name, ++nextRevision);
           }),
@@ -141,8 +133,15 @@ const make = Effect.gen(function* () {
       const names = yield* Effect.tryPromise(() => NodeFSP.readdir(root));
       const present = new Set(names);
       for (const name of keptUntil.keys()) if (!present.has(name)) keptUntil.delete(name);
+      for (const name of failedAt.keys()) if (!present.has(name)) failedAt.delete(name);
+      let failures = 0;
+      let first: unknown;
       for (const name of names) {
         if (!/^[a-f0-9]{12}$/.test(name) || leases.has(name)) continue;
+        // A broken tree can be expensive to walk. Retry it hourly, not on every agent exit.
+        const failed = failedAt.get(name);
+        if (failed !== undefined && Math.abs(now - failed) < 60 * 60_000) continue;
+        failedAt.delete(name);
         const state = byName.get(name);
         if (state?.active) continue;
         const directory = NodePath.join(root, name);
@@ -153,10 +152,8 @@ const make = Effect.gen(function* () {
           if (!state?.removed) {
             if (now < (keptUntil.get(name) ?? 0)) return;
             // Walking a large inactive tree must not hold up new provider processes.
-            const modifiedAt = yield* Effect.tryPromise(() =>
-              modifiedAfter(directory, now - keepIdleMs),
-            );
-            if (modifiedAt !== undefined) {
+            const modifiedAt = yield* changedSince(directory, now - keepIdleMs);
+            if (modifiedAt !== null) {
               keptUntil.set(name, Math.min(modifiedAt, now) + keepIdleMs);
               return;
             }
@@ -178,13 +175,27 @@ const make = Effect.gen(function* () {
                 current.isSymbolicLink()
               )
                 return;
-              await NodeFSP.rm(directory, { recursive: true, force: true });
+              await removeScratchFolder(directory);
               revisions.delete(name);
             }),
           );
-        }).pipe(Effect.catch(() => Effect.logWarning("Could not remove a chat temp directory")));
+        }).pipe(
+          Effect.catch((cause) =>
+            Effect.sync(() => {
+              failedAt.set(name, now);
+              failures++;
+              first ??= { directory, cause };
+            }),
+          ),
+        );
       }
-    }).pipe(Effect.catch(() => Effect.logWarning("Could not sweep chat temp directories")));
+      if (failures > 0)
+        yield* Effect.logWarning("Could not remove chat temp directories", { failures, first });
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not sweep chat temp directories", { root, cause }),
+      ),
+    );
   return ChatTemp.of({ environment, sweep, released: Stream.fromPubSub(released) });
 });
 

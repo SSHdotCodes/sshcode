@@ -57,7 +57,7 @@ const ownerKey = (scope: McpThreadInvocationScope) =>
   `${scope.environmentId}:${scope.thread.threadId}`;
 /** Words the fake model reacts to anywhere in a prompt (apps/server/scripts/acp-mock-agent.ts). */
 const FIXTURE_PROMPTS =
-  "qa:fail = provider error; qa:markdown = table + Markdown fence reply; qa:say <text> = replies with that text; qa:wait = 2 min run; qa:stream = 30 s text stream; qa:long = 300 tool calls; qa:secret, qa:ask, qa:delegate = secret card, question card, subagent; qa:secret-parts = two-part secret card; qa:no-route = Auto finds no model; qa:light = Auto picks a light model, which a next plain request outgrows; qa:team:18 = that many subagents with real-looking briefs (some ask, fail or finish; :quick = all finish at once); qa:progress, qa:progress-team, qa:progress-todo = live progress (token use High); bots: qa:watch <chat id>, qa:message-bot <text>, qa:remember <text>";
+  "qa:fail = provider error; qa:markdown = table + Markdown fence reply; qa:say <text> = replies with that text; qa:wait = 2 min run; qa:tool = 2 min command; qa:stream = 30 s text stream; qa:long = 300 tool calls; qa:secret, qa:ask, qa:delegate = secret card, question card, subagent; qa:secret-parts = two-part secret card; qa:no-route = Auto finds no model; qa:light = Auto picks a light model, which a next plain request outgrows; qa:team:18 = that many subagents with real-looking briefs (some ask, fail or finish; :quick = all finish at once); qa:progress, qa:progress-team, qa:progress-todo = live progress (token use High); bots: qa:watch <chat id>, qa:message-bot <text>, qa:remember <text>";
 
 const summary = (sandbox: Sandbox) => ({
   id: sandbox.files.id,

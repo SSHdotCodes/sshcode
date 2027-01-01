@@ -308,6 +308,7 @@ export function SubagentCard(
     readonly status: OrchestrationV2TurnItem["status"] | null;
     readonly statusLabel: string;
     readonly usageLimitPause?: OrchestrationV2UsageLimitPause | undefined;
+    readonly formatClockTime?: (ms: number) => string;
     /** The status label says what it needs from the owner. */
     readonly needsYou?: boolean | undefined;
     readonly detail: string | null;
@@ -339,7 +340,7 @@ export function SubagentCard(
   const statusLabel =
     props.usageLimitPause === undefined
       ? props.statusLabel
-      : subagentUsageLimitStatusLine(props.usageLimitPause);
+      : subagentUsageLimitStatusLine(props.usageLimitPause, props.formatClockTime);
   const failed = status === "failed";
   const statusTextClass = props.needsYou
     ? "text-warning-foreground"

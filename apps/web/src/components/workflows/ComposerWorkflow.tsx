@@ -21,7 +21,7 @@ import { cn } from "../../lib/utils";
 import { ComposerBanner } from "../chat/ComposerBanner";
 import type { ComposerCommandItem } from "../chat/ComposerCommandMenu";
 import { ListState } from "../ui/list-state";
-import { toastManager } from "../ui/toast";
+import { reportWorkflowFailure } from "./workflowFailure";
 import { useWorkflowCommands, useWorkflowsState, type WorkflowResult } from "./useWorkflows";
 import { isAgent } from "./workflowGraph";
 import { useWorkflowModelCatalog } from "./workflowModels";
@@ -323,13 +323,7 @@ export function useStartComposerWorkflow(environmentId: EnvironmentId) {
       if (!started) return;
       const { name, result } = started;
       if (!result.ok) {
-        if (!result.interrupted) {
-          toastManager.add({
-            type: "error",
-            title: `Couldn't start ${name}`,
-            description: result.issues[0]?.message ?? result.message,
-          });
-        }
+        reportWorkflowFailure(result, `Couldn't start ${name}`, "Couldn't start the workflow");
       } else if (
         started.sameDraft &&
         !input.chatThreadId &&

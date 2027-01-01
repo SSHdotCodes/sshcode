@@ -32,7 +32,7 @@ export const pendingUserQuestion = (
     : Effect.fail(
         new OrchestratorMcpFailure({
           code: "invalid_request",
-          message: "The pending user-input request was not found.",
+          message: "No open question matches, so use a requestId from t3_pending_request_list.",
         }),
       );
 };

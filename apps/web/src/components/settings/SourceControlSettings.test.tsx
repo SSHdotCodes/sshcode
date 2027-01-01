@@ -40,7 +40,8 @@ vi.mock("../../hooks/useSettings", () => ({
   useClientSettings: () => ({}),
   useMigrateModelPreferences: () => undefined,
 }));
-vi.mock("../../state/session", () => ({
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
   readEnvironmentScope: () => true,
   useEnvironmentsWithScope: () => new Set(),
 }));

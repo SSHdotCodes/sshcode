@@ -1,5 +1,6 @@
 import type {
   EnvironmentId,
+  OrchestrationV2DispatchCommandResult,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadShell,
   ThreadId,
@@ -61,7 +62,7 @@ export function createOptimisticThreadLifecycle(
   function wrap<Input extends { readonly threadId: ThreadId }, E>(
     command: AtomCommand<
       { readonly environmentId: EnvironmentId; readonly input: Input },
-      { readonly sequence: number },
+      OrchestrationV2DispatchCommandResult,
       E
     >,
     apply: (

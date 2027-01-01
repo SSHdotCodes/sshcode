@@ -6,6 +6,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
@@ -21,6 +22,7 @@ import {
   type WorktreeKeepWhen,
   type StorageCleanupSettings,
 } from "@t3tools/contracts";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
 import * as SideChatService from "./sideChat/SideChatService.ts";
@@ -44,6 +46,7 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
+import * as QuickFiles from "./process/QuickFiles.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EventId,
@@ -318,7 +321,11 @@ const cleanupFixture = (
     let storedWorktreePaths: string[] = [worktree];
     let projectRoots = [repo];
     let editBeforeRemoval = false;
+    let writeAfterFailure = false;
+    let writeAfterClean = false;
+    let replaceBeforeClean = false;
     let openSessionCwd: string | null = null;
+    let damagedSessions: { provider_session_id: string; payload_json: string }[] = [];
     let sessionLive = true;
     let monitorOwnsCwd = false;
     let monitorStartsBeforeRemoval = false;
@@ -327,6 +334,7 @@ const cleanupFixture = (
     let snapshotReads = 0;
     let staleRuns: { threadId: string; runId: string }[] = [];
     let unreadableChat: string | undefined;
+    const pendingCleanup = new Set<string>();
     const cancelledRuns: unknown[] = [];
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
     const activated = yield* Deferred.make<void>();
@@ -364,7 +372,19 @@ const cleanupFixture = (
           Effect.gen(function* () {
             if (editBeforeRemoval && input.args.includes("remove"))
               yield* fs.writeFileString(`${worktree}/tracked.txt`, "late edit\n");
-            return yield* git.execute(input);
+            const result = yield* git.execute(input);
+            if (replaceBeforeClean && input.args.includes("remove") && result.exitCode !== 0) {
+              replaceBeforeClean = false;
+              yield* fs.rename(worktree, worktree + "-old");
+              yield* fs.makeDirectory(worktree);
+              yield* command(worktree, ["init", "-b", "feature"]);
+              yield* fs.writeFileString(`${worktree}/draft`, "separate repository");
+            }
+            if (writeAfterClean && input.args.includes("clean") && result.exitCode !== 0)
+              yield* fs.writeFileString(`${worktree}/protected`, "keep");
+            if (writeAfterFailure && input.args.includes("remove") && result.exitCode !== 0)
+              yield* fs.writeFileString(`${worktree}/draft`, "mine");
+            return result;
           }),
         resolveCommit: (input) =>
           Effect.gen(function* () {
@@ -416,7 +436,7 @@ const cleanupFixture = (
       } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
       Effect.provideService(ExecutionResources.ExecutionResources, ownership),
       Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, {
-        isLive: () => Effect.sync(() => sessionLive),
+        isLive: (id: ProviderSessionId) => Effect.sync(() => sessionLive && id !== "released"),
       } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
       Effect.provideService(Orchestrator.OrchestratorV2, {
         streamDomainEvents: Stream.suspend(() => events),
@@ -433,8 +453,16 @@ const cleanupFixture = (
             return Effect.succeed({ storedEvents: [] });
           }),
       } as unknown as Orchestrator.OrchestratorV2["Service"]),
-      Effect.provideService(SqlClient.SqlClient, ((strings: TemplateStringsArray) =>
-        Effect.sync(() =>
+      Effect.provideService(SqlClient.SqlClient, ((
+        strings: TemplateStringsArray,
+        ...args: string[]
+      ) => {
+        if (
+          strings.join("").includes("SELECT 1 FROM orchestration_v2_effect_outbox") &&
+          args.some((id) => pendingCleanup.has(id))
+        )
+          return Effect.succeed([{ pending: true }]);
+        return Effect.sync(() =>
           strings.join("").includes("AS sessionId")
             ? openSessionCwd === null
               ? []
@@ -455,16 +483,18 @@ const cleanupFixture = (
                       deleted: thread.deletedAt !== null,
                       pendingCleanup: false,
                     }))
-                  : openSessionCwd !== null &&
+                  : (openSessionCwd !== null || damagedSessions.length > 0) &&
                       strings.join("").includes("projection_provider_sessions")
                     ? [
+                        ...damagedSessions,
                         {
+                          provider_session_id: "session-1",
                           payload_json: JSON.stringify({
                             id: "session-1",
                             driver: "codex",
                             providerInstanceId: "codex",
                             status: "ready",
-                            cwd: openSessionCwd,
+                            cwd: openSessionCwd ?? "/elsewhere",
                             model: null,
                             capabilities: CodexProviderCapabilitiesV2,
                             createdAt: "2026-06-01T12:00:00.000Z",
@@ -496,7 +526,8 @@ const cleanupFixture = (
                         : includeGitLeftovers && strings.join("").includes("workspace_root AS cwd")
                           ? [{ cwd: repo }]
                           : [],
-        )) as unknown as SqlClient.SqlClient),
+        );
+      }) as unknown as SqlClient.SqlClient),
       Effect.provideService(GitManager.GitManager, {
         invalidateStatus: () => Effect.void,
       } as unknown as GitManager.GitManager["Service"]),
@@ -508,6 +539,15 @@ const cleanupFixture = (
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
       repo,
+      replaceBeforeClean: () => {
+        replaceBeforeClean = true;
+      },
+      writeAfterClean: () => {
+        writeAfterClean = true;
+      },
+      writeAfterFailure: () => {
+        writeAfterFailure = true;
+      },
       editBeforeRemoval: () => {
         editBeforeRemoval = true;
       },
@@ -547,6 +587,7 @@ const cleanupFixture = (
       setThreads: (next: typeof threads) => {
         threads = next;
       },
+      pendingCleanup,
       setDeletedThreads: (next: typeof threads) => {
         deletedThreads = next;
       },
@@ -568,6 +609,9 @@ const cleanupFixture = (
       },
       setOpenSessionCwd: (cwd: string | null) => {
         openSessionCwd = cwd;
+      },
+      setDamagedSessions: (payloads: string[], provider_session_id = "session-2") => {
+        damagedSessions = payloads.map((payload_json) => ({ provider_session_id, payload_json }));
       },
       fullStatusCalls: () => fullStatusCalls,
       snapshotReads: () => snapshotReads,
@@ -2088,6 +2132,23 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.live("counts space freed from a worktree containing an unfinished Electron archive", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
+        setPolicy("tracked-changes");
+        let expected = 0;
+        for (const name of yield* fs.readDirectory(worktree))
+          expected += Number((yield* fs.stat(`${worktree}/${name}`)).size);
+        yield* fs.makeDirectory(`${worktree}/node_modules`);
+        yield* fs.writeFileString(`${worktree}/node_modules/part`, "partial");
+        yield* fs.rename(`${worktree}/node_modules/part`, `${worktree}/node_modules/app.asar`);
+        const report = yield* service.runNow;
+        expect(report.entries[0]).toMatchObject({ outcome: "removed", bytes: expected + 7 });
+        expect(report.bytesFreed).toBe(expected + 7);
+      }).pipe(Effect.provide(QuickFiles.layerFileSystem)),
+    ),
+  );
   it.live("still removes a worktree when measuring its size fails", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -2389,6 +2450,100 @@ describe("storage cleanup reports and local file policies", () => {
     ),
   );
 
+  it.live.each(["ordinary", "bare", "untracked bare"] as const)(
+    "keeps a separate %s repository inside build output",
+    (kind) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, worktree, fs, command, setPolicy } = yield* cleanupFixture();
+          setPolicy("tracked-changes");
+          const checkout = `${worktree}/${kind === "untracked bare" ? "build" : "dist"}/project`;
+          yield* fs.makeDirectory(checkout, { recursive: true });
+          if (kind !== "ordinary")
+            yield* command(worktree, ["clone", "--bare", "--no-local", worktree, checkout]);
+          else {
+            yield* command(checkout, ["init", "-b", "mine"]);
+            yield* command(checkout, [
+              "-c",
+              "user.name=Test",
+              "-c",
+              "user.email=test@example.test",
+              "commit",
+              "--allow-empty",
+              "-m",
+              "private",
+            ]);
+          }
+          const before = (yield* command(checkout, ["rev-parse", "HEAD"])).stdout;
+          const report = yield* service.runNow;
+          expect(report.entries[0]?.outcome).toBe("kept");
+          expect((yield* command(checkout, ["rev-parse", "HEAD"])).stdout).toBe(before);
+        }),
+      ),
+  );
+
+  it.live.each([
+    "nothing of their own",
+    "a local commit",
+    "an edit",
+    "a stash",
+    "a lost source",
+    "another worktree",
+    "no ignored folder",
+  ] as const)(
+    "removes a worktree with packages Xcode fetched into it, unless they have %s",
+    (own) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, repo, worktree, fs, command, setPolicy } = yield* cleanupFixture();
+          setPolicy("tracked-changes");
+          const packages = `${worktree}/${own === "no ignored folder" ? "build" : "dist"}/SourcePackages`;
+          const mirror = `${packages}/repositories/Package-1a2b`;
+          const checkout = `${packages}/checkouts/Package`;
+          const source = `${repo}-source`;
+          yield* Effect.addFinalizer(() =>
+            fs.remove(source, { recursive: true, force: true }).pipe(Effect.ignore),
+          );
+          yield* command(repo, ["clone", "--no-local", repo, source]);
+          yield* command(repo, ["clone", "--mirror", "--no-local", source, mirror]);
+          yield* command(repo, ["clone", "--shared", mirror, checkout]);
+          yield* command(checkout, ["checkout", "--detach"]);
+          const name = ["-c", "user.name=Test", "-c", "user.email=test@example.test"];
+          if (own === "a local commit")
+            yield* command(checkout, [...name, "commit", "--allow-empty", "-m", "private"]);
+          if (own === "an edit" || own === "a stash")
+            yield* fs.writeFileString(`${checkout}/tracked.txt`, "mine");
+          if (own === "a stash") yield* command(checkout, [...name, "stash"]);
+          if (own === "a lost source") yield* fs.remove(source, { recursive: true });
+          if (own === "another worktree")
+            yield* command(checkout, ["worktree", "add", "--detach", `${packages}/second`]);
+          const report = yield* service.runNow;
+          const removed = own === "nothing of their own";
+          expect(report.entries[0]).toMatchObject({
+            outcome: removed ? "removed" : "kept",
+            ...(removed ? {} : { reason: "A separate Git repository is inside it" }),
+          });
+          expect(yield* fs.exists(checkout)).toBe(!removed);
+        }),
+      ),
+  );
+
+  it.live("cleans untracked files from a worktree whose folder is reached through a link", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, repo, worktree, fs, setPolicy, setThreads } = yield* cleanupFixture();
+        setPolicy("tracked-changes");
+        const path = yield* Path.Path;
+        yield* fs.symlink(path.dirname(worktree), `${repo}/linked-root`);
+        const stored = `${repo}/linked-root/${path.basename(worktree)}`;
+        setThreads([shell({ branch: "feature", worktreePath: stored })]);
+        yield* fs.writeFileString(`${worktree}/notes`, "output");
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
+        expect(yield* fs.exists(worktree)).toBe(false);
+      }),
+    ),
+  );
+
   it.live("keeps an ignored nested checkout that contains a kept file", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -2507,6 +2662,118 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.live.each(["lock reason", "inner repository", "new kept file", "tracked directory"] as const)(
+    "respects worktree safeguards when cleaning untracked files (%s)",
+    (why) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+            worktreeKeepWhen: "tracked-changes",
+            keptPaths: "protected",
+          });
+          const { fs, worktree, command, service } = fixture;
+          const cache = `${worktree}/cache`;
+          yield* fs.makeDirectory(cache);
+          yield* fs.writeFileString(`${cache}/file`, "mine");
+          if (why === "lock reason")
+            yield* command(worktree, [
+              "worktree",
+              "lock",
+              "--reason",
+              "contains modified or untracked files",
+              worktree,
+            ]);
+          if (why === "inner repository") {
+            yield* command(cache, ["init", "-b", "mine"]);
+            yield* command(cache, ["add", "file"]);
+            yield* command(cache, [
+              "-c",
+              "user.name=Test",
+              "-c",
+              "user.email=test@example.test",
+              "commit",
+              "-m",
+              "only copy",
+            ]);
+          }
+          if (why === "new kept file" || why === "tracked directory") {
+            yield* fs.chmod(cache, 0o555);
+            yield* Effect.addFinalizer(() => fs.chmod(cache, 0o755).pipe(Effect.ignore));
+            if (why === "new kept file") fixture.writeAfterClean();
+            else {
+              yield* fs.makeDirectory(`${worktree}/tracked`);
+              yield* fs.writeFileString(`${worktree}/tracked/file`, "source");
+              yield* command(worktree, ["add", "tracked"]);
+              yield* command(worktree, ["commit", "-m", "tracked"]);
+              yield* fs.chmod(`${worktree}/tracked`, 0o555);
+              yield* Effect.addFinalizer(() =>
+                fs.chmod(`${worktree}/tracked`, 0o755).pipe(Effect.ignore),
+              );
+              fixture.editBeforeRemoval();
+            }
+          }
+          const report = yield* service.runNow;
+          if (why === "tracked directory")
+            expect((yield* fs.stat(`${worktree}/tracked`)).mode & 0o777).toBe(0o555);
+          else if (why === "new kept file")
+            expect(yield* fs.readFileString(`${worktree}/protected`)).toBe("keep");
+          else expect(yield* fs.readFileString(`${cache}/file`)).toBe("mine");
+          expect(report.entries[0]?.outcome).not.toBe("removed");
+        }),
+      ),
+  );
+
+  it.live("never runs clean in a replacement repository after Git refuses removal", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        fixture.setPolicy("tracked-changes");
+        fixture.replaceBeforeClean();
+        yield* fixture.fs.writeFileString(`${fixture.worktree}/notes`, "notes");
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.readFileString(`${fixture.worktree}/draft`)).toBe(
+          "separate repository",
+        );
+      }),
+    ),
+  );
+
+  it.live("removes a read-only untracked cache under the tracked-only policy", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, worktree, fs, setPolicy } = yield* cleanupFixture();
+        setPolicy("tracked-changes");
+        const cache = `${worktree}/cache`;
+        yield* fs.makeDirectory(cache);
+        yield* fs.writeFileString(`${cache}/file`, "output");
+        yield* fs.chmod(cache, 0o555);
+        yield* Effect.addFinalizer(() => fs.chmod(cache, 0o755).pipe(Effect.ignore));
+        expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fs.exists(worktree)).toBe(false);
+      }),
+    ),
+  );
+
+  it.live("keeps files created after Git fails partway through deleting a worktree", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const { fs, worktree } = fixture;
+        const modules = `${worktree}/node_modules`;
+        yield* fs.makeDirectory(modules);
+        yield* fs.writeFileString(`${modules}/cache`, "cache");
+        yield* fs.chmod(modules, 0o555);
+        yield* Effect.addFinalizer(() => fs.chmod(modules, 0o755).pipe(Effect.ignore));
+        fixture.writeAfterFailure();
+        const report = yield* fixture.service.runNow;
+        expect(yield* fs.readFileString(`${worktree}/draft`)).toBe("mine");
+        expect(report.entries[0]?.outcome).toBe("failed");
+      }),
+    ),
+  );
+
   it.live("preserves tracked edits written after the final status check", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -2761,6 +3028,138 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.live.each(["invalid", "missing id", "linked cwd"] as const)(
+    "protects an open session with a damaged or aliased record (%s)",
+    (problem) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree, repo, setDamagedSessions, setSessionLive } =
+            yield* cleanupFixture();
+          const alias = `${repo}/alias`;
+          yield* fs.symlink(worktree, alias);
+          setDamagedSessions([
+            problem === "invalid"
+              ? '{"id":'
+              : JSON.stringify(
+                  problem === "missing id" ? { cwd: worktree } : { id: "session-2", cwd: alias },
+                ),
+          ]);
+          const preview = yield* service.maintain({ action: "preview" });
+          expect(preview.entries[0]?.reason).toContain("agent");
+          expect((yield* service.runNow).entries[0]?.outcome).toBe("kept");
+          expect(yield* fs.exists(worktree)).toBe(true);
+          setSessionLive(false);
+          expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+        }),
+      ),
+  );
+
+  it.live("one agent session that this build cannot read does not keep every worktree", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, setDamagedSessions, setOpenSessionCwd } =
+          yield* cleanupFixture();
+        // Left by another build of the app, or cut off.
+        const damaged = ['{"id":"session-0","cwd":"/gone","status":"new"}', '{"id":"sess'];
+        setDamagedSessions(damaged, "released");
+        setOpenSessionCwd(worktree);
+        expect((yield* service.runNow).entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "An agent is still open in it",
+        });
+        // The folder is all that counts, so one written by a newer build still protects it.
+        setOpenSessionCwd(null);
+        setDamagedSessions([JSON.stringify({ id: "session-2", cwd: worktree, status: "new" })]);
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "kept" });
+        setDamagedSessions(damaged, "released");
+        expect((yield* service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
+        expect(yield* fs.exists(worktree)).toBe(false);
+      }),
+    ),
+  );
+  // Go's downloaded modules and Bazel's outputs are folders nobody may write in. Git gives such a
+  // worktree up half-way: its files and its record are gone, the folder stays.
+  it.live.each(["uncommitted-changes", "tracked-changes"] as const)(
+    "removes a worktree with a read-only folder in it whole: %s",
+    (policy) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
+          setPolicy(policy);
+          const modules = `${worktree}/node_modules/pkg/mod`;
+          yield* fs.makeDirectory(modules, { recursive: true });
+          yield* fs.writeFileString(`${modules}/go.mod`, "module\n");
+          // Only Git asks about this one, so the folder is cleaned first.
+          if (policy === "tracked-changes")
+            yield* fs.writeFileString(`${worktree}/notes.txt`, "notes\n");
+          yield* fs.chmod(modules, 0o555);
+          yield* Effect.addFinalizer(() => fs.chmod(modules, 0o755).pipe(Effect.ignore));
+          const report = yield* service.runNow;
+          expect(report.entries[0]).toMatchObject({ outcome: "removed", path: worktree });
+          expect(yield* fs.exists(worktree)).toBe(false);
+          expect((yield* command(repo, ["worktree", "list"])).stdout).not.toContain(worktree);
+        }),
+      ),
+  );
+  it.live("says in one line what was removed and why the rest stays, not every hour again", () => {
+    const lines: unknown[] = [];
+    const logger = Logger.make(({ message }) => {
+      if (Array.isArray(message) && message[0] === "storage cleanup finished")
+        lines.push(message[1]);
+    });
+    return runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree } = yield* cleanupFixture();
+        const edited = `${worktree}/notes.txt`;
+        yield* fs.writeFileString(edited, "notes\n");
+        yield* service.runNow;
+        yield* service.runNow;
+        expect(lines).toMatchObject([
+          { removed: 0, failed: 0, keptBecause: { "Has uncommitted changes": 1 } },
+        ]);
+        yield* fs.remove(edited);
+        yield* service.runNow;
+        expect(lines.slice(1)).toMatchObject([{ removed: 1, keptBecause: {} }]);
+      }).pipe(Effect.provide(Logger.layer([logger]))),
+    );
+  });
+  it.live.each(["pending cleanup", "a program left running"] as const)(
+    "keeps a deleted chat's worktree while its deleted child has %s",
+    (why) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          let running = why === "a program left running";
+          const fixture = yield* cleanupFixture().pipe(
+            Effect.provideService(AgentScope, {
+              ...AgentScope.defaultValue(),
+              left: Effect.sync(() => (running ? [{ threadId: "child" }] : [])),
+            }),
+          );
+          const { worktree, setThreads, setDeletedThreads, service, command, repo } = fixture;
+          setThreads([]);
+          setDeletedThreads(
+            ["lead", "child"].map((id) =>
+              shell({
+                id: ThreadId.make(id),
+                worktreePath: worktree,
+                branch: id === "child" && running ? null : "feature",
+                deletedAt: at(0),
+              }),
+            ),
+          );
+          yield* command(worktree, ["commit", "--allow-empty", "-m", "branch only"]);
+          const head = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout;
+          if (why === "pending cleanup") fixture.pendingCleanup.add("child");
+          expect((yield* service.runNow).entries[0]?.outcome).toBe("kept");
+          expect(yield* fixture.fs.exists(worktree)).toBe(true);
+          fixture.pendingCleanup.clear();
+          running = false;
+          expect((yield* service.runNow).entries[0]?.outcome).toBe("removed");
+          expect((yield* command(repo, ["rev-parse", "refs/heads/feature"])).stdout).toBe(head);
+        }),
+      ),
+  );
+
   it.live("lists the folder of a deleted chat and its deleted subagents once", () =>
     runCleanupTest(
       Effect.gen(function* () {

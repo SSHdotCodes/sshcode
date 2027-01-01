@@ -96,6 +96,12 @@ export function isRegistryAcpInstance(
 ): boolean {
   return settings.source === "registry" || settings.copyOfRegistryAgent === true;
 }
+
+/** The registry calls 2.x kimi-code. Existing kimi instances can also run 2.x. */
+export function isKimiRegistryAgent(agentId: string | undefined) {
+  return agentId === "kimi" || agentId === "kimi-code";
+}
+
 /** Local profiles can launch Hermes directly with no registry agent ID. */
 export function isHermesAcpInstance(config: {
   readonly agentId?: unknown;

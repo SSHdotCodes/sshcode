@@ -264,6 +264,8 @@ export interface ComposerPromptEditorProps {
     cursorAdjacentToMention: boolean,
     contextIds: string[],
   ) => void;
+  /** Restoring a selection must never publish text to the draft that just closed. */
+  onRestoreCursor?: (cursor: number) => void;
   onVisibleSelectionChange?: () => void;
   onCommandKeyDown?: (key: string, event: KeyboardEvent, isTaskItem?: boolean) => boolean;
   /** Before the text undoes anything. True when there was something newer to undo than the text. */
@@ -614,6 +616,8 @@ const ComposerGithubLinkExtension = Node.create({
 
 function ComposerGithubLinkNodeView({ node }: NodeViewProps) {
   const source = node.attrs.source as string;
+  const label = usePrivacyLabel();
+  const address = label("Site", source, source);
   const SiteIcon = parseLinkChip(source)?.site === "huggingface" ? HuggingFaceIcon : GitHubIcon;
   return (
     <NodeViewWrapper as="span" className={CHIP_NODE_SELECTION_CLASS_NAME} contentEditable={false}>
@@ -622,14 +626,16 @@ function ComposerGithubLinkNodeView({ node }: NodeViewProps) {
           render={
             <ContextChip
               render={<a href={source} target="_blank" rel="noopener noreferrer" />}
-              aria-label={`Open ${source}`}
+              aria-label={`Open ${address}`}
             >
               <SiteIcon />
-              <ContextChipLabel>{node.attrs.label as string}</ContextChipLabel>
+              <ContextChipLabel>
+                {label("Site", source, node.attrs.label as string)}
+              </ContextChipLabel>
             </ContextChip>
           }
         />
-        <TooltipPopup side="top">{source}</TooltipPopup>
+        <TooltipPopup side="top">{address}</TooltipPopup>
       </Tooltip>
     </NodeViewWrapper>
   );
@@ -1158,6 +1164,7 @@ function ComposerPromptEditorTiptapInner(
     className,
     placeholderClassName,
     onChange,
+    onRestoreCursor,
     onVisibleSelectionChange,
     onCommandKeyDown,
     onUndo,
@@ -1290,6 +1297,9 @@ function ComposerPromptEditorTiptapInner(
   const isApplyingControlledUpdateRef = useRef(false);
   const hasAppliedControlledSelectionRef = useRef(false);
   const suppressedByCompositionRef = useRef(false);
+  // The message changed in another window while this box was not in use: the old caret means
+  // nothing in the new text, so returning to the box goes on at its end.
+  const caretIsOutdatedRef = useRef(false);
   // The message as the store has it while the box composes and cannot show it yet. Null: the box
   // shows the message. `placesCaret`: whoever changed it also chose where the caret goes.
   const waitingDraftRef = useRef<{ value: string; cursor: number; placesCaret: boolean } | null>(
@@ -1371,6 +1381,7 @@ function ComposerPromptEditorTiptapInner(
         return;
       }
       suppressedByCompositionRef.current = isComposing;
+      caretIsOutdatedRef.current = false;
       // Tiptap fires both onUpdate and onSelectionUpdate for one edit; clamp after deduping.
       const nextCursor = collapseEditorCursor(nextValue, nextExpandedCursor);
       snapshotRef.current = {
@@ -2338,11 +2349,18 @@ function ComposerPromptEditorTiptapInner(
     setIsEmpty(value.length === 0);
     const rootElement = mountedEditorDom(editor);
     const isFocused = Boolean(rootElement && document.activeElement === rootElement);
+    caretIsOutdatedRef.current =
+      !initialSelection &&
+      !isFocused &&
+      waiting === null &&
+      previousSnapshot.value !== value &&
+      previousSnapshot.cursor === cursor;
     if (!initialSelection && previousSnapshot.value === value && !isFocused) return;
 
     isApplyingControlledUpdateRef.current = true;
     const pendingCitation =
       citationRequestRef.current?.value === value ? citationRequestRef.current : null;
+    let resumeSelection = false;
     if (initialSelection) {
       const initial = value.length
         ? EditorState.create({
@@ -2354,6 +2372,10 @@ function ComposerPromptEditorTiptapInner(
         : editor.state;
       const restored = historyKey ? restoreComposerHistory(historyKey, initial) : initial;
       if (restored !== editor.state) editor.view.updateState(restored);
+      // The parent starts at the end of a draft. A matching undo history has the
+      // actual selection, unless the parent asked to place the caret elsewhere.
+      resumeSelection =
+        restored !== initial && normalizedExpandedCursor === value.length && !pendingCitation;
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
@@ -2364,8 +2386,13 @@ function ComposerPromptEditorTiptapInner(
       );
     }
     const map = serializeEditorDoc(editor.state.doc);
-    const flat = markdownToFlat(map, normalizedExpandedCursor);
-    editor.commands.setTextSelection(flatToPm(map, flat));
+    if (resumeSelection) {
+      const saved = readSnapshot();
+      if (saved.cursor !== normalizedCursor) onRestoreCursor?.(saved.cursor);
+    } else {
+      const flat = markdownToFlat(map, normalizedExpandedCursor);
+      editor.commands.setTextSelection(flatToPm(map, flat));
+    }
     if (isFocused) scrollTiptapCaretIntoView(editor);
     if (pendingCitation) {
       citationRequestRef.current = null;
@@ -2408,6 +2435,7 @@ function ComposerPromptEditorTiptapInner(
     expandEditorCursor,
     historyKey,
     literalText,
+    onRestoreCursor,
     readSnapshot,
     richText,
     settleAfterComposition,
@@ -2437,6 +2465,7 @@ function ComposerPromptEditorTiptapInner(
   const focusAtExpanded = useCallback(
     (nextExpandedCursor: number) => {
       if (!editor) return;
+      caretIsOutdatedRef.current = false;
       // view.focus() writes the state selection to the DOM as it focuses. A
       // bare DOM focus leaves the native caret at the start until
       // ProseMirror resyncs it 20ms later, and dictation tools type fast
@@ -2476,7 +2505,12 @@ function ComposerPromptEditorTiptapInner(
     editorRef,
     () => ({
       focus: () => {
-        focusAtExpanded(snapshotRef.current.expandedCursor);
+        if (caretIsOutdatedRef.current) {
+          focusAtExpanded(snapshotRef.current.value.length);
+          return;
+        }
+        editor.view.focus();
+        scrollTiptapCaretIntoView(editor);
       },
       focusAt: (nextCursor) => {
         const { value } = snapshotRef.current;
@@ -2608,6 +2642,24 @@ function ComposerPromptEditorTiptapInner(
         };
       },
       isCaretOnVisualEdge: (edge) => {
+        if (isInCodeBlock(editor.view)) {
+          // The fence lines and language picker aren't editable. Measure the code itself,
+          // including soft wraps, before Tiptap can add a paragraph on Up or Down.
+          const { doc, selection } = editor.state;
+          const { $from } = selection;
+          const start = edge === "start";
+          if (
+            !selection.empty ||
+            (start ? $from.before() !== 0 : $from.after() !== doc.content.size)
+          ) {
+            return false;
+          }
+          const text = $from.parent.textContent;
+          const part = start ? text.slice(0, $from.parentOffset) : text.slice($from.parentOffset);
+          return (
+            !part || (!part.includes("\n") && editor.view.endOfTextblock(start ? "up" : "down"))
+          );
+        }
         const snapshot = readSnapshot();
         if (snapshot.value.length === 0) return true;
         const beforeCaret = snapshot.value.slice(0, snapshot.expandedCursor);

@@ -793,6 +793,59 @@ it.layer(NodeServices.layer)("keybindings", (it) => {
     }).pipe(Effect.provide(layerKeybindings())),
   );
 
+  it.effect.each(["create", "backfill", "add", "remove"] as const)(
+    "keeps an external edit made while a shortcut save is in progress (%s)",
+    (action) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;
+        const original = { key: "mod+j", command: "terminal.toggle" } as const;
+        if (action !== "create") {
+          yield* writeKeybindingsConfig(keybindingsConfigPath, [original]);
+          yield* fs.utimes(keybindingsConfigPath, 1, 1);
+        }
+        const edited = [{ ...original, key: "mod+k" }];
+        const outside = yield* encodeKeybindingsConfigJson(edited);
+        let saved = false;
+        const context = yield* Layer.build(Keybindings.layer).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            writeFileString: (file, text, options) =>
+              Effect.gen(function* () {
+                yield* fs.writeFileString(file, text, options);
+                if (!saved && file.endsWith("contents.tmp")) {
+                  saved = true;
+                  yield* fs.writeFileString(keybindingsConfigPath, outside);
+                  yield* fs.utimes(keybindingsConfigPath, 1, 1);
+                }
+              }),
+          }),
+        );
+        const service = yield* Keybindings.Keybindings.pipe(Effect.provide(context));
+        yield* service.getSnapshot;
+        if (action === "create" || action === "backfill") {
+          yield* service.start;
+        } else {
+          const result = yield* toDetailResult(
+            action === "add"
+              ? service.upsertKeybindingRule({ key: "mod+r", command: "script.new.run" })
+              : service.removeKeybindingRule(original),
+          );
+          assertFailure(result, "The shortcuts file changed. Check your shortcuts and try again.");
+        }
+        assert.isTrue(saved);
+        assert.deepEqual(yield* readKeybindingsConfig(keybindingsConfigPath), edited);
+        assert.isTrue(
+          (yield* service.getSnapshot).keybindings.some(
+            (rule) => rule.command === original.command && rule.shortcut.key === "k",
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "keybindings-edited-" })),
+      ),
+  );
+
   it.effect("serializes concurrent upserts to avoid lost updates", () =>
     Effect.gen(function* () {
       const { keybindingsConfigPath } = yield* ServerConfig.ServerConfig;

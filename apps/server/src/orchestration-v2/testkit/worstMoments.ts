@@ -6,6 +6,7 @@
  * waits for the same work as a subagent is told.
  */
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -703,6 +704,7 @@ export const playOutage = Effect.fn("playOutage")(function* (
 ) {
   const hands = yield* makeHands(folder, program, "offline");
   const home = NodePath.join(folder, slug(program), "offline");
+  const command = program === "Gemini" ? yield* holdProgram(home, "command") : undefined;
   const gone = NodePath.join(home, "offline");
   NodeFS.writeFileSync(gone, "");
   network.up = false;
@@ -751,8 +753,8 @@ export const playOutage = Effect.fn("playOutage")(function* (
     runId: (yield* hands.chatOf(stopped)).runs[0]!.id,
     holdQueue: true,
   });
-  if (program === "Gemini") {
-    NodeFS.writeFileSync(NodePath.join(home, "finish-command"), "");
+  if (command) {
+    command.release();
     yield* hands.until(chats.get("midway")!, (chat) =>
       chat.turnItems.some(
         (item) => item.type === "command_execution" && item.status === "completed",
@@ -810,6 +812,44 @@ export const playOutage = Effect.fn("playOutage")(function* (
   } satisfies OutageOutcome;
 });
 
+// A directory watch can miss the file created just after it starts on macOS.
+// The program connects when it reaches the gate and continues on EOF, even
+// when the day opened the gate before the program (re)started.
+const holdProgram = Effect.fnUntraced(function* (home: string, gate: string) {
+  const reached = Deferred.makeUnsafe<void>();
+  const waiting = new Set<NodeNet.Socket>();
+  let open = false;
+  const server = yield* Effect.acquireRelease(
+    Effect.callback<NodeNet.Server>((resume) => {
+      const listener = NodeNet.createServer((socket) => {
+        socket.on("error", () => socket.destroy());
+        socket.once("close", () => waiting.delete(socket));
+        if (open) socket.end();
+        else waiting.add(socket);
+        Deferred.doneUnsafe(reached, Effect.void);
+      });
+      listener.once("error", (error) => resume(Effect.die(error)));
+      listener.listen(0, "127.0.0.1", () => resume(Effect.succeed(listener)));
+    }),
+    (listener) =>
+      Effect.sync(() => {
+        listener.close();
+        for (const socket of waiting) socket.destroy();
+      }),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") return yield* Effect.die("Expected a TCP port.");
+  NodeFS.mkdirSync(home, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(home, "gate-" + gate), String(address.port));
+  return {
+    reached: Deferred.await(reached),
+    release() {
+      open = true;
+      for (const socket of waiting) socket.end();
+    },
+  };
+});
+
 /** Play a manual /compact through the actual adapter. The program holds its
  * reply until the following messages have arrived, even on a very slow server. */
 export const playCompactDay = Effect.fn("playCompactDay")(
@@ -818,6 +858,7 @@ export const playCompactDay = Effect.fn("playCompactDay")(
       prefix: "compact-day-",
     });
     const home = NodePath.join(folder, slug(program), "compact");
+    const summary = yield* holdProgram(home, "summary");
     return yield* Effect.gen(function* () {
       yield* startWorstMoments;
       const { orchestrator, create, until, say, followUps } = yield* makeHands(
@@ -844,7 +885,7 @@ export const playCompactDay = Effect.fn("playCompactDay")(
       const issues: string[] = [];
       if (queued.runs.filter((r) => r.status === "queued").length !== sent.length)
         issues.push("messages did not wait for /compact");
-      NodeFS.writeFileSync(NodePath.join(home, "finish-summary"), "");
+      summary.release();
       const after = yield* until(
         threadId,
         (chat) =>
@@ -876,6 +917,9 @@ export const playRestartDay = Effect.fn("playRestartDay")(
     });
     const moment = "restart";
     const home = NodePath.join(folder, slug(program), moment);
+    const leader = yield* holdProgram(home, "leader");
+    const worker = yield* holdProgram(home, "worker");
+    const summary = yield* holdProgram(home, "summary");
     const thread = threadIdOf(program, moment, "lead");
     const boot = (n: number) =>
       layerWorstMoments(folder, [program], [moment], NodePath.join(folder, n + ".sqlite"));
@@ -895,21 +939,12 @@ export const playRestartDay = Effect.fn("playRestartDay")(
       const { child } = yield* delegate("Report back. MOMENT:worker", true);
       if (!child) return yield* Effect.die("no child thread");
       yield* until(child, (chat) => chat.messages.some((m) => m.role === "assistant"));
-      NodeFS.writeFileSync(NodePath.join(home, "finish-leader"), "");
+      leader.release();
       yield* until(thread, (chat) => runOf(chat, 1)?.status === "completed");
       yield* say(thread, "/compact");
       yield* until(thread, (chat) => runOf(chat, 2)?.status === "running");
       // The projection can show "running" before the driver has received the command.
-      yield* Effect.callback<void>((resume) => {
-        const check = () => {
-          if (!NodeFS.existsSync(NodePath.join(home, "compacting"))) return;
-          watcher.close();
-          resume(Effect.void);
-        };
-        const watcher = NodeFS.watch(home, check);
-        check();
-        return Effect.sync(() => watcher.close());
-      });
+      yield* summary.reached;
       const words = yield* followUps(thread, steerFirst ? ["steer", "queue"] : ["queue", "steer"]);
       const queued = yield* orchestrator.getThreadProjection(thread);
       if (queued.runs.filter((r) => r.status === "queued").length !== 2)
@@ -922,8 +957,8 @@ export const playRestartDay = Effect.fn("playRestartDay")(
       if (afterTasks) yield* (yield* Orchestrator.OrchestratorV2).recoverDelegatedTasks;
       yield* snapshot(2);
     }).pipe(Effect.scoped, Effect.provide(boot(1)));
-    for (const gate of ["summary", "worker"])
-      NodeFS.writeFileSync(NodePath.join(home, "finish-" + gate), "");
+    summary.release();
+    worker.release();
     return yield* Effect.gen(function* () {
       yield* startWorstMoments;
       const { until } = yield* makeHands(folder, program, moment);

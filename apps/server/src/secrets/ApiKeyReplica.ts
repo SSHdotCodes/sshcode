@@ -30,6 +30,7 @@ const valid = Schema.is(WireKey);
 /** Same metadata lock as a save from the UI. No network I/O under it. */
 export function replica(input: {
   readonly machine: Writer;
+  readonly changed: Effect.Effect<void>;
   readonly lock: Semaphore.Semaphore;
   readonly sweep: Effect.Effect<readonly StoredKey[], ApiKeyError>;
   readonly vault: ApiKeyVault["Service"];
@@ -157,7 +158,10 @@ export function replica(input: {
             !local.revision?.deleted &&
             (yield* vault.get(other.id)) === undefined;
           if (existing && sameRevision(existing.revision, revision)) {
-            if (lostValue) yield* vault.set(other.id, value);
+            if (lostValue) {
+              yield* vault.set(other.id, value);
+              yield* input.changed;
+            }
             continue;
           }
           const expired = winner.expiresAt !== null && winner.expiresAt <= now;
@@ -166,6 +170,7 @@ export function replica(input: {
               const next = items.filter((row) => row !== local);
               for (const id of [...(local.retired ?? []), local.id]) yield* vault.remove(id);
               yield* persist(next);
+              yield* input.changed;
               items = next;
             }
             continue;
@@ -240,6 +245,7 @@ export function replica(input: {
                 : Effect.void,
             ),
           );
+          yield* input.changed;
           items = yield* finish(updated);
         }
       }).pipe(lock.withPermits(1)),

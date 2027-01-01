@@ -5,6 +5,7 @@ import {
   decodeAwardEmojiJson,
   decodeRepositoryBlobsJson,
   decodeCommitsJson,
+  decodeDiscussionsJson,
   decodeMergeRequestDetailJson,
   decodeMergeRequestDiffsJson,
   decodeMergeRequestListJson,
@@ -320,14 +321,23 @@ describe("decodeNotesJson", () => {
             type: "DiffNote",
             body: "Gone.",
             created_at: "2026-07-02T00:00:00Z",
-            position: { new_path: null, old_path: "src/old.ts" },
+            position: { new_path: null, old_path: " src/old.ts " },
           },
         ]),
       ),
     );
 
-    expect(notes.comments[0]?.path).toBe("src/old.ts");
+    expect(notes.comments[0]?.path).toBe(" src/old.ts ");
   });
+});
+
+it("keeps spaces in the path of a discussion on a removed line", () => {
+  const position = { position_type: "text", old_path: " old.ts ", old_line: 2 };
+  const notes = [{ id: 1, body: "Keep this.", created_at: "2026-07-02T00:00:00Z", position }];
+  const result = expectSuccess(
+    decodeDiscussionsJson(JSON.stringify([{ id: "discussion", notes }])),
+  );
+  expect(result.threads[0]?.path).toBe(position.old_path);
 });
 
 describe("decodeCommitsJson", () => {

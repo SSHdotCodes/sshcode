@@ -1721,6 +1721,7 @@ it.effect("a restore ends a merge begun since the checkpoint, never an older one
       yield* write("code.ts", "before\n");
       yield* write("library.ts", "before\n");
       yield* commitAll("both files");
+      yield* TestClock.setTime(2_000_000_000_000);
       const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/merge-quit");
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
       yield* runGit(cwd, ["checkout", "-b", "upstream"]);
@@ -1734,14 +1735,19 @@ it.effect("a restore ends a merge begun since the checkpoint, never an older one
 
       // Taken while the merge is open, so restoring it leaves the merge open.
       const during = CheckpointRef.make("refs/t3/checkpoints/merge-open");
+      // Keep the two checkpoints and the merge within one second, even on slow disks.
+      yield* TestClock.adjust("500 millis");
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef: during });
       const mergeHead = path.join(main, linked ? ".git/worktrees/linked" : ".git", "MERGE_HEAD");
+      yield* fileSystem.utimes(mergeHead, 2_000_000_000.25, 2_000_000_000.25);
+      yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef: during });
+      assert.isTrue(yield* fileSystem.exists(mergeHead));
+
       yield* fileSystem.utimes(mergeHead, 1, 1);
       yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef: during });
       assert.isTrue(yield* fileSystem.exists(mergeHead));
 
-      const now = (yield* Clock.currentTimeMillis) / 1000 + 5;
-      yield* fileSystem.utimes(mergeHead, now, now);
+      yield* fileSystem.utimes(mergeHead, 2_000_000_000.25, 2_000_000_000.25);
       yield* driver.checkpoints.restoreCheckpoint({ cwd, checkpointRef });
       // The next commit is one of its own, and the merge still brings the other side's work.
       yield* write("next.ts", "next\n");
@@ -1752,7 +1758,7 @@ it.effect("a restore ends a merge begun since the checkpoint, never an older one
         "upstream\n",
       );
     }
-  }).pipe(TestClock.withLive, Effect.scoped, Effect.provide(layerGitContract)),
+  }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
 it.effect("a rewind before the first commit leaves restored notes untracked", () =>
@@ -2328,6 +2334,8 @@ it.effect("a restore keeps files intact across case-only renames of files and fo
     yield* runGit(cwd, ["mv", "Round.txt", "round.txt"]);
     yield* runGit(cwd, ["mv", "round.txt", "Round.txt"]);
     yield* fs.writeFileString(path.join(cwd, "Round.txt"), "round-v2\n");
+    // On a case-sensitive disk Dir/Sub is not the destination directory.
+    yield* fs.makeDirectory(path.join(cwd, "dir/sub"), { recursive: true });
     yield* runGit(cwd, ["mv", "Dir/Sub/Leaf.txt", "dir/sub/Leaf.txt"]);
     yield* fs.writeFileString(path.join(cwd, "dir/sub/Leaf.txt"), "leaf-v2\n");
 

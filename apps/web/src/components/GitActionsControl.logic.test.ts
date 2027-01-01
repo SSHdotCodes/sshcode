@@ -388,6 +388,18 @@ describe("when: ref has diverged from upstream", () => {
 });
 
 describe("undoing the last commit", () => {
+  it("needs a single parent when the computer reports the commit history", () => {
+    const first = status({
+      hasUpstream: false,
+      hasPrimaryRemote: false,
+      headCommit: "abc",
+      headHasSingleParent: false,
+    });
+    assert.isFalse(mayUndoCommit(first));
+    assert.isFalse(mayUndoCommit({ ...first, aheadCount: 1 }));
+    assert.isTrue(mayUndoCommit({ ...first, headHasSingleParent: true }));
+  });
+
   it("is offered while the commit may be on this computer alone", () => {
     assert.isTrue(mayUndoCommit(status({ aheadCount: 1 })));
     assert.isTrue(mayUndoCommit(status({ hasUpstream: false, hasPrimaryRemote: false })));

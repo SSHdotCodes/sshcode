@@ -124,20 +124,60 @@ describe("V2 assistant streaming", () => {
     expect(filter(final, 420)).toBe(final);
   });
   it("keeps code fences intact", () => {
-    expect(splitBufferedAssistantText("Intro\n\n```ts\nx()\n\n")).toEqual({
+    expect(splitBufferedAssistantText("Intro\n\n```ts\nx()\n\n")).toMatchObject({
       ready: "Intro\n\n",
       rest: "```ts\nx()\n\n",
     });
-    expect(splitBufferedAssistantText("```ts\nx()\n```\nrest")).toEqual({
+    expect(splitBufferedAssistantText("```ts\nx()\n```\nrest")).toMatchObject({
       ready: "```ts\nx()\n```\n",
       rest: "rest",
     });
   });
   it("goes on after a line that starts with code between ``` marks", () => {
-    expect(splitBufferedAssistantText("```npm i``` installs it.\n\nThen ru")).toEqual({
+    expect(splitBufferedAssistantText("```npm i``` installs it.\n\nThen ru")).toMatchObject({
       ready: "```npm i``` installs it.\n\n",
       rest: "Then ru",
     });
+  });
+  it("shows the finished rows of a table that takes long, and a short one whole", () => {
+    const filter = makeAssistantStreamingFilter("paragraph");
+    const head = "Files:\n\n| File | Lines |\n| :-- | --: |\n";
+    const rows = (count: number) =>
+      Array.from({ length: count }, (_, row) => `| a${row}.ts | ${row} |\n`).join("");
+    expect(filter(message(`${head}| a0`), 0)).toMatchObject({ message: { text: "Files:\n\n" } });
+    expect(filter(message(`${head}${rows(1)}`), 1_000)).toBeNull();
+    expect(filter(message(`${head}${rows(20)}| a20.t`), 3_900)).toBeNull();
+    expect(filter(message(`${head}${rows(21)}| a21.t`), 4_000)).toMatchObject({
+      message: { text: head + rows(21) },
+    });
+    // The blank line above the table is no step back, and the next rows wait their turn.
+    expect(filter(message(`${head}${rows(30)}`), 5_900)).toBeNull();
+    expect(filter(message(`${head}${rows(31)}| a`), 6_000)).toMatchObject({
+      message: { text: head + rows(31) },
+    });
+    expect(filter(message(`${head}${rows(32)}\nThat is all`), 6_500)).toMatchObject({
+      message: { text: `${head}${rows(32)}\n` },
+    });
+    // The next table waits from its own first row.
+    const second = `${head}${rows(32)}\n${head}`;
+    expect(filter(message(second + rows(1)), 9_000)).toMatchObject({
+      message: { text: `${head}${rows(32)}\nFiles:\n\n` },
+    });
+    expect(filter(message(second + rows(5)), 11_500)).toBeNull();
+    expect(filter(message(second + rows(6)), 12_000)).toMatchObject({
+      message: { text: second + rows(6) },
+    });
+  });
+  it("finds no rows outside a table", () => {
+    const rows = (text: string) => splitBufferedAssistantText(text).rows;
+    const table = "| a | b |\n| - | - |\n";
+    expect(rows(table)).toBe(0);
+    expect(rows(`${table}| 1 | 2 |\n| 3`)).toBe(`${table}| 1 | 2 |\n`.length);
+    expect(rows(`a | b\n- | -\n1 | 2\n`)).toBe("a | b\n- | -\n1 | 2\n".length);
+    expect(rows("```\n" + table + "| 1 | 2 |\n")).toBe(0);
+    expect(rows("either a | b\nor c | d\n")).toBe(0);
+    expect(rows(`${table}| 1 | 2 |\n\nDone`)).toBe(0);
+    expect(rows(`${table}| 1 | 2 |\n\`\`\`sh\na | b\n`)).toBe(0);
   });
   it("holds streaming text until the full response completes", () => {
     const running = message("partial");
@@ -205,11 +245,11 @@ describe("V2 assistant streaming", () => {
 });
 
 it("holds a streamed section heading until its content has a boundary", () => {
-  expect(splitBufferedAssistantText("Intro\n\n## Results\n\n")).toEqual({
+  expect(splitBufferedAssistantText("Intro\n\n## Results\n\n")).toMatchObject({
     ready: "Intro\n\n",
     rest: "## Results\n\n",
   });
-  expect(splitBufferedAssistantText("**Results**\n\nBody\n\nNext")).toEqual({
+  expect(splitBufferedAssistantText("**Results**\n\nBody\n\nNext")).toMatchObject({
     ready: "**Results**\n\nBody\n\n",
     rest: "Next",
   });

@@ -301,7 +301,7 @@ function paceGuidance(
   now: number,
 ): typeof UsageLimitPace.Type | undefined {
   if (limits.unavailable?.reason === "unsupported") return undefined;
-  if (stale || limits.refreshing === true) {
+  if (stale) {
     return { note: "Stale reading; pace is not current." };
   }
   if (limits.unavailable !== undefined) {
@@ -351,8 +351,9 @@ function reading(
   limits: ServerProviderUsageLimits,
   now: number,
 ): typeof Reading.Type {
-  const stale = isUsageLimitReadingStale(driver, limits, now);
-  const current = !stale && limits.refreshing !== true && limits.unavailable === undefined;
+  // The compact answer omits the pace note, so flag a cached reading there too.
+  const stale = limits.refreshing === true || isUsageLimitReadingStale(driver, limits, now);
+  const current = !stale && limits.unavailable === undefined;
   const windows = limits.windows.map((window) => {
     const {
       dailyRise: _rise,
@@ -365,7 +366,7 @@ function reading(
       informational: _informational,
       ...fields
     } = window;
-    const runOutAt = stale ? null : recentUsageRunOut(window, now);
+    const runOutAt = current ? recentUsageRunOut(window, now) : null;
     const runOutInMinutes = runOutAt === null ? undefined : runOutMinutes(runOutAt, now);
     const recentPace = current ? measuredPace(window, now)?.short : undefined;
     return {

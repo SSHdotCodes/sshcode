@@ -143,16 +143,19 @@ function LimitRing({ ring, now, onOpen }: PlanProps) {
                 strokeWidth={RING_STROKE}
                 className="stroke-sidebar-foreground/12"
               />
-              <circle
-                cx={RING_SIZE / 2}
-                cy={RING_SIZE / 2}
-                r={RING_RADIUS}
-                fill="none"
-                stroke={LIMIT_TONE_COLOR[limitTone(used)]}
-                strokeWidth={RING_STROKE}
-                strokeLinecap="round"
-                strokeDasharray={`${(used / 100) * RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`}
-              />
+              {/* A round cap on a zero-length dash paints a dot even on a fresh plan. */}
+              {used > 0 ? (
+                <circle
+                  cx={RING_SIZE / 2}
+                  cy={RING_SIZE / 2}
+                  r={RING_RADIUS}
+                  fill="none"
+                  stroke={LIMIT_TONE_COLOR[limitTone(used)]}
+                  strokeWidth={RING_STROKE}
+                  strokeLinecap="round"
+                  strokeDasharray={`${(used / 100) * RING_CIRCUMFERENCE} ${RING_CIRCUMFERENCE}`}
+                />
+              ) : null}
             </svg>
             <span
               className={cn(

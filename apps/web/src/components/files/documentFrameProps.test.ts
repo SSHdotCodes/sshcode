@@ -1,3 +1,4 @@
+import { AGENT_PAGE_FRAME_NAME } from "@t3tools/shared/htmlRender";
 import { expect, it } from "vite-plus/test";
 
 import { documentFrameProps } from "./documentFrameProps";
@@ -23,4 +24,11 @@ it("disables scripts by default for html document previews unless explicitly opt
   expect(documentFrameProps("blob:document", "html", { scriptsAllowed: true }).sandbox).toContain(
     "allow-scripts",
   );
+});
+
+it("names the frame of an agent's page, so the desktop app keeps the page there", () => {
+  for (const kind of ["html-render", "mcp-app"] as const)
+    expect(documentFrameProps("blob:page", kind).name).toBe(AGENT_PAGE_FRAME_NAME);
+  for (const kind of ["html", "pdf"] as const)
+    expect(documentFrameProps("blob:file", kind).name).toBeUndefined();
 });

@@ -45,6 +45,27 @@ export interface EnvironmentRpcRequestObservation {
   readonly method: string;
 }
 
+/** The name shown by this client, including any distinction between computers named alike. */
+export class EnvironmentRpcLabel extends Context.Reference<
+  (id: EnvironmentId) => Effect.Effect<string | undefined>
+>("@t3tools/client-runtime/rpc/EnvironmentRpcLabel", {
+  defaultValue: () => () => Effect.succeed(undefined),
+}) {}
+
+export const rpcUnavailable = Effect.fnUntraced(function* (
+  message: string,
+  flags?: { readonly notSent: true },
+) {
+  const { target } = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const displayLabel = yield* EnvironmentRpcLabel;
+  const label = (yield* displayLabel(target.environmentId)) ?? target.label;
+  return yield* new EnvironmentRpcUnavailableError({
+    environmentId: target.environmentId,
+    message: `${label} ${message}`,
+    ...flags,
+  });
+});
+
 export class EnvironmentRpcRequestObserver extends Context.Reference<{
   readonly observe: (
     request: EnvironmentRpcRequestObservation,
@@ -175,14 +196,7 @@ const currentSession = Effect.fn("EnvironmentRpc.currentSession")(function* () {
   return yield* SubscriptionRef.get(supervisor.session).pipe(
     Effect.flatMap(
       Option.match({
-        onNone: () =>
-          Effect.fail(
-            new EnvironmentRpcUnavailableError({
-              environmentId: supervisor.target.environmentId,
-              message: `${supervisor.target.label} is not connected.`,
-              notSent: true,
-            }),
-          ),
+        onNone: () => rpcUnavailable("was not connected.", { notSent: true }),
         onSome: Effect.succeed,
       }),
     ),
@@ -257,14 +271,7 @@ export const requestGuarded = Effect.fn("EnvironmentRpc.request")(function* <
     ? check(session, input).pipe(
         Effect.timeoutOrElse({
           duration: "10 seconds",
-          orElse: () =>
-            Effect.fail(
-              new EnvironmentRpcUnavailableError({
-                environmentId: supervisor.target.environmentId,
-                message: `${supervisor.target.label} did not answer in time.`,
-                notSent: true,
-              }),
-            ),
+          orElse: () => rpcUnavailable("did not answer in time.", { notSent: true }),
         }),
         Effect.andThen(() => method(input)),
       )
@@ -280,16 +287,7 @@ export const requestGuarded = Effect.fn("EnvironmentRpc.request")(function* <
                     Duration.toMillis(Duration.fromInputUnsafe(timings.commandAckTimeout)),
                   ),
             orElse: () =>
-              supervisor.retryNow.pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new EnvironmentRpcUnavailableError({
-                      environmentId: supervisor.target.environmentId,
-                      message: `${supervisor.target.label} did not answer in time.`,
-                    }),
-                  ),
-                ),
-              ),
+              supervisor.retryNow.pipe(Effect.andThen(rpcUnavailable("did not answer in time."))),
           }),
         )
       : operation
@@ -899,14 +897,10 @@ export const requestExtension = Effect.fn("EnvironmentRpc.requestExtension")(fun
   group: RpcGroup.RpcGroup<Rpcs>,
   call: (client: RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>) => Effect.Effect<A, E>,
 ) {
-  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const session = yield* currentSession();
   const protocol = session.protocol;
   if (protocol === undefined) {
-    return yield* new EnvironmentRpcUnavailableError({
-      environmentId: supervisor.target.environmentId,
-      message: `${supervisor.target.label} cannot run this here.`,
-    });
+    return yield* rpcUnavailable("cannot run this here.");
   }
   const clients = extensionClients.get(session) ?? new WeakMap<object, unknown>();
   extensionClients.set(session, clients);

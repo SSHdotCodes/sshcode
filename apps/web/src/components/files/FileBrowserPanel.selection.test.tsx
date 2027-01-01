@@ -47,6 +47,7 @@ vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
 vi.mock("~/composerHandleContext", () => ({ useComposerHandleContext: () => null }));
 vi.mock("~/fileContextMenu", () => ({ useFileContextMenu: () => ({}) }));
 
+import { readExpandedDirectories } from "./fileTreeExpansion";
 import FileBrowserPanel from "./FileBrowserPanel";
 import * as changes from "./projectEntryChanges";
 
@@ -97,6 +98,44 @@ afterEach(async () => {
   mocks.search = { isPending: false, entries: [] };
   host.remove();
   vi.unstubAllGlobals();
+});
+
+it("saves one complete expansion and collapse, even when hundreds of folders change", async () => {
+  const initial = mocks.directory;
+  const paths = Array.from({ length: 180 }, (_, i) => `library-${i}`);
+  const entries = paths.flatMap((path) => [
+    { path, kind: "directory" },
+    { path: `${path}/test.ts`, kind: "file" },
+  ]);
+  const load = vi.fn(async () => {});
+  mocks.directory = { ...initial, entries, load };
+  const save = vi.spyOn(Storage.prototype, "setItem");
+  const toggle = async (label: string) => {
+    save.mockClear();
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>(`[aria-label="${label} all folders"]`)!.click(),
+    );
+    expect(
+      save.mock.calls.filter(([key]) => key === "t3code.fileTreeExpandedDirectories"),
+    ).toHaveLength(1);
+  };
+  try {
+    await show(null);
+    await toggle("Expand");
+    expect(load).toHaveBeenCalledTimes(paths.length);
+    expect(model().getVisibleCount()).toBe(paths.length * 2);
+    expect(readExpandedDirectories("local:/repo")).toHaveLength(100);
+    await toggle("Collapse");
+    expect(model().getVisibleCount()).toBe(paths.length);
+    expect(readExpandedDirectories("local:/repo")).toEqual([]);
+    const first = model().getItem("library-0/");
+    if (!first || !("expand" in first)) throw new Error("Missing first folder");
+    await act(async () => first.expand());
+    expect(readExpandedDirectories("local:/repo")).toEqual(["library-0/"]);
+  } finally {
+    save.mockRestore();
+    mocks.directory = initial;
+  }
 });
 
 it("stops announcing loading after the first read fails and recovers when access returns", async () => {

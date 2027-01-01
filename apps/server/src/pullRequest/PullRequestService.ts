@@ -2588,7 +2588,8 @@ export const make = Effect.gen(function* () {
           // Deliberately not `invalidatedByMutation`: ticking a file off says nothing about the
           // change request, and dropping a 300-file diff on every checkbox is the whole cost of
           // the feature. Only this reader's own bookkeeping is forgotten.
-          Effect.tap(() => Effect.sync(() => bumpFilesViewedEpoch(ref))),
+          // A host can apply some of a batch before the request fails or is interrupted.
+          Effect.ensuring(Effect.sync(() => bumpFilesViewedEpoch(ref))),
           // Refused for commits this server has not read yet, so the page has to get them now.
           Effect.tapError((error) =>
             error._tag === "PullRequestOperationError" && error.reason === "changed"

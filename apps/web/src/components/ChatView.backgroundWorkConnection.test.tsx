@@ -63,7 +63,6 @@ vi.mock("../state/environments", async (load) => ({
         connection: {
           phase: state.phase,
           checking: state.checking || undefined,
-          resting: false,
           error: null,
         },
         serverConfig: null,

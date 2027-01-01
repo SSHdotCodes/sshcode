@@ -553,6 +553,43 @@ it.effect(
     ),
 );
 
+it.effect.each(["keep", "leave", "timeout"] as const)(
+  "a quit over an open reload question while an automatic update waits (%s)",
+  (choice) =>
+    run(({ desktop, updates, world, main, quit, answer, finish, log }) =>
+      Effect.gen(function* () {
+        main.model.dirty = true;
+        yield* updates.installWhenIdle;
+        const reload = yield* desktop.runMainContentsCommand("reload").pipe(Effect.forkChild);
+        yield* tick(250);
+        expect(world.answers).toEqual(["Reload anyway"]);
+        world.working = 0;
+        yield* tick(7000);
+        expect(log).not.toContain("stopping");
+        quit();
+        yield* tick(250);
+        yield* Fiber.join(reload);
+        quit();
+        yield* tick(7000);
+        expect(world.answers, log.join(" > ")).toEqual(["Reload anyway", "Quit anyway"]);
+        expect(main.webContents.reload).not.toHaveBeenCalled();
+        expect(world.ended).toBe(false);
+        if (choice !== "timeout") answer(choice === "keep" ? 0 : 1);
+        yield* tick(31000);
+        expect(log).not.toContain("install");
+        expect(world.ended, log.join(" > ")).toBe(choice !== "keep");
+        if (choice === "keep") {
+          expect((yield* updates.getState).installWhenIdle).toEqual({ working: 0 });
+          main.model.dirty = false;
+          yield* finish;
+          yield* tick(9000);
+          expect(log.filter((line) => line === "install")).toHaveLength(1);
+          expect(world.ended).toBe(true);
+        }
+      }),
+    ),
+);
+
 it.effect("falling back to quit when the automatic update is deferred", () =>
   run(({ world, updates, stopping, finish, main, quit, answer, log }) =>
     Effect.gen(function* () {

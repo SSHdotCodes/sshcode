@@ -87,6 +87,12 @@ export function useNowMinuteValue<T extends string | number | boolean>(
 }
 
 /** Local midnight that began today. Changes only when the day does, for "Today" and "Yesterday". */
-export function useTodayStartMs(): number {
-  return useNowMinuteValue((nowMs) => new Date(nowMs).setHours(0, 0, 0, 0));
+export function useTodayStartMs(enabled = true): number {
+  const read = enabled ? () => new Date(getSnapshot()).setHours(0, 0, 0, 0) : idle;
+  return useSyncExternalStore(enabled ? subscribe : skip, read, read);
+}
+
+/** Short dates gain a year at the viewer's local New Year. */
+export function useLocalYear(): number {
+  return useNowMinuteValue((nowMs) => new Date(nowMs).getFullYear());
 }

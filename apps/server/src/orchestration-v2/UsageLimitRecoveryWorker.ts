@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { armedBySetting } from "./limitWait.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 
@@ -50,7 +51,12 @@ export function limitRecoveryCommand(
       mayResume &&
       (thread.autoResumeAtLimit === true ||
         (missedSinceMs !== undefined && stoppedMs >= missedSinceMs));
-    if ((resetMs <= nowMs && !missed) || (!mayResume && !snooze)) return null;
+    // On when the turn stopped, off since: saved as off, or it would count as missed for good.
+    const calledOff =
+      !autoResume &&
+      thread.autoResumeAtLimit === true &&
+      !ProjectionStore.isLeadManagedTask(thread);
+    if (!calledOff && ((resetMs <= nowMs && !missed) || (!mayResume && !snooze))) return null;
     return {
       type: "thread.metadata.update",
       commandId: CommandId.make(armId),
@@ -63,15 +69,33 @@ export function limitRecoveryCommand(
       },
     };
   }
-  if (!recovery.autoResume || resetMs > nowMs) return null;
-  // The setting may have changed since the server armed this run. An explicit
-  // request from the chat's banner has its own command ID and still applies.
+  // What the setting chose follows the setting until the reset. Left as it was, the chat would
+  // promise a resume that is off, and turning the setting on weeks later would start old work.
+  // An explicit request from the chat's banner has its own command ID and still applies.
   if (
-    !autoResume &&
+    armedBySetting(recovery.requestId) &&
     recovery.delegated === undefined &&
-    (recovery.requestId === armId || recovery.requestId === `delegated-reset:${thread.latestRunId}`)
-  )
-    return null;
+    (recovery.autoResume ? !autoResume : mayResume && resetMs > nowMs)
+  ) {
+    const changes = Number(recovery.requestId?.split(`${armId}:`)[1] ?? 0);
+    return {
+      type: "thread.metadata.update",
+      commandId: CommandId.make(`${armId}:${changes + 1}`),
+      threadId: thread.id,
+      limitRecovery: {
+        runId: thread.latestRunId,
+        resetAt: thread.usageLimitResetAt,
+        autoResume: !recovery.autoResume,
+        // Somebody may have woken the chat since.
+        snooze:
+          recovery.snooze === true &&
+          resetMs > nowMs &&
+          thread.snoozedUntil != null &&
+          DateTime.toEpochMillis(thread.snoozedUntil) === resetMs,
+      },
+    };
+  }
+  if (!recovery.autoResume || resetMs > nowMs) return null;
   const deliveryIdentity = `${identity}:${recovery.requestId ?? "legacy"}`;
   return {
     type: "message.dispatch",
@@ -130,6 +154,23 @@ export const makeSweep = Effect.gen(function* () {
       if (dispatching.has(thread.id)) continue;
       dispatching.add(thread.id);
       yield* Effect.suspend(() => threads.dispatch(command)).pipe(
+        // Its account was turned off meanwhile. Waiting on, the chat would promise this for good
+        // and start whenever the account is turned on again.
+        Effect.catchTags({
+          ThreadManagementProviderInstanceDisabledError: (error) =>
+            command.type === "message.dispatch" && thread.latestRunId && thread.usageLimitResetAt
+              ? threads.dispatch({
+                  type: "thread.metadata.update",
+                  commandId: CommandId.make(`limit-account-off:${command.commandId}`),
+                  threadId: thread.id,
+                  limitRecovery: {
+                    runId: thread.latestRunId,
+                    resetAt: thread.usageLimitResetAt,
+                    autoResume: false,
+                  },
+                })
+              : Effect.fail(error),
+        }),
         Effect.catchCause((cause) =>
           Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
             threadId: thread.id,

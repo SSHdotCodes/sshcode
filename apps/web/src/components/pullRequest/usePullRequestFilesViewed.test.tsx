@@ -5,6 +5,7 @@ import {
   type PullRequestFilesViewedResult,
   type PullRequestRef,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, StrictMode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -235,4 +236,53 @@ describe("a press on a diff that is no longer the newest", () => {
     expect(onOutdated).toHaveBeenCalledOnce();
     expect(onReverted).toHaveBeenCalledExactlyOnceWith([{ path: "a.ts", viewed: true }]);
   });
+});
+
+it("checks which files were marked after only part of a batch reached the host", async () => {
+  setFilesViewed.mockResolvedValueOnce(AsyncResult.fail(new Error("Could not mark b.ts")));
+  view().setViewed("a.ts", true);
+  view().setViewed("b.ts", true);
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(host.refresh).toHaveBeenCalledOnce();
+  await reads("viewed");
+  expect(view().isViewed("a.ts")).toBe(true);
+  expect(view().isViewed("b.ts")).toBe(false);
+  expect(toastAdd).toHaveBeenCalledOnce();
+});
+
+it("checks the marks and warns when a reply was cut off", async () => {
+  setFilesViewed.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  view().setViewed("a.ts", true);
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(toastAdd).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      description: expect.stringContaining("viewed"),
+    }),
+  );
+  expect(host.refresh).toHaveBeenCalledOnce();
+  await reads("viewed");
+  expect(view().viewedCount).toBe(1);
+});
+
+it("reports a refused last press after switching pages without changing the new page", async () => {
+  setFilesViewed.mockResolvedValueOnce(AsyncResult.fail(new Error("Refused.")));
+  act(() => view().setViewed("a.ts", true));
+  await act(async () =>
+    renderer!.update(
+      <StrictMode>
+        <Surface target={{ ...reference, number: 43 }} />
+      </StrictMode>,
+    ),
+  );
+  expect(view().viewedCount).toBe(0);
+  expect(onReverted).not.toHaveBeenCalled();
+  expect(toastAdd).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "error",
+      // The page on screen is another pull request by now.
+      title: `Could not update viewed files in #${reference.number}`,
+      description: "Refused.",
+    }),
+  );
 });

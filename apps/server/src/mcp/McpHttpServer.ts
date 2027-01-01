@@ -36,7 +36,6 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
-import { identity } from "effect/Function";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -71,9 +70,11 @@ import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import { attachBoardToolResults, settleBoardReads } from "./teamBoardToolResults.ts";
 import { type ToolInput, toolInputReader } from "./repairToolInput.ts";
+import { toolInputAdvice } from "./toolInputAdvice.ts";
 import { withoutDeleteBytes } from "../utils/deleteCharacters.ts";
 import {
   agentToolListForScope,
+  agentToolNames,
   callerIsClaudeBot,
   callerReadsGeminiSchemas,
   rewriteToolsListBody,
@@ -666,6 +667,17 @@ const isPreviewScreenshotSaveError = Schema.is(PreviewScreenshotSaveError);
 
 const MAX_SCREENSHOT_SITE_SLUG_LENGTH = 40;
 
+/**
+ * Clicks use the page's own pixels. A wide page's picture is made smaller and a
+ * narrow one's is sharper, so a place read off it would land beside the button.
+ */
+const pictureToPage = (screenshot: PreviewAutomationSnapshot["screenshot"]) => {
+  const ratio = (screenshot.pageWidth ?? screenshot.width) / screenshot.width;
+  return Math.abs(ratio - 1) < 0.002
+    ? {}
+    : { clickAt: `picture x/y × ${Number(ratio.toFixed(4))}` };
+};
+
 /** Hostname reduced to a filename-safe slug, matching the desktop's own screenshot names. */
 const screenshotSiteSlug = (rawUrl: string): string => {
   try {
@@ -704,6 +716,11 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
 
 const isPreviewAutomationError = Schema.is(PreviewAutomationError);
 
+const imageInputAdvice = (failure: unknown) =>
+  AiError.isAiError(failure) && failure.reason._tag === "ToolParameterValidationError"
+    ? toolInputAdvice(failure.reason.toolName, failure.reason.description)
+    : undefined;
+
 const previewSnapshotFailure = <E>(cause: Cause.Cause<E>) => {
   if (Cause.hasInterrupts(cause) || cause.reasons.some(Cause.isDieReason)) {
     return Effect.failCause(cause).pipe(Effect.orDie);
@@ -721,11 +738,12 @@ const previewSnapshotFailure = <E>(cause: Cause.Cause<E>) => {
   // and it tells the agent what to do next, such as falling back to a shell browser.
   // Parameter errors describe the agent's own input, such as an invalid includeImage.
   const message =
-    isPreviewAutomationError(firstFailure) ||
+    imageInputAdvice(firstFailure) ??
+    (isPreviewAutomationError(firstFailure) ||
     isPreviewScreenshotSaveError(firstFailure) ||
     AiError.isAiError(firstFailure)
       ? firstFailure.message
-      : undefined;
+      : undefined);
   const result = new McpSchema.CallToolResult({
     isError: true,
     structuredContent: {
@@ -878,6 +896,9 @@ const tellIgnored =
     );
   };
 
+const inputFailure = (text: string) =>
+  new McpSchema.CallToolResult({ isError: true, content: [{ type: "text", text }] });
+
 const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot")(function* () {
   const server = yield* McpServer.McpServer;
   const mcpSessions = Option.getOrUndefined(
@@ -914,11 +935,12 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     // preview_snapshot is registered by hand, so the policy gate has to sit here
     // rather than in registerImageTool. A denial returns before the broker.
     handle: (sent) => {
-      const { input, note } = readInput(sent);
+      const { input, problem } = readInput(sent);
       const payload = input as Tool.Parameters<typeof tool>;
       return AgentToolPolicy.refuseUnavailableAgentTool(tool.name).pipe(
         Effect.flatMap((denied) => {
           if (denied !== undefined) return Effect.succeed(denied);
+          if (problem !== undefined) return Effect.succeed(inputFailure(problem));
           return Effect.withFiber((fiber) => {
             const invocation = Context.getUnsafe(
               fiber.context,
@@ -954,6 +976,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                       ...reload,
                       url: cutText(snapshot.url, MAX_SNAPSHOT_IDENTIFIER_CHARS),
                       screenshotPath,
+                      ...pictureToPage(screenshot),
                     };
                     return new McpSchema.CallToolResult({
                       isError: false,
@@ -983,6 +1006,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                             mimeType: screenshot.mimeType,
                             width: screenshot.width,
                             height: screenshot.height,
+                            ...pictureToPage(screenshot),
                           },
                         }
                       : {}),
@@ -1007,7 +1031,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
                 onSuccess: Effect.succeed,
               }),
             );
-          }).pipe(tellIgnored(note));
+          });
         }),
         Effect.tap((result) => recordMcpToolCallResult(mcpSessions, tool.name, sent, result)),
       );
@@ -1046,9 +1070,10 @@ const imageToolFailure =
         ? firstFailure._tag
         : `${toolName}Error`;
     const message =
-      typeof failureText === "string" || failures[0] === undefined
+      imageInputAdvice(firstFailure) ??
+      (typeof failureText === "string" || failures[0] === undefined
         ? undefined
-        : failureText(failures[0].error);
+        : failureText(failures[0].error));
     const result = new McpSchema.CallToolResult({
       isError: true,
       structuredContent: {
@@ -1293,27 +1318,26 @@ const refuseUnknownTargetKeys = (toolName: string, payload: unknown) => {
  * Some objects may also arrive as JSON text, which no tool advertises. A plain word sent for one,
  * such as a model's name for `target`, must not be answered by asking for JSON text.
  */
-const withoutJsonTextAdvice = <E>(error: E) =>
-  isInvalidParams(error) && error.message.includes("Expected a valid JSON string")
-    ? new McpSchema.InvalidParams({
-        ...error,
-        message: error.message.replaceAll("Expected a valid JSON string", "Expected object"),
-      })
-    : error;
+const invalidToolInput = (name: string, error: McpSchema.InvalidParams, problem?: string) =>
+  Effect.gen(function* () {
+    const message = error.message.replaceAll("Expected a valid JSON string", "Expected object");
+    const http = yield* Effect.serviceOption(HttpServerRequest.HttpServerRequest);
+    return yield* new McpSchema.InvalidParams({
+      ...error,
+      message: Option.isSome(http) ? (problem ?? toolInputAdvice(name, message)) : message,
+    });
+  });
 
-const decodeDelegationFailure = Schema.decodeUnknownOption(
-  Schema.fromJsonString(OrchestratorMcpFailure),
-);
+const decodeToolFailure = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestratorMcpFailure));
 
 /** Effect encodes a declared refusal as JSON text. Keep the typed result for
  * local callers and external clients, and preserve any extra provider details. */
-const agentDelegationReply = <A>(result: A) =>
+const agentToolFailure = (result: McpSchema.CallToolResult) =>
   Effect.gen(function* () {
-    if (!isCallToolResult(result) || !result.isError || result.structuredContent !== undefined)
-      return result;
+    if (result.structuredContent !== undefined) return result;
     const first = result.content[0];
     if (first?.type !== "text" || result.content.length !== 1) return result;
-    const failure = Option.getOrUndefined(decodeDelegationFailure(first.text));
+    const failure = Option.getOrUndefined(decodeToolFailure(first.text));
     if (
       !failure ||
       failure.failure ||
@@ -1378,7 +1402,7 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
               }),
               handle: (sent) => {
                 // Repaired first, so the guards below judge the call that runs.
-                const { input: payload, note } = readInput(sent);
+                const { input: payload, note, problem } = readInput(sent);
                 return AgentToolPolicy.refuseUnavailableAgentTool(entry.tool.name).pipe(
                   Effect.flatMap((denied) =>
                     denied !== undefined
@@ -1388,14 +1412,19 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                   Effect.flatMap((denied) => {
                     const refused = denied ?? refuseUnknownTargetKeys(entry.tool.name, payload);
                     if (refused !== undefined) return Effect.succeed(refused);
+                    // Strict tools already refuse extra keys in their decoder. Never let another
+                    // agent tool start work or return a page with a silently dropped argument.
+                    if (
+                      problem !== undefined &&
+                      agentToolNames.has(entry.tool.name) &&
+                      source !== undefined &&
+                      !Tool.getStrictMode(source)
+                    )
+                      return Effect.succeed(inputFailure(problem));
                     return entry.handle(payload).pipe(
-                      Effect.mapError(withoutJsonTextAdvice),
                       Effect.flatMap((result) => {
-                        if (
-                          presentResult === undefined ||
-                          !isCallToolResult(result) ||
-                          result.isError
-                        )
+                        if ("isError" in result && result.isError) return agentToolFailure(result);
+                        if (presentResult === undefined || !isCallToolResult(result))
                           return Effect.succeed(result);
                         const summary = presentResult(entry.tool.name, result);
                         if (Effect.isEffect(summary)) return summary;
@@ -1410,10 +1439,10 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
                                 }),
                         );
                       }),
-                      entry.tool.name === "delegate_task"
-                        ? Effect.flatMap(agentDelegationReply)
-                        : identity,
                       tellIgnored(note),
+                      Effect.catchTags({
+                        InvalidParams: (error) => invalidToolInput(entry.tool.name, error, problem),
+                      }),
                     );
                   }),
                   Effect.tap((result) =>

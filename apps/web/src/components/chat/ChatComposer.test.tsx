@@ -948,7 +948,7 @@ it("schedules a message from the dialog without also sending the draft now", asy
     slashCommands: [],
     skills: [],
   };
-  const render = (offline: boolean) =>
+  const render = (offline: boolean | "expired") =>
     act(async () =>
       root.render(
         <ChatComposer
@@ -959,10 +959,15 @@ it("schedules a message from the dialog without also sending the draft now", asy
             offline
               ? {
                   label: "Workshop",
-                  connection: { phase: "reconnecting", error: null, traceId: null },
+                  connection: {
+                    phase: offline === "expired" ? "error" : "reconnecting",
+                    error: null,
+                    traceId: null,
+                  },
                 }
               : null
           }
+          scheduleUnavailableReason={offline === "expired" ? "Sign in again in Connections." : null}
           onSend={onSend}
           onScheduleMessage={onScheduleMessage}
         />,
@@ -980,6 +985,10 @@ it("schedules a message from the dialog without also sending the draft now", asy
     "Reconnect Workshop before scheduling this message.",
   );
   expect(find('button[type="submit"]', "Schedule message")).toHaveProperty("disabled", true);
+  await render("expired");
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+    "Sign in again in Connections.",
+  );
   await render(false);
   expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("Reconnect");
   // A clipboard read can still turn this text-only draft into a message with attachments.
@@ -2182,6 +2191,50 @@ it.each(["Schedule message", "Earlier prompts"])(
     await render(false);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(editorText()).toBe("Save this for later");
+  },
+);
+
+it.each(["end", "middle"])(
+  "returns to the draft selection from the %s of a queued edit",
+  async (position) => {
+    const chat = threadProps(ThreadId.make(`queue-cursor-${position}`));
+    const edit = DraftId.make(`queue-cursor-edit-${position}`);
+    const composer = createRef<ChatComposerHandle>();
+    const promptRef = { current: "" };
+    const render = (editing: boolean) =>
+      act(async () =>
+        root.render(
+          <ChatComposer
+            {...props}
+            {...chat}
+            composerRef={composer}
+            promptRef={promptRef}
+            composerDraftTarget={editing ? edit : chat.composerDraftTarget}
+            editingQueuedAttachments={editing ? [] : null}
+          />,
+        ),
+      );
+    await render(false);
+    const editor = host.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!.editor;
+    await act(async () => {
+      editor.commands.insertContent("Keep this sentence");
+      editor.commands.setTextSelection({ from: 6, to: 10 });
+    });
+    useComposerDraftStore.getState().setPrompt(edit, "The queued message");
+    await render(true);
+    await act(async () => {
+      if (position === "end") composer.current!.focusAtEnd();
+      else composer.current!.focusAt(2);
+    });
+    await render(false);
+    expect(draftOf(edit)?.prompt).toBe("The queued message");
+    expect(editorText()).toBe("Keep this sentence");
+    await act(async () => {
+      composer.current!.focus();
+      const returned = host.querySelector<HTMLElement & { editor: Editor }>(".tiptap")!.editor;
+      returned.commands.insertContent("the");
+    });
+    expect(editorText()).toBe("Keep the sentence");
   },
 );
 

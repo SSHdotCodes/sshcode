@@ -5,6 +5,8 @@ import {
   type AgentToolPolicy,
 } from "@t3tools/contracts";
 import { act } from "react";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
@@ -13,6 +15,7 @@ const h = vi.hoisted(() => ({
   saved: [] as AgentToolPolicy[],
   query: null as unknown,
   failNext: false,
+  interrupted: false,
 }));
 const tools = [
   ["preview_open", "browser", "Open a tab", "Opens a page in the browser beside the chat."],
@@ -39,6 +42,7 @@ vi.mock("../../state/use-atom-command", () => ({
     async (request: { input: { patch?: { agentToolPolicy: AgentToolPolicy } } }) => {
       const next = request.input.patch?.agentToolPolicy;
       if (command === "refresh" || !next) return { _tag: "Interrupted" };
+      if (h.interrupted) return AsyncResult.failure(Cause.interrupt());
       if (h.failNext) {
         h.failNext = false;
         throw new Error("No space left");
@@ -102,6 +106,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   h.saved = [];
   h.failNext = false;
+  h.interrupted = false;
   root = createRoot(document.body.appendChild(document.createElement("div")));
 });
 afterEach(async () => {
@@ -116,6 +121,33 @@ it("lists groups, and a group's tools once it is opened", async () => {
   await press(group("Browser"));
   expect(rows()).toEqual(["All SSHCode tools", "Browser", "Open a tab", "Click and type", "X"]);
 });
+
+it.each([true, false])(
+  "reports an unanswered change to a group that started enabled=%s",
+  async (enabled) => {
+    vi.useFakeTimers();
+    try {
+      const stored = { tools: { search_x: enabled } };
+      h.interrupted = true;
+      await show(stored);
+      const toggle = () => labelled("All providers: all X tools");
+      await press(toggle());
+      expect(toggle()?.getAttribute("aria-checked")).toBe(String(enabled));
+      expect(document.querySelector("[role=alert]")?.textContent).toContain("Save not confirmed");
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(h.saved).toHaveLength(0);
+      await act(() => root.render(null));
+      await show(stored);
+      expect(toggle()?.getAttribute("aria-checked")).toBe(String(enabled));
+      h.interrupted = false;
+      await press(toggle());
+      expect(h.saved.at(-1)?.tools.search_x).toBe(!enabled);
+      expect(document.querySelector("[role=alert]")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("stands half-way when some tools of a group are on, and one press turns on the rest", async () => {
   await show({ tools: { preview_open: false } });

@@ -2033,12 +2033,17 @@ describe("buildThreadFeed", () => {
       completedAt: null,
       exitCode: undefined,
     });
-    expect(running.at(-1)).toMatchObject({ summary: "Running mkdir…", shimmer: true });
+    expect(running.at(-1)).toMatchObject({
+      summary: "Running mkdir…",
+      shimmer: true,
+      toolStartedAt: DateTime.formatIso(completed.startedAt),
+    });
     const done = present(completed);
     expect(done.find((row) => row.type === "work-toggle")).toMatchObject({
       summary: "Ran mkdir",
       shimmer: false,
     });
+    expect(done.every((row) => !("toolStartedAt" in row))).toBe(true);
     expect(done.at(-1)).toMatchObject({
       type: "thinking",
       id: running.at(-1)?.id,
@@ -3125,11 +3130,16 @@ describe("subagent continued by a later turn", () => {
     assistant("closing-2", run2, 2_000_005, 41),
   ];
 
-  it("keeps subagent work with its prompt and preserves interleaved prose", () => {
+  it.each([false, true])("keeps subagent work and interleaved prose in order (bot %s)", (bot) => {
     const presented = deriveThreadFeedPresentation(
       buildThreadFeed(items.map((entry, index) => projected(entry, index))),
       { runId: run2, status: "completed", startedAt: at(30), completedAt: at(41) },
       new Set(),
+      new Set(),
+      null,
+      false,
+      [],
+      bot,
     );
     expect(presented.map((entry) => entry.id)).toEqual([
       "prompt-1",
@@ -3141,6 +3151,116 @@ describe("subagent continued by a later turn", () => {
       "work-toggle:work-group:local:thread-1:send-message",
       "closing-2",
     ]);
+  });
+
+  const wake = {
+    ...item("wake", run2, 2_000_001, 30),
+    type: "notification",
+    source: { kind: "background_task" },
+    outcome: "completed",
+    summary: "Background task finished",
+  } as const;
+
+  it("keeps both halves of a restarted reply open until the replacement settles", () => {
+    const prior = RunId.make("earlier");
+    const turns = [
+      user("earlier", prior, 1, 0),
+      work("earlier-step", prior, 2, 1),
+      user("request", runId, 3, 2),
+      work("first-step", runId, 4, 3),
+      { ...user("steer", runId, 5, 4), inputIntent: "steer" as const },
+      work("resumed", run2, 6, 5),
+    ];
+    const feed = buildThreadFeed(turns.map((entry, index) => projected(entry, index)));
+    const active = { runId: run2, status: "running" as const, startedAt: at(5), completedAt: null };
+    const folded = (running: boolean) =>
+      deriveThreadFeedPresentation(
+        feed,
+        running ? active : null,
+        new Set(),
+        new Set(),
+        running ? at(5) : null,
+      ).flatMap((entry) => (entry.type === "run-fold" ? [entry.runId] : []));
+    // An arriving run alone shouldn't reopen the last reply before we see what it continues.
+    expect(
+      deriveThreadFeedPresentation(feed.slice(0, 2), active, new Set(), new Set(), at(5)).some(
+        (entry) => entry.type === "run-fold" && entry.runId === prior,
+      ),
+    ).toBe(true);
+    expect(folded(true)).toEqual([prior]);
+    expect(folded(false)).toEqual([prior, runId, run2]);
+  });
+
+  it("opens the first half again as soon as a restarted agent goes on with it", async () => {
+    const { createThreadFeedProjector } = await import("./threadFeedProjection");
+    const rows = [
+      user("request", runId, 1, 0),
+      work("first-step", runId, 2, 1),
+      assistant("first-half", runId, 3, 2),
+      work("resumed", run2, 4, 3),
+    ].map((entry, index) => projected(entry, index));
+    const project = createThreadFeedProjector();
+    const present = createThreadFeedPresentationProjector();
+    const active = { runId: run2, status: "running" as const, startedAt: at(4), completedAt: null };
+    const expanded = new Set<RunId>();
+    const groups = new Set<string>();
+    const folded = (count: number) =>
+      present(project(rows.slice(0, count)), active, expanded, groups, at(4)).some(
+        (entry) => entry.type === "run-fold",
+      );
+    expect([folded(3), folded(4)]).toEqual([true, false]);
+  });
+
+  it("keeps a resumed subagent under its prompt and the wake's work under the notification", () => {
+    const turns = [...items.slice(0, 4), wake, ...items.slice(5, 7)];
+    const feed = buildThreadFeed(turns.map((entry, index) => projected(entry, index)));
+    expect(deriveThreadFeedPresentation(feed, null, new Set()).map((entry) => entry.id)).toEqual([
+      "prompt-1",
+      `run-fold:${runId}`,
+      "answer-1",
+      "local:thread-1:wake",
+      `run-fold:${run2}`,
+      "answer-2",
+    ]);
+  });
+
+  it("folds imported work before and after a wake separately", () => {
+    const turns = [
+      user("prompt-1", runId, 1, 0),
+      work("step-1", runId, 2, 1),
+      assistant("answer-1", runId, 3, 3),
+      wake,
+      work("step-2", run2, 2_000_002, 31),
+      assistant("answer-2", run2, 2_000_003, 32),
+    ];
+    const feed = buildThreadFeed(
+      turns.map((entry, index) => projected({ ...entry, runId: null }, index)),
+    );
+    expect(
+      deriveThreadFeedPresentation(feed, null, new Set()).map((entry) =>
+        entry.type === "run-fold" ? entry.label : entry.id,
+      ),
+    ).toEqual([
+      "prompt-1",
+      "Worked for 3.0s",
+      "answer-1",
+      "local:thread-1:wake",
+      "Worked for 2.0s",
+      "answer-2",
+    ]);
+  });
+
+  it("times a turn from the original prompt even when steered before its first step", () => {
+    const turns = [
+      user("original", runId, 1, 0),
+      { ...user("steer", runId, 2, 12), inputIntent: "steer" as const },
+      work("step", runId, 3, 15),
+    ];
+    const feed = buildThreadFeed(turns.map((entry, index) => projected(entry, index)));
+    expect(deriveThreadFeedPresentation(feed, null, new Set()).at(-1)).toMatchObject({
+      type: "run-fold",
+      label: "Worked for 15s",
+    });
   });
 
   it("keeps a wake run's work open when the user steers it", () => {

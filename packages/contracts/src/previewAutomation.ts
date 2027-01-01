@@ -799,6 +799,8 @@ export const PreviewAutomationSnapshot = Schema.Struct({
     data: Schema.String,
     width: Schema.Int,
     height: Schema.Int,
+    /** The page's own width in CSS pixels, which clicks use. The picture may be smaller or sharper. */
+    pageWidth: Schema.optional(Schema.Int),
   }),
 });
 export type PreviewAutomationSnapshot = typeof PreviewAutomationSnapshot.Type;

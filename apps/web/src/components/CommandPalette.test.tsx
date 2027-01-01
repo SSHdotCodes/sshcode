@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import * as Cause from "effect/Cause";
+import { toastManager } from "./ui/toast";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { OVERVIEW_ENABLED_STORAGE_KEY } from "@t3tools/client-runtime/overview";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
@@ -7,6 +9,8 @@ import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/threa
 import { AppAtomRegistryProvider, appAtomRegistry } from "../rpc/atomRegistry";
 import { useSharedPullRequestSummary } from "../state/pullRequests";
 import * as queries from "../state/queries";
+import * as archive from "../lib/archivedThreadsState";
+import { makeThreadFixture } from "../test-fixtures";
 import {
   EnvironmentId,
   MessageId,
@@ -26,6 +30,8 @@ const mocks = vi.hoisted(() => ({
   projects: [] as unknown[],
   activeThread: null as unknown,
   secondComputer: false,
+  secondOffline: false,
+  trackedClone: true,
   visibleItems: new Map<string, unknown[]>(),
   privacy: false,
   leadingStatus: vi.fn((_props: { thread: { id: string } }) => null),
@@ -121,7 +127,11 @@ vi.mock("../state/environments", async (original) => {
     serverConfig: {
       environment: {
         platform: { os: "darwin" },
-        capabilities: { projectCloneTracking: true },
+        capabilities: {
+          get projectCloneTracking() {
+            return mocks.trackedClone;
+          },
+        },
       },
       newProjectsRoot: "/work",
       settings: { addProjectBaseDirectory: "~/code" },
@@ -130,9 +140,12 @@ vi.mock("../state/environments", async (original) => {
   };
   const environments = [environment];
   const both = [environment, { ...environment, environmentId: "second", label: "Second computer" }];
+  const offline = [environment, { ...both[1], connection: { phase: "reconnecting" } }];
   return {
     ...(await original<object>()),
-    useEnvironments: () => ({ environments: mocks.secondComputer ? both : environments }),
+    useEnvironments: () => ({
+      environments: mocks.secondOffline ? offline : mocks.secondComputer ? both : environments,
+    }),
     usePrimaryEnvironmentId: () => "computer",
   };
 });
@@ -247,6 +260,8 @@ beforeEach(() => {
   mocks.projects = [];
   mocks.activeThread = null;
   mocks.secondComputer = false;
+  mocks.secondOffline = false;
+  mocks.trackedClone = true;
   mocks.visibleItems.clear();
   mocks.privacy = false;
   mocks.commands = {};
@@ -1284,4 +1299,296 @@ it("keeps unchanged results while typing and opens them with the latest search",
   expect(titles).not.toHaveBeenCalled();
   await click("Read the report");
   expect(opened).toEqual(["repo/report"]);
+});
+
+it("finds a pinned reply across computers and follows its exact message, even with duplicate IDs", async () => {
+  mocks.secondComputer = true;
+  const pin = (messageId: string, preview: string, day: number) => ({
+    messageId,
+    preview,
+    pinnedAt: `2026-01-0${day}T12:00:00.000Z`,
+  });
+  const shared = chat("same", "Receipt");
+  const other = {
+    ...shared,
+    environmentId: "second",
+    title: "Packing",
+    lineage: { relationshipToParent: "subagent" },
+    pinnedMessages: [pin("old", "The **cargo** is ready.", 1), pin("new", "Released at noon", 3)],
+  };
+  mocks.threads = [
+    { ...shared, pinnedMessages: [pin("old", "Invoice ready", 2)] },
+    other,
+    {
+      ...chat("gone", "Deleted"),
+      deletedAt: shared.updatedAt,
+      pinnedMessages: other.pinnedMessages,
+    },
+    { ...chat("away", "Offline"), environmentId: "away", pinnedMessages: other.pinnedMessages },
+  ];
+  const rows = () =>
+    Array.from(document.querySelectorAll('[role="option"]'), (el) => el.textContent);
+  try {
+    await show();
+    await click("Pinned messages");
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0]).toContain("Released at noon");
+    expect(rows()[1]).toContain("Invoice ready");
+    expect(rows()[2]).toContain("cargo is ready");
+    await type("second ready pack");
+    expect(rows()).toHaveLength(1);
+    await enter();
+    expect(mocks.navigate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        params: { environmentId: "second", threadId: "same" },
+      }),
+    );
+    expect(appAtomRegistry.get(pendingThreadSearchJumpAtom)).toMatchObject({
+      environmentId: "second",
+      threadId: "same",
+      messageId: "old",
+    });
+    await show(2);
+    await click("Pinned messages");
+    mocks.privacy = true;
+    await show(2);
+    expect(rows().join(" ")).not.toMatch(/cargo|Invoice|Receipt|Packing|Second computer|Released/);
+    for (const term of ["cargo", "Packing", "Second"]) {
+      await type(term);
+      expect(rows()).toEqual([]);
+    }
+    await type(privacyLabel(true, "Computer", "second", ""));
+    expect(rows()).toHaveLength(2);
+    expect(new Set(rows()).size).toBe(2);
+    mocks.threads = [{ ...other, pinnedMessages: other.pinnedMessages.slice(1) }];
+    await show(2);
+    expect(rows()).toHaveLength(1);
+    await enter();
+    expect(appAtomRegistry.get(pendingThreadSearchJumpAtom)).toMatchObject({
+      environmentId: "second",
+      threadId: "same",
+      messageId: "new",
+    });
+  } finally {
+    appAtomRegistry.set(pendingThreadSearchJumpAtom, null);
+  }
+});
+
+it("adds archived pins only on demand, retries an unavailable archive and drops removed selections", async () => {
+  const { source } = makeThreadFixture({
+    environmentId,
+    title: "Past deliveries",
+    archivedAt: "2026-01-11T12:00:00.000Z",
+  });
+  const saved = {
+    ...source,
+    pinnedMessages: [
+      {
+        messageId: MessageId.make("early"),
+        pinnedAt: source.updatedAt,
+        preview: "/folder/receipt",
+      },
+    ],
+  };
+  const retry = vi.fn();
+  type State = ReturnType<typeof archive.useArchivedThreadSnapshots>;
+  let data: State = {
+    snapshots: [],
+    isLoading: true,
+    failedEnvironmentIds: [],
+    error: null,
+    refresh: retry,
+  };
+  using requests = vi.spyOn(archive, "useArchivedThreadSnapshots").mockImplementation(() => data);
+  try {
+    await show();
+    expect(requests.mock.calls.every(([ids]) => ids.length === 0)).toBe(true);
+    await click("Pinned messages");
+    expect(requests).toHaveBeenLastCalledWith([environmentId]);
+    expect(document.body.textContent).toContain("Looking for pinned messages");
+    data = {
+      ...data,
+      isLoading: false,
+      failedEnvironmentIds: [environmentId],
+      error: "Hidden error",
+    };
+    await show();
+    expect(document.body.textContent).not.toContain("Hidden error");
+    await click("Try again");
+    expect(retry).toHaveBeenCalledOnce();
+    data = {
+      ...data,
+      failedEnvironmentIds: [],
+      error: null,
+      snapshots: [
+        {
+          environmentId,
+          snapshot: { schemaVersion: 1, snapshotSequence: 8, projects: [], threads: [saved] },
+        },
+      ],
+    };
+    mocks.threads = [
+      {
+        ...chat("today", "Today"),
+        pinnedMessages: [
+          {
+            messageId: "later",
+            pinnedAt: "2026-01-10T10:00:00.000Z",
+            preview: "Ready this morning",
+          },
+        ],
+      },
+    ];
+    await show();
+    expect(document.body.textContent).toContain("Archived");
+    await type("/folder");
+    expect(document.body.textContent).toContain("Past deliveries");
+    await enter();
+    expect(appAtomRegistry.get(pendingThreadSearchJumpAtom)).toMatchObject({
+      threadId: source.id,
+      messageId: "early",
+    });
+    await show(2);
+    await click("Pinned messages");
+    await press("ArrowDown");
+    const selected = document.querySelector('[role="option"][data-active]')?.textContent;
+    expect(selected).toBeTruthy();
+    if (selected?.includes("Past deliveries")) data = { ...data, snapshots: [] };
+    else mocks.threads = [];
+    await show(2);
+    expect(document.querySelectorAll('[role="option"]')).toHaveLength(1);
+    await enter();
+    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+  } finally {
+    appAtomRegistry.set(pendingThreadSearchJumpAtom, null);
+  }
+});
+
+it("shows a previewless pin again after its computer reconnects and explains a genuinely empty list", async () => {
+  using _emptyArchive = vi.spyOn(archive, "useArchivedThreadSnapshots").mockReturnValue({
+    snapshots: [],
+    isLoading: false,
+    failedEnvironmentIds: [],
+    error: null,
+    refresh: vi.fn(),
+  });
+  mocks.secondOffline = true;
+  mocks.threads = [
+    {
+      ...chat("previous", "Old version"),
+      environmentId: "second",
+      pinnedMessages: [{ messageId: "old", pinnedAt: "2026-01-02T00:00:00.000Z" }],
+    },
+  ];
+  await show();
+  await click("Pinned messages");
+  expect(document.body.textContent).toContain("Only connected computers");
+  expect(document.body.textContent).not.toContain("Old version");
+  mocks.secondComputer = true;
+  mocks.secondOffline = false;
+  await show();
+  expect(document.body.textContent).toContain("Pinned message 1");
+  expect(document.body.textContent).toContain("Old version");
+  expect(document.body.textContent).not.toContain("Only connected computers");
+  mocks.threads = [];
+  await show();
+  expect(document.body.textContent).toContain("Choose Pin message");
+});
+
+it("lists a pin once when a fork took it along, and under the fork once its chat is gone", async () => {
+  using _emptyArchive = vi.spyOn(archive, "useArchivedThreadSnapshots").mockReturnValue({
+    snapshots: [],
+    isLoading: false,
+    failedEnvironmentIds: [],
+    error: null,
+    refresh: vi.fn(),
+  });
+  const pin = { messageId: "plan", preview: "Ship it", pinnedAt: "2026-01-02T00:00:00.000Z" };
+  const original = { ...chat("first", "First plan"), pinnedMessages: [pin] };
+  const fork = {
+    ...chat("fork", "Second plan"),
+    createdAt: "2026-01-03T00:00:00.000Z",
+    pinnedMessages: [pin, { ...pin, messageId: "own", preview: "Or wait", pinnedAt: "2026-01-04" }],
+  };
+  const rows = () =>
+    Array.from(document.querySelectorAll('[role="option"]'), (el) => el.textContent);
+  mocks.threads = [fork, original];
+  await show();
+  await click("Pinned messages");
+  expect(rows()).toHaveLength(2);
+  expect(rows()[0]).toContain("Or wait");
+  expect(rows()[1]).toContain("First plan");
+  mocks.threads = [fork];
+  await show();
+  expect(rows()).toHaveLength(2);
+  expect(rows()[1]).toContain("Second plan");
+});
+
+it.each(["create", "cloneRepository", "startProjectClone"])(
+  "keeps the folder and warns once after unanswered %s",
+  async (action) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    const request = vi.fn(async () => AsyncResult.failure(Cause.interrupt()));
+    mocks.commands[action] = request;
+    mocks.trackedClone = action !== "cloneRepository";
+    try {
+      await show();
+      if (action === "create") {
+        await openLocalFolder();
+      } else {
+        await click("Add project");
+        await click("Git URL");
+        await type("https://example.com/owner/repo.git");
+        await enter();
+      }
+      await type("~/code/repo");
+      await enter();
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(field().value).toBe("~/code/repo");
+      expect(add).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "warning",
+          description: expect.stringMatching(/check.*(project|folder)/i),
+        }),
+      );
+    } finally {
+      add.mockRestore();
+    }
+  },
+);
+
+it("retries adding the same folder with its first project and command IDs", async () => {
+  const create = vi.fn(async (_request: { input: { projectId: string; commandId: string } }) =>
+    AsyncResult.failure(Cause.interrupt()),
+  );
+  mocks.commands.create = create;
+  await show();
+  await openLocalFolder();
+  await type("~/code/retry");
+  await enter();
+  await enter();
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(create.mock.calls[1]![0].input).toEqual(create.mock.calls[0]![0].input);
+  expect(create.mock.calls[0]![0].input.commandId).toBeTypeOf("string");
+});
+
+it("adds a folder anew when the unanswered first try had been added and removed since", async () => {
+  const made = { deletedAt: null };
+  const create = vi
+    .fn(async (_request: { input: { projectId: string } }): Promise<unknown> => undefined)
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+    // The computer knows the request again and answers with what became of it.
+    .mockResolvedValueOnce(AsyncResult.success({ deletedAt: "2027-01-01T12:00:00.000Z" }))
+    .mockResolvedValue(AsyncResult.success(made));
+  mocks.commands.create = create;
+  await show();
+  await openLocalFolder();
+  await type("~/code/again");
+  await enter();
+  await enter();
+  const ids = create.mock.calls.map(([{ input }]) => input.projectId);
+  expect(ids).toHaveLength(3);
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
+  expect(mocks.newThread).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: ids[2] }));
 });

@@ -250,6 +250,8 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           }
+          case "subagent-update.held":
+            return Effect.die("Only the MCP parent watcher can claim held updates.");
           case "thread-send.complete":
             return deliverThreadSendCompletion(
               threads,

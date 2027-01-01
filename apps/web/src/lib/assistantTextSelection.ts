@@ -1,5 +1,6 @@
 import { fileLinkLabel, splitFilePathPosition } from "@t3tools/shared/fileLinks";
 import { fileChipPath } from "./fileChipPath";
+import { trimUnselectedMath } from "./mathSelection";
 import type { AssistantCitation } from "@t3tools/contracts";
 import {
   createAssistantTextSelector,
@@ -179,6 +180,7 @@ export function captureAssistantTextSelection(
 ): { source: HTMLElement; selector: AssistantTextSelector; range: Range } | null {
   if (selection === null || selection.isCollapsed || selection.rangeCount !== 1) return null;
   const range = selection.getRangeAt(0).cloneRange();
+  trimUnselectedMath(range);
   const first = selectedTextBoundary(range, range.commonAncestorContainer, false);
   const last = selectedTextBoundary(range, range.commonAncestorContainer, true);
   if (first === null || last === null) return null;

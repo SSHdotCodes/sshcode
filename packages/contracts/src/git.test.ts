@@ -23,6 +23,25 @@ const decodeRunStackedActionResult = Schema.decodeUnknownSync(GitRunStackedActio
 const decodeResolvePullRequestResult = Schema.decodeUnknownSync(GitResolvePullRequestResult);
 const decodeVcsStatusLocalResult = Schema.decodeUnknownSync(VcsStatusLocalResult);
 
+it("keeps the pull request branch intact on the way to and from checkout", () => {
+  const branch = "topic\u00a0";
+  const pullRequest = {
+    number: 2,
+    title: "Review",
+    url: "https://example.test/org/repo/pull/2",
+    baseBranch: "main\u00a0",
+    headBranch: branch,
+    state: "open",
+  };
+  expect(
+    decodePreparePullRequestThreadInput({ cwd: "/repo", mode: "local", reference: branch })
+      .reference,
+  ).toBe(branch);
+  expect(
+    decodePreparePullRequestThreadResult({ pullRequest, branch, worktreePath: null }),
+  ).toMatchObject({ pullRequest, branch });
+});
+
 describe("VcsCreateWorktreeInput", () => {
   it("accepts omitted newRefName for existing-refName worktrees", () => {
     const parsed = decodeCreateWorktreeInput({

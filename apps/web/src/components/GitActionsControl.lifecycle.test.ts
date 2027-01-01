@@ -20,12 +20,15 @@ const state = vi.hoisted(() => ({
     type?: string;
     title?: string;
     description?: string;
+    data?: unknown;
     actionProps?: { onClick: () => void };
   }[],
   closedToasts: [] as string[],
   fails: false,
+  interrupted: false,
   files: [] as string[],
   renames: 0,
+  renamedFrom: {} as Record<string, string>,
   /** Of every file. */
   insertions: 1,
   branchChanges: undefined as object | undefined,
@@ -146,6 +149,7 @@ const changedFiles = (() => {
       const { insertions } = state;
       const files = state.files.map((path) => ({
         path,
+        renamedFrom: state.renamedFrom[path],
         insertions: path.endsWith("/") ? 0 : insertions,
         deletions: 0,
         ...(state.conflicted ? { conflicted: true } : {}),
@@ -229,11 +233,15 @@ vi.mock("~/lib/sourceControlActions", () => ({
   useVcsPullAction: () => ({
     run: async (options: unknown) => {
       state.pulls.push(options);
+      if (state.interrupted) return AsyncResult.failure(Cause.interrupt());
       return AsyncResult.failure(Cause.fail(new Error("Both sides changed a.ts.")));
     },
   }),
   useVcsUndoCommitAction: () => ({
-    run: async () => AsyncResult.success({ message: "Fix the login" }),
+    run: async () =>
+      state.interrupted
+        ? AsyncResult.failure(Cause.interrupt())
+        : AsyncResult.success({ message: "Fix the login" }),
   }),
   useSourceControlPublishRepositoryAction: () => ({
     isAllowed: true,
@@ -243,6 +251,7 @@ vi.mock("~/lib/sourceControlActions", () => ({
   useGitStackedAction: (scope: { environmentId: string | null; cwd: string | null }) => ({
     run: async (input: { featureBranch?: boolean; threadId?: string; action: string }) => {
       state.actions.push({ scope, input });
+      if (state.interrupted) return AsyncResult.failure(Cause.interrupt());
       if (state.fails) return AsyncResult.failure(Cause.fail(new Error("The hook said no.")));
       return {
         _tag: "Success",
@@ -369,8 +378,10 @@ beforeEach(() => {
   state.progress = false;
   state.pushed = false;
   state.fails = false;
+  state.interrupted = false;
   state.files = ["file.ts"];
   state.renames = 0;
+  state.renamedFrom = {};
   state.insertions = 1;
   state.branchChanges = undefined;
   state.published = true;
@@ -507,6 +518,13 @@ describe("what a failed action said", () => {
   });
 });
 
+const undo = async (renderer: ReturnType<typeof create>) => {
+  const item = renderer.root
+    .findAll((node) => (node.type as unknown) === "MenuItem")
+    .find((node) => words({ root: node } as never).includes("Undo commit"));
+  await act(async () => item!.props.onClick());
+};
+
 describe("the commit dialog", () => {
   const openDialog = async (renderer: ReturnType<typeof create>) => {
     const item = renderer.root
@@ -624,6 +642,23 @@ describe("the commit dialog", () => {
     ]);
   });
 
+  it("says which message it kept when Undo finds an existing draft", async () => {
+    const renderer = await renderActions("first", "/undo-with-draft");
+    await openDialog(renderer);
+    await type(renderer, "My next commit");
+    const dialog = renderer.root.find(
+      (node) => (node.type as unknown) === "Dialog" && node.props.open,
+    );
+    await act(async () => dialog.props.onOpenChange(false));
+    await undo(renderer);
+    expect(state.toasts.at(-1)).toMatchObject({
+      title: "Commit undone",
+      description: "Changes kept. Your draft message is unchanged.",
+    });
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("My next commit");
+  });
+
   it("keeps the message when another agent already committed the files", async () => {
     const renderer = await renderActions("first", "/skipped");
     await openDialog(renderer);
@@ -636,6 +671,32 @@ describe("the commit dialog", () => {
     await press(renderer, "Commit");
     await openDialog(renderer);
     expect(field(renderer).props.value).toBe("");
+  });
+
+  it("warns once and keeps the message when a commit goes unanswered", async () => {
+    state.interrupted = true;
+    const renderer = await renderActions("first", "/interrupted");
+    await openDialog(renderer);
+    await type(renderer, "My changes");
+    await press(renderer, "Commit");
+    expect(state.toasts).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/commit/i) },
+    ]);
+    await openDialog(renderer);
+    expect(field(renderer).props.value).toBe("My changes");
+  });
+
+  it("keeps the warning about an unanswered commit in its chat, until a commit works", async () => {
+    state.interrupted = true;
+    const renderer = await renderActions("first", "/unanswered-commit");
+    await openDialog(renderer);
+    await type(renderer, "My changes");
+    await press(renderer, "Commit");
+    expect(state.toasts[0]!.data).toMatchObject({ threadRef: { threadId: "first" } });
+    state.interrupted = false;
+    await openDialog(renderer);
+    await press(renderer, "Commit");
+    expect(state.closedToasts).toHaveLength(1);
   });
 
   it("still has the message after a hook refused the commit", async () => {
@@ -777,6 +838,31 @@ describe("the commit dialog", () => {
     expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: ["new.ts"] });
   });
 
+  it("counts each selected or excluded rename once, also while filtering", async () => {
+    state.files = ["old.ts", "new.ts", ...Array.from({ length: 7 }, (_, i) => `file-${i}.ts`)];
+    state.renames = 1;
+    state.renamedFrom = { "new.ts": "old.ts" };
+    const renderer = await renderActions("first", "/rename-selection");
+    await openDialog(renderer);
+    await press(renderer, "Edit");
+    const toggle = (name: string) =>
+      act(async () => renderer.root.findByProps({ "aria-label": name }).props.onCheckedChange());
+    await toggle("file-0.ts");
+    expect(words(renderer)).toContain("7 of 8 selected");
+    await act(async () =>
+      renderer.root
+        .findByProps({ "aria-label": "Filter files" })
+        .props.onChange({ target: { value: ".ts" } }),
+    );
+    expect(words(renderer)).toContain("7 of 8 selected");
+    await toggle("old.ts");
+    expect(words(renderer)).toContain("7 of 9 paths selected");
+    await toggle("new.ts");
+    expect(words(renderer)).toContain("6 of 8 selected");
+    await press(renderer, "Commit");
+    expect(state.actions.at(-1)?.input).toMatchObject({ filePaths: state.files.slice(3) });
+  });
+
   it("does not count a whole new folder as one file", async () => {
     state.files = ["docs/"];
     const renderer = await renderActions("first", "/only-folder");
@@ -824,11 +910,19 @@ describe("the commit dialog", () => {
     const before = state.actions.length;
     const enter = (held: object) =>
       act(async () =>
-        field(renderer).props.onKeyDown({ key: "Enter", preventDefault() {}, ...held }),
+        field(renderer).props.onKeyDown({
+          key: "Enter",
+          nativeEvent: {},
+          preventDefault() {},
+          ...held,
+        }),
       );
     await enter({});
     await enter({ metaKey: true, repeat: true });
+    await enter({ metaKey: true, nativeEvent: { isComposing: true } });
+    await enter({ ctrlKey: true, keyCode: 229 });
     expect(state.actions).toHaveLength(before);
+    expect(isOpen(renderer)).toBe(true);
     await enter({ metaKey: true });
     expect(isOpen(renderer)).toBe(false);
     expect(state.actions).toHaveLength(before + 1);
@@ -974,7 +1068,7 @@ describe("the publish dialog", () => {
     expect(setData).toHaveBeenCalledWith("text/plain", "me/");
   });
 
-  it("says that a repository was published also when the dialog was closed meanwhile", async () => {
+  const preparePublish = async () => {
     state.published = false;
     let finish!: (result: unknown) => void;
     state.publish = () => new Promise((resolve) => (finish = resolve));
@@ -997,6 +1091,23 @@ describe("the publish dialog", () => {
       );
       await act(async () => labelled("Publish").props.onClick());
     };
+    return { renderer, labelled, openDialog, publish, finish: (result: unknown) => finish(result) };
+  };
+
+  it("warns once when publishing may already have created a repository", async () => {
+    const { renderer, publish, finish } = await preparePublish();
+    await publish();
+    await act(async () => finish(AsyncResult.failure(Cause.interrupt())));
+    expect(state.toasts).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/repository/i) },
+    ]);
+    expect(
+      renderer.root.find((node) => node.props.id === "publish-repository-path").props.value,
+    ).toBe("me/repo");
+  });
+
+  it("says that a repository was published also when the dialog was closed meanwhile", async () => {
+    const { renderer, labelled, openDialog, publish, finish } = await preparePublish();
     const published = AsyncResult.success({
       status: "pushed",
       branch: "main",
@@ -1189,6 +1300,16 @@ describe("commits already made on the default branch", () => {
     ]);
   });
 
+  it("says the push never started if branch creation went unanswered", async () => {
+    state.hasChanges = false;
+    state.createRef = async () => AsyncResult.failure(Cause.interrupt());
+    await toFeatureBranch(await renderActions("thread", "/interrupted-branch"));
+    expect(state.actions).toEqual([]);
+    expect(state.toasts).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/branch.*push/i) },
+    ]);
+  });
+
   it("stay where they are, with the reason, when the branch cannot be made", async () => {
     state.hasChanges = false;
     state.createRef = async () => AsyncResult.failure(Cause.fail(new Error("Disk full.")));
@@ -1264,14 +1385,16 @@ describe("what comes after a finished action", () => {
 });
 
 describe("undoing the last commit", () => {
-  const undo = async (renderer: ReturnType<typeof create>) => {
-    const item = renderer.root
-      .findAll((node) => (node.type as unknown) === "MenuItem")
-      .find((node) => words({ root: node } as never).includes("Undo commit"));
-    await act(async () => item!.props.onClick());
-  };
   const messages = () =>
     state.actions.map(({ input }) => (input as { commitMessage?: string }).commitMessage);
+
+  it("warns before Undo could target a second commit", async () => {
+    state.interrupted = true;
+    await undo(await renderActions("thread", "/interrupted-undo"));
+    expect(state.toasts).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/commit/i) },
+    ]);
+  });
 
   it("gives its message to the next commit, and to that one only", async () => {
     const renderer = await renderActions("undone", "/undone");
@@ -1326,6 +1449,17 @@ describe("Git work the window cannot finish by itself", () => {
     await act(async () => item!.props.onClick());
     expect(state.pulls).toEqual([{ joinDiverged: false }]);
     expect(state.actions).toEqual([]);
+  });
+
+  it("warns once if sync may already have merged changes", async () => {
+    state.interrupted = true;
+    state.hasChanges = false;
+    state.behindCount = 1;
+    await clickQuickAction(await renderActions("thread", "/interrupted-sync"));
+    expect(state.pulls).toEqual([{ joinDiverged: true }]);
+    expect(state.toasts).toMatchObject([
+      { type: "warning", description: expect.stringMatching(/branch/i) },
+    ]);
   });
 
   it("joins a branch with its remote, and offers the agent where Git cannot", async () => {

@@ -33,6 +33,7 @@ import {
   richTextDelimiter,
   RULE_LINE,
   type RichTextMark,
+  WORD_CHARACTER_AFTER,
 } from "~/composer-rich-text";
 import { collectInlineContextIds } from "~/lib/composerContextReferences";
 
@@ -186,8 +187,6 @@ export const ComposerUnderscoreExtension = Extension.create({
   },
 });
 
-const WORD_AFTER_UNDERSCORES = /^[\p{L}\p{N}_]$/u;
-
 /**
  * `_my_var` looks styled until the letter after its second underscore. Markdown reads no style
  * there, so the underscores become plain text again instead of turning into stars. Runs as a
@@ -196,8 +195,8 @@ const WORD_AFTER_UNDERSCORES = /^[\p{L}\p{N}_]$/u;
  */
 const wordAfterUnderscoresPlugin = new Plugin({
   props: {
-    handleTextInput(view, from, to, text) {
-      if (view.composing || from !== to || !WORD_AFTER_UNDERSCORES.test(text)) return false;
+    handleTextInput(view, from, to, text, insert) {
+      if (from !== to || !WORD_CHARACTER_AFTER.test(text)) return false;
       const { state } = view;
       const $from = state.doc.resolve(from);
       if ($from.parent.type.spec.code) return false;
@@ -214,10 +213,12 @@ const wordAfterUnderscoresPlugin = new Plugin({
       });
       const delimiter = mark.type.name === "bold" ? "__" : "_";
       const plain = state.storedMarks;
+      // Keep ProseMirror's insertion, including the selection and composition ID.
+      // Only rewrite the preceding span so the IME can still replace its own text.
       view.dispatch(
-        state.tr
+        insert()
           .removeMark(start, from, mark)
-          .insert(from, state.schema.text(`${delimiter}${text}`, plain))
+          .insert(from, state.schema.text(delimiter, plain))
           .insert(start, state.schema.text(delimiter, plain)),
       );
       return true;
@@ -1163,20 +1164,31 @@ function appendInlineRuns(
       : child.isText
         ? child.text!
         : readAtomSource(child);
+  // Adjacent spans can have the same style but different delimiters. Only carry a
+  // style across the boundary when its attributes match too (e.g. **method:**__init__).
+  const shared = orderedMarks.map((marks, index) => {
+    const length = commonLength(marks, orderedMarks[index - 1]);
+    for (let depth = 0; depth < length; depth++) {
+      const name = MARK_TO_TIPTAP[marks[depth]!];
+      const mark = children[index]!.marks.find((candidate) => candidate.type.name === name);
+      if (!mark?.isInSet(children[index - 1]!.marks)) return depth;
+    }
+    return length;
+  });
   // What each open style was opened with; it closes with the same.
   const written = new Map<RichTextMark, string>();
   const openMark = (mark: RichTextMark, index: number) => {
     const depth = orderedMarks[index]!.indexOf(mark) + 1;
-    const path = orderedMarks[index]!.slice(0, depth);
     let end = index + 1;
-    while (end < children.length && commonLength(path, orderedMarks[end]) === depth) end += 1;
+    while (end < children.length && shared[end]! >= depth) end += 1;
     const delimiter = richTextDelimiter(
       mark,
       children[index]!.marks.some(
         ({ type, attrs }) => TIPTAP_TO_MARK[type.name] === mark && attrs.underscored === true,
       ),
-      sourceOf(children[index - 1]),
-      sourceOf(children[end]),
+      // A closing or opening delimiter separates the underscores from the next word.
+      orderedMarks[index - 1]?.length === shared[index] ? sourceOf(children[index - 1]) : "",
+      orderedMarks[end]?.length === shared[end] ? sourceOf(children[end]) : "",
     );
     written.set(mark, delimiter);
     return delimiter;
@@ -1191,11 +1203,11 @@ function appendInlineRuns(
     }
     const marks = orderedMarks[index]!;
     const open = marks
-      .slice(commonLength(marks, orderedMarks[index - 1]))
+      .slice(shared[index])
       .map((mark) => openMark(mark, index))
       .join("");
     const close = marks
-      .slice(commonLength(marks, orderedMarks[index + 1]))
+      .slice(shared[index + 1] ?? 0)
       .toReversed()
       .map((mark) => written.get(mark)!)
       .join("");

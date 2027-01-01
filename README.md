@@ -50,7 +50,6 @@ with [T3 Code on December 25, 2026](https://github.com/pingdotgg/t3code/tree/5c6
 - **Standalone installer.** T3 Code has a command-line installer. SSHCode includes its command in the Mac app.
 - **Remote setup over SSH.** T3 Code can install its server remotely. Build the SSHCode server from source.
 - **Interface translations.** T3 Code has a language picker. SSHCode’s desktop interface is in English.
-- **Guest links.** T3 Code can [share one chat](https://github.com/pingdotgg/t3code/blob/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd/docs/user/guest-links.md) with a teammate, who needs no account.
 - **Company controls.** T3 Code has [managed policies](https://github.com/pingdotgg/t3code/blob/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd/docs/user/managed-policy.md) and can read keys from [1Password](https://github.com/pingdotgg/t3code/blob/5c6524073417bfa8456eb7e0cd3c0f6e41f031fd/docs/user/secrets.md).
 
 <details>

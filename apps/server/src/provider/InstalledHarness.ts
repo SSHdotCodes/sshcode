@@ -17,12 +17,13 @@ import type {
 import { npmTrustScript } from "@t3tools/provider-core/server/HarnessNpmTrust";
 import { verifyMacHarnessIdentity } from "./MacHarnessIdentity.ts";
 import { execFailure, GIT_FORMAT, stageMacSteering } from "./MacSteeringTrust.ts";
-import { HarnessTimeoutError } from "./HarnessRollout.ts";
+import { HarnessTimeoutError, lastWords, outOfProcesses } from "./HarnessRollout.ts";
 import { verifyStartup } from "./HarnessHandshake.ts";
 import { hermesLauncher, refreshHermesLauncher } from "./hermesLauncher.ts";
 import { macArtifact, macNpmStage } from "./MacHarnessArtifact.ts";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { object } from "./NativePreferences.ts";
+import { removeFolder } from "../workspace/folderRemoval.ts";
 
 const stable = /^\d{1,10}\.\d{1,10}\.\d{1,10}$/;
 const version = (x: unknown) => (typeof x === "string" && stable.test(x) ? x : null);
@@ -243,9 +244,11 @@ async function run(
         const timedOut = error.killed && typeof error.code !== "string" && !signal.aborted;
         const failed = () =>
           reject(
-            timedOut
+            timedOut || outOfProcesses(error.code)
               ? new HarnessTimeoutError()
-              : new Error(execFailure(executable, error, String(out), String(err))),
+              : new Error(
+                  execFailure(executable, error, String(out), lastWords(String(err)) ?? ""),
+                ),
           );
         if (!signal.aborted || child.exitCode !== null || child.signalCode !== null)
           return failed();
@@ -554,6 +557,47 @@ export function verifiedNpmIdentity(input: unknown, prior?: NpmIdentity): NpmIde
   return { publisher, repo, provenance };
 }
 
+/** What npm, a maker's site and the checks say on the Mac, by the first that fits. */
+const MAC_STAGE_REASONS: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    /npm trust: (?:publisher|signing identity) changed/,
+    "The npm publisher or signing identity changed.",
+  ],
+  [/npm trust: repository changed/, "The package repository changed on npm."],
+  [/npm trust: repository/, "Could not verify the package repository on npm."],
+  [/npm trust: provenance missing/, "The release is missing npm provenance."],
+  [/npm trust: provenance lost/, "The release lost its npm provenance."],
+  [/npm trust: provenance verifier/, "npm could not check the release's signature."],
+  [/npm trust: provenance/, "The npm provenance signature did not verify."],
+  [/npm trust: registry signature/, "The npm registry signature did not verify."],
+  [/npm trust: lockfile/, "The resolved npm lockfile did not match the verified release."],
+  [/npm trust: platform/, "The platform package metadata did not verify."],
+  [
+    /npm trust: release not found|npm error (?:E404|ETARGET)|HTTP Error (?:403|404|410)/,
+    "The release is no longer there to download.",
+  ],
+  [
+    /npm trust: registry (?:unavailable|response)|npm error (?:E5\d\d|E429|EAI_AGAIN|ENOTFOUND|ECONN\w+|E\w*UNREACH|ETIMEDOUT|ERR_SOCKET\w*)/,
+    "Could not reach the npm registry.",
+  ],
+  [/npm trust: /, "Could not verify the npm release identity."],
+  [/npm error EINTEGRITY/, "Download checksum did not match the publisher's release."],
+  [/release mismatch/, "The download did not match the published release."],
+  [
+    /HTTP Error [45]\d\d|urlopen error|TimeoutError|ConnectionResetError|IncompleteRead|RemoteDisconnected/,
+    "Could not reach the maker's site.",
+  ],
+];
+function macStageError(error: unknown): unknown {
+  if (!(error instanceof Error)) return error;
+  const npmCode = /npm error (ENOSPC|EDQUOT|EACCES|EPERM)\b/.exec(error.message)?.[1];
+  if (npmCode) return Object.assign(new Error(error.message, { cause: error }), { code: npmCode });
+  if (/No space left on device/.test(error.message))
+    return Object.assign(new Error(error.message, { cause: error }), { code: "ENOSPC" });
+  const reason = MAC_STAGE_REASONS.find(([said]) => said.test(error.message))?.[1];
+  return reason === undefined ? error : new Error(reason, { cause: error });
+}
+
 async function stageRemote(
   target: InstalledHarness,
   folder: string,
@@ -624,6 +668,12 @@ async function stageMac(
     run(target, program, args, signal, { ...isolated, ...env }, false, folder);
   const local = (...parts: string[]) => NodePath.join(folder, ...parts);
   const bin = "/opt/homebrew/bin/node";
+  // A steering release is `steer` and its launcher. The checkout and caches it was built from are
+  // up to 3 GB and nothing reads them again. Vibe's tests leave read-only folders, so not a plain rm.
+  const withoutBuild = async (file: string) => {
+    for (const name of ["work", "home", "tmp"]) await removeFolder(local(name)).catch(() => {});
+    return file;
+  };
   if (Object.hasOwn(npm, tool) || tool === "opencode") {
     const name = npmName(tool)!;
     const exe = tool === "opencode" ? "opencode" : npm[tool as keyof typeof npm];
@@ -646,7 +696,9 @@ async function stageMac(
     return { file, npm: proof };
   }
   if (tool === "vibePython")
-    return { file: await stageMacSteering(tool, command, folder, desired, signal) };
+    return {
+      file: await withoutBuild(await stageMacSteering(tool, command, folder, desired, signal)),
+    };
   if (tool === "kimiCode") {
     const verified = object(
       JSON.parse(
@@ -670,11 +722,13 @@ async function stageMac(
     if (typeof verified.integrity !== "string" || !/^sha512-[\w+/]{86}==$/.test(verified.integrity))
       throw new Error("Missing package integrity.");
     return {
-      file: await stageMacSteering(tool, command, folder, desired, signal, {
-        repo: proof.repo,
-        integrity: verified.integrity,
-        ...(typeof verified.gitHead === "string" ? { gitHead: verified.gitHead } : {}),
-      }),
+      file: await withoutBuild(
+        await stageMacSteering(tool, command, folder, desired, signal, {
+          repo: proof.repo,
+          integrity: verified.integrity,
+          ...(typeof verified.gitHead === "string" ? { gitHead: verified.gitHead } : {}),
+        }),
+      ),
       npm: proof,
     };
   }
@@ -795,7 +849,9 @@ export function protectedInstall(target: InstalledHarness): ProviderInstallation
       const prior = last?.npm !== undefined ? verifiedNpmIdentity(last.npm) : undefined;
       const staged: StagedRelease =
         target.machine === "Mac"
-          ? await stageMac(target, folder, desired, signal, previous, prior)
+          ? await stageMac(target, folder, desired, signal, previous, prior).catch((error) => {
+              throw macStageError(error);
+            })
           : await stageRemote(target, folder, desired, signal);
       const { file } = staged;
       const nextChecks: ProviderSourceCheck[] = [];

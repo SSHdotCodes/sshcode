@@ -94,6 +94,9 @@ describe("typed text", () => {
     [["a ~~gone~~"]],
     [["see __init__"]],
     [["_it_"]],
+    [[..."use _my_", "variable"]],
+    [[..."__name__", "变量"]],
+    [[..."_a_", "\u0301"]],
   ])("keeps %j when each piece arrives in one go", (pieces) => {
     const text = pieces.join("");
     expect(type(text, pieces).sent).toBe(text);

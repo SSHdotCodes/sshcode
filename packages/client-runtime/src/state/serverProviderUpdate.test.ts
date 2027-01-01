@@ -6,6 +6,7 @@ import {
   WS_METHODS,
   type AuthSessionState,
   type ServerConfig,
+  type StorageCleanupInput,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -115,6 +116,38 @@ it.effect("saves a setting while an agent program is still being installed", () 
     yield* Deferred.succeed(installed, undefined);
     yield* Effect.promise(() => Promise.all(updates));
     expect(sent).toEqual(["install codex", "setting", "install claude"]);
+  }),
+);
+
+it.effect("a pending storage review cannot answer Delete now or a different worktree removal", () =>
+  Effect.gen(function* () {
+    const sent: string[] = [];
+    const answered = yield* Deferred.make<void>();
+    const { atoms, registry } = yield* connect({
+      [WS_METHODS.serverRunStorageCleanup]: ({ action, path }: StorageCleanupInput) =>
+        Effect.suspend(() => {
+          const message = path ?? action ?? "delete";
+          sent.push(message);
+          return Deferred.await(answered).pipe(Effect.as({ maintenance: { message } }));
+        }),
+    });
+    const cleanup = (input: StorageCleanupInput) =>
+      atoms.runStorageCleanup.run(registry, { environmentId: TARGET.environmentId, input });
+    const remove = (path: string) =>
+      cleanup({ action: "remove-worktree", previewId: "review", path });
+    const requests = [
+      cleanup({ action: "preview" }),
+      cleanup({}),
+      remove("/one"),
+      remove("/two"),
+      remove("/two"),
+    ];
+    yield* Deferred.succeed(answered, undefined);
+    const replies = yield* Effect.promise(() => Promise.all(requests));
+    expect(
+      replies.map((reply) => reply._tag === "Success" && reply.value.maintenance?.message),
+    ).toEqual(["preview", "delete", "/one", "/two", "/two"]);
+    expect(sent).toHaveLength(4);
   }),
 );
 

@@ -83,7 +83,7 @@ export function CustomSnoozeSheet(props: Props) {
     const snoozedUntil = resolveCustomSnooze(input, new Date());
     if (!snoozedUntil) {
       setError(
-        mode === "date" ? "Choose a date and time in the future." : "Enter a positive duration.",
+        mode === "date" ? "Choose a date and time in the future." : "Enter a time above zero.",
       );
       return;
     }

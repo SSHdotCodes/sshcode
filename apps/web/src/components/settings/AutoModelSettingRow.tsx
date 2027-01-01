@@ -1,12 +1,13 @@
 import { autoModelAvailable, autoModelReportLine } from "@t3tools/client-runtime/auto-model";
 import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
-import { useState } from "react";
+import { localMonthStart } from "@t3tools/shared/dayTime";
 
 import { useEnvironment } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useSetAutoModelEnabled } from "../../hooks/useSettings";
+import { useNowMinuteValue } from "../../hooks/useNowMinute";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsRow, useSettingsSearchTargetId } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
@@ -55,11 +56,7 @@ export function AutoModelReportRow() {
 }
 
 function AutoModelReport(props: { readonly environmentId: EnvironmentId }) {
-  // The month as this device sees it, read once per visit.
-  const [since] = useState(() => {
-    const now = new Date();
-    return new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-  });
+  const since = useNowMinuteValue(localMonthStart);
   const report = useEnvironmentQuery(
     serverEnvironment.autoModelReport({
       environmentId: props.environmentId,

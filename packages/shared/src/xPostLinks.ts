@@ -8,6 +8,11 @@ export interface XPostLink {
 const POST_LINK =
   /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:([A-Za-z0-9_]{1,15})\/status(?:es)?|i\/web\/status)\/([1-9]\d{0,24})(?!\w)/g;
 
+/** Keep each link's position and original spelling when rendering plain tool output. */
+export function xPostLinkMatches(text: string) {
+  return text.matchAll(POST_LINK);
+}
+
 /**
  * The X posts a message links to, in order and without repeats, for the small
  * cards shown under it. Links inside code are left alone: they are examples,
@@ -18,9 +23,7 @@ export function xPostLinks(text: string, limit = 3): ReadonlyArray<XPostLink> {
   const prose = text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ");
   const links: Array<XPostLink> = [];
   const seen = new Set<string>();
-  // A fresh expression per call: a shared global one keeps its position.
-  const pattern = new RegExp(POST_LINK.source, "g");
-  for (let match = pattern.exec(prose); match !== null; match = pattern.exec(prose)) {
+  for (const match of xPostLinkMatches(prose)) {
     const id = match[2]!;
     if (seen.has(id)) continue;
     seen.add(id);

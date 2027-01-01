@@ -9,6 +9,7 @@ import { TriangleAlertIcon, WifiOffIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
+import { useTodayStartMs } from "../../hooks/useNowMinute";
 import { formatConnectionTime } from "../settings/settingsTime";
 import { Button } from "../ui/button";
 import { ComposerBanner } from "./ComposerBanner";
@@ -107,6 +108,7 @@ const MISSING_MESSAGES_NOTE = "Messages load once connected";
 export function environmentRecoveryBannerItem(
   input: RecoveryInput & {
     readonly environmentId: EnvironmentId;
+    readonly today?: number;
     readonly draftOnly?: boolean;
     readonly waitingToSend?: boolean;
     /** The chat is known from the list, but none of its messages are saved here. */
@@ -127,7 +129,7 @@ export function environmentRecoveryBannerItem(
           ? `${MISSING_MESSAGES_NOTE}. You can write a draft.`
           : "Read saved messages or write a draft.";
   const description = [
-    input.issue && `Since ${formatConnectionTime(input.issue.since)}`,
+    input.issue && `Since ${formatConnectionTime(input.issue.since, input.today)}`,
     input.issue || input.draftOnly || input.waitingToSend
       ? saved
       : recovery.kind === "offline" && !recovery.detail
@@ -192,6 +194,7 @@ export function LookingForChat() {
  * about the computer.
  */
 export function EnvironmentRecoveryScreen(props: RecoveryInput) {
+  const today = useTodayStartMs(!!props.issue);
   const recovery = computerRecovery(props);
   if (recovery === null || (recovery.kind === "reconnecting" && recovery.action === null)) {
     return <LookingForChat />;
@@ -223,7 +226,7 @@ export function EnvironmentRecoveryScreen(props: RecoveryInput) {
         {recovery.title}
       </p>
       <p className="max-w-md text-xs wrap-anywhere text-muted-foreground">
-        {props.issue && `Since ${formatConnectionTime(props.issue.since)} · `}
+        {props.issue && `Since ${formatConnectionTime(props.issue.since, today)} · `}
         {note}
       </p>
       {recovery.action !== null ? (

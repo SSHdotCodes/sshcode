@@ -13,6 +13,7 @@ import { makeWindow } from "@t3tools/shared/usageFormat";
 import type { EnvironmentUsage } from "@t3tools/shared/usageMerge";
 import { Atom } from "effect/reactivity";
 import { useMemo } from "react";
+import { useTodayStartMs } from "../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { environmentPresentations } from "../../state/presentation";
 import { serverEnvironment, subagentRankingsEnvironment } from "../../state/server";
@@ -47,7 +48,8 @@ export function useModelPicks(
   now: number,
   purpose: "cards" | "suggestion" = "suggestion",
 ) {
-  const window = useMemo(() => makeWindow(PICKS_WINDOW_DAYS), []);
+  const today = useTodayStartMs();
+  const window = useMemo(() => makeWindow(PICKS_WINDOW_DAYS, new Date(today)), [today]);
   // Opening a composer should not start a month of report queries.
   const { guidance, pending } = useAtomValue(
     guidanceAtom(purpose === "cards" ? window.sinceDay : null),

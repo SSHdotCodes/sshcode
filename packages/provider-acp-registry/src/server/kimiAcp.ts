@@ -106,7 +106,7 @@ export function normalizeKimiToolCall(tool: AcpToolCallState): AcpToolCallState 
 /**
  * Kimi Code (2.11) lets commands and subagents run on after its reply and answers their end in a
  * turn of its own. It does not say that such a turn began, only sends its output, and
- * `usage_update` follows the end of every turn. Lines that belong to no turn have no message id.
+ * `usage_update` follows the end of every turn. Since 2.12 a compaction sends a reading too.
  */
 export const kimiBackgroundWork = {
   enablePostSettleContinuation: true,
@@ -358,6 +358,8 @@ export const registerKimiTurns = (
   },
 ) => {
   let reported: "running" | "idle" = "idle";
+  let turnId: string | undefined;
+  let compacted: { sessionId: string; tokens: number; continued: boolean } | undefined;
   let currentGoal: OrchestrationV2ProviderGoal | null = null;
   const goalCalls = new Map<string, { objective?: string; status?: string }>();
   let wire:
@@ -369,9 +371,9 @@ export const registerKimiTurns = (
     | undefined;
   let pendingEnd: Effect.Effect<void> | undefined;
 
-  // The workspace name is not part of ACP. Look it up once when the goal starts,
-  // then follow that exact file from its current end. Ordinary prompts never read it.
-  const startWire = Effect.fnUntraced(function* (sessionId: string) {
+  // The workspace name is not part of ACP. Look up the file only for goals
+  // and to disambiguate a usage reading after compaction.
+  const startWire = Effect.fnUntraced(function* (sessionId: string, includeTail = false) {
     if (!host || !sessionId || sessionId === "." || sessionId === ".." || /[\\/]/u.test(sessionId))
       return;
     const { fileSystem: fs, path, environment } = host;
@@ -385,16 +387,35 @@ export const registerKimiTurns = (
       const folder = path.join(root, dir, sessionId);
       if (!(yield* fs.exists(folder).pipe(Effect.orElseSucceed(() => false)))) continue;
       const file = path.join(folder, "agents", "main", "wire.jsonl");
-      const follow = yield* followLogLines(fs, Effect.succeed(file));
+      const follow = yield* followLogLines(fs, Effect.succeed(file), includeTail);
       return { sessionId, read: follow.pipe(Effect.orElseSucceed(() => [])) };
     }
     return undefined;
+  });
+
+  // Kimi can flush the journal a little after ACP usage. Never sleep on its text stream.
+  const afterFlush = Effect.fnUntraced(function* (work: Effect.Effect<void>) {
+    const retry = yield* Effect.cached(work);
+    pendingEnd = retry;
+    yield* context.runtime.forkInRuntime(Effect.andThen(Effect.sleep("150 millis"), retry));
   });
 
   return context.runtime.handleSessionUpdate((notification) =>
     Effect.gen(function* () {
       const replay = sessionUpdateIsReplay(notification);
       const { sessionId, update } = notification;
+      // Kimi 2.12 assigns local_ ids to its own messages, including slash-command
+      // output. The reading after a successful compaction can land mid-answer.
+      if (
+        !replay &&
+        update.sessionUpdate === "agent_message_chunk" &&
+        update.messageId?.startsWith("local_")
+      ) {
+        const tokens = kimiCompactionReport(update)?.afterTokens;
+        if (tokens !== undefined && reported === "running")
+          compacted = { sessionId, tokens, continued: false };
+        return;
+      }
       // If the next turn beats a late flush, finish the previous round now. The
       // cached effect and the timer can race, but only one of them reads or reports.
       if (
@@ -408,6 +429,18 @@ export const registerKimiTurns = (
       ) {
         yield* pendingEnd;
         pendingEnd = undefined;
+      }
+      if (
+        !replay &&
+        (update.sessionUpdate === "tool_call" ||
+          update.sessionUpdate === "agent_message_chunk" ||
+          update.sessionUpdate === "agent_thought_chunk")
+      ) {
+        if (compacted?.sessionId === sessionId) compacted.continued = true;
+        turnId =
+          update.sessionUpdate === "tool_call"
+            ? /^(\d+):/u.exec(update.toolCallId)?.[1]
+            : /^(?:msg|thought)_(\d+)_/u.exec(update.messageId ?? "")?.[1];
       }
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         const title = typeof update.title === "string" ? update.title : "";
@@ -469,7 +502,6 @@ export const registerKimiTurns = (
 
       if (update.sessionUpdate === "usage_update") {
         const wasRunning = reported === "running";
-        reported = "idle";
         const source = wire?.sessionId === sessionId ? wire : undefined;
         const parse = (lines: ReadonlyArray<string>) =>
           parseKimiWireOutcome(lines, currentGoal, source?.failureAlreadyReported);
@@ -499,6 +531,34 @@ export const registerKimiTurns = (
             });
           }
         });
+        if (compacted?.sessionId === sessionId) {
+          const { continued, tokens } = compacted;
+          compacted = undefined;
+          if (update.used === tokens) {
+            // Compaction and turn end send indistinguishable readings, and either
+            // can be omitted. Check this turn, independently of the goal reader.
+            const id = turnId;
+            const journal = id === undefined ? undefined : yield* startWire(sessionId, true);
+            const ended = (lines: readonly string[]) =>
+              lines.some((line) => {
+                if (!line.includes('"turn.ended"')) return false;
+                const entry = Option.getOrUndefined(decodeKimiWireLine(line));
+                return entry?.type === "turn.ended" && String(entry.turnId) === id;
+              });
+            const lines = journal && (yield* journal.read);
+            if (journal && lines?.length) {
+              if (!ended(lines))
+                return yield* afterFlush(
+                  Effect.gen(function* () {
+                    if (!ended(yield* journal.read)) return;
+                    reported = "idle";
+                    yield* finish(source ? parse(yield* source.read) : { ended: true });
+                  }),
+                );
+            } else if (!continued) return;
+          }
+        }
+        reported = "idle";
         if (!source) return yield* finish({ ended: false });
         const lines = yield* source.read;
         const outcome = parse(lines);
@@ -507,17 +567,13 @@ export const registerKimiTurns = (
           (!outcome.failure || (outcome.goal !== undefined && outcome.goal?.status !== "active"))
         )
           return yield* finish(outcome);
-        // Kimi can flush the end a little after ACP usage. Never sleep on its text stream.
-        const retry = yield* Effect.cached(
+        return yield* afterFlush(
           Effect.gen(function* () {
             if (wire !== source) return;
             const extra = yield* source.read;
             yield* finish(extra.length ? parse([...lines, ...extra]) : outcome);
           }),
         );
-        pendingEnd = retry;
-        yield* context.runtime.forkInRuntime(Effect.andThen(Effect.sleep("150 millis"), retry));
-        return;
       }
 
       if (state === reported) return;
@@ -532,13 +588,13 @@ const tokens = (text: string, label: string) => {
   return count === undefined ? undefined : Number(count.replaceAll(",", ""));
 };
 
-/** Kimi Code writes about a compaction as text that, unlike its replies, has no message id. */
+/** Kimi Code wrote these reports without an id before 2.12. */
 export const kimiCompactionReport: NonNullable<AcpAdapterV2Flavor["compactionReport"]> = (
   update,
 ) => {
   if (
     update.sessionUpdate !== "agent_message_chunk" ||
-    update.messageId != null ||
+    (update.messageId != null && !update.messageId.startsWith("local_")) ||
     update.content.type !== "text"
   )
     return undefined;
@@ -562,8 +618,8 @@ export const kimiCompactionReport: NonNullable<AcpAdapterV2Flavor["compactionRep
 };
 
 /**
- * While a turn of its own runs, Kimi Code refuses every prompt. Send it again until it is free.
- * `/compact` only starts the compaction, so its turn lasts until Kimi reports the end.
+ * Older Kimi Code refuses prompts while a turn of its own runs, and answers
+ * `/compact` before compaction ends. Kimi 2.12 waits for both itself.
  */
 export const waitForKimiTurn = (
   runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
@@ -576,6 +632,11 @@ export const waitForKimiTurn = (
       runtime.handleSessionUpdate((notification) =>
         Effect.gen(function* () {
           yield* handler(notification);
+          if (
+            notification.update.sessionUpdate !== "agent_message_chunk" ||
+            notification.update.messageId != null
+          )
+            return;
           const status = kimiCompactionReport(notification.update)?.status;
           if (status === "running") compacting ??= yield* Deferred.make<void>();
           else if (status !== undefined && compacting !== undefined) {

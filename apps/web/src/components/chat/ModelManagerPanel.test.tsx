@@ -266,6 +266,8 @@ it("asks for the same change once when it is pressed again after a lost answer",
     return harness.request.mock.lastCall![0].input.clientRequestId as string;
   };
   const lost = await send();
+  expect(input.value).toBe("add vendor/lost");
+  expect(host.textContent).toContain("Check Models before trying again.");
   expect(lost).toEqual(expect.any(String));
   expect(await send()).toBe(lost);
   // Answered, the same words are a new request.

@@ -210,6 +210,7 @@ const RawKeybindingsEntries = fromLenientJson(Schema.Array(Schema.Unknown));
 const KeybindingsConfigPrettyJson = fromJsonStringPretty(KeybindingsConfig);
 const decodeKeybindingRuleExit = Schema.decodeUnknownExit(KeybindingRule);
 const decodeResolvedKeybindingFromConfigExit = Schema.decodeExit(ResolvedKeybindingFromConfig);
+const decodeRawKeybindingsEntries = Schema.decodeEffect(RawKeybindingsEntries);
 const decodeRawKeybindingsEntriesExit = Schema.decodeUnknownExit(RawKeybindingsEntries);
 const encodeKeybindingsConfigPrettyJson = Schema.encodeEffect(KeybindingsConfigPrettyJson);
 
@@ -324,18 +325,11 @@ const make = Effect.gen(function* () {
   const emitChange = (configState: KeybindingsConfigState) =>
     PubSub.publish(changesPubSub, configState).pipe(Effect.asVoid);
 
-  const readConfigExists = fs.exists(keybindingsConfigPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new KeybindingsConfigError({
-          configPath: keybindingsConfigPath,
-          detail: "The shortcuts file could not be read. Check that SSHCode is allowed to open it.",
-          cause,
-        }),
-    ),
-  );
-
   const readRawConfig = fs.readFileString(keybindingsConfigPath).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.succeed(null),
+    ),
     Effect.mapError(
       (cause) =>
         new KeybindingsConfigError({
@@ -346,16 +340,14 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const loadWritableCustomKeybindingsConfig = Effect.fn(function* (): Effect.fn.Return<
-    readonly KeybindingRule[],
-    KeybindingsConfigError
-  > {
-    if (!(yield* readConfigExists)) {
+  const parseWritableConfig = Effect.fn(function* (
+    contents: string | null,
+  ): Effect.fn.Return<readonly KeybindingRule[], KeybindingsConfigError> {
+    if (contents === null) {
       return [];
     }
 
-    const rawConfig = yield* readRawConfig.pipe(
-      Effect.flatMap(Schema.decodeEffect(RawKeybindingsEntries)),
+    const rawConfig = yield* decodeRawKeybindingsEntries(contents).pipe(
       Effect.mapError(
         (cause) =>
           new KeybindingsConfigError({
@@ -393,19 +385,18 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.map(Array.filter(Predicate.isNotNull)));
   });
 
-  const loadRuntimeCustomKeybindingsConfig = Effect.fn(function* (): Effect.fn.Return<
+  const parseRuntimeConfig = Effect.fn(function* (contents: string | null): Effect.fn.Return<
     {
       readonly keybindings: readonly KeybindingRule[];
       readonly issues: readonly ServerConfigIssue[];
     },
     KeybindingsConfigError
   > {
-    if (!(yield* readConfigExists)) {
+    if (contents === null) {
       return { keybindings: [], issues: [] };
     }
 
-    const rawConfig = yield* readRawConfig;
-    const decodedEntries = decodeRawKeybindingsEntriesExit(rawConfig);
+    const decodedEntries = decodeRawKeybindingsEntriesExit(contents);
     if (decodedEntries._tag === "Failure") {
       yield* Effect.logWarning("ignoring a malformed keybindings config", {
         path: keybindingsConfigPath,
@@ -476,31 +467,45 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const writeConfigAtomically = (rules: readonly KeybindingRule[]) => {
+  const changedDuringSave = new KeybindingsConfigError({
+    configPath: keybindingsConfigPath,
+    detail: "The shortcuts file changed. Check your shortcuts and try again.",
+  });
+  const writeConfigAtomically = (rules: readonly KeybindingRule[], previous: string | null) => {
     return encodeKeybindingsConfigPrettyJson(rules).pipe(
       Effect.map((encoded) => `${encoded}\n`),
       Effect.flatMap((encoded) =>
         writeFileStringAtomically({
           filePath: keybindingsConfigPath,
           contents: encoded,
+          // Editors do not hold our lock. Even a same-size edit can arrive while we stage the file.
+          beforeRename: readRawConfig.pipe(
+            Effect.flatMap((current) => {
+              if (current === previous) return Effect.void;
+              lastStamp = null;
+              return Effect.fail(changedDuringSave);
+            }),
+          ),
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
         ),
       ),
-      Effect.mapError(
-        (cause) =>
-          new KeybindingsConfigError({
-            configPath: keybindingsConfigPath,
-            detail:
-              "The shortcuts could not be saved. Check that the disk is not full, then try again.",
-            cause,
-          }),
+      Effect.mapError((cause) =>
+        cause._tag === "KeybindingsConfigParseError"
+          ? cause
+          : new KeybindingsConfigError({
+              configPath: keybindingsConfigPath,
+              detail:
+                "The shortcuts could not be saved. Check that the disk is not full, then try again.",
+              cause,
+            }),
       ),
     );
   };
 
-  const loadConfigStateFromDisk = loadRuntimeCustomKeybindingsConfig().pipe(
+  const loadConfigStateFromDisk = readRawConfig.pipe(
+    Effect.flatMap(parseRuntimeConfig),
     Effect.map(({ keybindings, issues }) => ({
       keybindings: mergeWithDefaultKeybindings(compileResolvedKeybindingsConfig(keybindings)),
       issues,
@@ -539,9 +544,9 @@ const make = Effect.gen(function* () {
       const pendingLateDefaults = LATE_DEFAULT_KEYBINDINGS.filter(
         (late) => !appliedMigrationIds.has(late.id),
       );
-      const configExists = yield* readConfigExists;
-      if (!configExists) {
-        yield* writeConfigAtomically(DEFAULT_KEYBINDINGS);
+      const previous = yield* readRawConfig;
+      if (previous === null) {
+        yield* writeConfigAtomically(DEFAULT_KEYBINDINGS, previous);
         if (pendingLateDefaults.length > 0) {
           yield* recordAppliedMigrations([
             ...appliedMigrationIds,
@@ -552,7 +557,7 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const runtimeConfig = yield* loadRuntimeCustomKeybindingsConfig();
+      const runtimeConfig = yield* parseRuntimeConfig(previous);
       if (runtimeConfig.issues.length > 0) {
         yield* Effect.logWarning(
           "skipping startup keybindings default sync because config has issues",
@@ -638,7 +643,7 @@ const make = Effect.gen(function* () {
         });
       }
       if (defaultsToAppend.length > 0) {
-        yield* writeConfigAtomically([...defaultsToAppend, ...customConfig]);
+        yield* writeConfigAtomically([...defaultsToAppend, ...customConfig], previous);
       }
       // A late default skipped at max entries stays pending for a later start.
       const settledLateDefaults = pendingLateDefaults.filter(
@@ -651,7 +656,13 @@ const make = Effect.gen(function* () {
         ]);
       }
       cached = undefined;
-    }),
+    }).pipe(
+      // Load the editor's copy now and leave any defaults pending for the next start.
+      Effect.catchIf(
+        (error) => error === changedDuringSave,
+        () => Effect.void,
+      ),
+    ),
   );
 
   const startWatcher = Effect.gen(function* () {
@@ -723,7 +734,8 @@ const make = Effect.gen(function* () {
     upsertKeybindingRule: (input) =>
       upsertSemaphore.withPermits(1)(
         Effect.gen(function* () {
-          const customConfig = yield* loadWritableCustomKeybindingsConfig();
+          const previous = yield* readRawConfig;
+          const customConfig = yield* parseWritableConfig(previous);
           const rule = keybindingRuleFromUpsertInput(input);
           const replaceTarget = replaceTargetFromUpsertInput(input);
           if (replaceTarget) {
@@ -764,7 +776,7 @@ const make = Effect.gen(function* () {
               maxEntries: MAX_KEYBINDINGS_COUNT,
             });
           }
-          yield* writeConfigAtomically(cappedConfig);
+          yield* writeConfigAtomically(cappedConfig, previous);
           const nextResolved = mergeWithDefaultKeybindings(
             compileResolvedKeybindingsConfig(cappedConfig),
           );
@@ -777,10 +789,11 @@ const make = Effect.gen(function* () {
     removeKeybindingRule: (input) =>
       upsertSemaphore.withPermits(1)(
         Effect.gen(function* () {
-          const customConfig = yield* loadWritableCustomKeybindingsConfig();
+          const previous = yield* readRawConfig;
+          const customConfig = yield* parseWritableConfig(previous);
           const target = keybindingRuleFromRemoveInput(input);
           const nextConfig = customConfig.filter((entry) => !isSameKeybindingRule(entry, target));
-          yield* writeConfigAtomically(nextConfig);
+          yield* writeConfigAtomically(nextConfig, previous);
           const nextResolved = mergeWithDefaultKeybindings(
             compileResolvedKeybindingsConfig(nextConfig),
           );

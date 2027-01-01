@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFSP from "node:fs/promises";
-
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -29,6 +26,7 @@ import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/p
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as NetworkDrives from "../process/NetworkDrives.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { diskFiles as NodeFSP } from "./diskFiles.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -657,7 +655,20 @@ export const make = Effect.gen(function* () {
           const paths = entries.slice(offset, offset + batchSize).map((entry) => entry.path);
           const unchecked = tracked ? paths.filter((name) => !tracked.has(name)) : paths;
           if (unchecked.length === 0) continue;
-          const result = yield* checkIgnore(unchecked, tracked !== undefined);
+          // Git scans its index once per path. In an ordinary source folder the ignore rules
+          // match few children, so only those need a second check for force-tracked files.
+          let candidates = unchecked;
+          if (!tracked && !throughSymlink && unchecked.length >= 64) {
+            const matches = yield* checkIgnore(unchecked, true);
+            if (matches?.exitCode === 1) continue;
+            if (matches?.exitCode === 0 && !matches.stdoutTruncated && !matches.stdoutInvalidUtf8) {
+              candidates = matches.stdout
+                .split("\0")
+                .filter(Boolean)
+                .map((name) => name.replace(/^\.\//, ""));
+            }
+          }
+          const result = yield* checkIgnore(candidates, tracked !== undefined);
           if (!result || (result.exitCode !== 0 && result.exitCode !== 1)) break;
           for (const ignoredPath of result.stdout.split("\0")) {
             ignored.add(ignoredPath.replace(/^\.\//, ""));

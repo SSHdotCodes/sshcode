@@ -1,7 +1,6 @@
-import { useState } from "react";
 import { Button } from "../ui/button";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
-import { formatConnectionTime } from "./settingsTime";
+import { useFirstSeenTime } from "./settingsTime";
 
 export function ConnectionListError({
   title,
@@ -14,7 +13,7 @@ export function ConnectionListError({
   onRetry: () => void;
   pending?: boolean;
 }) {
-  const [noticedAt] = useState(() => formatConnectionTime(Date.now()));
+  const noticedAt = useFirstSeenTime();
   return (
     <div className={ITEM_ROW_CLASSNAME}>
       <div className={ITEM_ROW_INNER_CLASSNAME}>

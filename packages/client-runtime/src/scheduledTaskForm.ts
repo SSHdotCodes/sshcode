@@ -10,7 +10,12 @@ import {
 import * as Equal from "effect/Equal";
 
 /** Keep local input on a clash so the editor can show it for review before saving. */
-export function scheduledTaskMerge<Draft>(base: Draft, local: Draft, incoming: Draft) {
+export function scheduledTaskMerge<Draft>(
+  base: Draft,
+  local: Draft,
+  incoming: Draft,
+  disputed: readonly string[] = [],
+) {
   const conflicts: string[] = [];
   function field<T>(
     name: string,
@@ -23,7 +28,8 @@ export function scheduledTaskMerge<Draft>(base: Draft, local: Draft, incoming: D
     const edited = compareAs(here);
     const latest = compareAs(there);
     if (Equal.equals(before, latest) || Equal.equals(edited, latest)) return here;
-    if (Equal.equals(before, edited)) return there;
+    // After a clash, typing the opening value again is an edit, too.
+    if (Equal.equals(before, edited) && !disputed.includes(name)) return there;
     conflicts.push(name);
     return here;
   }

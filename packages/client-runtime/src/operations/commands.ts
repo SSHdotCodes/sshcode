@@ -21,6 +21,7 @@ import {
   type NodeId,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2Command,
+  type OrchestrationV2DispatchCommandResult,
   type OrchestrationV2CreationSource,
   type PlanId,
   type ProjectId,
@@ -41,6 +42,7 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { backgroundWorkInterruptTarget } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as Crypto from "effect/Crypto";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -54,7 +56,7 @@ import {
   withSendTimeout,
 } from "../rpc/pendingSend.ts";
 import { checkpointAtTurn } from "../state/threadCheckpoints.ts";
-import { runToStop } from "../state/threadExecution.ts";
+import { deriveThreadRuntime, runToStop } from "../state/threadExecution.ts";
 
 interface CommandMetadata {
   readonly commandId?: CommandId;
@@ -117,6 +119,7 @@ export type SettleThreadInput = ThreadCommandInput;
 
 export interface UnsettleThreadInput extends ThreadCommandInput {
   readonly reason: "user";
+  readonly expectedSettledAt?: string;
   /** Undo of a settle: the chat's `unsettledAt` from before it. Left out, the chat is back "now". */
   readonly unsettledAt?: string | null;
 }
@@ -161,6 +164,7 @@ export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly notificationsMuted?: boolean;
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
+  readonly expectedTitle?: string;
   readonly modelSelection?: ModelSelection;
   /** Applied after the model succeeds, before the next queued thread command. */
   readonly fallbackRuntimeMode?: RuntimeMode;
@@ -242,9 +246,15 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly onSend?: () => void;
 }
 
+export class ForegroundReplyStarted extends Data.TaggedError("ForegroundReplyStarted") {
+  override readonly message = "A reply started. Check the chat before stopping it.";
+}
+
 export interface InterruptThreadTurnInput extends ThreadCommandInput {
   readonly runId?: RunId;
   readonly subagentId?: NodeId;
+  /** A confirmation for background work does not cover a new reply. */
+  readonly backgroundOnly?: boolean;
   readonly keepHelpers?: boolean;
   readonly sendQueuedRunId?: RunId;
   /** Temporary caller compatibility while UI naming moves from turns to runs. */
@@ -519,7 +529,7 @@ export const archiveThread = Effect.fn("EnvironmentCommands.archiveThread")(func
   input: ArchiveThreadInput,
 ) {
   const commandId = yield* allocateCommandId(input);
-  return yield* sendConnectedCommand(
+  const result = yield* sendConnectedCommand(
     dispatch({
       type: "thread.archive",
       commandId,
@@ -527,6 +537,26 @@ export const archiveThread = Effect.fn("EnvironmentCommands.archiveThread")(func
       ...(input.stopsMonitors?.length ? { stopsMonitors: input.stopsMonitors } : {}),
     }),
   );
+  return yield* withUndoTime(result, input.threadId, "archivedAt");
+});
+
+const withUndoTime = Effect.fnUntraced(function* (
+  result: OrchestrationV2DispatchCommandResult,
+  threadId: ThreadId,
+  field: "archivedAt" | "settledAt",
+) {
+  if (result[field] !== undefined) return result;
+  // Earlier servers don't return the time. Read it now, before offering Undo, so both
+  // server-side checks and client-side legacyEditChecks know which action Undo belongs to.
+  // A failed read must not turn an accepted command into a failed one.
+  const row = yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadShell, { threadId }).pipe(
+    Effect.timeout("2 seconds"),
+    Effect.orElseSucceed(() => null),
+    // Servers from before `getThreadShell` answer with a defect.
+    Effect.catchDefect(() => Effect.succeed(null)),
+  );
+  const time = row?.[field];
+  return time ? { ...result, [field]: DateTime.formatIso(time) } : result;
 });
 
 export const unarchiveThread = Effect.fn("EnvironmentCommands.unarchiveThread")(function* (
@@ -538,7 +568,8 @@ export const unarchiveThread = Effect.fn("EnvironmentCommands.unarchiveThread")(
 export const settleThread = Effect.fn("EnvironmentCommands.settleThread")(function* (
   input: SettleThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.settle", input);
+  const result = yield* simpleThreadCommand("thread.settle", input);
+  return yield* withUndoTime(result, input.threadId, "settledAt");
 });
 
 export const pinThread = Effect.fn("EnvironmentCommands.pinThread")(function* (
@@ -633,6 +664,9 @@ export const unsettleThread = Effect.fn("EnvironmentCommands.unsettleThread")(fu
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
       reason: input.reason,
+      ...(input.expectedSettledAt !== undefined
+        ? { expectedSettledAt: DateTime.makeUnsafe(input.expectedSettledAt) }
+        : {}),
       ...(input.unsettledAt === undefined
         ? {}
         : {
@@ -715,6 +749,7 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
           ? {}
           : { notificationsMuted: input.notificationsMuted }),
         ...(input.title === undefined ? {} : { title: input.title }),
+        ...(input.expectedTitle === undefined ? {} : { expectedTitle: input.expectedTitle }),
         ...(input.branch === undefined ? {} : { branch: input.branch }),
         ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
         ...(input.expectedEmpty === true ? { expectedEmpty: true } : {}),
@@ -1013,6 +1048,11 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
   let runId = input.runId ?? (input.turnId as RunId | undefined);
   if (runId === undefined) {
     const projection = yield* getProjection(input.threadId);
+    if (input.backgroundOnly) {
+      const runtime = deriveThreadRuntime(projection);
+      if (runtime?.activeRunId != null && !runtime.waitingOnBackgroundWork)
+        return yield* new ForegroundReplyStarted();
+    }
     runId = runToStop(projection.runs, input.keepHelpers === true)?.id;
     if (runId === undefined && input.keepHelpers !== true) {
       const recovery = projection.thread.limitRecovery;

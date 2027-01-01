@@ -44,10 +44,13 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 it("can tab away and back to Copy during confirmation without copying twice", async () => {
+  // A slow machine must not outlast the confirmation between the two clicks.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   await act(async () =>
     root.render(
       <AnchoredToastProvider>

@@ -96,6 +96,8 @@ const X_SEARCH_GOES_LAST_MS = 30 * 60_000;
 const POST_LINK =
   /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{5,25})\b/giu;
 const POST_LINKS_MAX = 25;
+const SEARCH_POST_LONGEST = 1_500;
+const SEARCH_POST_SHOWN = 1_200;
 const POST_READ_TIMEOUT = "8 seconds";
 /** A usual answer names ten posts: one slow read then costs its own time, not a second round. */
 const POST_READ_CONCURRENCY = 10;
@@ -176,12 +178,43 @@ const XApiSearchResponse = Schema.Struct({
 });
 const decodeResponse = Schema.decodeUnknownOption(Schema.fromJsonString(XApiSearchResponse));
 
-const DAY_OPERATOR = /(^|\s)(since|until):(\d{4}-\d{2}-\d{2})(?=\s|$)/gu;
+/** Runs `transform` only on segments outside double-quoted phrases. */
+function mapOutsideQuotes(query: string, transform: (segment: string) => string): string {
+  return query.replace(/"(?:\\.|[^"\\])*"?|[^"]+/gsu, (part) =>
+    part.startsWith('"') ? part : transform(part),
+  );
+}
+
+function unquotedText(query: string): string {
+  const parts: Array<string> = [];
+  mapOutsideQuotes(query, (segment) => {
+    parts.push(segment);
+    return segment;
+  });
+  return parts.join(" ");
+}
+
+function cleanQuerySpaces(text: string): string {
+  let next = mapOutsideQuotes(text, (segment) =>
+    segment.replace(/\s+/gu, " ").replace(/\(\s+/gu, "(").replace(/\s+\)/gu, ")"),
+  ).trim();
+  let prev: string;
+  do {
+    prev = next;
+    next = mapOutsideQuotes(next, (segment) =>
+      segment.replace(/\(\s*\)/gu, "").replace(/\s+/gu, " "),
+    ).trim();
+  } while (next !== prev);
+  return next;
+}
+
+const DAY_OPERATOR = /(?<![\w:-])(since|until):(\d{4}-\d{2}-\d{2})(?![\w-])/giu;
 
 function dayBounds(query: string): { readonly since?: string; readonly until?: string } {
   const bounds: { since?: string; until?: string } = {};
-  for (const [, , operator, day] of query.matchAll(DAY_OPERATOR)) {
-    if (day !== undefined) bounds[operator === "since" ? "since" : "until"] = day;
+  for (const [, operator, day] of unquotedText(query).matchAll(DAY_OPERATOR)) {
+    if (operator !== undefined && day !== undefined)
+      bounds[operator.toLowerCase() === "since" ? "since" : "until"] = day;
   }
   return bounds;
 }
@@ -213,12 +246,13 @@ export function grokXSearchQueries(
   const archiveUntil = daysAgo(now, GROK_ARCHIVE_UNTIL_DAYS);
   if (until !== undefined && until <= archiveUntil) return [query];
   if (since !== undefined && since >= daysAgo(now, RECENT_DAYS)) return [query];
-  const rest = query
-    .replace(DAY_OPERATOR, (match, lead: string, operator: string) =>
-      operator === "until" ? lead : match,
-    )
-    .replace(/\s+/gu, " ")
-    .trim();
+  const rest = cleanQuerySpaces(
+    mapOutsideQuotes(query, (segment) =>
+      segment.replace(DAY_OPERATOR, (match, operator: string) =>
+        operator.toLowerCase() === "until" ? "" : match,
+      ),
+    ),
+  );
   return [since === undefined ? lastWeek(query, now) : query, `${rest} until:${archiveUntil}`];
 }
 
@@ -238,14 +272,16 @@ export function xApiSearchUrl(query: string, now: DateTime.Utc, archive = false)
   const url = new URL(archive ? X_API_ARCHIVE_URL : X_API_RECENT_URL);
   const isDefault = (operator: string, day: string) =>
     operator === "since" ? !archive && day <= daysAgo(now, RECENT_DAYS) : day > daysAgo(now, 0);
-  const words = query
-    .replace(DAY_OPERATOR, (_match, lead: string, operator: string, day: string) => {
-      if (!isDefault(operator, day))
-        url.searchParams.set(operator === "since" ? "start_time" : "end_time", `${day}T00:00:00Z`);
-      return lead;
-    })
-    .replace(/\s+/gu, " ")
-    .trim();
+  const words = cleanQuerySpaces(
+    mapOutsideQuotes(query, (part) =>
+      part.replace(DAY_OPERATOR, (_match, operator: string, day: string) => {
+        const bound = operator.toLowerCase();
+        if (!isDefault(bound, day))
+          url.searchParams.set(bound === "since" ? "start_time" : "end_time", `${day}T00:00:00Z`);
+        return "";
+      }),
+    ),
+  );
   if (archive && !url.searchParams.has("start_time")) {
     url.searchParams.set("start_time", X_ARCHIVE_START);
   }
@@ -310,12 +346,12 @@ export function renderXApiPosts(body: string, empty = X_SEARCH_EMPTY): string | 
   return posts.join("\n\n");
 }
 
-/** A post read from X's embed endpoints, laid out like an X API search result. */
-export function renderSearchPost(post: Post): string {
-  const counts = post.counts;
-  const heading = [
-    `@${post.author.handle}${post.author.name && post.author.name !== post.author.handle ? ` (${post.author.name})` : ""}`,
-    postTime(post.createdAt),
+const heading = (author: Post["author"] | undefined, createdAt?: string, counts?: Post["counts"]) =>
+  [
+    author === undefined
+      ? undefined
+      : `@${author.handle}${author.name && author.name !== author.handle ? ` (${author.name})` : ""}`,
+    postTime(createdAt),
     (
       [
         [counts?.likes, "likes"],
@@ -329,11 +365,29 @@ export function renderSearchPost(post: Post): string {
   ]
     .filter(Boolean)
     .join(" · ");
+
+/** Essays among the results are cut at a word: one of them can be longer than all other posts. */
+const cutLongText = (text: string | undefined): string | undefined => {
+  if (text === undefined || text.length <= SEARCH_POST_LONGEST) return text;
+  const head = text.slice(0, SEARCH_POST_SHOWN).replace(/\s+\S*$/u, "");
+  return `${head}… (${text.length - head.length} more characters in read_x_post)`;
+};
+
+/** A post read from X's embed endpoints. */
+export function renderSearchPost(post: Post): string {
   const quoted = post.quoted
-    ? `Quoting @${post.quoted.author.handle}: ${post.quoted.text ?? ""}`.trim()
+    ? `Quoting @${post.quoted.author.handle}: ${cutLongText(post.quoted.text) ?? ""}`.trim()
     : undefined;
   const article = post.article ? `Article: ${post.article.title}` : undefined;
-  return [heading, post.text, article, quoted, post.url].filter(Boolean).join("\n");
+  return [
+    heading(post.author, post.createdAt, post.counts),
+    cutLongText(post.text),
+    article,
+    quoted,
+    post.url,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 const epoch = (value: string | undefined) =>
@@ -449,11 +503,15 @@ const make = Effect.gen(function* () {
   /** The last resort: posts a small model finds on the web. Undefined when it can't, or finds none. */
   const searchWeb = Effect.fn("x.search.web")(
     function* (query: string, now: DateTime.Utc, balance: boolean) {
-      const accounts = (yield* registry.listInstances).flatMap(
-        ({ enabled, instanceId, textGeneration }) =>
+      const able = (yield* registry.listInstances).flatMap(
+        ({ enabled, instanceId, snapshot, textGeneration }) =>
           enabled && textGeneration?.findLinks !== undefined
-            ? [{ id: instanceId, findLinks: textGeneration.findLinks }]
+            ? [{ id: instanceId, findLinks: textGeneration.findLinks, snapshot }]
             : [],
+      );
+      // Signed out, one would only use up the time of another that can look.
+      const accounts = yield* Effect.filter(able, ({ snapshot }) =>
+        Effect.map(snapshot.getSnapshot, ({ auth }) => auth.status !== "unauthenticated"),
       );
       if (accounts.length === 0) return undefined;
       const cwd = path.join(stateDir, "x-search");

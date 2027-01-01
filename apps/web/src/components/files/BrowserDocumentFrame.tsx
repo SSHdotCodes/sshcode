@@ -365,6 +365,7 @@ export function HtmlRenderDocument(props: {
         ref={frameRef}
         src={frame.src}
         title={props.title}
+        name={frame.name}
         // Never allow-same-origin: the opaque origin keeps the page out of the app's session.
         sandbox={frame.sandbox}
         loading="lazy"

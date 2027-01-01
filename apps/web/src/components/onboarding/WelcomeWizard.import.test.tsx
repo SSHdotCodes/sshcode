@@ -10,6 +10,7 @@ import {
   type AuthSessionState,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
@@ -620,4 +621,51 @@ it("names no computer, project or folder in any step while names are hidden", as
     title: "first",
     workspaceRoot: "/projects/first",
   });
+});
+
+it("retries a timed-out import with the original project and request even with names hidden", async () => {
+  state.hideNames = true;
+  state.createProject.mockResolvedValueOnce(
+    AsyncResult.failure(Cause.fail({ _tag: "RpcClientError" })),
+  );
+  await mountImport();
+  await click("Import 2 projects");
+  const error = text(renderer!.root);
+  await click("Import 2 projects");
+  expect(state.createProject.mock.calls[2]).toEqual(state.createProject.mock.calls[0]);
+  expect(error).toContain("The computer did not answer.");
+  expect(error).not.toContain("Could not add");
+  expect(state.onDone).toHaveBeenCalledOnce();
+});
+
+it("counts confirmed chats and asks to check the rest if an import lost its reply", async () => {
+  state.importThreads.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await mountImport();
+  await click("Import 2 projects");
+  expect(state.toast).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      title: expect.stringMatching(/check/i),
+      description: expect.stringMatching(/Imported 1 chat.*confirm/i),
+    }),
+  );
+});
+
+it("keeps the first request through a retry that could not be sent, and says so", async () => {
+  const offline = new EnvironmentRpcUnavailableError({
+    environmentId: "mac",
+    message: "Mac was not connected.",
+    notSent: true,
+  });
+  state.createProject
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(offline)))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(offline)))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(offline)));
+  await mountImport();
+  await click("Import 2 projects");
+  await click("Import 2 projects");
+  expect(text(renderer!.root)).toContain("Could not add the projects. Mac was not connected.");
+  await click("Import 2 projects");
+  expect(state.createProject.mock.calls[4]).toEqual(state.createProject.mock.calls[0]);
 });

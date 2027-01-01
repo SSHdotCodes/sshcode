@@ -1691,6 +1691,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
 // --------------------------------------------------------------------------
 
 export interface ChatComposerHandle {
+  focus: () => void;
   focusAtEnd: () => void;
   focusAt: (cursor: number) => void;
   /** Expand the desktop composer at the timeline end without taking focus. */
@@ -2997,10 +2998,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // ------------------------------------------------------------------
   // Composer-local state
   // ------------------------------------------------------------------
-  const [composerCursor, setComposerCursor] = useState(() => {
+  const initialCursor = () => {
     const value = isLiteralPendingAnswer ? (activePendingProgress?.customAnswer ?? prompt) : prompt;
     return collapseExpandedComposerCursor(value, value.length, isLiteralPendingAnswer);
-  });
+  };
+  const [composerCursor, setComposerCursor] = useState(initialCursor);
+  const [cursorForQueuedEdit, setCursorForQueuedEdit] = useState(isEditingQueuedMessage);
+  if (cursorForQueuedEdit !== isEditingQueuedMessage) {
+    // Start the new editor with its own default so it can resume its saved selection.
+    setCursorForQueuedEdit(isEditingQueuedMessage);
+    setComposerCursor(initialCursor());
+  }
   const {
     trigger: composerTrigger,
     setTrigger: setComposerTrigger,
@@ -8687,6 +8695,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useImperativeHandle(
     composerRef,
     () => ({
+      focus: () => {
+        composerEditorRef.current?.focus();
+      },
       focusAtEnd: () => {
         composerEditorRef.current?.focusAtEnd();
       },
@@ -10123,6 +10134,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           "flex items-center overflow-hidden whitespace-nowrap leading-8",
                       )}
                       onChange={onPromptChangeStable}
+                      onRestoreCursor={setComposerCursor}
                       onVisibleSelectionChange={expandComposerForEditorChangeStable}
                       onCommandKeyDown={onComposerCommandKeyStable}
                       onUndo={undoPendingPasteStable}
@@ -10358,14 +10370,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                           labels.get(environmentId) ?? "the computer",
                         )}
                         disabledReason={
-                          environmentUnavailable
+                          scheduleUnavailableReason ??
+                          (environmentUnavailable
                             ? `Reconnect ${environmentUnavailable.label} before scheduling this message.`
-                            : (scheduleUnavailableReason ??
-                              (!canScheduleMessage
-                                ? "You do not have permission to schedule messages."
-                                : modelComparisonDisabled
-                                  ? "Wait for the chat to be ready or finish any pending request before scheduling."
-                                  : schedulingContentReason))
+                            : !canScheduleMessage
+                              ? "You do not have permission to schedule messages."
+                              : modelComparisonDisabled
+                                ? "Wait for the chat to be ready or finish any pending request before scheduling."
+                                : schedulingContentReason)
                         }
                         onClose={closeComposerDialog}
                         onSchedule={async (runAt, commandId) => {

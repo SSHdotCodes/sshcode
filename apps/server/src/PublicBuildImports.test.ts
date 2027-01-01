@@ -10,19 +10,12 @@ const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../../..");
  * chat-move contract (`threadMove.ts`) stays: thread records carry its optional fields.
  */
 const REMOVED_PATHS = [
-  "apps/server/src/cloudSessions",
-  "apps/server/src/guestSharing",
-  "apps/server/src/phoneAlerts",
   "apps/server/src/drive",
   "apps/server/src/orchestration-v2/ThreadImportMoved.ts",
   "apps/server/src/orchestration-v2/ThreadMoveRevision.ts",
-  "apps/web/src/components/cloudSessions",
-  "apps/web/src/guest",
-  "apps/mobile/src/features/guestSharing",
-  "apps/mobile/src/features/cloudSessions",
 ] as const;
 const REMOVED_IMPORT =
-  /(?:^|\/)(?:cloudSessions|guestSharing|phoneAlerts|drive|guest)\/|(?:^|\/)(?:cloudSessions|guestSharing|phoneAlerts|macRequests|GuestSharingPanel|GuestSharingSection|ThreadImportMoved|ThreadMoveRevision|ThreadMoveDialog|ThreadMoveSheet|thread-move)(?:\.tsx?)?$/u;
+  /(?:^|\/)(?:(?:cloudSession|guest(?!Prompt\b|Protocol\b|Input\b|Shortcuts\b)|phoneAlert)\w*|drive|macRequests|ThreadImportMoved|ThreadMoveRevision|ThreadMoveDialog|ThreadMoveSheet|thread-move)(?:\.tsx?)?(?:\/|$)/iu;
 const SCANNED = [
   "apps/server/src",
   "apps/web/src",
@@ -45,6 +38,20 @@ function sourceFiles(dir: string): string[] {
 it("the public build ships none of the removed paths and nothing imports them", () => {
   const present = REMOVED_PATHS.filter((dir) => NodeFS.existsSync(NodePath.join(REPO_ROOT, dir)));
   assert.deepEqual(present, []);
+  for (const root of [
+    "apps/server/src",
+    "apps/web/src",
+    "apps/web/src/components",
+    "apps/mobile/src/features",
+  ]) {
+    const extra = NodeFS.readdirSync(NodePath.join(REPO_ROOT, root), {
+      withFileTypes: true,
+    }).filter((entry) => entry.isDirectory() && REMOVED_IMPORT.test(entry.name));
+    assert.deepEqual(
+      extra.map((entry) => entry.name),
+      [],
+    );
+  }
   const violations: string[] = [];
   for (const root of SCANNED) {
     for (const file of sourceFiles(NodePath.join(REPO_ROOT, root))) {

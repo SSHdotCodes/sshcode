@@ -3,7 +3,7 @@ import { saveComposerHistory, restoreComposerHistory } from "./composerUndoHisto
 import { history, undo, undoDepth } from "@tiptap/pm/history";
 import { AllSelection, EditorState, TextSelection, type Transaction } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   COMPOSER_UNDO_GROUP_DELAY,
@@ -213,4 +213,27 @@ it("evicts the oldest unmounted chat when the history cache is full", () => {
   expect(undoDepth(restoreComposerHistory("thread-0", reopened))).toBe(0);
   expect(undoDepth(restoreComposerHistory("thread-1", reopened))).toBe(1);
   expect(undoDepth(restoreComposerHistory("thread-16", reopened))).toBe(1);
+});
+
+it("undoes the first edit after reopening a chat without undoing the saved draft", () => {
+  vi.useFakeTimers();
+  try {
+    const initial = EditorState.create({ schema, plugins: [history()] });
+    const draft = initial.apply(initial.tr.insertText("saved words"));
+    saveComposerHistory("resume", draft);
+    vi.advanceTimersByTime(60_000);
+    const reopened = EditorState.create({ doc: draft.doc, plugins: [history()] });
+    const restored = restoreComposerHistory("resume", reopened);
+    let state = restored.apply(restored.tr.insertText("!"));
+    expect(state.doc.textContent).toBe("saved words!");
+    const dispatch = (tr: Transaction) => {
+      state = state.apply(tr);
+    };
+    undo(state, dispatch);
+    expect(state.doc.textContent).toBe("saved words");
+    undo(state, dispatch);
+    expect(state.doc.textContent).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
 });

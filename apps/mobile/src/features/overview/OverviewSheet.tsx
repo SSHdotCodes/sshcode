@@ -4,6 +4,7 @@ import { overviewModelCandidates, overviewAskModel } from "@t3tools/client-runti
 import {
   formatOverviewTime,
   overviewDigestByEnvironment,
+  overviewListRows,
   OVERVIEW_INITIAL_LOOKBACK_MS,
   overviewAttention,
 } from "@t3tools/client-runtime/overview-digest";
@@ -136,11 +137,13 @@ function OverviewContent({
   }, []);
   const digest = useMemo(
     () =>
-      overviewDigestByEnvironment(
-        shells,
-        attention.rows,
-        Math.min(since ?? now, now - OVERVIEW_INITIAL_LOOKBACK_MS),
-        now,
+      overviewListRows(
+        overviewDigestByEnvironment(
+          shells,
+          attention.rows,
+          Math.min(since ?? now, now - OVERVIEW_INITIAL_LOOKBACK_MS),
+          now,
+        ),
       ),
     [attention.rows, now, shells, since],
   );

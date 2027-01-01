@@ -268,3 +268,71 @@ it.each<[string, () => ReactNode]>([
   await click(button("Remove"));
   expect(toast).toHaveBeenCalledOnce();
 });
+
+it("keeps a host's plain text after a lost reply without putting it in the warning", async () => {
+  save.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+  await show(
+    <SourceControlHostSettings
+      environmentId={environmentId}
+      definition={host as never}
+      onSaved={vi.fn()}
+    />,
+  );
+  const selector = 'input[placeholder="you@example.com"]';
+  const field = document.querySelector<HTMLInputElement>(selector)!;
+  await act(async () => field.focus());
+  await type(selector, "person@example.com");
+  await act(async () => field.blur());
+  expect(field.value).toBe("person@example.com");
+  expect(toast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "warning" }));
+  expect(JSON.stringify(toast.mock.calls)).not.toContain("person@example.com");
+});
+
+it("does not create another ChatGPT account when Continue lost its answer", async () => {
+  save
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+    .mockResolvedValueOnce(AsyncResult.success({}));
+  const onAccountCreated = vi.fn();
+  await show(
+    <AddCodexAccountDialog
+      environmentId={environmentId}
+      onClose={vi.fn()}
+      renderSetup={() => null}
+      onAccountCreated={onAccountCreated}
+    />,
+  );
+  await click(button("Continue"));
+  await click(button("Continue"));
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1]).toEqual(save.mock.calls[0]);
+  expect(toast).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ type: "warning", description: expect.stringMatching(/check/i) }),
+  );
+  expect(onAccountCreated).toHaveBeenCalledOnce();
+});
+
+it("goes on with the ChatGPT account that was added although the answer got lost", async () => {
+  save.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  const dialog = () => (
+    <AddCodexAccountDialog
+      environmentId={environmentId}
+      onClose={vi.fn()}
+      renderSetup={(instanceId) => <p>Sign in to {instanceId}</p>}
+    />
+  );
+  try {
+    await show(dialog());
+    await click(button("Continue"));
+    const id = save.mock.calls[0]![0].input.providerInstanceMutation.instanceId;
+    // The computer is back and lists it. A second request for it would be refused.
+    atoms.providers = [
+      { instanceId: id, driver: "codex", setup: {}, auth: { status: "unauthenticated" } },
+    ];
+    await show(dialog());
+    if (button("Continue")) await click(button("Continue"));
+    expect(document.body.textContent).toContain(`Sign in to ${id}`);
+    expect(save).toHaveBeenCalledOnce();
+  } finally {
+    atoms.providers = [];
+  }
+});

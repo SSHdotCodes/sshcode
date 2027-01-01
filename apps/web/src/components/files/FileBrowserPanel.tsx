@@ -9,7 +9,7 @@ import type {
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
 import type { ContextMenuItem, EnvironmentId, ProjectEntry, ThreadId } from "@t3tools/contracts";
-import { FileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
+import { FileTree, useFileTreeSearch } from "@pierre/trees/react";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { ChevronsDownUp, ChevronsUpDown } from "lucide";
@@ -21,6 +21,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -62,9 +63,9 @@ import { createFileTreeDragMentionController } from "./fileTreeDragMention";
 import {
   areAllDirectoriesExpanded,
   coalesceReentrantCalls,
+  createDirectoryExpansion,
   onlyChildren,
   readExpandedDirectories,
-  setAllDirectoriesExpanded,
   writeExpandedDirectories,
 } from "./fileTreeExpansion";
 import { updateFileTreePaths } from "./fileTreePathReconciliation";
@@ -580,13 +581,14 @@ export default function FileBrowserPanel({
         pathSearch.entries.length === 0 &&
         search.matchingPaths.length === 0
       : treePaths.length === 0);
-  const allDirectoriesExpanded = useFileTreeSelector(model, (currentModel) =>
-    areAllDirectoriesExpanded(currentModel, directoryPaths),
+  const [expansion] = useState(() => createDirectoryExpansion(model));
+  const allDirectoriesExpanded = useSyncExternalStore(expansion.subscribe, () =>
+    areAllDirectoriesExpanded(model, directoryPaths),
   );
   const toggleAllDirectories = () => {
     const expanded = !(expandAll || allDirectoriesExpanded);
     setExpandAll(expanded);
-    setAllDirectoriesExpanded(model, directoryPaths, expanded);
+    expansion.setAll(directoryPaths, expanded);
   };
   const pendingOpen = useRef<string | null>(null);
   const closeSearch = () => {
@@ -695,8 +697,16 @@ export default function FileBrowserPanel({
       }
     });
     loadExpanded();
-    return model.subscribe(loadExpanded);
-  }, [directoryEntries, directoryPaths, expansionRoot, load, model, pendingExpandedPaths]);
+    return expansion.subscribe(loadExpanded);
+  }, [
+    directoryEntries,
+    directoryPaths,
+    expansion,
+    expansionRoot,
+    load,
+    model,
+    pendingExpandedPaths,
+  ]);
   useEffect(() => {
     model.setGitStatus(
       entries
@@ -783,8 +793,8 @@ export default function FileBrowserPanel({
   }, [loadingRoot, model, openMarkedMatch, pathSearch.isSuccess, query, ready, searching]);
 
   useEffect(() => {
-    if (expandAll && !query.trim()) setAllDirectoriesExpanded(model, directoryPaths, true);
-  }, [directoryPaths, expandAll, model, query]);
+    if (expandAll && !query.trim()) expansion.setAll(directoryPaths, true);
+  }, [directoryPaths, expandAll, expansion, query]);
 
   useEffect(() => {
     const deselectAll = () => {

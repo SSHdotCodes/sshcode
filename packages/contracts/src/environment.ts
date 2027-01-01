@@ -161,6 +161,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   bots: Schema.optionalKey(Schema.Boolean),
   /** Checks the archive time, bot fields and workflow version with the action itself. */
   checkedEdits: Schema.optionalKey(Schema.Boolean),
+  /** Checks the settlement time when undoing a settle. */
+  checkedSettleUndo: Schema.optionalKey(Schema.Boolean),
   storageCleanup: Schema.optionalKey(Schema.Boolean),
   worktreeKeptPaths: Schema.optionalKey(Schema.Boolean),
   /** Answers `server.getStorageUse`. */

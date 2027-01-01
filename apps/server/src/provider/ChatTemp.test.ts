@@ -4,6 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import type * as NodeWorkerThreads from "node:worker_threads";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -16,6 +17,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
@@ -92,6 +94,29 @@ const holdFolder = Effect.fnUntraced(function* (threadId: string) {
     release: Effect.sync(() => release.resolve()),
   };
 });
+
+/** Sees, and can change, what each worker thread is asked to do. */
+const watchWorkers = (change: (workerData: Record<string, unknown>) => Record<string, unknown>) => {
+  const threads = NodeModule.createRequire(import.meta.url)(
+    "node:worker_threads",
+  ) as typeof NodeWorkerThreads;
+  const { Worker } = threads;
+  const replace = (next: typeof Worker) =>
+    Effect.sync(() => {
+      Object.assign(threads, { Worker: next });
+      NodeModule.syncBuiltinESMExports();
+    });
+  return Effect.acquireRelease(
+    replace(
+      class extends Worker {
+        constructor(source: string, options: NodeWorkerThreads.WorkerOptions) {
+          super(source, { ...options, workerData: change(options.workerData) });
+        }
+      },
+    ),
+    () => replace(Worker),
+  );
+};
 
 const exists = (target: string) =>
   Effect.promise(() =>
@@ -241,6 +266,77 @@ describe("chat temp directories", () => {
       }),
   );
 
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "a blocked scratch folder is not retried and logged on every agent exit",
+    () =>
+      Effect.gen(function* () {
+        const { service, root } = yield* fixture();
+        const states = ["one", "two"].map((threadId) => ({
+          threadId,
+          active: false,
+          removed: true,
+        }));
+        const directories = states.map(({ threadId }) =>
+          NodePath.join(root, ChatTemp.chatTempName(threadId)),
+        );
+        for (const folder of directories)
+          yield* Effect.promise(() => NodeFSP.mkdir(folder, { recursive: true }));
+        let blocked = true;
+        yield* watchWorkers((workerData) =>
+          // The folder it finds is never the one it was sent to.
+          blocked && workerData.operation === "own" ? { ...workerData, ino: -1 } : workerData,
+        );
+        const lines: unknown[] = [];
+        const logger = Logger.make(({ message, logLevel }) => {
+          if (logLevel === "Warn") lines.push(message);
+        });
+        const sweep = (at: number) =>
+          service.sweep(states, at).pipe(Effect.provide(Logger.layer([logger])));
+        for (let i = 0; i < 5; i++) yield* sweep(NOW + i);
+        expect(lines).toHaveLength(1);
+        blocked = false;
+        yield* sweep(NOW + 60 * 60_000);
+        expect(yield* Effect.promise(() => NodeFSP.readdir(root))).toEqual([]);
+      }),
+  );
+
+  it.effect("removes a chat's read-only folders, such as Go's downloaded modules", () =>
+    Effect.gen(function* () {
+      const { service, root } = yield* fixture();
+      const chat = NodePath.join(root, ChatTemp.chatTempName("deleted"));
+      const modules = NodePath.join(chat, "go", "pkg", "mod", "example@v1");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(modules, { recursive: true });
+        await NodeFSP.writeFile(NodePath.join(modules, "a.go"), "package a");
+        await NodeFSP.chmod(modules, 0o555);
+      });
+      yield* service.sweep([{ threadId: "deleted", active: false, removed: true }], NOW);
+      expect(yield* exists(chat)).toBe(false);
+    }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+    "expires an idle chat's repository and folders that nobody may read",
+    () =>
+      Effect.gen(function* () {
+        const { service, root } = yield* fixture();
+        const directory = NodePath.join(root, ChatTemp.chatTempName("idle"));
+        NodeFS.mkdirSync(NodePath.join(directory, ".git/objects"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(directory, ".git/HEAD"), "ref: refs/heads/main\n");
+        const closed = NodePath.join(directory, "closed");
+        NodeFS.mkdirSync(closed);
+        NodeFS.writeFileSync(NodePath.join(closed, "file"), "text");
+        NodeFS.chmodSync(closed, 0o000);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (NodeFS.existsSync(closed)) NodeFS.chmodSync(closed, 0o700);
+          }),
+        );
+        yield* service.sweep([], NOW + 4 * 86_400_000);
+        expect(yield* exists(directory)).toBe(false);
+      }),
+  );
+
   it.effect("walks nested modification times and expires only after three days", () =>
     Effect.gen(function* () {
       const { service, root } = yield* fixture();
@@ -282,27 +378,18 @@ describe("chat temp directories", () => {
       yield* modified(file, NOW);
 
       let reads = 0;
-      const { readdir } = NodeFS.promises;
-      const replaceReaddir = (next: typeof readdir) =>
-        Effect.sync(() => {
-          NodeFS.promises.readdir = next;
-          NodeModule.syncBuiltinESMExports();
-        });
-      yield* Effect.acquireRelease(
-        replaceReaddir(((target: string) => {
-          if (target.startsWith(folder)) reads += 1;
-          return readdir(target);
-        }) as typeof readdir),
-        () => replaceReaddir(readdir),
-      );
+      yield* watchWorkers((workerData) => {
+        if (workerData.target === folder) reads += 1;
+        return workerData;
+      });
 
       yield* service.sweep([], NOW + halfDay);
-      expect(reads).toBe(2);
+      expect(reads).toBe(1);
       for (let sweep = 0; sweep < 20; sweep += 1) yield* service.sweep([], NOW + 5 * halfDay);
-      expect(reads).toBe(2);
+      expect(reads).toBe(1);
       yield* modified(file, NOW + 5 * halfDay);
       yield* service.sweep([], NOW + 7 * halfDay);
-      expect(reads).toBe(4);
+      expect(reads).toBe(2);
       expect(yield* exists(file)).toBe(true);
       yield* service.sweep([], NOW + 12 * halfDay);
       expect(yield* exists(folder)).toBe(false);

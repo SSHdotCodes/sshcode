@@ -20,11 +20,7 @@ import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { Fragment, useMemo, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
-import { failureMessage } from "@t3tools/client-runtime/errors";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import { formatBytes } from "../../lib/formatBytes";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -484,6 +480,24 @@ function CleanupSection() {
   });
   const hasRules = summaries.some(({ deletes }) => deletes.length > 0);
   const selected = summaries.filter(({ allowed, deletes }) => allowed && deletes.length > 0);
+  const reportFailure = (cause: unknown, label: string, review = false) => {
+    const reason = commandFailureMessage(cause, "Try again.");
+    const title =
+      reason === null
+        ? review
+          ? "Storage review not confirmed"
+          : "Cleanup not confirmed"
+        : review
+          ? "Could not review storage"
+          : "Could not finish cleanup";
+    toastManager.add({
+      type: "error",
+      title,
+      description:
+        reason === null ? `Check storage on ${label} before trying again.` : `${label}: ${reason}`,
+      data: { whenNamesHidden: { description: "Check storage before trying again." } },
+    });
+  };
   const deleteNow = async () => {
     if (pending) return;
     setPending("delete");
@@ -498,14 +512,14 @@ function CleanupSection() {
                 type: "error",
                 title: `Cleanup failed on ${environment.label}`,
                 description: failures[0]!.reason,
+                data: {
+                  whenNamesHidden: {
+                    title: "Cleanup failed",
+                    description: "Check storage before trying again.",
+                  },
+                },
               });
-          } else if (!isAtomCommandInterrupted(result)) {
-            toastManager.add({
-              type: "error",
-              title: `Could not run cleanup on ${environment.label}`,
-              description: failureMessage(squashAtomCommandFailure(result), "Try again."),
-            });
-          }
+          } else reportFailure(result.cause, environment.label);
         }),
       );
     } finally {
@@ -530,12 +544,10 @@ function CleanupSection() {
               ? message.replace(path, () => privateNameNow("Folder", path, path))
               : message,
           });
-      } else if (!isAtomCommandInterrupted(result))
-        toastManager.add({
-          type: "error",
-          title: "Could not finish this cleanup",
-          description: failureMessage(squashAtomCommandFailure(result), "Try again."),
-        });
+      } else {
+        const computer = supported.find((item) => item.environmentId === environmentId);
+        reportFailure(result.cause, computer?.label ?? "this computer", input.action === "preview");
+      }
     } finally {
       setPending(null);
     }

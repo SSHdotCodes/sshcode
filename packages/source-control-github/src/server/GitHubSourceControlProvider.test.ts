@@ -292,7 +292,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
             return encodeJson({
               data: {
                 repository: {
-                  h0: { nodes: [{ ...node(7, "feature/a"), headRefOid: "a".repeat(40) }] },
+                  h0: { nodes: [{ ...node(7, "feature/a\u00a0"), headRefOid: "a".repeat(40) }] },
                   h1: { nodes: [] },
                 },
               },
@@ -313,7 +313,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
           })
           .pipe(Effect.forkChild);
       // Each branch's own git reads come first, so a sweep's lookups arrive spread out.
-      const firstLookup = yield* lookup("feature/a");
+      const firstLookup = yield* lookup("feature/a\u00a0");
       yield* TestClock.adjust("200 millis");
       const secondLookup = yield* lookup("feature/b");
       yield* TestClock.adjust("300 millis");
@@ -323,6 +323,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
         first?.map((pr) => pr.number),
         [7],
       );
+      assert.strictEqual(first?.[0]?.headRefName, "feature/a\u00a0");
       assert.strictEqual(first?.[0]?.headSha, "a".repeat(40));
       assert.deepStrictEqual(second, []);
       assert.strictEqual(documents.length, 1);
@@ -330,7 +331,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
       assert.deepStrictEqual(documents[0]!.variables, {
         owner: "acme",
         name: "web",
-        h0: "feature/a",
+        h0: "feature/a\u00a0",
         s0: ["OPEN", "CLOSED", "MERGED"],
         h1: "feature/b",
         s1: ["OPEN", "CLOSED", "MERGED"],

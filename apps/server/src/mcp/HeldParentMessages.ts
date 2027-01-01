@@ -2,8 +2,8 @@ import {
   CommandId,
   MessageId,
   type OrchestrationV2ThreadProjection,
-  type ProjectId,
-  type ThreadId,
+  ProjectId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Crypto from "effect/Crypto";
@@ -20,27 +20,31 @@ import * as Hex from "effect/encoding/Hex";
  * the parent as one message unless it is waiting for a usage reset. In that
  * case, progress stays batched for the next running turn.
  */
-export interface HeldParentMessage {
-  readonly projectId: ProjectId;
-  readonly senderThreadId: ThreadId;
-  readonly senderTitle: string;
-  readonly messageId: MessageId;
-  readonly commandId: CommandId;
-  readonly text: string;
+export const HeldParentMessage = Schema.Struct({
+  projectId: ProjectId,
+  senderThreadId: ThreadId,
+  senderTitle: Schema.String,
+  messageId: MessageId,
+  commandId: CommandId,
+  text: Schema.String,
   /** Identifies the original words even after clipping, batching or forwarding to a new lead. */
-  readonly receipt?: {
-    readonly namespace: string;
-    readonly targetId: ThreadId;
-    readonly textDigest: string;
-  };
-  /** Older updates this one pushed out: how many, and the chats that hold them. */
-  readonly leftOut?: LeftOutUpdates;
-}
+  receipt: Schema.optionalKey(
+    Schema.Struct({
+      namespace: Schema.String,
+      targetId: ThreadId,
+      textDigest: Schema.String,
+    }),
+  ),
+  leftOut: Schema.optionalKey(
+    Schema.Struct({
+      count: Schema.Number,
+      threadIds: Schema.Array(ThreadId),
+    }),
+  ),
+});
+export type HeldParentMessage = typeof HeldParentMessage.Type;
 
-interface LeftOutUpdates {
-  readonly count: number;
-  readonly threadIds: ReadonlyArray<ThreadId>;
-}
+type LeftOutUpdates = NonNullable<HeldParentMessage["leftOut"]>;
 
 /**
  * How long held updates wait for the parent's next turn before waking it. Long
@@ -49,10 +53,11 @@ interface LeftOutUpdates {
  */
 export const HELD_PARENT_MESSAGE_MAX_WAIT = Duration.minutes(2);
 
-/** Each parent keeps at most this many held messages; the oldest go first. */
+/** Maximum number of updates in one delivery to a parent. */
 export const MAX_HELD_PER_PARENT = 50;
 /** Includes sender labels and batch framing, not just message bodies. */
 export const MAX_HELD_TEXT = 16_000;
+export const clipsHeldText = (text: string) => text.length > MAX_HELD_TEXT / 2;
 const encodeBatchIds = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 const mergeLeftOut = (
   parts: ReadonlyArray<LeftOutUpdates | undefined>,
@@ -99,7 +104,7 @@ export function shouldHoldForParent(input: {
   readonly caller: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined;
   readonly target: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "providerTurns">;
 }): boolean {
-  // File deliveries need durable intake. Held progress can be truncated or evicted.
+  // File deliveries must copy the attachments immediately.
   if (
     (input.mode ?? "auto") !== "auto" ||
     input.caller === undefined ||
@@ -125,10 +130,9 @@ export function addHeldMessage(
 ): ReadonlyArray<HeldParentMessage> {
   if (held.some((candidate) => candidate.messageId === message.messageId)) return held;
   const omitted = `[Earlier text omitted; read thread ${message.senderThreadId}.]\n`;
-  const text =
-    message.text.length > MAX_HELD_TEXT / 2
-      ? omitted + message.text.slice(-(MAX_HELD_TEXT / 2 - omitted.length))
-      : message.text;
+  const text = clipsHeldText(message.text)
+    ? omitted + message.text.slice(-(MAX_HELD_TEXT / 2 - omitted.length))
+    : message.text;
   const next: Array<HeldParentMessage> = [
     ...held,
     { ...message, senderTitle: message.senderTitle.slice(0, 120), text },
@@ -150,6 +154,21 @@ export function addHeldMessage(
     next[0] = { ...next[0]!, leftOut };
   }
   return next;
+}
+
+/** Split a burst at the existing text and count limits without evicting an accepted note. */
+export function heldBatches(messages: ReadonlyArray<HeldParentMessage>) {
+  const batches: Array<ReadonlyArray<HeldParentMessage>> = [];
+  let batch: ReadonlyArray<HeldParentMessage> = [];
+  for (const message of messages) {
+    const next = addHeldMessage(batch, message);
+    if (next.length <= batch.length) {
+      batches.push(batch);
+      batch = [message];
+    } else batch = next;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
 }
 
 /** Everything held goes in as one message, so a wake takes one delivery rather than one per update. */

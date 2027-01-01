@@ -40,6 +40,7 @@ import * as ServerConfig from "../config.ts";
 import { claudeInstructionSettingsKey } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { resolveAgentAwarenessRelayActiveThreadIds } from "../relay/AgentAwarenessRelay.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
@@ -507,6 +508,43 @@ describe("BotService", () => {
             event,
           })),
         );
+      }),
+    ),
+  );
+
+  it.effect("watched chats that a restart stopped for good are told of in one note", () =>
+    withBots({ enabled: true, list: [savedBot()] }, (harness) =>
+      Effect.gen(function* () {
+        const tracker = yield* NeedsYouTracker;
+        for (const id of ["chat-build", "chat-tests", "chat-other", "continued"])
+          harness.shells.set(id, {
+            title: id,
+            latestRunId: RunId.make(id === "continued" ? "new-run" : `${id}-run`),
+          });
+        yield* harness.bots.watch(savedBot().threadId, {
+          threadIds: ["chat-build", "chat-tests", "continued"],
+        });
+        yield* Queue.clear(harness.shellReads);
+        for (const id of ["chat-build", "continued", "chat-other", "chat-tests", "chat-tests"])
+          tracker.recordStoppedRun({
+            threadId: ThreadId.make(id),
+            runId: RunId.make(`${id}-run`),
+            reason: "setting",
+            at: yield* DateTime.now,
+          });
+        for (let reads = 0; reads < 4; reads++) yield* Queue.take(harness.shellReads);
+        yield* TestClock.adjust("1 minute");
+        expect(parseBotWake(wakeText(yield* Queue.take(harness.commands)))).toEqual(
+          ["chat-build", "chat-tests"].map((threadId) => ({
+            kind: "event",
+            threadId,
+            title: threadId,
+            event: "failed",
+            detail: "Stopped by a restart.",
+          })),
+        );
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* Queue.size(harness.commands)).toBe(0);
       }),
     ),
   );

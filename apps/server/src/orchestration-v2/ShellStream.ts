@@ -69,6 +69,7 @@ type SubagentSnapshotRow = Pick<
   | "pendingRuntimeRequest"
   | "pendingBackgroundTasks"
   | "lastVisitedAt"
+  | "pinnedMessages"
   | "hasActionableProposedPlan"
   | "linkedPullRequest"
   | "branchPullRequest"
@@ -107,6 +108,7 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
       (thread) =>
         !isProviderNativeSubagentThread(thread) ||
         isLiveSubagentShell(thread) ||
+        (thread.pinnedMessages?.length ?? 0) > 0 ||
         parents.has(thread.id) ||
         namedInWait(thread),
     );
@@ -115,7 +117,7 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
   const kept = new Set<ThreadId>();
   for (const thread of threads) {
-    // User-model history, unread markers, Discord attention and PR links are read
+    // User-model history, pinned replies, unread markers, Discord attention and PR links are read
     // across families. Keep the rows that can affect those surfaces at connect.
     if (
       thread.lineage.relationshipToParent === "subagent" &&
@@ -123,6 +125,7 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
       !namedInWait(thread) &&
       thread.createdBy !== "user" &&
       thread.lastVisitedAt == null &&
+      !thread.pinnedMessages?.length &&
       thread.status !== "failed" &&
       !(
         thread.status === "idle" &&

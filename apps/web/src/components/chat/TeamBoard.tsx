@@ -1,7 +1,7 @@
 import { useAtomMount, useAtomSet, useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import {
   teamBoardRepoLatestPostId,
   teamBoardRepositoryOf,
@@ -1052,7 +1052,7 @@ function TeamBoardComposer(props: {
     setPending(false);
     if (result._tag === "Success") {
       if (clearSent()) reply.clearSent();
-    } else if (isUnanswered(result)) {
+    } else if (isUnconfirmed(result)) {
       setError(<UnconfirmedPost environmentId={props.threadRef.environmentId} />);
     } else {
       const cause = squashAtomCommandFailure(result);

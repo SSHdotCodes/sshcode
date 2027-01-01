@@ -6,12 +6,15 @@ type Computer = { readonly environmentId: string; readonly label: string };
 
 /** Null means we have no answer, so the setting could already be saved. */
 export function settingSaveFailure(cause: unknown): string | null {
+  return commandFailureMessage(cause, "The save failed. Try reconnecting and saving again.");
+}
+
+/** A lost reply leaves the outcome unknown, even for an action that cannot be undone. */
+export function commandFailureMessage(cause: unknown, fallback: string): string | null {
   if (Cause.isCause(cause) && Cause.hasInterruptsOnly(cause)) return null;
   const error = Cause.isCause(cause) ? Cause.squash(cause) : cause;
   const sent = !(typeof error === "object" && error !== null && "notSent" in error);
-  return sent && gotNoAnswer(error)
-    ? null
-    : failureMessage(error, "The save failed. Try reconnecting and saving again.");
+  return sent && gotNoAnswer(error) ? null : failureMessage(error, fallback);
 }
 
 /** A single notice for a change, including the computers that did confirm it. */

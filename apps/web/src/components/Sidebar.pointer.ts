@@ -138,7 +138,12 @@ export class SidebarPointerSensor {
     if (event.pointerId === this.pointer.pointerId) this.cancel();
   };
   private keydown = (event: KeyboardEvent) => {
-    if (event.code === "Escape") this.cancel();
+    if (event.key !== "Escape" && event.code !== "Escape") return;
+    if (this.phase === "dragging") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    this.cancel();
   };
   private visibilityChange = () => {
     if (this.document.hidden) this.cancel();

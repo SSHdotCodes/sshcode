@@ -5,10 +5,7 @@ import {
   findPromptLinkPullRequestThread,
   resolvePromptLinkModelSelection,
 } from "@t3tools/client-runtime/prompt-links";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   type NewThreadLink,
@@ -35,7 +32,6 @@ import { sortScopedProjectsForSidebar } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { SidebarInset } from "../ui/sidebar";
-import { stackedThreadToast, toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { placeLinkedPrompt, warnAboutHiddenCharacters } from "./linkedPrompt";
 
@@ -184,16 +180,9 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
       },
     });
     if (result._tag === "Failure") {
-      if (!isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Clone failed",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
-        );
-      }
+      toastCommandFailure(result, "Clone failed", {
+        unconfirmed: "Check the project list before cloning again.",
+      });
       setState({ status: "missing-repository", repository });
       return;
     }

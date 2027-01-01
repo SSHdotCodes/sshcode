@@ -5,12 +5,7 @@ import { assert, it } from "@effect/vitest";
 
 const REPO_ROOT = NodePath.resolve(import.meta.dirname, "../../../..");
 
-/**
- * Single source of truth for the Link source files/folders that must NEVER import from guest
- * sharing (server `apps/server/src/guestSharing/**` or client guest-sharing screens/hooks), so
- * the public merge can reuse the exact same list.
- */
-export const LINK_WITHOUT_GUEST_SHARING_TARGETS = [
+export const LINK_TARGETS = [
   { kind: "dir", path: "apps/server/src/link" },
   { kind: "glob", dir: "apps/server/src/orchestration-v2", pattern: /^RemoteLink.*\.ts$/u },
   { kind: "file", path: "apps/server/src/orchestration-v2/ThreadLinks.ts" },
@@ -65,7 +60,7 @@ function resolveTargetFiles(): {
 } {
   const found = new Set<string>();
   const emptyTargets: string[] = [];
-  for (const target of LINK_WITHOUT_GUEST_SHARING_TARGETS) {
+  for (const target of LINK_TARGETS) {
     let matched = 0;
     if (target.kind === "file") {
       const abs = NodePath.join(REPO_ROOT, target.path);
@@ -120,20 +115,11 @@ function extractImportSpecifiers(source: string): ReadonlyArray<string> {
   return specifiers;
 }
 
-const FORBIDDEN_IMPORT_PATTERNS = [
-  /(?:^|\/)guestSharing(?:\/|$)/u,
-  /(?:^|\/)GuestSharingPanel(?:\.tsx?)?$/u,
-  /(?:^|\/)GuestSharingSection(?:\.tsx?)?$/u,
-  /(?:^|\/)useGuestSharingState(?:\.tsx?)?$/u,
-  /(?:^|\/)guestSharing\.test-fixtures(?:\.tsx?)?$/u,
-] as const;
-
-const isForbiddenGuestSharingImport = (specifier: string, resolvedRepoPath?: string): boolean => {
-  const candidates = resolvedRepoPath === undefined ? [specifier] : [specifier, resolvedRepoPath];
-  return candidates.some((candidate) =>
-    FORBIDDEN_IMPORT_PATTERNS.some((pattern) => pattern.test(candidate)),
+const isForbiddenImport = (specifier: string, resolvedRepoPath?: string) =>
+  [specifier, resolvedRepoPath].some(
+    (candidate) =>
+      candidate !== undefined && /(?:^|\/)(?:use)?guest(?!Prompt\b)[^/]*(?:\/|$)/iu.test(candidate),
   );
-};
 
 function resolveRelativePath(fromRelPath: string, specifier: string): string | undefined {
   if (!specifier.startsWith(".")) return undefined;
@@ -153,12 +139,12 @@ function resolveRelativePath(fromRelPath: string, specifier: string): string | u
   return NodePath.relative(REPO_ROOT, base).replace(/\\/gu, "/");
 }
 
-it("Link production modules never import from guest sharing", () => {
+it("Link production modules are independent of invitation screens", () => {
   const { files, emptyTargets } = resolveTargetFiles();
   assert.deepEqual(
     emptyTargets,
     [],
-    `Every entry in LINK_WITHOUT_GUEST_SHARING_TARGETS must match at least one production file; unmatched: ${emptyTargets.join(", ")}`,
+    `Every entry in LINK_TARGETS must match at least one production file; unmatched: ${emptyTargets.join(", ")}`,
   );
   assert.isAbove(files.length, 10);
 
@@ -167,20 +153,19 @@ it("Link production modules never import from guest sharing", () => {
     const source = NodeFS.readFileSync(NodePath.join(REPO_ROOT, relPath), "utf8");
     for (const specifier of extractImportSpecifiers(source)) {
       const resolved = resolveRelativePath(relPath, specifier);
-      if (isForbiddenGuestSharingImport(specifier, resolved)) {
+      if (isForbiddenImport(specifier, resolved)) {
         violations.push(`${relPath} imports "${specifier}"`);
       }
     }
-    // Client Link screens also must not call guest-sharing RPCs directly.
     if (relPath.startsWith("apps/web/") || relPath.startsWith("apps/mobile/")) {
-      if (/\b(?:guestSharingCommand|guestSharingState)\b/u.test(source)) {
-        violations.push(`${relPath} references guestSharingCommand/guestSharingState`);
+      if (/\bguest\w*(?:Command|State)\b/u.test(source)) {
+        violations.push(`${relPath} directly accesses invitation state`);
       }
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `Link code must not depend on guest sharing:\n${violations.join("\n")}`,
+    `Unexpected dependencies in Link code:\n${violations.join("\n")}`,
   );
 });

@@ -8,6 +8,7 @@ import {
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
+  type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2NotificationSource,
   type OrchestrationV2PendingBackgroundTask,
@@ -21,6 +22,11 @@ import {
   type ThreadId,
   type RunId,
 } from "@t3tools/contracts";
+import { formatComingTime } from "@t3tools/shared/dayTime";
+import {
+  connectionWorkStatus,
+  type EnvironmentConnectionPhase,
+} from "../connection/presentation.ts";
 import {
   backgroundWorkHoldsCompletion,
   DELEGATED_COMPLETION_TASK_ID,
@@ -496,9 +502,12 @@ function joinWithAnd(parts: ReadonlyArray<string>): string {
 }
 
 /** A held message's queued date is stable, so it needs no ticking clock. */
-export function formatPendingBackgroundWorkItem(item: PendingBackgroundWorkItem): string {
+export function formatPendingBackgroundWorkItem(
+  item: PendingBackgroundWorkItem,
+  formatClockTime?: ClockTimeFormatter,
+): string {
   if (item.usageLimitPause !== undefined)
-    return `${item.label} · ${subagentUsageLimitStatusLine(item.usageLimitPause)}`;
+    return `${item.label} · ${subagentUsageLimitStatusLine(item.usageLimitPause, formatClockTime)}`;
   if (item.held === undefined) return item.label;
   // @effect-diagnostics-next-line globalDate:off -- Locale formatting at the client presentation boundary.
   const date = new Date(item.held.since).toLocaleDateString([], {
@@ -515,7 +524,11 @@ export function formatPendingBackgroundWorkItem(item: PendingBackgroundWorkItem)
  */
 export function presentPendingBackgroundWork(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
-  options?: { readonly leadWorking?: boolean; readonly timeZone?: string },
+  options?: {
+    readonly leadWorking?: boolean;
+    readonly timeZone?: string;
+    readonly formatClockTime?: ClockTimeFormatter;
+  },
 ): PendingBackgroundWorkPresentation | null {
   const leadWorking = options?.leadWorking === true;
   if (tasks.length === 0) return null;
@@ -533,12 +546,18 @@ export function presentPendingBackgroundWork(
       const wakeAt = task.kind === "background_task" ? task.wakeAt : undefined;
       const wakeAtMs = wakeAt === undefined ? NaN : Date.parse(wakeAt);
       const wakeTime = Number.isFinite(wakeAtMs)
-        ? new Intl.DateTimeFormat(undefined, {
-            hour: "numeric",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: options?.timeZone,
-          }).format(wakeAtMs)
+        ? formatComingTime(
+            wakeAtMs,
+            // @effect-diagnostics-next-line globalDate:off -- Only names the day, so it needs no ticking clock.
+            Date.now(),
+            new Intl.DateTimeFormat(undefined, {
+              hour: "numeric",
+              minute: "2-digit",
+              hour12: true,
+              timeZone: options?.timeZone,
+            }).format,
+            options?.timeZone,
+          )
         : undefined;
       const kind = wakeTime === undefined ? task.kind : "timer";
       const description = task.description?.trim();
@@ -573,7 +592,12 @@ export function presentPendingBackgroundWork(
     if (only.taskId === DELEGATED_COMPLETION_TASK_ID)
       return { title: only.label, items, waiting, running };
     if (only.held !== undefined || only.usageLimitPause !== undefined)
-      return { title: formatPendingBackgroundWorkItem(only), items, waiting, running };
+      return {
+        title: formatPendingBackgroundWorkItem(only, options?.formatClockTime),
+        items,
+        waiting,
+        running,
+      };
     if (only.wakeTime !== undefined) {
       const title = leadWorking ? "1 timer running" : "Waiting on a timer";
       return { title: `${title} · ${only.wakeTime}`, items, waiting, running };
@@ -690,9 +714,11 @@ export function monitorReport(
 export function activeSubagentProgress(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   formatClockTime?: ClockTimeFormatter,
+  phases?: ReadonlyMap<EnvironmentId, EnvironmentConnectionPhase>,
 ) {
   const pauses: OrchestrationV2UsageLimitPause[] = [];
   let running = 0;
+  let unreachable = 0;
   let held = 0;
   let done = 0;
   let failed = 0;
@@ -708,10 +734,14 @@ export function activeSubagentProgress(
       pauses.push(task.usageLimitPause);
       continue;
     }
-    running++;
     done += task.finishedSiblingCount ?? 0;
     failed += task.failedSiblingCount ?? 0;
     stopped += task.stoppedSiblingCount ?? 0;
+    if (task.remoteEnvironmentId && connectionWorkStatus(phases?.get(task.remoteEnvironmentId))) {
+      unreachable++;
+      continue;
+    }
+    running++;
     if (task.startedAt && (!oldest || task.startedAt < oldest)) oldest = task.startedAt;
   }
   const issues = [failed && `${failed} failed`, stopped && `${stopped} stopped`]
@@ -723,7 +753,17 @@ export function activeSubagentProgress(
     held > 0 && running === 0 && pausedLine === null
       ? `${held} ${held === 1 ? "message" : "messages"} held`
       : null;
-  return { running, done, oldest, issues, outcomes, paused: pauses.length, pausedLine, heldLine };
+  return {
+    running,
+    unreachable,
+    done,
+    oldest,
+    issues,
+    outcomes,
+    paused: pauses.length,
+    pausedLine,
+    heldLine,
+  };
 }
 
 /**
@@ -734,6 +774,7 @@ export function waitingChatProgress(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
   nowMs: number,
   formatClockTime?: ClockTimeFormatter,
+  phases?: ReadonlyMap<EnvironmentId, EnvironmentConnectionPhase>,
 ) {
   const age = (at: string | undefined) => {
     const elapsed = at ? nowMs - Date.parse(at) : NaN;
@@ -751,28 +792,37 @@ export function waitingChatProgress(
     )
       monitor = task;
   }
-  const { running, done, oldest, issues, outcomes, paused, pausedLine, heldLine } =
-    activeSubagentProgress(tasks, formatClockTime);
-  if (!running && !paused && !heldLine && !monitor) return null;
+  const { running, unreachable, done, oldest, issues, outcomes, paused, pausedLine, heldLine } =
+    activeSubagentProgress(tasks, formatClockTime, phases);
+  if (!running && !unreachable && !paused && !heldLine && !monitor) return null;
   const oldestAge = age(oldest);
   const elapsed = oldestAge === "0m" ? "" : oldestAge;
   const active = `${running} ${running === 1 ? "subagent" : "subagents"} running`;
   // The team in a few words, for a narrow row that adds `elapsed` itself.
-  const label = !running
-    ? paused
-      ? `${paused} ${paused === 1 ? "subagent" : "subagents"} paused`
-      : heldLine
-    : issues || paused
-      ? [issues, paused && `${paused} paused`, `${running} running`].filter(Boolean).join(" · ")
-      : done
-        ? `${done}/${running + done} subagents done`
-        : active;
+  const away = unreachable
+    ? `${unreachable}${running ? "" : unreachable === 1 ? " subagent" : " subagents"} unreachable`
+    : null;
+  const label =
+    !running && !away
+      ? paused
+        ? `${paused} ${paused === 1 ? "subagent" : "subagents"} paused`
+        : heldLine
+      : issues || paused || away
+        ? [issues, away, paused && `${paused} paused`, running && `${running} running`]
+            .filter(Boolean)
+            .join(" · ")
+        : done
+          ? `${done}/${running + done} subagents done`
+          : active;
   const duration = elapsed ? ` · ${running > 1 ? "longest " : ""}${elapsed}` : "";
-  const team = !running
-    ? (pausedLine ?? heldLine)
-    : issues || paused
-      ? [outcomes, active + duration, pausedLine].filter(Boolean).join(" · ")
-      : label + duration;
+  const team =
+    !running && !away
+      ? (pausedLine ?? heldLine)
+      : issues || paused || away
+        ? [outcomes, away, running && active + duration, pausedLine, heldLine]
+            .filter(Boolean)
+            .join(" · ")
+        : label + duration;
   let detail = "";
   let watching: string | null = null;
   if (monitor) {

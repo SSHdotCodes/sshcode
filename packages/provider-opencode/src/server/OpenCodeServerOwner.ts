@@ -38,6 +38,8 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
   readonly directory: string;
   readonly serverPassword?: string;
   readonly environment?: NodeJS.ProcessEnv | Effect.Effect<NodeJS.ProcessEnv>;
+  /** Checked while acquiring the server, so two arrivals cannot retire each other's replacement. */
+  readonly programMoved?: Effect.Effect<boolean>;
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
 }) {
   const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
@@ -102,6 +104,19 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
     );
   });
 
+  const retireCurrent = Effect.gen(function* () {
+    const server = state.server;
+    if (server === null) return;
+    if (state.borrowers === 0 || state.serverScope === null) {
+      yield* closeServer(server);
+      return;
+    }
+    retired.set(server, { scope: state.serverScope, borrowers: state.borrowers });
+    state.server = null;
+    state.serverScope = null;
+    state.borrowers = 0;
+  });
+
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
       if (closed) {
@@ -111,6 +126,8 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
         });
       }
       yield* cancelIdleClose();
+      if (state.server !== null && input.programMoved && (yield* input.programMoved))
+        yield* retireCurrent;
       if (state.server !== null) {
         if (yield* state.server.isRunning) {
           state.borrowers += 1;
@@ -186,21 +203,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
       }),
     );
 
-  const retire = mutex.withPermit(
-    Effect.gen(function* () {
-      yield* cancelIdleClose();
-      const server = state.server;
-      if (server === null) return;
-      if (state.borrowers === 0 || state.serverScope === null) {
-        yield* closeServer(server);
-        return;
-      }
-      retired.set(server, { scope: state.serverScope, borrowers: state.borrowers });
-      state.server = null;
-      state.serverScope = null;
-      state.borrowers = 0;
-    }),
-  );
+  const retire = mutex.withPermit(cancelIdleClose().pipe(Effect.andThen(retireCurrent)));
 
   // Settings replace the instance scope while chat scopes can still own this server
   // or an earlier one. Each last borrower closes its server through releaseServer.

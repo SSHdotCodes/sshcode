@@ -54,7 +54,6 @@ const CHAT_NOT_ON_PHONE = {
 export function threadUnavailablePresentation(input: {
   readonly environmentLabel: string | null;
   readonly runtime: {
-    readonly resting?: boolean;
     readonly connectionState: EnvironmentConnectionPhase;
     readonly connectionError: string | null;
   } | null;

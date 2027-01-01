@@ -5,7 +5,8 @@ import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
 import { CheckIcon } from "lucide-react";
 import { useMemo, useState } from "react";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import {
   type AcpRegistrySearchAgent,
   AuthProvidersManageScope,
@@ -349,12 +350,17 @@ export function AddProviderInstanceDialog({
       instance: nextInstance,
     });
     if (result._tag === "Failure") {
-      const error = squashAtomCommandFailure(result);
       setIsSaving(false);
-      toastManager.add({
-        type: "error",
-        title: "Could not add provider instance",
-        description: error instanceof Error ? error.message : "The settings update failed.",
+      if (isUnanswered(result)) {
+        // A late snapshot containing this instance must not suggest a second, unused ID.
+        setIdentityByDriver((existing) => {
+          const current = existing[driver] ?? defaultIdentity;
+          if (current.label !== label || current.instanceIdOverride !== null) return existing;
+          return { ...existing, [driver]: { ...current, instanceIdOverride: instanceId } };
+        });
+      }
+      toastCommandFailure(result, "Could not add provider instance", {
+        unconfirmed: "Check the provider list before adding another instance.",
       });
       return;
     }

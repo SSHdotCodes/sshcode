@@ -976,12 +976,16 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const showIdleWait = (working: number) =>
+  const showIdleWait = (working: number | null) =>
     Ref.get(updateStateRef).pipe(
       Effect.flatMap((state) =>
-        state.installWhenIdle?.working === working
+        state.installWhenIdle !== undefined &&
+        (state.installWhenIdle.counting ? null : state.installWhenIdle.working) === working
           ? Effect.void
-          : setState({ ...state, installWhenIdle: { working } }),
+          : setState({
+              ...state,
+              installWhenIdle: working === null ? { working: 0, counting: true } : { working },
+            }),
       ),
     );
 
@@ -1018,7 +1022,10 @@ export const make = Effect.gen(function* () {
         const idle = Option.isSome(working) && working.value === 0;
         const silent = !counted && ++unknown >= IDLE_INSTALL_UNKNOWN_POLLS;
         const waited = (yield* Clock.currentTimeMillis) - startedAt;
-        if (!idle && !silent && waited < Duration.toMillis(IDLE_INSTALL_CAP)) continue;
+        if (!idle && !silent && waited < Duration.toMillis(IDLE_INSTALL_CAP)) {
+          if (Option.isNone(working)) yield* showIdleWait(null);
+          continue;
+        }
 
         const { downloadedVersion } = yield* Ref.get(updateStateRef);
         if (downloadedVersion === null) break;
@@ -1029,8 +1036,8 @@ export const make = Effect.gen(function* () {
           installDownloadedUpdate(downloadedVersion, true),
         );
         if ("waitingForWorkflow" in result && result.waitingForWorkflow) {
-          // Without a chat count there was no wait to display or cancel yet.
-          if (!counted) yield* showIdleWait(0);
+          // Saving, rather than the chat count, now holds up the install.
+          if (Option.isNone(working)) yield* showIdleWait(0);
           continue;
         }
         if (!idle)
@@ -1066,7 +1073,7 @@ export const make = Effect.gen(function* () {
       return { accepted, completed, state: next };
     }
     // None is unknown: wait as for working chats until a count or a few silent polls.
-    if (Option.isSome(working)) yield* showIdleWait(working.value);
+    yield* showIdleWait(Option.getOrNull(working));
     const startedAt = yield* Clock.currentTimeMillis;
     yield* FiberHandle.run(idleInstall, waitForIdleThenInstall(startedAt, Option.isSome(working)), {
       onlyIfMissing: true,
@@ -1075,40 +1082,30 @@ export const make = Effect.gen(function* () {
   }).pipe(Effect.withSpan("desktop.updates.installWhenIdle"));
 
   const startUpdatePollers: Effect.Effect<void, never, Scope.Scope> = Effect.gen(function* () {
-    yield* Effect.sleep(AUTO_UPDATE_STARTUP_DELAY).pipe(
-      Effect.andThen(checkForUpdates("startup")),
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.void;
-        }
-        const error = new DesktopUpdatePollerError({ poller: "startup", cause });
-        return logUpdaterError(error.message, {
-          errorTag: error._tag,
-          cause: describeUpdateErrorCause(error.cause),
-          poller: error.poller,
-        });
-      }),
-      Effect.forkScoped,
-    );
     // Not while an install waits for idle chats: a newer release would replace the
     // downloaded one, and the promised install would find nothing to install.
-    const poll = isWaitingForIdle.pipe(
-      Effect.flatMap((waiting) => (waiting ? Effect.succeed(false) : checkForUpdates("poll"))),
+    // One that breaks, as when a window closes while it is told, must not end the later ones.
+    const poll = (poller: "startup" | "poll") =>
+      isWaitingForIdle.pipe(
+        Effect.flatMap((waiting) => (waiting ? Effect.succeed(false) : checkForUpdates(poller))),
+        Effect.asVoid,
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+          const error = new DesktopUpdatePollerError({ poller, cause });
+          return logUpdaterError(error.message, {
+            errorTag: error._tag,
+            cause: describeUpdateErrorCause(error.cause),
+            poller: error.poller,
+          });
+        }),
+      );
+    yield* Effect.sleep(AUTO_UPDATE_STARTUP_DELAY).pipe(
+      Effect.andThen(poll("startup")),
+      Effect.forkScoped,
     );
     yield* Effect.sleep(AUTO_UPDATE_POLL_INTERVAL).pipe(
-      Effect.andThen(poll),
+      Effect.andThen(poll("poll")),
       Effect.forever,
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.void;
-        }
-        const error = new DesktopUpdatePollerError({ poller: "poll", cause });
-        return logUpdaterError(error.message, {
-          errorTag: error._tag,
-          cause: describeUpdateErrorCause(error.cause),
-          poller: error.poller,
-        });
-      }),
       Effect.forkScoped,
     );
   }).pipe(Effect.withSpan("desktop.updates.startPollers"));

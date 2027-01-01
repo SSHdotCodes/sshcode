@@ -343,10 +343,10 @@ describe("a send that never settles", () => {
   });
 });
 
-describe("waking a resting host before a send", () => {
-  it("gives up at the send deadline when the host never wakes", async () => {
-    const wake = deferredResult<void>();
-    const settled = settleWithin(wake.promise, SEND_DEADLINE_MS);
+describe("a step before a send", () => {
+  it("gives up at the send deadline when a step never finishes", async () => {
+    const step = deferredResult<void>();
+    const settled = settleWithin(step.promise, SEND_DEADLINE_MS);
     await vi.advanceTimersByTimeAsync(SEND_DEADLINE_MS);
     const result = await settled;
     expect(result._tag === "Failure" && Cause.squash(result.cause)).toBeInstanceOf(
@@ -354,10 +354,10 @@ describe("waking a resting host before a send", () => {
     );
   });
 
-  it("passes a wake through as it settles", async () => {
-    const wake = deferredResult<void>();
-    const settled = settleWithin(wake.promise, SEND_DEADLINE_MS);
-    wake.resolve(AsyncResult.success(undefined));
+  it("passes the step through as it settles", async () => {
+    const step = deferredResult<void>();
+    const settled = settleWithin(step.promise, SEND_DEADLINE_MS);
+    step.resolve(AsyncResult.success(undefined));
     expect((await settled)._tag).toBe("Success");
   });
 });

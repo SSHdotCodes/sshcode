@@ -63,7 +63,9 @@ export function CustomSnoozeDialog() {
               setError(
                 mode === "date"
                   ? "Choose a valid date and time in the future."
-                  : "Enter a positive duration.",
+                  : Number(amount) > 0
+                    ? "Choose a shorter time."
+                    : "Enter a time above zero.",
               );
               return;
             }

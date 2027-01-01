@@ -14,10 +14,7 @@ import {
   botMemoryDayLabel,
   botsOffNote,
 } from "@t3tools/client-runtime/state/bots";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import {
   BOT_MEMORY_ENTRY_MAX,
   AuthOrchestrationOperateScope,
@@ -42,7 +39,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useState, type ReactElement } from "react";
 
 import { useKeptKeys, useKeptState } from "../../hooks/useKeptState";
-import { useNowMinute } from "../../hooks/useNowMinute";
+import { useLocalYear, useNowMinute } from "../../hooks/useNowMinute";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
@@ -62,7 +59,6 @@ import { Button } from "../ui/button";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar } from "./BotAvatar";
 import { BotModelPicker } from "./BotModelPicker";
@@ -257,6 +253,7 @@ export function BotInfoPanel(
       environmentId,
       { type: "update", botId: bot.id, ...patch },
       `Couldn't save ${bot.name}`,
+      "Couldn't save the bot",
     );
   return (
     <ThreadDetailsCard
@@ -418,6 +415,7 @@ export function BotMemoryRow(props: {
   readonly canEdit: boolean;
 }) {
   const entry = typeof props.entry === "string" ? null : props.entry;
+  const year = useLocalYear();
   const id = typeof props.entry === "string" ? props.entry : props.entry.id;
   const runBotCommand = useBotCommand();
   const [editing, setEditing] = useKeptState<{ original: string; text: string } | null>(
@@ -523,9 +521,7 @@ export function BotMemoryRow(props: {
     >
       <div className="min-w-0 flex-1">
         <p className="whitespace-pre-wrap break-words text-sm text-foreground/85">{entry.text}</p>
-        <p className="text-2xs text-muted-foreground">
-          {botMemoryDayLabel(entry.at, new Date().getFullYear())}
-        </p>
+        <p className="text-2xs text-muted-foreground">{botMemoryDayLabel(entry.at, year)}</p>
       </div>
       <div className="flex shrink-0 gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:opacity-100 motion-reduce:transition-none">
         <ThreadDetailsControl
@@ -659,16 +655,9 @@ function BotRoutinesSection(props: {
       input: { id: task.id, enabled },
     });
     setBusyTaskId(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Couldn't update the routine",
-          description: error instanceof Error ? error.message : "Try again.",
-        }),
-      );
-    }
+    toastCommandFailure(result, "Couldn't update the routine", {
+      unconfirmed: "Check the routine before trying again.",
+    });
   };
   return (
     <ThreadDetailsSection headingId="bot-info-routines" title={BOT_INFO_SECTIONS.routines}>

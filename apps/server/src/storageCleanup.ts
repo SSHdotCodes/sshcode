@@ -6,7 +6,6 @@ import {
   ProviderSessionId,
   StorageMaintenanceError,
   OrchestrationV2AppThreadJson,
-  OrchestrationV2ProviderSessionJson,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -45,15 +44,17 @@ import * as SideChatService from "./sideChat/SideChatService.ts";
 import * as ChatTemp from "./provider/ChatTemp.ts";
 import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementService.ts";
 import { forkParked, forkParkedChore } from "./serverActivation.ts";
-import { keptWorktreePath } from "./git/keptWorktreePath.ts";
+import * as WorktreeChecks from "./git/worktreeChecks.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import { logFailureStreak } from "./failureStreak.ts";
 import * as ExecutionResources from "./execution/ExecutionResources.ts";
 import {
   isFilesystemRoot,
@@ -62,7 +63,14 @@ import {
   realWorktreesDirectory,
   WARM_WORKTREES_DIRECTORY,
 } from "./worktreesDirectory.ts";
+import {
+  checkFolderMounts,
+  FolderStays,
+  openFolders,
+  prepareCheckoutRemoval,
+} from "./workspace/folderRemoval.ts";
 import { cleanGitLeftovers } from "./retention/gitLeftovers.ts";
+import { clearUnfinishedCheckouts } from "./retention/unfinishedCheckouts.ts";
 import { intervalPassed } from "./scheduling/Scheduler.ts";
 import { branchNameFromHeadRef } from "./vcs/gitRefs.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -71,6 +79,7 @@ import { resolveDeepestRealPath } from "./workspace/WorkspaceScope.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as WarmWorktreePool from "./project/WarmWorktreePool.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatStorageBytes } from "@t3tools/shared/storageUsage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -79,30 +88,16 @@ import { databaseStoragePreview, reclaimDatabaseSpace } from "./storageDatabase.
 const decodeCleanupThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJson),
 );
-const decodeCleanupSession = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderSessionJson),
+// Only what the cleanup asks, so a session written by another build still counts.
+const decodeCleanupSession = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ cwd: Schema.NonEmptyString })),
 );
-
 const DAY_MS = 86_400_000;
 // After a settle, the project's settle script needs time to open its
 // terminal, which then protects the worktree.
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
-// What Git keeps in its directory while an operation is paused. Status can be clean meanwhile,
-// with local edits only in the operation's autostash.
-const PAUSED_OPERATION_STATES = [
-  "rebase-merge",
-  "rebase-apply",
-  "MERGE_HEAD",
-  "MERGE_AUTOSTASH",
-  "CHERRY_PICK_HEAD",
-  "REVERT_HEAD",
-  // Holds the rest of a multi-commit pick or revert after `git commit` ends a conflict.
-  "sequencer",
-  "BISECT_LOG",
-];
-
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
 const isGitCommandError = Schema.is(GitCommandError);
@@ -343,6 +338,10 @@ const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const terminals = yield* TerminalManager.TerminalManager;
   const ownership = yield* ExecutionResources.ExecutionResources;
+  // terminal.cleanup can fail before endLeft runs. These programs outlive their agent session.
+  const leftRunning = ((yield* AgentScope).left ?? Effect.succeed([])).pipe(
+    Effect.map((records) => new Set(records.map(({ threadId }) => threadId))),
+  );
   const ownsCwd = (directory: string) =>
     ownership
       .query({ directory, pinsOnly: true })
@@ -384,26 +383,33 @@ const make = Effect.gen(function* () {
     liveTerminals.set(terminal.threadId, threadTerminals);
   };
 
-  const isWindows = yield* HostProcess.isWindows;
-  const pathKey = (target: string) => {
-    const resolved = path.resolve(target);
-    return isWindows ? resolved.toLowerCase() : resolved;
-  };
-  const inside = (root: string, target: string) => {
-    const relative = path.relative(pathKey(root), pathKey(target));
-    return (
-      relative !== "" &&
-      relative !== ".." &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative)
-    );
-  };
+  const { pathKey, inside, checkoutBlocked, keptPath, localChangesReason, worktreeInsideReason } =
+    yield* WorktreeChecks.make;
   // A missing package may still live under a symlinked checkout. Keep network
   // paths lexical so checking a binding never authenticates to a Windows share.
   const localFolder = (folder: string) =>
     isUncPath(folder)
       ? Effect.succeed(folder)
       : resolveDeepestRealPath(folder, path).pipe(Effect.map((real) => real ?? folder));
+  // A runtime can outlive its turn. Its primary key is independent of the JSON, so an
+  // unreadable old record can be ignored only after we know its runtime is gone.
+  const hasOpenAgent = Effect.fnUntraced(function* (worktree: string, canonical: string) {
+    const rows = yield* sql<{ provider_session_id: string; payload_json: string }>`
+      SELECT provider_session_id, payload_json FROM orchestration_v2_projection_provider_sessions
+      WHERE status != 'stopped'
+    `;
+    for (const row of rows) {
+      if (!(yield* providerSessions.isLive(ProviderSessionId.make(row.provider_session_id))))
+        continue;
+      const session = decodeCleanupSession(row.payload_json);
+      if (Option.isNone(session)) return true;
+      const cwd = path.resolve(session.value.cwd);
+      if (cwd === worktree || inside(worktree, cwd)) return true;
+      const real = yield* localFolder(cwd);
+      if (real === canonical || inside(canonical, real)) return true;
+    }
+    return false;
+  });
   const hasTerminal = (worktreePath: string) =>
     [...liveTerminals.values()]
       .flatMap((entries) => [...entries.values()])
@@ -620,186 +626,11 @@ const make = Effect.gen(function* () {
     }
   });
 
-  // Reftable repositories store a single stopped pick or revert as a ref, with no file.
-  const pausedOperationRef = Effect.fn("StorageCleanup.pausedOperationRef")(function* (
-    cwd: string,
-  ) {
-    for (const ref of ["CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
-      const result = yield* git.execute({
-        operation: "StorageCleanup.pausedOperationRef",
-        cwd,
-        args: ["show-ref", "--exists", ref],
-        allowNonZeroExit: true,
-      });
-      // Exit code 2 means the ref is missing. Keep the worktree on any other failure.
-      if (result.exitCode !== 2) return true;
-    }
-    return false;
-  });
-
-  // Whether a checkout is busy or no longer on the expected branch. Two small Git reads,
-  // since every worktree in a sweep is asked; statusDetailsLocal also diffs and
-  // counts.
-  const checkoutBlocked = Effect.fn("StorageCleanup.checkoutBlocked")(function* (
-    cwd: string,
-    // Nested worktrees and Review storage have no expected branch from a chat.
-    branch?: string | null,
-  ) {
-    const failure = (detail: string) =>
-      new GitCommandError({
-        operation: "StorageCleanup.checkoutBlocked",
-        command: "git",
-        cwd,
-        detail,
-      });
-    // Null when cwd is not a repository, or is gone. Git's own messages are
-    // matched, so they must not be translated.
-    const read = Effect.fnUntraced(function* (args: string[], allowedExitCode?: number) {
-      const result = yield* git
-        .execute({
-          operation: "StorageCleanup.checkoutBlocked",
-          cwd,
-          args,
-          env: { LC_ALL: "C" },
-          allowNonZeroExit: true,
-        })
-        .pipe(
-          Effect.catch((error) =>
-            Effect.flatMap(fs.exists(cwd), (exists) =>
-              exists ? Effect.fail(error) : Effect.succeed(null),
-            ),
-          ),
-        );
-      if (result === null) return null;
-      if (result.exitCode === 0 || result.exitCode === allowedExitCode) return result;
-      // Newer Git reports a broken worktree link as an invalid gitfile, not "not a git repository".
-      const stderr = result.stderr.toLowerCase();
-      if (
-        stderr.includes("not a git repository") ||
-        stderr.includes("gitfile does not point to a valid repository")
-      )
-        return null;
-      return yield* failure(
-        result.stderr.trim().split(/\r?\n/)[0]?.slice(0, 1000) || "command failed",
-      );
-    });
-    // Git refuses to remove a locked worktree or one with submodules, but does
-    // not check either condition when removing the checkout that contains it.
-    const markers =
-      branch === undefined
-        ? [...PAUSED_OPERATION_STATES, "locked", "modules"]
-        : PAUSED_OPERATION_STATES;
-    const paths = yield* read([
-      "rev-parse",
-      "--git-path",
-      "index",
-      "--git-path",
-      "reftable",
-      ...markers.flatMap((name) => ["--git-path", name]),
-    ]);
-    if (paths === null) return true;
-    const [index, reftable, ...states] = paths.stdout.trimEnd().split(/\r?\n/);
-    if (!index || !reftable || states.length !== markers.length) return true;
-    // Another Git process is writing to this checkout.
-    if (yield* fs.exists(`${path.resolve(cwd, index)}.lock`))
-      return yield* failure(
-        "Git index is locked. Status will resume when the index lock is removed.",
-      );
-    for (const state of states) {
-      if (yield* fs.exists(path.resolve(cwd, state))) return true;
-    }
-    if ((yield* fs.exists(path.resolve(cwd, reftable))) && (yield* pausedOperationRef(cwd)))
-      return true;
-    if (branch === undefined) return false;
-    // Exits 1 for a detached HEAD. Reads the full ref name, which is never
-    // shortened to "heads/<branch>" when a tag shares the branch name.
-    const head = yield* read(["symbolic-ref", "--quiet", "HEAD"], 1);
-    if (head === null) return true;
-    const ref = head.exitCode === 0 ? head.stdout.trim() : "";
-    const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length).trim() : null;
-    // Status output writes a detached HEAD as "(detached)", so a branch named
-    // with a leading "(" has always been read as one.
-    return (name?.startsWith("(") ? null : name) !== branch;
-  });
-
-  const keptPath = (cwd: string, settings: ServerSettings) =>
-    keptWorktreePath(cwd, settings.storageCleanup.keptPaths).pipe(
-      Effect.provideService(Path.Path, path),
-    );
-
-  const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
-    cwd: string,
-    rules: WorktreeCleanupRules,
-  ) {
-    const status = yield* git.execute({
-      operation: "StorageCleanup.localChanges",
-      cwd,
-      args: [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignore-submodules=none",
-        rules.worktreeKeepWhen === "tracked-changes"
-          ? "--untracked-files=no"
-          : "--untracked-files=all",
-      ],
-      maxOutputBytes: 64 * 1024,
-    });
-    if (status.stdoutTruncated) return "it has too many local changes to check";
-    const records = status.stdout.split("\0").filter(Boolean);
-    let count = 0;
-    for (let i = 0; i < records.length; i++) {
-      count++;
-      if (/^[RC]|^.[RC]/.test(records[i]!)) i++;
-    }
-    if (count > 0) return `has uncommitted changes (${count} ${count === 1 ? "file" : "files"})`;
-    if (rules.worktreeKeepWhen !== "any-local-files") return null;
-    const ignored = yield* git.execute({
-      operation: "StorageCleanup.ignoredFiles",
-      cwd,
-      args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-      maxOutputBytes: 64 * 1024,
-    });
-    if (ignored.stdoutTruncated) return "it has too many ignored files to check";
-    const file = ignored.stdout
-      .split("\0")
-      .find((entry) => entry !== "" && !/(^|\/)node_modules\/$/.test(entry));
-    return file === undefined ? null : `has ignored files (${file})`;
-  });
-
-  // Git says nothing of a worktree in an ignored folder, such as the one Claude gives a subagent,
-  // and would remove it with this one.
-  const worktreeInsideReason = Effect.fn("StorageCleanup.worktreeInsideReason")(function* (
-    cwd: string,
-    rules: WorktreeCleanupRules,
-    serverSettings: ServerSettings,
-  ) {
-    const root = yield* fs.realPath(cwd);
-    for (const folder of yield* git.listWorktreePaths(cwd)) {
-      const realFolder = yield* fs.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
-      const candidate = inside(root, realFolder)
-        ? realFolder
-        : inside(root, folder)
-          ? folder
-          : null;
-      if (candidate === null) continue;
-      const nested = `a Git worktree inside it (${path.relative(root, candidate)})`;
-      if (yield* checkoutBlocked(candidate))
-        return `${nested} is locked, has submodules or has a paused Git operation`;
-      if (yield* keptPath(candidate, serverSettings)) return `${nested} contains a kept file`;
-      const reason =
-        (yield* git.countLooseCommits({ cwd: candidate })) > 0
-          ? "has commits on no branch"
-          : yield* localChangesReason(candidate, rules);
-      if (reason !== null) return `${nested} ${reason}`;
-    }
-    return null;
-  });
-
   const cleanupGit = Effect.fn("StorageCleanup.cleanupGit")(function* (
     cwd: string,
     args: string[],
     command: string,
+    finish?: Awaited<ReturnType<typeof prepareCheckoutRemoval>>,
   ) {
     const result = yield* git.execute({
       operation: "StorageCleanup.cleanupGit",
@@ -811,6 +642,14 @@ const make = Effect.gen(function* () {
       timeoutMs: 300_000,
     });
     if (result.exitCode !== 0) {
+      if (
+        finish &&
+        (yield* Effect.tryPromise({
+          try: () => finish(result),
+          catch: folderStays(cwd, command),
+        }))
+      )
+        return;
       const lines = result.stderr.trim().split(/\r?\n/);
       // Warnings can come before the reason.
       const reason = lines.find((line) => /^(?:fatal|error):/.test(line)) ?? lines[0];
@@ -823,6 +662,78 @@ const make = Effect.gen(function* () {
         }),
       );
     }
+  });
+
+  const folderStays = (cwd: string, command: string) => (cause: unknown) =>
+    new GitCommandError({
+      operation: "StorageCleanup.cleanupGit",
+      command,
+      cwd,
+      detail: "Some of its files could not be deleted.",
+      cause,
+    });
+  // Git, and the pool that reuses a checkout, would empty what is mounted there.
+  const mountReason = (folder: string) =>
+    Effect.promise(() =>
+      checkFolderMounts(folder).then(
+        () => null,
+        (cause: unknown) =>
+          cause instanceof FolderStays ? cause.message : "its mounted disks could not be checked",
+      ),
+    );
+  const removeCheckout = (cwd: string, folder: string, options: string[] = []) =>
+    Effect.tryPromise({
+      try: () => prepareCheckoutRemoval(folder),
+      catch: folderStays(folder, "git worktree remove"),
+    }).pipe(
+      Effect.flatMap((finish) =>
+        cleanupGit(
+          cwd,
+          ["-c", "status.showUntrackedFiles=normal", ...options, "worktree", "remove", folder],
+          "git worktree remove",
+          finish,
+        ),
+      ),
+    );
+  // Only non-ignored, untracked files can be in Git's way. A second -f would also
+  // remove independent repositories, including commits that exist nowhere else.
+  const cleanUntracked = Effect.fnUntraced(function* <E>(
+    folder: string,
+    recheck: Effect.Effect<void, E>,
+  ) {
+    const clean = cleanupGit(folder, ["clean", "-fd"], "git clean");
+    yield* recheck;
+    yield* clean.pipe(
+      Effect.catchIf(
+        (error) =>
+          isGitCommandError(error) && error.detail.startsWith("warning: failed to remove "),
+        (error) =>
+          Effect.gen(function* () {
+            // Repair only the disposable directories left by clean. If a tracked edit arrives,
+            // Git will keep the checkout and its tracked directories must keep their modes.
+            const left = yield* git.execute({
+              operation: "StorageCleanup.untrackedDirectories",
+              cwd: folder,
+              args: ["ls-files", "--others", "--directory", "--exclude-standard", "-z"],
+            });
+            if (left.stdoutTruncated) return yield* error;
+            yield* recheck;
+            for (const entry of left.stdout.split("\0")) {
+              if (!entry.endsWith("/")) continue;
+              const directory = path.resolve(folder, entry);
+              if (!inside(folder, directory) || (yield* fs.exists(path.join(directory, ".git"))))
+                return yield* error;
+              yield* Effect.tryPromise({
+                try: () => openFolders(directory),
+                catch: folderStays(folder, "git clean"),
+              });
+            }
+            yield* recheck;
+            yield* clean;
+          }),
+      ),
+    );
+    yield* recheck;
   });
 
   const cleanWorktrees = Effect.fn("StorageCleanup.cleanWorktrees")(function* (
@@ -859,7 +770,10 @@ const make = Effect.gen(function* () {
       ),
     ))
       .flat()
-      .filter((thread) => thread.worktreePath !== null && thread.branch !== null);
+      .filter((thread) => thread.worktreePath !== null);
+    const deletedByPath = Map.groupBy(deletedThreads, (thread) =>
+      path.resolve(thread.worktreePath!),
+    );
     const snapshot = yield* readThreads();
     const refreshedDefaultRefs = new Map<string, Set<string>>();
     const groups = Map.groupBy(
@@ -874,6 +788,7 @@ const make = Effect.gen(function* () {
     const candidates = [
       ...[...groups.values()].map((group) => worktreeOwner(group) ?? group[0]!),
       ...deletedThreads.filter((thread) => {
+        if (thread.branch === null) return false;
         const folder = path.resolve(thread.worktreePath!);
         const key = [folder, thread.branch, thread.projectId].join("\0");
         if (groups.has(folder) || answered.has(key)) return false;
@@ -1032,7 +947,7 @@ const make = Effect.gen(function* () {
         // queued turn, resumed session or new thread sharing this path cancels
         // the removal. Read only this path's threads: a full snapshot per
         // worktree takes seconds on large databases.
-        const blockedSinceCheck = Effect.fnUntraced(function* () {
+        const blockedSinceCheck = Effect.fnUntraced(function* (lookForRepositories = false) {
           if (yield* ownsCwd(worktreePath)) return "an agent or a command is still using it";
           const latestProjects = yield* projectStore.listShells();
           if (yield* containsProjectRoot(worktreePath, [project, ...latestProjects], realPath))
@@ -1055,6 +970,15 @@ const make = Effect.gen(function* () {
               return "another chat works inside it";
           }
           if (hasTerminal(worktreePath)) return "a terminal is open in it";
+          const former = deletedByPath.get(worktreePath) ?? [];
+          const running = yield* leftRunning;
+          if (group.some(({ id }) => running.has(id)) || former.some(({ id }) => running.has(id)))
+            return "a program left by an agent is still running";
+          // Report shared checkouts once, but wait for every deleted chat's cleanup.
+          for (const owner of former) {
+            if (yield* EffectOutbox.hasUnfinishedEffects(sql, owner.id))
+              return "its chat is still being deleted";
+          }
           if (deleted) {
             if (
               latest.length > 0 ||
@@ -1062,13 +986,6 @@ const make = Effect.gen(function* () {
                 .worktreeOnDelete
             )
               return "its chat or the cleanup settings just changed";
-            // V2 deletion queues durable cleanup. Do not remove its checkout until
-            // every effect has finished successfully or was explicitly cancelled.
-            const pendingCleanup = yield* sql`
-              SELECT 1 FROM orchestration_v2_effect_outbox
-              WHERE thread_id = ${thread.id} AND status NOT IN ('succeeded', 'cancelled') LIMIT 1
-            `;
-            if (pendingCleanup.length > 0) return "its chat is still being deleted";
           } else {
             const latestShells = yield* Effect.forEach(latest, (entry) =>
               projections.getThreadShell(entry.threadId),
@@ -1095,33 +1012,19 @@ const make = Effect.gen(function* () {
             )
               return "its chat was just used or changed";
           }
-          // Sessions can outlive their run and can be shared across app threads.
-          const sessionRows = yield* sql<{ payload_json: string }>`
-            SELECT payload_json FROM orchestration_v2_projection_provider_sessions
-            WHERE status != 'stopped'
-          `;
-          const sessions = yield* Effect.forEach(sessionRows, (row) =>
-            decodeCleanupSession(row.payload_json),
-          );
-          // A stored session can stay ready after its runtime was released,
-          // for example once every thread detached; only a live one holds it.
-          for (const session of sessions) {
-            const cwd = path.resolve(session.cwd);
-            if (
-              (cwd === worktreePath || inside(worktreePath, cwd)) &&
-              (yield* providerSessions.isLive(session.id))
-            )
-              return "an agent is still open in it";
-          }
+          if (yield* hasOpenAgent(worktreePath, realPath)) return "an agent is still open in it";
           return yield* worktreeInsideReason(
             worktreePath,
             settings,
             yield* settingsService.getSettings,
+            lookForRepositories,
           );
         });
         // Most cancelled removals are caught here, before the worktree is walked.
         const blocked = yield* blockedSinceCheck();
         if (blocked !== null) return keep(blocked);
+        const mounted = yield* mountReason(worktreePath);
+        if (mounted !== null) return keep(mounted);
         // A deleted chat has released its path. Saved chats keep their path
         // so the next turn can recreate the checkout from their branch.
         if (deleted && Option.isSome(warmWorktrees)) {
@@ -1143,7 +1046,7 @@ const make = Effect.gen(function* () {
         }
         const bytes = yield* measureWorktree(worktreePath);
         // The walk can take a while; ask again for anything that started during it.
-        const blockedWhileMeasuring = yield* blockedSinceCheck();
+        const blockedWhileMeasuring = yield* blockedSinceCheck(true);
         if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
         if (yield* checkoutBlocked(worktreePath, thread.branch))
           return keep("its branch just changed, or a Git operation is paused in it");
@@ -1167,11 +1070,7 @@ const make = Effect.gen(function* () {
         // edit arrives after our last status check.
         if (yield* ownsCwd(worktreePath)) return keep("an agent or a command is still using it");
         if (yield* keptPath(worktreePath, latest)) return keep("contains a kept file");
-        const remove = cleanupGit(
-          project.workspaceRoot,
-          ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", worktreePath],
-          "git worktree remove",
-        );
+        const remove = removeCheckout(project.workspaceRoot, worktreePath);
         yield* settings.worktreeKeepWhen === "tracked-changes"
           ? remove.pipe(
               // Git asks about untracked files last. A worktree that stays for another reason,
@@ -1179,17 +1078,37 @@ const make = Effect.gen(function* () {
               Effect.catchIf(
                 (error) =>
                   isGitCommandError(error) &&
-                  error.detail.includes("contains modified or untracked files"),
+                  // Git names the folder as it was asked for, which can be through a link.
+                  error.detail ===
+                    `fatal: '${worktreePath}' contains modified or untracked files, use --force to delete it`,
                 () =>
                   Effect.gen(function* () {
-                    if (yield* keptPath(worktreePath, yield* settingsService.getSettings))
-                      return yield* new GitCommandError({
-                        operation: "StorageCleanup.cleanupGit",
-                        command: "git clean",
-                        cwd: worktreePath,
-                        detail: "This worktree now contains a kept file.",
+                    const recheck = Effect.gen(function* () {
+                      const current = yield* settingsService.getSettings;
+                      const link = yield* fs.stat(path.join(worktreePath, ".git"));
+                      if (
+                        link.type !== "File" ||
+                        link.dev !== gitLink.dev ||
+                        !Equal.equals(link.ino, gitLink.ino) ||
+                        resolveWorktreeCleanup(current, thread.projectId).worktreeKeepWhen !==
+                          "tracked-changes" ||
+                        (yield* keptPath(worktreePath, current)) ||
+                        (yield* checkoutBlocked(worktreePath)) ||
+                        (yield* blockedSinceCheck()) !== null ||
+                        (yield* fs.realPath(worktreePath)) !== realPath
+                      )
+                        return yield* new GitCommandError({
+                          operation: "StorageCleanup.cleanupGit",
+                          command: "git clean",
+                          cwd: worktreePath,
+                          detail: "This worktree is no longer safe to clean.",
+                        });
+                      yield* Effect.tryPromise({
+                        try: () => checkFolderMounts(worktreePath),
+                        catch: folderStays(worktreePath, "git clean"),
                       });
-                    yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
+                    });
+                    yield* cleanUntracked(worktreePath, recheck);
                     yield* remove;
                   }),
               ),
@@ -1352,11 +1271,12 @@ const make = Effect.gen(function* () {
     }>`
       SELECT t.thread_id AS threadId, t.deleted_at IS NOT NULL AS deleted,
         json_extract(t.payload_json, '$.worktreePath') AS ownerPath,
-        EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id AND e.status NOT IN ('succeeded', 'cancelled')) AS pendingCleanup
+        EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')) AS pendingCleanup
       FROM orchestration_v2_projection_threads t
       WHERE json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
     `;
     const rows: (typeof allRows)[number][] = [];
+    const running = yield* leftRunning;
     for (const row of allRows) {
       const ownerPath = path.resolve(row.ownerPath);
       if (ownerPath === canonical) {
@@ -1366,7 +1286,7 @@ const make = Effect.gen(function* () {
       const folder = yield* localFolder(ownerPath);
       if (pathKey(folder) === pathKey(canonical)) return keep("A chat uses it through a link");
       if (
-        (!row.deleted || row.pendingCleanup) &&
+        (!row.deleted || row.pendingCleanup || running.has(row.threadId)) &&
         (inside(canonical, ownerPath) || inside(canonical, folder))
       )
         return keep("Another chat works inside it");
@@ -1374,6 +1294,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const owners: OrchestrationV2ThreadShell[] = [];
     for (const row of rows) {
+      if (running.has(row.threadId)) return keep("A program left by an agent is still running");
       if (row.deleted) {
         if (row.pendingCleanup) return keep("Its chat is still being deleted");
         continue;
@@ -1385,18 +1306,7 @@ const make = Effect.gen(function* () {
     }
     if (owners.length > 1 && worktreeOwner(owners) === undefined)
       return keep(`Shared by ${owners.length} separate chats`);
-    const sessionRows = yield* sql<{ payload_json: string }>`
-      SELECT payload_json FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error')
-    `;
-    for (const row of sessionRows) {
-      const session = yield* decodeCleanupSession(row.payload_json);
-      const cwd = yield* canonicalCwd(session.cwd);
-      if (
-        (cwd === canonical || inside(canonical, cwd)) &&
-        (yield* providerSessions.isLive(session.id))
-      )
-        return keep("An agent is still open in it");
-    }
+    if (yield* hasOpenAgent(canonical, canonical)) return keep("An agent is still open in it");
     const settings = yield* settingsService.getSettings;
     if (yield* checkoutBlocked(canonical))
       return keep("It is locked, has submodules or has a paused Git operation");
@@ -1409,6 +1319,8 @@ const make = Effect.gen(function* () {
     if (changes !== null) return keep(sentence(changes));
     const nested = yield* worktreeInsideReason(canonical, reviewRules, settings);
     if (nested !== null) return keep(sentence(nested));
+    const mounted = yield* mountReason(canonical);
+    if (mounted !== null) return keep(sentence(mounted));
     const unpushed = yield* git.execute({
       operation: "StorageCleanup.unpushed",
       cwd: canonical,
@@ -1602,19 +1514,10 @@ const make = Effect.gen(function* () {
                   return yield* new StorageMaintenanceError({
                     message: "This worktree now contains a kept file.",
                   });
-                yield* cleanupGit(
-                  path.dirname(gitDirectory),
-                  [
-                    "-c",
-                    "status.showUntrackedFiles=normal",
-                    "--git-dir",
-                    gitDirectory,
-                    "worktree",
-                    "remove",
-                    target,
-                  ],
-                  "git worktree remove",
-                );
+                yield* removeCheckout(path.dirname(gitDirectory), target, [
+                  "--git-dir",
+                  gitDirectory,
+                ]);
                 yield* gitManager.invalidateStatus(path.dirname(gitDirectory));
               }),
             );
@@ -1645,22 +1548,36 @@ const make = Effect.gen(function* () {
       );
   const removeDeletedSideChats = (id?: ThreadId) =>
     sideChats.removeDeleted(id).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+  const tempStatesLogged = logFailureStreak("could not tell which chats' scratch folders are old");
   const sweepChatTemp = Effect.gen(function* () {
     if (Option.isNone(chatTemp)) return;
-    const states = yield* readTempStates.pipe(Effect.orElseSucceed(() => null));
+    const states = yield* readTempStates.pipe(
+      tempStatesLogged,
+      Effect.orElseSucceed(() => null),
+    );
     // A failed activity read cannot authorize deletion. ChatTemp rechecks its leases and identities.
     if (states !== null) yield* chatTemp.value.sweep(states, yield* Clock.currentTimeMillis);
   });
+  let lastKept: Record<string, number> = {};
   const sweep = Effect.fn("StorageCleanup.sweep")(function* (
     trigger: StorageCleanupReport["trigger"],
   ) {
     const now = yield* Clock.currentTimeMillis;
     yield* removeDeletedSideChats();
     yield* sweepChatTemp;
-    if (lastGitCleanup === null || intervalPassed(lastGitCleanup, now, DAY_MS)) {
-      lastGitCleanup = (yield* cleanGit) ? null : now;
-    }
+    const gitIsDue = lastGitCleanup === null || intervalPassed(lastGitCleanup, now, DAY_MS);
+    if (gitIsDue) lastGitCleanup = (yield* cleanGit) ? null : now;
     const serverSettings = yield* settingsService.getSettings;
+    if (gitIsDue) {
+      yield* clearUnfinishedCheckouts(
+        managedWorktreesDirectories(serverSettings, config.worktreesDir, path, homeDirectory),
+        ownsCwd,
+      ).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+    }
     const settings = serverSettings.storageCleanup;
     const entries: StorageCleanupReportEntry[] = [];
     yield* cleanWorktrees(serverSettings, now, entries).pipe(
@@ -1727,11 +1644,26 @@ const make = Effect.gen(function* () {
       );
     }
     const counts = { removed: 0, kept: 0, failed: 0 };
+    const keptBecause: Record<string, number> = {};
     let bytesFreed = 0;
     for (const entry of entries) {
       counts[entry.outcome]++;
+      if (entry.outcome === "kept" && entry.kind === "worktree") {
+        // Without names and days, so the same reason of many worktrees is counted together.
+        const reason = entry.reason.replace(/ ?\(.*\)/u, "").replace(/\d+/gu, "N");
+        keptBecause[reason] = (keptBecause[reason] ?? 0) + 1;
+      }
       if (entry.outcome !== "kept") bytesFreed += entry.bytes ?? 0;
     }
+    // A line each hour that says the same as the one before tells nobody anything.
+    if (counts.removed + counts.failed > 0 || !Equal.equals(keptBecause, lastKept))
+      yield* Effect.logInfo("storage cleanup finished", {
+        removed: counts.removed,
+        failed: counts.failed,
+        bytesFreed,
+        keptBecause,
+      });
+    lastKept = keptBecause;
     const priority = (entry: StorageCleanupReportEntry) =>
       entry.outcome === "failed"
         ? 0

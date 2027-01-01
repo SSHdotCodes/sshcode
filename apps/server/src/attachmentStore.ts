@@ -209,7 +209,7 @@ export type AttachmentStoreFileClassification =
  * - `"thread"`: finalized `<threadSegment>-<uuid>` files (including `.original.<ext>` sidecars),
  *   readable only by chats in that thread's allowed tree.
  * - `"unowned"`: loose or subfolder files with no chat segment (such as staged brief files),
- *   readable by unshared own chats and refused for guest-shared or linked callers.
+ *   readable by unshared own chats and refused for linked callers.
  */
 export function classifyAttachmentStoreRelativeSegments(
   segments: ReadonlyArray<string>,

@@ -48,6 +48,7 @@ export function DiffCommentAnnotation({
   const displayedText = kind === "draft" && !onTextChange ? localDraftText : text;
   const trimmedText = displayedText.trim();
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const initializedDraft = useRef<HTMLTextAreaElement | null>(null);
 
   useLayoutEffect(() => {
     if (kind !== "draft" || !focusOnMount) return;
@@ -112,6 +113,8 @@ export function DiffCommentAnnotation({
         aria-label={`Comment on lines ${rangeLabel}`}
         onChange={(event) => (onTextChange ?? setLocalDraftText)(event.target.value)}
         onFocus={(event) => {
+          if (initializedDraft.current === event.currentTarget) return;
+          initializedDraft.current = event.currentTarget;
           const end = event.currentTarget.value.length;
           event.currentTarget.setSelectionRange(end, end);
         }}

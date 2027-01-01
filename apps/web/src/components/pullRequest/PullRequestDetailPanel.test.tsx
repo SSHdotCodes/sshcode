@@ -4,6 +4,7 @@ import {
   ProjectId,
   ThreadId,
   type ScopedThreadRef,
+  type ScopedProjectRef,
   type PullRequestDetailView,
   PullRequestOperationError,
   type ThreadPullRequestLink,
@@ -100,6 +101,19 @@ vi.mock("~/state/usePullRequestStack", () => ({
   }),
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn(), update: vi.fn() } }));
+// Keep the comment form in the test renderer instead of a browser portal.
+vi.mock("../ui/popover", async (original) => {
+  const actual = await original<typeof import("../ui/popover")>();
+  return {
+    ...actual,
+    PopoverPopup: (props: ComponentProps<typeof actual.PopoverPopup>) =>
+      props["aria-label"] === "Pull request composer" ? (
+        props.children
+      ) : (
+        <actual.PopoverPopup {...props} />
+      ),
+  };
+});
 vi.mock("../ui/tooltip", () => ({
   TooltipProvider: Wrapper,
   Tooltip: Wrapper,
@@ -191,6 +205,7 @@ vi.mock("./PullRequestCodeTab", () => ({
   ),
 }));
 
+import { deferred } from "../../test/deferred";
 import { PullRequestDetailPanel } from "./PullRequestDetailPanel";
 import { toastManager } from "../ui/toast";
 import { pullRequestPanelContext } from "./pullRequestDetail.logic";
@@ -268,10 +283,12 @@ beforeEach(() => {
     Object.assign(new EventTarget(), { setTimeout, clearTimeout, HTMLElement }),
   );
   vi.stubGlobal("document", new EventTarget());
-  useComposerDraftStore.setState({ draftsByThreadKey: {} });
-  newThread
-    .mockReset()
-    .mockResolvedValue({ draftId: newDraftId, threadId: ThreadId.make("new-thread") });
+  useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+  newThread.mockReset().mockImplementation(async (project: ScopedProjectRef) => {
+    const threadId = ThreadId.make("new-thread");
+    useComposerDraftStore.getState().setProjectDraftThreadId(project, newDraftId, { threadId });
+    return { draftId: newDraftId, threadId };
+  });
   prepareThread.mockReset().mockResolvedValue({
     _tag: "Success",
     value: { branch: "feature", worktreePath: "/workspace/pr" },
@@ -386,6 +403,59 @@ describe.each([
     expect(words).toMatch(/Branch [a-z0-9]{7}/);
   });
 
+  if (!target) {
+    it("puts the checkout and its task in the same draft even after typing", async () => {
+      const store = useComposerDraftStore.getState();
+      prepareThread.mockImplementationOnce(async () => {
+        store.setPrompt(newDraftId, "Keep my note");
+        // Another New chat would now get an empty draft.
+        newThread.mockResolvedValueOnce({
+          draftId: DraftId.make("another"),
+          threadId: ThreadId.make("other"),
+        });
+        return AsyncResult.success({
+          branch: "feature",
+          worktreePath: "/workspace/pr",
+          isOnPullRequestHead: true,
+        });
+      });
+      await act(async () => render());
+      await click("Resolve conflicts");
+      expect(store.getDraftSession(newDraftId)).toMatchObject({
+        branch: "feature",
+        worktreePath: "/workspace/pr",
+        envMode: "worktree",
+      });
+      const message = store.getComposerDraft(newDraftId)?.prompt;
+      expect(message).toContain("Keep my note");
+      expect(message).toContain("resolve every conflict");
+      expect(toastManager.update).toHaveBeenLastCalledWith(
+        undefined,
+        expect.objectContaining({ title: "Checkout ready" }),
+      );
+    });
+
+    it("does not put a late task in a draft that has moved to another branch", async () => {
+      const store = useComposerDraftStore.getState();
+      prepareThread.mockImplementationOnce(async () => {
+        store.setDraftThreadContext(newDraftId, { branch: "other" });
+        return AsyncResult.success({
+          branch: "feature",
+          worktreePath: "/workspace/pr",
+          isOnPullRequestHead: true,
+        });
+      });
+      await act(async () => render());
+      await click("Resolve conflicts");
+      expect(store.getDraftSession(newDraftId)?.branch).toBe("other");
+      expect(store.getComposerDraft(newDraftId)?.prompt ?? "").toBe("");
+      expect(toastManager.update).toHaveBeenLastCalledWith(
+        undefined,
+        expect.objectContaining({ type: "error" }),
+      );
+    });
+  }
+
   it.each(actions)("%s writes to the correct composer", async (action) => {
     if (target) useComposerDraftStore.getState().setPrompt(target, "Keep my draft");
     await act(async () => render());
@@ -397,6 +467,14 @@ describe.each([
     else if (action.startsWith("Fix findings"))
       expect(draft?.prompt).toContain("Fix the actionable findings");
     else expect(draft?.reviewComments?.length).toBeGreaterThan(0);
+    if (action === "Ask a question" || action === "Explain this PR") {
+      expect(toastManager.add).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          title: "Added to the composer",
+          description: expect.stringContaining("then send"),
+        }),
+      );
+    }
     if (action === "Add to agent") {
       expect(draft?.prompt).toContain("Fix this line");
       expect(draft?.reviewComments).toEqual(
@@ -958,6 +1036,12 @@ it("sends a revert again under the same id when its answer was lost", async () =
   });
   await click("Revert changes");
   await click("Confirm revert?");
+  expect(toastManager.add).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      type: "warning",
+      description: expect.stringContaining("before trying again"),
+    }),
+  );
   await click("Revert changes");
   await click("Confirm revert?");
   await click("Revert changes");
@@ -1073,5 +1157,44 @@ it.each(["merged", "closed"] as const)(
       buttons.filter((node) => buttonText(node).includes("Fix findings in this chat")),
     ).toHaveLength(0);
     expect(buttons.filter((node) => buttonText(node).includes("Fix check"))).toHaveLength(0);
+  },
+);
+
+it.each(["close", "reopen"] as const)(
+  "never offers a posted comment again while waiting for %s",
+  async (action) => {
+    vi.mocked(toastManager.add).mockClear();
+    const later = deferred<unknown>();
+    const sent: string[] = [];
+    runCommand.mockReset().mockImplementation(async ({ input }) => {
+      if (input.action) return later.promise;
+      sent.push(input.body);
+      return AsyncResult.success(undefined);
+    });
+    currentDetail = {
+      ...detail,
+      state: action === "close" ? "open" : "closed",
+      capabilities: { ...detail.capabilities, actions: [action], comment: true },
+      viewerPermissions: { ...detail.viewerPermissions, actions: [action], comment: true },
+    };
+    const field = () => renderer.root.findByProps({ "aria-label": "Comment on this pull request" });
+    await openTitlePanel();
+    await act(async () => field().props.onChange({ target: { value: "Looks good." } }));
+    await click(action === "close" ? "Close with comment" : "Reopen with comment");
+    expect(sent).toEqual(["Looks good."]);
+    expect(runCommand.mock.lastCall?.[0].input.action).toBe(action);
+    await act(async () => renderer.unmount());
+    await openTitlePanel();
+    const reopened = field().props.value;
+    await act(async () => later.resolve(AsyncResult.fail(new Error("Action refused."))));
+    expect(reopened).toBe("");
+    expect(toastManager.add).toHaveBeenCalledWith(
+      expect.objectContaining({
+        // The reader can be on another pull request by now.
+        title: expect.stringContaining(`Comment posted on #${currentDetail.number}.`),
+        description: expect.stringContaining("Action refused."),
+        data: { whenNamesHidden: { description: "Error details hidden." } },
+      }),
+    );
   },
 );

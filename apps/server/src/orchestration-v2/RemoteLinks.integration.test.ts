@@ -335,6 +335,20 @@ live("a remote message cannot answer a card: it waits behind a pending question"
   }),
 );
 
+live("a lost acknowledgment leaves delivery unconfirmed when a link ends", (fixture) =>
+  Effect.gen(function* () {
+    const { orchestrator, create, hostLink, remote } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    const linkId = yield* hostLink(ids.a);
+    yield* remote.outboxDropped(linkId, 1, "ended");
+    const { turnItems } = yield* orchestrator.getThreadProjection(ids.a);
+    assert.include(
+      turnItems.flatMap((item) => (item.type === "system_notice" ? [item.message] : [])),
+      "Delivery of 1 message to “Bob's chat” was not confirmed before the link ended",
+    );
+  }),
+);
+
 live("refuses oversized and over-rate messages and delivers a replayed one once", (fixture) =>
   Effect.gen(function* () {
     const { orchestrator, create, hostLink, msg, remote } = yield* actions(fixture.cwd);

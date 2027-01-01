@@ -7546,6 +7546,56 @@ it.effect("names the signed-in account in the detail, and says nothing where the
   }),
 );
 
+it.effect("reads back the marks that landed before a batch failed", () =>
+  Effect.gen(function* () {
+    let firstViewed = false;
+    const kind = SourceControlProviderKind.make("github");
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/w", repository: "acme/web" })],
+      providers: [
+        fakeProvider(kind, {
+          capabilities: { ...fakeProvider(kind).capabilities, viewedFiles: "host" },
+          getFilesViewed: () =>
+            Effect.succeed({
+              files: [
+                { path: "a.ts", state: firstViewed ? ("viewed" as const) : ("unviewed" as const) },
+                { path: "b.ts", state: "unviewed" as const },
+              ],
+              truncated: false,
+            }),
+          setFilesViewed: () => {
+            firstViewed = true;
+            return Effect.fail(
+              new PullRequestProviderError({
+                provider: kind,
+                operation: "setFilesViewed",
+                reason: "failed",
+                detail: "Could not update b.ts.",
+              }),
+            );
+          },
+        }),
+      ],
+    });
+    const reference = { projectId: ProjectId.make("p1"), repository: "acme/web", number: 1 };
+    const read = () =>
+      service
+        .filesViewed(reference)
+        .pipe(Effect.map((result) => result.files.map((file) => file.state)));
+    assert.deepStrictEqual(yield* read(), ["unviewed", "unviewed"]);
+    yield* Effect.flip(
+      service.setFilesViewed({
+        ...reference,
+        files: [
+          { path: "a.ts", viewed: true },
+          { path: "b.ts", viewed: true },
+        ],
+      }),
+    );
+    assert.deepStrictEqual(yield* read(), ["viewed", "unviewed"]);
+  }),
+);
+
 it.effect("keeps the diff cached across a file being ticked off", () =>
   Effect.gen(function* () {
     let diffReads = 0;

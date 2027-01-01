@@ -7,6 +7,8 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { act, createElement, Fragment, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vite-plus/test";
@@ -55,10 +57,10 @@ vi.mock("./projectFilesQueryState", () => ({
   unsavedProjectFilePaths: () => mock.unsaved,
   refreshProjectFileQuery: () => {},
 }));
-vi.mock("@t3tools/client-runtime/state/runtime", () => ({
+vi.mock("@t3tools/client-runtime/state/runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/client-runtime/state/runtime")>()),
   runAtomCommand: async (_registry: unknown, _command: unknown, target: { input: unknown }) =>
     mock.send((target.input as ProjectChangeEntryInput).change),
-  squashAtomCommandFailure: (result: { error: unknown }) => result.error,
 }));
 import { selectActiveRightPanelSurface, useRightPanelStore } from "~/rightPanelStore";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -76,11 +78,9 @@ const place = {
   cwd: "/work",
   threadId: ThreadId.make("chat"),
 };
-const refuse = (failure: ProjectChangeEntryFailure) => () => ({
-  _tag: "Failure",
-  error: ProjectChangeEntryError.because(failure),
-});
-const noAnswer = () => ({ _tag: "Failure", error: { _tag: "SendTimeoutError" } });
+const refuse = (failure: ProjectChangeEntryFailure) => () =>
+  AsyncResult.failure(Cause.fail(ProjectChangeEntryError.because(failure)));
+const noAnswer = () => AsyncResult.failure(Cause.fail({ _tag: "SendTimeoutError" }));
 const toast = () => mock.add.mock.lastCall![0] as Toast;
 async function visibleToastTitle() {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -205,6 +205,38 @@ it("touches nothing while words in it cannot be saved", async () => {
 const deletion = { kind: "delete", path: "docs/plan.md", deletedId: "id-1" };
 const restoring = { ...deletion, kind: "restore" };
 
+it("leaves the file in place when there is no room to save Undo for the next window", async () => {
+  await deleteEntry(place, "earlier.txt", () => {});
+  const earlier = lastDeletedEntry(place);
+  mock.send.mockClear();
+  const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+    throw new DOMException("Storage full", "QuotaExceededError");
+  });
+  try {
+    await deleteEntry(place, deletion.path, () => {});
+    expect(mock.send).not.toHaveBeenCalled();
+    expect(lastDeletedEntry(place)).toEqual(earlier);
+    expect(toast()).toMatchObject({
+      title: "“plan.md” was not deleted",
+      description: expect.stringContaining("Undo"),
+    });
+  } finally {
+    write.mockRestore();
+  }
+  await deleteEntry(place, deletion.path, () => {});
+  expect(mock.send).toHaveBeenCalledTimes(1);
+  expect(lastDeletedEntry(place)?.path).toBe(deletion.path);
+});
+
+it("still deletes, with Undo, when the kept list of deleted files cannot be read", async () => {
+  // One entry of another version is enough.
+  localStorage.setItem("t3code.deletedFiles", JSON.stringify([{ path: "old.txt" }]));
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  await deleteEntry(place, deletion.path, () => {});
+  expect(mock.send).toHaveBeenCalledExactlyOnceWith(deletion);
+  expect(lastDeletedEntry(place)?.path).toBe(deletion.path);
+});
+
 it("takes down only the notice for the deletion undone in another window", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const root = createRoot(document.createElement("div"));
@@ -245,10 +277,13 @@ it("puts a deleted file back once, and keeps offering it while that fails", asyn
   expect(lastDeletedEntry(place)?.path).toBe("docs/plan.md");
 
   mock.send.mockClear();
+  mock.add.mockClear();
   undo();
   undo();
   await settle();
   expect(mock.send.mock.calls).toEqual([[restoring]]);
+  // The second click of a double click must not ask for one more try.
+  expect(mock.add).not.toHaveBeenCalled();
   expect(lastDeletedEntry(place)).toBeUndefined();
 });
 
@@ -271,6 +306,23 @@ it("offers a delete without an answer to be taken back, and not one that was ref
   expect(lastDeletedEntry(place)).toBeUndefined();
 });
 
+it.each([
+  ["interrupted", Cause.interrupt(), "The computer did not answer"],
+  ["unreadable", Cause.fail({ _tag: "SchemaError" }), "The answer could not be read"],
+] as const)(
+  "keeps Undo when the reply is %s after the file was deleted",
+  async (_why, cause, title) => {
+    mock.send.mockResolvedValueOnce(AsyncResult.failure(cause));
+    await deleteEntry(place, deletion.path, () => {});
+    expect(toast().title).toBe(title);
+    const entry = lastDeletedEntry(place)!;
+    expect(entry.path).toBe(deletion.path);
+    await restoreEntry(place, entry, () => {});
+    expect(mock.send).toHaveBeenLastCalledWith({ ...deletion, kind: "restore" });
+    expect(lastDeletedEntry(place)).toBeUndefined();
+  },
+);
+
 it("does not call a change without an answer undone", async () => {
   mock.send.mockImplementationOnce(noAnswer);
   expect(await changeEntry(place, { kind: "duplicate", path: "a" })).toMatchObject({
@@ -289,6 +341,24 @@ it("keeps Undo across a reload while the computer has not answered", async () =>
   await pending;
   expect(atReload).toEqual(entry);
   expect(lastDeletedEntry(place)).toEqual(entry);
+});
+
+it("an early Undo cannot forget a deletion that has not reached the computer yet", async () => {
+  let answer!: (reply: unknown) => void;
+  mock.send
+    .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+    .mockImplementationOnce(refuse("gone"));
+  const pending = deleteEntry(place, deletion.path, () => {});
+  const entry = lastDeletedEntry(place)!;
+  await restoreEntry(place, entry, () => {});
+  answer({ _tag: "Success", value: { path: deletion.path } });
+  await pending;
+  expect(mock.send.mock.calls).toEqual([[deletion]]);
+  expect(lastDeletedEntry(place)).toEqual(entry);
+  mock.send.mockReset().mockResolvedValue({ _tag: "Success", value: { path: deletion.path } });
+  await restoreEntry(place, entry, () => {});
+  expect(mock.send).toHaveBeenCalledWith(restoring);
+  expect(lastDeletedEntry(place)).toBeUndefined();
 });
 
 it("names a deleted file privately and restores the same file", async () => {

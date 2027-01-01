@@ -456,8 +456,8 @@ export function buildReviewThreads(
   for (const comment of comments) {
     const root = rootOf(comment);
     const inline = root.inline;
-    const path = trimmed(inline?.path);
-    if (path === null) continue;
+    const path = inline?.path;
+    if (!path) continue;
     if (root.id === comment.id) {
       // `to` is the line as the file stands now, `from` the line it replaced; a comment that
       // carries only `from` was written against the removed side.
@@ -511,7 +511,7 @@ export function decodeCommentsJson(raw: string): Result.Result<BitbucketComments
     const body = comment.content?.raw ?? "";
     if (body.trim().length === 0) continue;
     kept.push(comment);
-    const path = trimmed(comment.inline?.path);
+    const path = comment.inline?.path || null;
     comments.push({
       id: String(comment.id),
       kind: path === null ? "issue-comment" : "review-comment",

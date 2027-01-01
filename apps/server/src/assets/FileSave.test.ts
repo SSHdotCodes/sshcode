@@ -30,6 +30,7 @@ import { layerAssetRoute } from "../http.ts";
 import { browserApiCorsAllowedHeaders, browserApiCorsExposedHeaders } from "../httpCors.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as QuickFiles from "../process/QuickFiles.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as GitHubCredentials from "@t3tools/source-control-github/server/GitHubCredentials";
@@ -92,6 +93,26 @@ const refusal = (path: string) =>
   );
 
 describe("FileSave", () => {
+  it.effect("downloads the project archive itself, including a partial build", () =>
+    Effect.gen(function* () {
+      const root = yield* folder;
+      const get = yield* makeGet;
+      const archive = Buffer.concat([
+        Buffer.from(new Uint32Array([4, 20, 16, 12]).buffer),
+        Buffer.from('{"files":{}}'),
+      ]);
+      const file = `${root}/app.asar`;
+      for (const bytes of [archive.subarray(0, 5), archive]) {
+        NodeFS.writeFileSync(`${root}/build`, bytes);
+        NodeFS.renameSync(`${root}/build`, file);
+        const { relativeUrl } = yield* issueAssetUrl(save(file));
+        const response = yield* get(relativeUrl);
+        expect(response.status).toBe(200);
+        expect(Buffer.from(yield* Effect.promise(() => response.arrayBuffer()))).toEqual(bytes);
+      }
+    }).pipe(Effect.provide(QuickFiles.layerFileSystem.pipe(Layer.provideMerge(layerTest)))),
+  );
+
   it.effect("hands out any kind of file as a plain download, never as something to show", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

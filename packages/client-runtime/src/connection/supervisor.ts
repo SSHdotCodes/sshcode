@@ -86,6 +86,8 @@ const NETWORK_CHANGE_PROBE_MIN_MS = 3_000;
 // before racing a fresh replacement connection in parallel.
 const SPECULATIVE_REPLACE_GRACE_SHORT = Duration.millis(120);
 const FRAME_CHECK_EVERY_MS = 50;
+// A phone or Mac reports one wake in several signals, all within this time.
+const SAME_WAKE_MS = 2_000;
 // Bytes arriving only inside this initial post-wake window (followed by silence for the
 // entire remaining probe budget) look like a stale OS-buffered frame draining at wake
 // rather than fresh network progress.
@@ -97,6 +99,9 @@ const POST_WAKE_FAST_RECONNECT_WINDOW_NS = Duration.toNanosUnsafe("2 seconds");
 // Network changes and returning to the app also trigger a check.
 const BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000;
 const SUSPENDED_AFTER_MS = 2_000;
+// A timer waking this late means the JS thread was busy across the deadline;
+// grant one heartbeat cycle to drain buffered frames before reporting silence.
+const BUSY_THREAD_GRACE_MS = 500;
 // An open socket is only silent once it also missed a heartbeat, sent every 5 seconds.
 const HEARTBEAT_GAP_MS = 5_000;
 // An address on this computer refuses for free while its tunnel is down, so it is asked this often
@@ -449,6 +454,11 @@ export class EnvironmentSupervisor extends Context.Service<
     readonly disconnect: Effect.Effect<void>;
     readonly retryNow: Effect.Effect<void>;
     /**
+     * Takes over the computer's new name and addresses. A live session stays; the next attempt
+     * uses them.
+     */
+    readonly updateEntry?: (entry: ConnectionCatalogEntry) => Effect.Effect<void>;
+    /**
      * Whether the user removed this computer. Lists and chats save themselves as they close, and
      * after a removal that would put them back on disk.
      */
@@ -482,16 +492,17 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   | Scope.Scope
   | ConnectionWakeups.ConnectionWakeups
 > {
-  const target = entry.target;
+  let target = entry.target;
   const loopbackPrimary = isLoopbackPrimaryTarget(target);
   // Relay-specific handling applies when any route is T3 Connect, since the
   // attempt or the live session may be using it.
-  const usesRelay = connectionRoutes(entry).some(
-    (route) => route.target._tag === "RelayConnectionTarget",
-  );
-  const setupTimeoutDetail = `${target.label} did not respond during connection setup.${
-    usesRelay ? ` ${NETWORK_BLOCKING_HINT}` : ""
-  }`;
+  const hasRelay = (of: ConnectionCatalogEntry) =>
+    connectionRoutes(of).some((route) => route.target._tag === "RelayConnectionTarget");
+  let usesRelay = hasRelay(entry);
+  const setupTimeoutDetail = () =>
+    `${target.label} did not respond during connection setup.${
+      usesRelay ? ` ${NETWORK_BLOCKING_HINT}` : ""
+    }`;
   yield* annotateTarget(target);
 
   const connectivity = yield* Connectivity.Connectivity;
@@ -831,7 +842,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 duration: establishmentTimeout,
                 orElse: () =>
                   Effect.fail(
-                    new ConnectionTransientError({ reason: "timeout", detail: setupTimeoutDetail }),
+                    new ConnectionTransientError({
+                      reason: "timeout",
+                      detail: setupTimeoutDetail(),
+                    }),
                   ),
               }),
               Effect.exit,
@@ -1417,21 +1431,28 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   ) {
     const attemptScope = yield* Scope.Scope;
     let addressReturned = false;
-    const awaitSilence = Effect.fnUntraced(function* (
-      dial: PendingDial,
-      notBefore: bigint,
-      lookAgainAfterMs = Number.POSITIVE_INFINITY,
-    ) {
+    const awaitSilence = Effect.fnUntraced(function* (dial: PendingDial, notBefore: bigint) {
       let lookedAt = notBefore;
       const mayLookQuickly = () =>
         lookingQuickly() && dial.sessions.size === 0 && pending.sessions.size === 0;
-      for (;;) {
+      const lastHeard = Effect.gen(function* () {
         let heardAt = dial.progress.lastReceived();
         if (notBefore > heardAt) heardAt = notBefore;
         for (const { receivedAt } of dial.sessions.values()) {
           const received = receivedAt === undefined ? 0n : yield* receivedAt;
           if (received > heardAt) heardAt = received;
         }
+        return heardAt;
+      });
+      for (;;) {
+        // A retry can try once through an incorrect offline report. Its automatic
+        // redials wait for the online signal, which restarts the whole attempt.
+        // That signal can get lost, so keep looking instead of waiting for it.
+        if (targetNetwork(yield* connectivity.status) === "offline") {
+          yield* Effect.sleep(LOOK_HERE_MS);
+          continue;
+        }
+        const heardAt = yield* lastHeard;
         const heartbeatGapMs = dial.sessions.size > 0 ? HEARTBEAT_GAP_MS : 0;
         const silenceMs =
           Math.max(
@@ -1446,14 +1467,17 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const remainingMs = silenceMs - msSince(heardAt);
         if (remainingMs <= 0) return;
         const quick = mayLookQuickly();
-        const untilLookMs =
-          (quick ? QUICK_LOOK_DELAY_MS : lookAgainAfterMs) +
-          heartbeatGapMs -
-          msSince(lookedAt > heardAt ? lookedAt : heardAt);
+        // An open socket gets a full heartbeat before the first check. Once
+        // silent, keep checking the address even while the spare is pending.
+        const interval = quick ? QUICK_LOOK_DELAY_MS : (timings.lookAgainAfterMs ?? Infinity);
+        const untilLookMs = Math.max(
+          interval - msSince(lookedAt),
+          (heartbeatGapMs ? heartbeatGapMs + redialAfterMs : interval) - msSince(heardAt),
+        );
         if (untilLookMs <= 0) {
           const back = yield* quick ? quickCheck : isBackAtDirectAddress();
           // Either socket can start answering during the address check.
-          if (back && (!quick || (mayLookQuickly() && dial.progress.lastReceived() <= heardAt))) {
+          if (back && (!quick || mayLookQuickly()) && (yield* lastHeard) <= heardAt) {
             // If the second dial also stalled, replace it without another wait.
             addressReturned = true;
             return;
@@ -1468,7 +1492,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     let finished: Deferred.Deferred<void> | undefined;
     for (;;) {
       if (finished === undefined) {
-        yield* awaitSilence(pending, dialedAt, timings.lookAgainAfterMs);
+        yield* awaitSilence(pending, dialedAt);
         finished = yield* Deferred.make<void>();
         onRedial(finished);
       }
@@ -1476,8 +1500,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       dialedAt = yield* Clock.monotonicTimeNanos;
       markLoad("connect.redial", { environment: target.environmentId.slice(0, 8) });
       const dial = { progress: makeDialProgress(), sessions: new Map() };
-      const scope = yield* acquireLeaseScope;
-      yield* Scope.addFinalizerExit(attemptScope, (exit) => releaseLeaseScope(scope, exit));
+      const scope = yield* Effect.uninterruptible(
+        acquireLeaseScope.pipe(
+          Effect.tap((created) =>
+            Scope.addFinalizerExit(attemptScope, (exit) => releaseLeaseScope(created, exit)),
+          ),
+        ),
+      );
       const exit = yield* Effect.raceFirst(
         establishSpeculativeConnection(nextGeneration, undefined, dial.sessions).pipe(
           Scope.provide(scope),
@@ -1522,8 +1551,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     attemptEpoch: number,
     ignoreLongResumeSetup: boolean,
   ): Effect.fn.Return<EstablishmentInterrupt> {
-    // A primary attempt survives an offline report. Restart it on recovery
-    // in case its route changed while the device was away.
+    // Primary and explicit attempts can survive an offline report. Restart
+    // them on recovery in case the old route is still hanging.
     let deviceOffline = (yield* connectivity.status) === "offline";
     for (;;) {
       const queued = yield* Queue.take(signals);
@@ -1550,9 +1579,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           }
           break;
         case "NetworkChanged":
-          if (target._tag !== "PrimaryConnectionTarget") {
-            if (next.network === "offline" && !ignoreOffline) return "none";
-          } else if (next.network === "offline") {
+          if (next.network === "offline") {
+            if (target._tag !== "PrimaryConnectionTarget" && !ignoreOffline) return "none";
             deviceOffline = true;
           } else if (deviceOffline) {
             return "reset";
@@ -1744,6 +1772,19 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // a row gives the next session twice as long. A phone gets such answers in pieces.
   let silentTakeovers = 0;
 
+  // A timer paused by the OS can run several seconds after the app came
+  // back. Count the silence since that wake, or since what came in after it,
+  // without granting a second grace. Traffic older than the whole grace means
+  // that the app slept again after that wake.
+  const resumedAt = (sleptAt: bigint, now: bigint, received: bigint, graceMs: number) =>
+    Ref.get(lastWakeAtNanos).pipe(
+      Effect.map((wake) => {
+        if (wake === undefined || wake <= sleptAt) return now;
+        if (received <= wake) return wake;
+        return Number(now - received) / 1_000_000 < graceMs ? received : now;
+      }),
+    );
+
   /**
    * Says that nothing came in for `silenceCheckMs`, and takes it back with the first bytes. Apart from
    * the checks of the connection: one may already run for another reason as the silence begins, and
@@ -1752,13 +1793,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const showSilence = Effect.fnUntraced(function* ({
     session,
   }: ConnectionDriver.EnvironmentConnectionLease) {
-    const { receivedAt } = session;
+    const receivedAt = session.silenceSince ?? session.receivedAt;
     const { silenceCheckMs } = timings;
     if (silenceCheckMs === undefined || receivedAt === undefined) return yield* Effect.never;
     const show = (checking: boolean) =>
       SubscriptionRef.update(state, (current) => ({ ...current, checking }));
     let since = yield* Clock.monotonicTimeNanos;
     let shown = false;
+    let busyGraceFor: bigint | undefined;
     for (;;) {
       const now = yield* Clock.monotonicTimeNanos;
       const received = yield* receivedAt;
@@ -1771,8 +1813,17 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const sleepMs = shown ? FRAME_CHECK_EVERY_MS : waitMs;
       yield* Effect.sleep(sleepMs);
       const wokeAt = yield* Clock.monotonicTimeNanos;
-      // The app was suspended. Its return has its own check, and may well find the line working.
-      if (Number(wokeAt - now) / 1_000_000 > sleepMs + SUSPENDED_AFTER_MS) since = wokeAt;
+      // Once checking is already shown, only fresh bytes clear it; a later stall
+      // must not flip a silent socket back to "connected".
+      if (shown) continue;
+      const overshootMs = Number(wokeAt - now) / 1_000_000 - sleepMs;
+      // The app was suspended, or the JS thread was busy across the deadline.
+      if (overshootMs > SUSPENDED_AFTER_MS) {
+        since = yield* resumedAt(now, wokeAt, yield* receivedAt, silenceCheckMs);
+      } else if (overshootMs > BUSY_THREAD_GRACE_MS && busyGraceFor !== received) {
+        busyGraceFor = received;
+        since = yield* resumedAt(now, wokeAt, yield* receivedAt, silenceCheckMs);
+      }
     }
   });
 
@@ -1786,6 +1837,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const monitorConnectedLease = Effect.fnUntraced(function* (
     lease: ConnectionDriver.EnvironmentConnectionLease,
     leaseGeneration: number,
+    leaseEpoch: number,
     requestBetterRouteCheck: Effect.Effect<void>,
     onAdopt: (replacement: SpeculativeReplacement) => boolean,
     /** Whether a tunnel tried beside this lease takes over, so nothing here is worth waiting for. */
@@ -1800,8 +1852,18 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
     const takeSignal = takeQueuedSignal.pipe(Effect.map(({ signal }) => signal));
     const readInboundFrames = lease.session.inboundFrames ?? Effect.succeed(0);
-    const waitForInboundFrame = (framesBefore: number, startedAt: bigint) =>
-      lease.session.inboundFrames !== undefined
+    const waitForInboundFrame = (framesBefore: number, startedAt: bigint, forSilence = false) => {
+      if (forSilence) {
+        const progressAt = lease.session.silenceSince ?? lease.session.receivedAt;
+        if (progressAt !== undefined) {
+          return Effect.sleep(FRAME_CHECK_EVERY_MS).pipe(
+            Effect.andThen(progressAt),
+            Effect.repeat({ while: (received) => received <= startedAt }),
+            Effect.asVoid,
+          );
+        }
+      }
+      return lease.session.inboundFrames !== undefined
         ? Effect.sleep(FRAME_CHECK_EVERY_MS).pipe(
             Effect.andThen(lease.session.inboundFrames),
             Effect.repeat({ while: (frames) => frames === framesBefore }),
@@ -1814,6 +1876,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               Effect.asVoid,
             )
           : Effect.never;
+    };
     const connectedAt = yield* Clock.monotonicTimeNanos;
     // The first path report can arrive just after launch. Give the new socket its
     // startup grace, but still check a real network change if it never answers.
@@ -1827,37 +1890,51 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     let silenceCheckedAt = connectedAt;
     const takeoversInARow = (heardAt: bigint) =>
       Number(heardAt - connectedAt) / 1_000_000 < BACKOFF_RESET_AFTER_MS ? takeovers : 0;
-    const awaitSilence = Effect.gen(function* () {
-      const { receivedAt } = lease.session;
+    const awaitSilence = Effect.fnUntraced(function* (spare?: PendingDial["progress"]) {
+      const receivedAt = lease.session.silenceSince ?? lease.session.receivedAt;
       const checkAfterMs = timings.silenceProbeAfterMs ?? timings.silenceCheckMs;
       if (checkAfterMs === undefined || receivedAt === undefined) {
         return yield* Effect.never;
       }
+      let busyGraceFor: bigint | undefined;
       for (;;) {
         const received = yield* receivedAt;
-        const since = received > silenceCheckedAt ? received : silenceCheckedAt;
+        const checked = received > silenceCheckedAt ? received : silenceCheckedAt;
+        const progress = spare?.lastReceived() ?? 0n;
+        const since = progress > checked ? progress : checked;
         const askedAt = yield* Clock.monotonicTimeNanos;
-        const probeAfterMs = checkAfterMs * 2 ** Math.min(2, takeoversInARow(since));
-        const waitMs = probeAfterMs - Number(askedAt - since) / 1_000_000;
+        // A heartbeat after the handoff makes the next silence a new outage, but only once: a
+        // large reply asked for again can start right behind that heartbeat on every session.
+        const ping =
+          takeovers === 1 && lease.session.pingRoundTrip
+            ? yield* lease.session.pingRoundTrip
+            : undefined;
+        const inARow = ping && ping.measuredAt > connectedAt ? 0 : takeoversInARow(since);
+        const probeAfterMs = checkAfterMs * 2 ** Math.min(2, inARow);
+        const waitMs = Math.min(checkAfterMs, probeAfterMs - Number(askedAt - since) / 1_000_000);
         if (waitMs <= 0) {
           silenceCheckedAt = askedAt;
           return { signal: { _tag: "Silent" }, epoch: signalEpoch } satisfies QueuedSignal;
         }
         yield* Effect.sleep(Duration.millis(waitMs));
-        // A sleep that ran far over means the app was suspended, and its return has its own check.
+        // A sleep that ran far over means the app was suspended or the JS thread was busy.
         const wokeAt = yield* Clock.monotonicTimeNanos;
-        if (Number(wokeAt - askedAt) / 1_000_000 > waitMs + SUSPENDED_AFTER_MS) {
-          silenceCheckedAt = wokeAt;
+        const overshootMs = Number(wokeAt - askedAt) / 1_000_000 - waitMs;
+        if (overshootMs > SUSPENDED_AFTER_MS) {
+          silenceCheckedAt = yield* resumedAt(askedAt, wokeAt, yield* receivedAt, checkAfterMs);
+        } else if (overshootMs > BUSY_THREAD_GRACE_MS && busyGraceFor !== received) {
+          busyGraceFor = received;
+          silenceCheckedAt = yield* resumedAt(askedAt, wokeAt, yield* receivedAt, checkAfterMs);
         }
       }
     });
     // The first spare can itself have been sent into the outage. Between
     // checks a verified return can bring the next one forward.
     const waitForSignalOrSilence = Effect.suspend(() => {
-      if (!lookingQuickly()) return Effect.raceFirst(takeQueuedSignal, awaitSilence);
+      if (!lookingQuickly()) return Effect.raceFirst(takeQueuedSignal, awaitSilence());
       return Effect.raceAllFirst([
         takeQueuedSignal,
-        awaitSilence,
+        awaitSilence(),
         Effect.gen(function* () {
           yield* quickReturn;
           if (
@@ -1880,17 +1957,23 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           signal.reason === "application-active" ||
           signal.reason === "application-active-probe" ||
           signal.reason === "application-active-reconnect"));
+    // Decisions queued before this session became live belonged to its predecessor
+    // or setup attempt and must not probe or replace the fresh successor.
+    const isStalePreLeaseSignal = (queued: QueuedSignal) =>
+      queued.epoch < leaseEpoch &&
+      (queued.signal._tag === "RetryRequested" || isRedundantVerifiedWake(queued.signal));
     // Arrived while a transfer kept a socket whose probe is still unanswered: checked afresh.
     let nextQueued: QueuedSignal | undefined;
     for (;;) {
       let queued = nextQueued ?? (yield* waitForSignalOrSilence);
       nextQueued = undefined;
-      // A wake that arrived before or during the probe that just answered is
-      // already verified for this lease epoch. Keep its foreground priority and
-      // route check, but do not probe the same healthy session twice.
-      while (queued.epoch <= lastVerifiedProbeEpoch && isRedundantVerifiedWake(queued.signal)) {
+      while (
+        isStalePreLeaseSignal(queued) ||
+        (queued.epoch <= lastVerifiedProbeEpoch && isRedundantVerifiedWake(queued.signal))
+      ) {
         const skipped = queued.signal;
         if (
+          !isStalePreLeaseSignal(queued) &&
           skipped._tag === "Wakeup" &&
           shouldNotifyLeaseVerified(skipped) &&
           !lastVerifiedNotified
@@ -1971,11 +2054,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         let toleratesMiss = isForegroundProbe(next);
         let notifyVerifiedOnProbeSuccess = shouldNotifyLeaseVerified(next);
         let longResume = isLongResume(next);
+        let longResumeAtMs = longResume ? yield* Clock.currentTimeMillis : undefined;
         let shortProbe = isShortResumeProbe(next);
         let networkChangeProbe = isNetworkChangeProbe(next);
         // A slow link can fall silent and recover, so silence alone never gives up the socket: only
         // a spare that connects first takes over.
         let onlySilence = next._tag === "Silent";
+        let checkingSilence = onlySilence;
         let frameSeenSinceWake = false;
         let keptByTransfer = false;
         let speculativeStarted = false;
@@ -1987,7 +2072,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           | {
               readonly scope: Scope.Closeable;
               readonly fiber: Fiber.Fiber<EstablishedLease, TracedAttemptFailure>;
-              readonly allowOffline: boolean;
+              readonly progress: PendingDial["progress"];
+              /** Wall clock: the monotonic one can stand still while the device sleeps. */
+              readonly startedAtMs: number;
+              allowOffline: boolean;
             }
           | undefined;
         let adopted = false;
@@ -2046,11 +2134,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const ensureFrameWatcher = Effect.gen(function* () {
           if (frameWatcher !== undefined || frameSeenSinceWake) return;
           frameWatcher = yield* Effect.forkChild(
-            waitForInboundFrame(framesAtStart, probeStartedAt),
+            waitForInboundFrame(framesAtStart, probeStartedAt, checkingSilence),
           );
         });
 
         const hasInboundFrameSinceStart = Effect.gen(function* () {
+          if (checkingSilence) {
+            const progressAt = lease.session.silenceSince ?? lease.session.receivedAt;
+            if (progressAt !== undefined) return (yield* progressAt) > probeStartedAt;
+          }
           if (lease.session.receivedAt !== undefined) {
             return (yield* lease.session.receivedAt) > probeStartedAt + STALE_WAKE_FRAME_WINDOW_NS;
           }
@@ -2069,14 +2161,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 frameSeenSinceWake = true;
                 return;
               }
-              if (onlySilence && timings.silenceProbeAfterMs !== undefined) {
+              if (checkingSilence) {
                 // This was not a wake. Even a frame in the stale-wake window
                 // (for example, a heartbeat queued behind a busy renderer) counts.
-                if (
-                  lease.session.receivedAt &&
-                  (yield* lease.session.receivedAt) > silenceCheckedAt
-                )
+                const progressAt = lease.session.silenceSince ?? lease.session.receivedAt;
+                if (progressAt && (yield* progressAt) > silenceCheckedAt) {
+                  frameSeenSinceWake = true;
                   return;
+                }
                 if (quickLookUntil === 0n) startQuickLooks();
               }
               const scope = yield* acquireLeaseScope;
@@ -2093,12 +2185,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                   : undefined;
               // Restore interruptibility so the dial can stop when the live socket answers.
               // It belongs to its own scope: a monitor that ends would wait for a child.
+              const progress = makeDialProgress();
+              const startedAtMs = yield* Clock.currentTimeMillis;
               const fiber = yield* restore(
                 establishSpeculativeConnection(leaseGeneration + 1, deprioritizeRouteId).pipe(
                   Scope.provide(scope),
+                  Effect.provideService(RequestProgress, progress),
                 ),
               ).pipe(Effect.forkIn(scope, { startImmediately: true }));
-              speculative = { scope, fiber, allowOffline };
+              speculative = { scope, fiber, allowOffline, progress, startedAtMs };
             }),
           );
 
@@ -2161,6 +2256,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 Effect.map((exit) => ({ _tag: "ProbeCompleted" as const, exit })),
               ),
               takeSignal.pipe(Effect.map((signal) => ({ _tag: "Signal" as const, signal }))),
+              // A slow path can give the probe a minute. A spare sent into
+              // the same outage gets another try if neither hears anything.
+              !speculativeGraceTimer
+                ? awaitSilence(speculative?.progress).pipe(
+                    Effect.as({ _tag: "SilenceElapsed" as const }),
+                  )
+                : Effect.never,
               (frameWatcher ? Fiber.join(frameWatcher) : Effect.never).pipe(
                 Effect.as({ _tag: "FrameArrived" as const }),
               ),
@@ -2175,14 +2277,44 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                     }),
                   )
                 : Effect.never,
-              Effect.sleep(Duration.nanos(remaining > 0n ? remaining : 0n)).pipe(
-                Effect.as({ _tag: "TimedOut" as const }),
-              ),
+              // Silence alone never drops the live socket; after quickProbeTimeout,
+              // keep an actively dialing spare running unless a returning direct
+              // address proves a stranded spare should be replaced.
+              onlySilence && speculative !== undefined
+                ? Effect.sleep(Duration.nanos(remaining > 0n ? remaining : 0n)).pipe(
+                    Effect.andThen(quickReturn),
+                    Effect.as({ _tag: "SilenceElapsed" as const }),
+                  )
+                : Effect.sleep(Duration.nanos(remaining > 0n ? remaining : 0n)).pipe(
+                    Effect.as({ _tag: "TimedOut" as const }),
+                  ),
             ]);
 
+            if (probeEvent._tag === "SilenceElapsed") {
+              // A resume can dial once through an offline report. Keep that
+              // attempt until the network returns or the resume times out.
+              if (
+                speculative?.allowOffline &&
+                targetNetwork(yield* connectivity.status) === "offline"
+              )
+                continue;
+              if (onlySilence) {
+                nextQueued = { signal: { _tag: "Silent" }, epoch: signalEpoch };
+                return undefined;
+              }
+              yield* discardSpare;
+              yield* cancelGraceAndFrameWatcher;
+              framesAtStart = yield* readInboundFrames;
+              probeStartedAt = silenceCheckedAt;
+              frameSeenSinceWake = false;
+              speculativeStarted = false;
+              checkingSilence = true;
+              yield* armForSignal({ _tag: "Silent" });
+              continue;
+            }
             if (probeEvent._tag === "FrameArrived") {
               frameWatcher = undefined;
-              if (lease.session.receivedAt !== undefined) {
+              if (!checkingSilence && lease.session.receivedAt !== undefined) {
                 const lastReceived = yield* lease.session.receivedAt;
                 const staleCutoff = probeStartedAt + STALE_WAKE_FRAME_WINDOW_NS;
                 if (lastReceived <= staleCutoff) {
@@ -2249,12 +2381,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                   active: candidate,
                   scope: completed.scope,
                 };
-                const heardAt = yield* lease.session.receivedAt ?? Effect.succeed(connectedAt);
+                const heardAt = yield* (
+                  lease.session.silenceSince ??
+                    lease.session.receivedAt ??
+                    Effect.succeed(connectedAt)
+                );
                 yield* Effect.uninterruptible(
                   Effect.sync(() => {
                     adopted = onAdopt(replacement);
                     if (adopted) speculative = undefined;
-                    if (adopted && onlySilence && timings.silenceProbeAfterMs !== undefined)
+                    if (adopted && checkingSilence && timings.silenceProbeAfterMs !== undefined)
                       silentTakeovers = takeoversInARow(heardAt) + 1;
                   }),
                 );
@@ -2319,7 +2455,23 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 }
               }
               if (longResume || shortProbe) {
-                return { _tag: "End", resetRetry: true } as const satisfies MonitorLeaseResult;
+                // A long resume already tried a fresh socket despite the offline
+                // report. If neither answers, wait for a new path or an explicit retry.
+                const triedOffline =
+                  speculativeStarted && targetNetwork(yield* connectivity.status) === "offline";
+                // It is the only try, so a probe sized to a fast link must not cut it short.
+                if (triedOffline && speculative?.allowOffline) {
+                  const dialUntil =
+                    speculative.progress.lastReceived() + BigInt(quickProbeMs) * 1_000_000n;
+                  if (dialUntil > (yield* Clock.monotonicTimeNanos)) {
+                    deadline = dialUntil;
+                    continue;
+                  }
+                }
+                return {
+                  _tag: "End",
+                  resetRetry: !triedOffline,
+                } as const satisfies MonitorLeaseResult;
               }
               return yield* new ConnectionTransientError({
                 reason: "timeout",
@@ -2388,11 +2540,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               const freshLongResume = isLongResume(probeEvent.signal);
               const freshShortProbe = isShortResumeProbe(probeEvent.signal);
               const freshNetworkChange = isNetworkChangeProbe(probeEvent.signal);
+              const nowMs = yield* Clock.currentTimeMillis;
+              const inThisWake = (atMs: number | undefined) =>
+                atMs !== undefined && nowMs >= atMs && nowMs - atMs < SAME_WAKE_MS;
               const newResumeWindow =
                 freshNetworkChange ||
-                (freshLongResume && !longResume) ||
+                (freshLongResume && !inThisWake(longResumeAtMs)) ||
                 (freshShortProbe && !shortProbe && !longResume);
               if (newResumeWindow) {
+                checkingSilence = false;
                 framesAtStart = yield* readInboundFrames;
                 probeStartedAt = yield* Clock.monotonicTimeNanos;
                 frameSeenSinceWake = false;
@@ -2415,9 +2571,12 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               }
               if (freshLongResume) {
                 longResume = true;
-                // An overlapping long resume for the same path keeps a dial that
-                // can already connect offline instead of cancelling and redialing.
-                if (speculative !== undefined && !speculative.allowOffline) {
+                longResumeAtMs = nowMs;
+                // Keep a spare that the same wake already started, and promote it so a wrong
+                // offline report cannot cancel it. One dialed before the sleep is likely dead.
+                if (speculative !== undefined && inThisWake(speculative.startedAtMs)) {
+                  speculative.allowOffline = true;
+                } else if (speculative !== undefined || newResumeWindow) {
                   yield* cancelSpeculative;
                   speculativeStarted = false;
                 }
@@ -2580,7 +2739,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         yield* cooldownFailedPromotion;
         const error = new ConnectionTransientError({
           reason: "timeout",
-          detail: setupTimeoutDetail,
+          detail: setupTimeoutDetail(),
         });
         if (activeRouteId !== null) yield* recordRouteFailure(activeRouteId, error);
         return {
@@ -2626,11 +2785,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (!probeBudgetWidened) {
       if (active.lease.session.openDurationMs !== undefined) {
         handshakeRoundTripMs = yield* active.lease.session.openDurationMs;
-      } else if (synchronizingSince !== undefined) {
+      } else if (adopted === undefined && synchronizingSince !== undefined) {
         handshakeRoundTripMs =
           Number((yield* Clock.monotonicTimeNanos) - synchronizingSince) / 1_000_000;
       }
     }
+    synchronizingSince = undefined;
+    synchronizingSessions.clear();
     activeRouteId = connectionRouteId(active.lease.prepared.target);
     generation = nextGeneration;
     liveOverRelay = isRelayLease(active.lease);
@@ -2731,6 +2892,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       notifyEnvironmentConnected(target.environmentId, nextGeneration);
     });
     const encryption = connectionEncryption(active.lease.prepared);
+    const leaseEpoch = ++signalEpoch;
     yield* setState({
       desired: true,
       network: currentIntent.network,
@@ -2755,6 +2917,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           monitorConnectedLease(
             active.lease,
             nextGeneration,
+            leaseEpoch,
             requestBetterRouteCheck,
             onAdopt,
             () => pendingAdoption !== undefined,
@@ -3092,7 +3255,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           // relay closes keep their jitter so clients do not all redial together.
           resetRetryLadder();
           replacing = failedLongResumeProbe;
-          yield* setState(connectingState(yield* Ref.get(intent), generation, 1, latestFailure));
+          const nextIntent = yield* Ref.get(intent);
+          if (nextIntent.desired && (nextIntent.network !== "offline" || replacing)) {
+            yield* setState(connectingState(nextIntent, generation, 1, latestFailure));
+          }
           continue;
         }
 
@@ -3120,6 +3286,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           reason: error.reason,
         }));
         const failedIntent = yield* Ref.get(intent);
+        if (!failedIntent.desired || failedIntent.network === "offline") {
+          continue;
+        }
         yield* setState({
           desired: failedIntent.desired,
           network: failedIntent.network,
@@ -3144,6 +3313,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   yield* Effect.addFinalizer(() =>
     Queue.shutdown(signals).pipe(
       Effect.andThen(PubSub.shutdown(leaseVerifiedPubSub)),
+      Effect.andThen(driver.invalidatePrepared?.(target.environmentId) ?? Effect.void),
       Effect.andThen(clearLease),
       // A send can still wait here when re-pairing or a new route replaces this supervisor. No
       // session comes any more, so tell it to stop.
@@ -3270,6 +3440,27 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     Effect.withSpan("EnvironmentSupervisor.retryNow"),
   );
 
+  const updateEntry = (next: ConnectionCatalogEntry) =>
+    Ref.getAndSet(currentEntry, next).pipe(
+      Effect.map((previous) => {
+        target = next.target;
+        usesRelay = hasRelay(next);
+        const routes = connectionRoutes(next);
+        for (const route of connectionRoutes(previous)) {
+          const id = connectionRouteId(route.target);
+          const address = routeHttpBaseUrl(route);
+          const stays = routes.some(
+            (kept) => connectionRouteId(kept.target) === id && routeHttpBaseUrl(kept) === address,
+          );
+          if (stays) continue;
+          // What was learned about an address says nothing about the one that replaced it.
+          routeCooldowns.delete(id);
+          identityRefusals.delete(id);
+          heldRoutes.delete(id);
+        }
+      }),
+    );
+
   return EnvironmentSupervisor.of({
     target,
     state,
@@ -3280,6 +3471,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     connect,
     disconnect,
     retryNow,
+    updateEntry,
     ...(options?.isRemoved === undefined ? {} : { isRemoved: options.isRemoved }),
   });
 });

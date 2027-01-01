@@ -106,6 +106,7 @@ it("tells why the host refused in the host's words alone", async () => {
     type: "error",
     title: "Could not merge the stack",
     description: "Part 1 needs an approving review.",
+    data: { whenNamesHidden: { description: "Error details hidden." } },
   });
 });
 

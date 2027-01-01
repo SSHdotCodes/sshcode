@@ -27,6 +27,7 @@ describe("isTransportConnectionErrorMessage", () => {
       isTransportConnectionErrorMessage("The connection to Test environment did not open."),
     ).toBe(true);
     expect(isTransportConnectionErrorMessage("Test environment is not connected.")).toBe(true);
+    expect(isTransportConnectionErrorMessage("Test environment was not connected.")).toBe(true);
     expect(isTransportConnectionErrorMessage("ClientProtocolError: socket closed")).toBe(true);
   });
 

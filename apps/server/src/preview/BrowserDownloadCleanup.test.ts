@@ -18,6 +18,7 @@ it("removes crash-leftover downloads while preserving unrelated files and screen
     await NodeFSP.mkdir(unrelated);
     await NodeFSP.mkdir(screenshots);
     await NodeFSP.writeFile(NodePath.join(stale, "download"), "stale");
+    await NodeFSP.chmod(stale, 0o555);
     await NodeFSP.writeFile(NodePath.join(unrelated, "file"), "keep");
     await NodeFSP.writeFile(NodePath.join(screenshots, "screen.png"), "screenshot");
     await NodeFSP.writeFile(NodePath.join(downloads, "b".repeat(64)), "not a directory");

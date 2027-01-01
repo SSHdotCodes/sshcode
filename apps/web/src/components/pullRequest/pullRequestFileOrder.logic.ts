@@ -20,6 +20,12 @@ const GENERATED_FILE_NAMES = new Set([
   "go.sum",
   "composer.lock",
   "Gemfile.lock",
+  "foundry.lock",
+  "conda-lock.yml",
+  "jsonnetfile.lock.json",
+  "Berksfile.lock",
+  "Policyfile.lock.json",
+  "lake-manifest.json",
 ]);
 const GENERATED_DIRECTORIES = new Set([
   "__snapshots__",

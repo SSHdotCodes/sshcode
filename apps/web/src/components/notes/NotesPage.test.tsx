@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { Route } from "../../routes/_chat.notes";
+import { deferred } from "../../test/deferred";
 import { toastManager } from "../ui/toast";
 
 const { confirm, mutate } = vi.hoisted(() => ({
@@ -596,6 +597,30 @@ it("stops warning about a lost reply when the list shows the saved edit", async 
   }
 });
 
+it("saves a change back to the original words while the first save is still on its way", async () => {
+  const original = items[0]!;
+  const first = deferred<{ _tag: "Success" }>();
+  mutate.mockReturnValueOnce(first.promise);
+  const field = await editIdea("Cancel the shipment");
+  await act(async () => field.blur());
+  await editIdea(original.text);
+  expect.soft(canReload()).toBe(false);
+  await act(async () => field.blur());
+  await act(async () => first.resolve({ _tag: "Success" }));
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(mutate).toHaveBeenLastCalledWith({
+    environmentId: "environment",
+    input: {
+      type: "updateText",
+      id: original.id,
+      text: original.text,
+      expectedText: original.text,
+      pendingText: "Cancel the shipment",
+    },
+  });
+  expect(canReload()).toBe(true);
+});
+
 it("accepts the first save while typing a second edit of the same idea", async () => {
   const NotesPage = Route.options.component!;
   const original = items[0]!;
@@ -650,4 +675,90 @@ it("keeps the list in its place and the words being typed while the line is down
   await act(async () => field().form!.requestSubmit());
   expect(mutate).not.toHaveBeenCalled();
   expect(field().value).toBe("Half an idea");
+});
+
+it.each([
+  ["refused", Cause.fail(new Error("Storage is full.")), "Storage is full."],
+  ["interrupted", Cause.interrupt(), "confirm"],
+] as const)(
+  "keeps a %s edit marked on its own row when adding another idea succeeds",
+  async (_, cause, reason) => {
+    const field = await editIdea("Add the missing part");
+    mutate.mockResolvedValueOnce(AsyncResult.failure(cause) as never);
+    await act(async () => field.blur());
+    try {
+      await submitIdea("Another idea");
+      expect(field.value).toBe("Add the missing part");
+      expect(field.closest("li")?.querySelector('[role="alert"]')?.textContent).toContain(reason);
+      expect(canReload()).toBe(false);
+      await act(async () => {
+        field.focus();
+        field.blur();
+      });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(canReload()).toBe(true);
+    } finally {
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+    }
+  },
+);
+
+it("ignores a late refusal for an older edit once the next edit was saved", async () => {
+  const first = deferred<{ _tag: string }>();
+  mutate.mockReturnValueOnce(first.promise);
+  const field = await editIdea("Earlier words");
+  await act(async () => field.blur());
+  await editIdea("Later words");
+  await act(async () => field.blur());
+  await act(async () => first.resolve(AsyncResult.fail(new Error("Old save refused."))));
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("reports an interrupted add until that idea reaches the list", async () => {
+  const NotesPage = Route.options.component!;
+  const { item, lose } = await pendingAdd("Open the door");
+  await lose();
+  try {
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("confirm");
+    items.push(item);
+    await act(async () => root.render(<NotesPage />));
+    expect(addField().value).toBe("");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    if (items.at(-1) === item) items.pop();
+    await typeIdea("");
+  }
+});
+
+it("takes its own lost save for no one else's change while typing goes on", async () => {
+  const NotesPage = Route.options.component!;
+  const original = items[0]!;
+  mutate.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()) as never);
+  try {
+    const field = await editIdea("Water the plants");
+    await act(async () => field.blur());
+    await editIdea("Water the plants on Monday");
+    // The first words had arrived after all.
+    items[0] = { ...original, text: "Water the plants" };
+    await act(async () => root.render(<NotesPage />));
+    expect(field.value).toBe("Water the plants on Monday");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => field.blur());
+    expect(mutate).toHaveBeenLastCalledWith({
+      environmentId: "environment",
+      input: {
+        type: "updateText",
+        id: "open",
+        text: "Water the plants on Monday",
+        expectedText: "Water the plants",
+      },
+    });
+  } finally {
+    items[0] = original;
+    await act(async () => {
+      ideaField()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+  }
 });

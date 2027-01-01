@@ -84,9 +84,6 @@ export function formatEncryptedOnlyImpactItems(impact: EncryptedOnlyImpact): Rea
   if (impact.pairingLinks > 0) {
     items.push(`${plural(impact.pairingLinks, "pairing link", "pairing links")} will stop`);
   }
-  if (impact.guestLinks > 0) {
-    items.push(`${plural(impact.guestLinks, "guest link", "guest links")} will stop`);
-  }
   if (impact.remoteLinks > 0) {
     items.push(`${plural(impact.remoteLinks, "linked chat", "linked chats")} will stop`);
   }
@@ -97,9 +94,6 @@ export function formatEncryptedOnlyImpactItems(impact: EncryptedOnlyImpact): Rea
   }
   if (impact.outsideAgents) {
     items.push("Outside agents will stop");
-  }
-  if (impact.cloudSessions > 0) {
-    items.push(`${plural(impact.cloudSessions, "cloud session", "cloud sessions")} will stop`);
   }
   return items;
 }

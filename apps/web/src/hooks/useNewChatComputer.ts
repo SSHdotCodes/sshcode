@@ -23,15 +23,12 @@ export function resolveRememberedNewChatComputer(
     readonly environmentId: EnvironmentId;
     readonly connection: {
       readonly phase: EnvironmentConnectionPhase;
-      readonly resting?: boolean | undefined;
     };
   }>,
 ): EnvironmentId | null {
   return environments.some(
     ({ environmentId, connection }) =>
-      environmentId === remembered &&
-      connection.phase === "connected" &&
-      connection.resting !== true,
+      environmentId === remembered && connection.phase === "connected",
   )
     ? remembered
     : null;

@@ -24,6 +24,7 @@ const world = vi.hoisted(() => ({
   deleted: new Set<ThreadId>(),
   archived: new Map<string, unknown>(),
   working: [] as (ScopedThreadRef & { title: string; createdAtMs: number })[],
+  finished: new Set<string>(),
 }));
 
 vi.mock("../ChatView", async () => {
@@ -82,7 +83,7 @@ vi.mock("../../state/entities", async (load) => {
           }
         : null;
     },
-    useWorkingSubagents: () => world.working,
+    useWorkingSubagents: () => world.working.filter((row) => !world.finished.has(row.threadId)),
   };
 });
 vi.mock("../../state/shell", async (load) => {
@@ -215,6 +216,7 @@ beforeEach(async () => {
   world.deleted.clear();
   world.removed.clear();
   world.working = [];
+  world.finished.clear();
   world.shells.clear();
   for (const id of ["lead", "a", "b", "c", "d"])
     world.shells.set(id, { ...makeThreadFixture(), id: ThreadId.make(id), environmentId: here });
@@ -259,6 +261,21 @@ it("counts two steps even before the first one has painted", async () => {
   });
   await settle();
   expect(place()).toBe("3 of 4");
+});
+
+it("lets a finished chat step to the next worker without counting itself as working", async () => {
+  world.working = ["a", "b", "c"].map((id, i) => ({
+    ...ref(id),
+    title: id,
+    createdAtMs: i * 1000,
+  }));
+  world.finished.add("b");
+  await openResult(ref("b"), []);
+  expect(steps()?.textContent).toContain("2 working");
+  expect(steps()?.textContent).not.toContain("of");
+  await clickNext();
+  expect(steps()?.textContent).toContain("2 of 2 working");
+  expect(host.textContent).toContain("Report of c");
 });
 
 it("counts two quick steps through working subagents too", async () => {

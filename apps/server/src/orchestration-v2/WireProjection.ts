@@ -323,10 +323,10 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       // Clients used this preview to recognize provider-reported failures. Keep
       // the outcome without retaining or serializing the output that proved it.
       const failed =
-        item.outputIndicatesFailure === true ||
         (item.exitCode !== undefined && item.exitCode !== 0) ||
-        (output !== undefined &&
-          toolOutputIndicatesFailure(output, COMMAND_OUTPUT_FAILURE_SCAN_CHARS));
+        (item.outputIndicatesFailure ??
+          (output !== undefined &&
+            toolOutputIndicatesFailure(output, COMMAND_OUTPUT_FAILURE_SCAN_CHARS)));
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),

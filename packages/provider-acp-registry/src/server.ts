@@ -27,3 +27,4 @@ export {
   readModelScopeUsageLimits,
   syncModelScopeQwenHomeSettings,
 } from "./server/modelscope.ts";
+export { VIBE_SESSION_MAIN, VIBE_STEERING } from "./server/vibeSession.ts";

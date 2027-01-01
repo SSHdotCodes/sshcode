@@ -3,10 +3,7 @@ import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { previewStreamDownloadUrl } from "@t3tools/client-runtime/preview/server-browser-stream";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_BROWSER_PROFILE_ID,
@@ -75,7 +72,7 @@ import { browserResponsiveViewportForToggle, useBrowserDefaults } from "~/browse
 import { BrowserDeviceToolbar } from "~/browser/BrowserDeviceToolbar";
 import { BROWSER_DEVICE_TOOLBAR_HEIGHT } from "~/browser/browserViewportLayout";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
-import { BrowserSettingsReadError } from "~/browser/openFileInPreview";
+import { toastCommandFailure } from "~/state/commandFailureToast";
 import { PreviewFileNotShown, PreviewUnreachable } from "./PreviewUnreachable";
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { shouldShowPreviewEmptyState } from "./previewEmptyStateLogic";
@@ -286,11 +283,12 @@ export function PreviewView({
     // threadKey stands in for threadRef, whose identity churns on every thread update.
   }, [environmentHostname, latestHistoryUrl, navTitle, navUrl, threadKey]);
 
+  /** An address goes to the page the desktop app shows here, which reports its own failures. */
+  const opensInPage = !isServerTab && runtimeTabId !== null && Boolean(previewBridge);
   const navigateToResolvedUrl = useCallback(
     async (resolvedUrl: string) => {
       if (isServerTab && serverSurfaceRef.current) {
-        if (serverInputDisabled) return false;
-        serverSurfaceRef.current.navigate(resolvedUrl);
+        if (serverInputDisabled || !serverSurfaceRef.current.navigate(resolvedUrl)) return false;
         rememberPreviewUrl(threadRef, resolvedUrl);
         return true;
       }
@@ -301,16 +299,9 @@ export function PreviewView({
         return true;
       }
       const result = await openPreviewSession({ openPreview: open, threadRef, url: resolvedUrl });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        if (error instanceof BrowserSettingsReadError) {
-          toastManager.add({
-            type: "error",
-            title: "Could not open browser",
-            description: error.message,
-          });
-        }
-      }
+      toastCommandFailure(result, "Could not open browser", {
+        unconfirmed: "Check the browser tabs before opening the address again.",
+      });
       return result._tag === "Success";
     },
     [isServerTab, open, runtimeTabId, serverInputDisabled, threadRef],
@@ -330,16 +321,20 @@ export function PreviewView({
         });
         return false;
       }
-      void navigateToResolvedUrl(resolved)
+      const opening = navigateToResolvedUrl(resolved)
         .then((opened) => {
           if (opened) recordVisitForThread(threadRef, resolved);
+          return opened;
         })
         .catch(() => {
           // A failed navigation shows its error in the browser panel.
+          return false;
         });
-      return true;
+      // The desktop app answers once the page has loaded, and its panel shows what went wrong.
+      // Only a tab that has yet to open can leave the address without a place.
+      return opensInPage ? true : opening;
     },
-    [navigateToResolvedUrl, threadRef],
+    [navigateToResolvedUrl, opensInPage, threadRef],
   );
 
   const handleOpenServerUrl = useCallback(
@@ -533,12 +528,8 @@ export function PreviewView({
     });
     if (result._tag === "Failure") {
       movingTabRef.current = false;
-      if (isAtomCommandInterrupted(result)) return;
-      const error = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: "Could not move the browser tab",
-        description: error instanceof Error ? error.message : "An error occurred.",
+      toastCommandFailure(result, "Could not move the browser tab", {
+        unconfirmed: "Check the other browser before moving this tab again.",
       });
       return;
     }

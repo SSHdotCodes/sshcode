@@ -283,6 +283,9 @@ export const make = Effect.gen(function* () {
                 yield* run(
                   root,
                   [
+                    // A private split index could expire the parent's shared index.
+                    "-c",
+                    "core.splitIndex=false",
                     "--literal-pathspecs",
                     "add",
                     "--intent-to-add",

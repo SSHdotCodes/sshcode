@@ -40,6 +40,35 @@ const bridgeError = (cause: unknown): AcpMcpBridgeError =>
     ? cause
     : new AcpMcpBridgeError(cause instanceof Error ? cause.message : String(cause), { cause });
 
+// The connection can break after a write commits but before its reply arrives.
+const NO_TOOL_REPLY = "No tool reply. Check what went through before trying again.";
+const exchangeError = (method: unknown) =>
+  method === "tools/call"
+    ? (cause: unknown) => new AcpMcpBridgeError(NO_TOOL_REPLY, { cause })
+    : bridgeError;
+
+// Node's HTTP client rejects directly. fetch wraps the same socket error.
+// Only classify the initial request here. Resets and reply errors can follow a write.
+const requestError = (method: unknown) => (cause: unknown) => {
+  const failure = cause instanceof Error ? (cause.cause ?? cause) : cause;
+  if (method === "tools/call" && failure && typeof failure === "object" && "code" in failure) {
+    switch (failure.code) {
+      case "ECONNREFUSED":
+      case "EHOSTUNREACH":
+      case "ENETUNREACH":
+      case "ENOTFOUND":
+      case "EAI_AGAIN":
+      case "UND_ERR_CONNECT_TIMEOUT":
+        return new AcpMcpBridgeError("Could not connect to the MCP server.", { cause });
+    }
+  }
+  return exchangeError(method)(cause);
+};
+
+const httpFailure = (target: string, status: number, method: unknown) =>
+  `${target} responded with HTTP ${status}.` +
+  (method === "tools/call" && status >= 500 ? ` ${NO_TOOL_REPLY}` : "");
+
 type FetchImplementation = (url: string, init?: RequestInit) => Promise<McpHttpResponse>;
 
 /** T3's own endpoint is plain HTTP on this computer; a user's server can be anywhere. */
@@ -49,11 +78,39 @@ const fetchFor = (endpoint: string, authorization: string): FetchImplementation 
 interface JsonRpcEnvelope {
   readonly id?: unknown;
   readonly method?: unknown;
+  readonly jsonrpc?: string;
+  readonly params?: unknown;
   readonly error?: unknown;
   readonly result?: unknown;
 }
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
+
+const isHandshake = (method: unknown) =>
+  method === "initialize" || method === "notifications/initialized";
+
+// Allow a cold command server as long as CommandRelay does. A tool itself may
+// wait for the user, a job or another agent, with no limit on that work.
+const boundDiscovery =
+  (method: unknown) =>
+  <A>(exchange: Effect.Effect<A, AcpMcpBridgeError>) =>
+    isHandshake(method) ||
+    method === "tools/list" ||
+    method === "prompts/list" ||
+    method === "resources/list" ||
+    method === "resources/templates/list"
+      ? exchange.pipe(
+          Effect.timeoutOrElse({
+            duration: "60 seconds",
+            orElse: () =>
+              Effect.fail(
+                new AcpMcpBridgeError(
+                  `The MCP server did not answer ${method} within 60 seconds. Try connecting again.`,
+                ),
+              ),
+          }),
+        )
+      : exchange;
 
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
@@ -62,6 +119,8 @@ export interface AcpMcpStdioBridgeOptions {
   /** A user's HTTP MCP server's configured headers (`T3_ACP_MCP_HEADERS`). */
   readonly headers?: Readonly<Record<string, string>>;
   readonly input: NodeJS.ReadableStream;
+  /** A live agent closes its input to shut down. A finite batch still reads all its replies. */
+  readonly shutdownOnEof?: boolean;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: FetchImplementation;
 }
@@ -79,11 +138,53 @@ function protocolVersionOf(entry: unknown): string | null {
   return typeof version === "string" && version.length > 0 ? version : null;
 }
 
-function replyToServerRequest(envelope: JsonRpcEnvelope): unknown {
+function replyToServerRequest(envelope: JsonRpcEnvelope) {
   return envelope.method === "ping"
     ? { jsonrpc: "2.0", id: envelope.id, result: {} }
     : { jsonrpc: "2.0", id: envelope.id, error: { code: -32601, message: "Method not found" } };
 }
+
+// A POST's reply ends the exchange even if its event stream stays open. A request
+// in the other direction can use the same id, so only a result or error counts.
+// Some servers give a number back as text, which some agents accept.
+const readExchange = Effect.fnUntraced(function* (
+  response: McpHttpResponse,
+  request: JsonRpcEnvelope,
+  receive: (entry: unknown) => Effect.Effect<void, AcpMcpBridgeError>,
+) {
+  const expectsReply = request.id !== undefined && typeof request.method === "string";
+  let reply: JsonRpcEnvelope | undefined;
+  yield* responsePayloads(response, exchangeError(request.method)).pipe(
+    Stream.runForEachWhile((payload) =>
+      Effect.gen(function* () {
+        for (const entry of Array.isArray(payload) ? payload : [payload]) {
+          yield* receive(entry);
+          const message = asEnvelope(entry);
+          if (
+            expectsReply &&
+            message &&
+            String(message.id) === String(request.id) &&
+            message.method === undefined &&
+            ("result" in message || "error" in message)
+          ) {
+            reply = message;
+          }
+        }
+        return reply === undefined;
+      }),
+    ),
+  );
+  if (expectsReply && !reply) {
+    return yield* Effect.fail(
+      new AcpMcpBridgeError(
+        request.method === "tools/call"
+          ? NO_TOOL_REPLY
+          : "The server closed the connection without answering.",
+      ),
+    );
+  }
+  return reply;
+});
 
 export interface AcpMcpToolCallOptions {
   readonly endpoint: string;
@@ -111,7 +212,9 @@ export function callAcpMcpTool(
     let sessionId: string | null = null;
     let protocolVersion: string | null = null;
 
-    const send = (message: unknown): Effect.Effect<ReadonlyArray<unknown>, AcpMcpBridgeError> =>
+    const send = (
+      message: JsonRpcEnvelope,
+    ): Effect.Effect<JsonRpcEnvelope | undefined, AcpMcpBridgeError> =>
       Effect.gen(function* () {
         const response = yield* Effect.tryPromise({
           try: (signal) =>
@@ -127,32 +230,30 @@ export function callAcpMcpTool(
               body: JSON.stringify(message),
               signal,
             }),
-          catch: bridgeError,
+          catch: requestError(message.method),
         });
         sessionId = response.headers.get("mcp-session-id") ?? sessionId;
         if (!response.ok) {
           yield* discardResponseBody(response);
           return yield* Effect.fail(
-            new AcpMcpBridgeError(`SSHCode MCP endpoint responded with HTTP ${response.status}.`),
+            new AcpMcpBridgeError(
+              httpFailure("SSHCode MCP endpoint", response.status, message.method),
+            ),
           );
         }
-        const payloads: Array<unknown> = [];
-        yield* Stream.runForEach(responsePayloads(response, bridgeError), (payload) => {
+        return yield* readExchange(response, message, (payload) => {
           protocolVersion = protocolVersionOf(payload) ?? protocolVersion;
           const envelope = asEnvelope(payload);
           if (envelope?.id !== undefined && typeof envelope.method === "string") {
             return send(replyToServerRequest(envelope)).pipe(Effect.asVoid);
           }
-          payloads.push(payload);
           return Effect.void;
         });
-        return payloads;
-      });
+      }).pipe(boundDiscovery(message.method));
 
-    const initializeId = "t3-acp-cli-initialize";
     const initialized = yield* send({
       jsonrpc: "2.0",
-      id: initializeId,
+      id: "t3-acp-cli-initialize",
       method: "initialize",
       params: {
         protocolVersion: MCP_PROTOCOL_VERSION,
@@ -160,24 +261,20 @@ export function callAcpMcpTool(
         clientInfo: { name: "t3-code-acp-cli", version: "0.0.0" },
       },
     });
-    const initializeResponse = initialized.find((entry) => asEnvelope(entry)?.id === initializeId);
-    if (initializeResponse === undefined || asEnvelope(initializeResponse)?.error !== undefined) {
+    if (initialized === undefined || initialized.error !== undefined) {
       return yield* Effect.fail(
         new AcpMcpBridgeError("SSHCode MCP endpoint rejected initialization."),
       );
     }
     yield* send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
-    const callId = "t3-acp-cli-tool-call";
-    const responses = yield* send({
+    const envelope = yield* send({
       jsonrpc: "2.0",
-      id: callId,
+      id: "t3-acp-cli-tool-call",
       method: "tools/call",
       params: { name: options.tool, arguments: options.arguments },
     });
-    const response = responses.find((entry) => asEnvelope(entry)?.id === callId);
-    const envelope = asEnvelope(response);
-    if (envelope === null || envelope.error !== undefined) {
+    if (envelope === undefined || envelope.error !== undefined) {
       const error = envelope?.error;
       const message =
         typeof error === "object" &&
@@ -211,6 +308,7 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       pending: number;
       retired: boolean;
       deleting: boolean;
+      failed?: boolean;
     };
     let session: Session = { id: null, version: null, pending: 0, retired: false, deleting: false };
     const running = new Set<Fiber.Fiber<void>>();
@@ -218,14 +316,6 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
     const writeMessage = (message: unknown): Effect.Effect<void> =>
       Effect.sync(() => {
         options.output.write(`${JSON.stringify(message)}\n`);
-      });
-
-    const handleServerPayload = (owner: Session, payload: unknown): Effect.Effect<void> =>
-      Effect.gen(function* () {
-        for (const entry of Array.isArray(payload) ? payload : [payload]) {
-          owner.version = protocolVersionOf(entry) ?? owner.version;
-          yield* writeMessage(entry);
-        }
       });
 
     const respondWithError = (
@@ -243,16 +333,17 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       Effect.gen(function* () {
         if (!owner.retired || owner.pending !== 0 || owner.id === null || owner.deleting) return;
         owner.deleting = true;
-        yield* Effect.tryPromise(() =>
+        yield* Effect.tryPromise((signal) =>
           fetchImplementation(options.endpoint, {
             method: "DELETE",
+            signal,
             headers: {
               ...identity,
               "mcp-session-id": owner.id!,
               ...(owner.version === null ? {} : { "mcp-protocol-version": owner.version }),
             },
           }).then((response) => response.body?.cancel()),
-        ).pipe(Effect.ignore);
+        ).pipe(Effect.interruptible, Effect.timeout("2 seconds"), Effect.ignore);
       });
 
     const forward = (line: string, envelope: JsonRpcEnvelope): Effect.Effect<void> =>
@@ -267,6 +358,13 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
           yield* retire(previous);
         }
         const owner = session;
+        if (owner.failed && envelope.method !== undefined) {
+          if (envelope.id === undefined) return;
+          return yield* respondWithError(
+            envelope.id,
+            "The MCP session did not start. Request not sent. Reconnect and try again.",
+          );
+        }
         owner.pending += 1;
         yield* Effect.gen(function* () {
           const response = yield* Effect.tryPromise({
@@ -283,22 +381,32 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
                 body: line,
                 signal,
               }),
-            catch: bridgeError,
+            catch: requestError(envelope.method),
           });
           owner.id = response.headers.get("mcp-session-id") ?? owner.id;
           if (!response.ok) {
+            if (envelope.method === "initialize") owner.failed = true;
             if (envelope.id !== undefined) {
               yield* respondWithError(
                 envelope.id,
-                `${target} responded with HTTP ${response.status}.`,
+                httpFailure(target, response.status, envelope.method),
               );
             }
             return yield* discardResponseBody(response);
           }
-          yield* Stream.runForEach(responsePayloads(response, bridgeError), (payload) =>
-            handleServerPayload(owner, payload),
-          );
+          const reply = yield* readExchange(response, envelope, (entry) => {
+            owner.version = protocolVersionOf(entry) ?? owner.version;
+            return writeMessage(entry);
+          });
+          if (envelope.method === "initialize" && (reply?.error ?? null) !== null)
+            owner.failed = true;
         }).pipe(
+          boundDiscovery(envelope.method),
+          Effect.onError(() =>
+            Effect.sync(() => {
+              if (envelope.method === "initialize") owner.failed = true;
+            }),
+          ),
           Effect.ensuring(
             Effect.gen(function* () {
               owner.pending -= 1;
@@ -308,8 +416,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         );
       }).pipe(
         Effect.catchCause((cause) => {
-          if (envelope.id === undefined) return Effect.void;
+          if (envelope.id === undefined || Cause.hasInterruptsOnly(cause)) return Effect.void;
           const error = Cause.squash(cause);
+          if (envelope.method === "tools/call" && error instanceof AcpMcpBridgeError)
+            return respondWithError(envelope.id, error.message);
           return respondWithError(
             envelope.id,
             `${options.authorization === "" ? "The MCP server could not be reached" : "SSHCode MCP bridge request failed"}: ${error instanceof Error ? error.message : String(error)}`,
@@ -352,12 +462,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         if (envelope === null) return;
         const isResponse =
           envelope.id !== undefined && ("result" in envelope || "error" in envelope);
-        const isSessionHandshake =
-          envelope.method === "initialize" || envelope.method === "notifications/initialized";
         if (isResponse) {
           return yield* launch(forward(line, envelope));
         }
-        if (isSessionHandshake) {
+        if (isHandshake(envelope.method)) {
           const prior = sessionBarrier;
           const fiber = yield* Effect.forkChild(
             prior.pipe(Effect.andThen(forward(line, envelope))),
@@ -396,7 +504,17 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       Stream.runForEach(dispatch),
       Effect.catchCause(() => Effect.void),
     );
-    yield* Fiber.awaitAll(running);
+    // Let replies already on their way drain. Once the agent has gone, cancel
+    // outstanding HTTP requests, including tools that would otherwise wait forever.
+    const drain = Fiber.awaitAll(running);
+    if (options.shutdownOnEof) {
+      yield* drain.pipe(
+        Effect.timeoutOrElse({
+          duration: "2 seconds",
+          orElse: () => Fiber.interruptAll(running),
+        }),
+      );
+    } else yield* drain;
   });
 }
 
@@ -503,6 +621,7 @@ export async function runAcpMcpCliFastPath(
         authorization,
         headers: headers as Record<string, string>,
         input: process.stdin,
+        shutdownOnEof: true,
         output: process.stdout,
       }),
     );

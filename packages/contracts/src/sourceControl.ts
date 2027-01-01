@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { VcsDriverKind } from "./vcs.ts";
 
 /**
@@ -30,8 +30,8 @@ export const ChangeRequest = Schema.Struct({
   number: PositiveInt,
   title: TrimmedNonEmptyString,
   url: Schema.String,
-  baseRefName: TrimmedNonEmptyString,
-  headRefName: TrimmedNonEmptyString,
+  baseRefName: GitRefName,
+  headRefName: GitRefName,
   /** The head commit, when the provider's read includes it. */
   headSha: Schema.optional(TrimmedNonEmptyString),
   state: ChangeRequestState,

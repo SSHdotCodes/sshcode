@@ -401,8 +401,14 @@ describe("editing scheduled task branch settings", () => {
       intervalDays: new Set([0, 1, 2, 3, 4, 5, 6]),
     };
     const { limitHours: _hours, intervalDays: _days, ...there } = base;
-    expect(mergeTaskDraft(base, here, there)).toMatchObject({ title: "Mine", limitHours: false });
-    expect(mergeTaskDraft(base, here, { ...there, baseRef: "other" })).toBeNull();
+    expect(mergeTaskDraft(base, here, there)).toMatchObject({
+      conflicts: [],
+      draft: { title: "Mine", limitHours: false },
+    });
+    expect(mergeTaskDraft(base, here, { ...there, baseRef: "other" })).toEqual({
+      conflicts: ["Run settings"],
+      draft: null,
+    });
   });
 
   it("keeps an omitted origin flag on the local base branch", () => {

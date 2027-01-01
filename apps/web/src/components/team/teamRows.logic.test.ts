@@ -16,6 +16,7 @@ const row = (name: string, facts: Partial<TeamRowFacts>) => ({
   name,
   needsYou: false,
   working: false,
+  away: false,
   paused: false,
   failed: false,
   stopped: false,

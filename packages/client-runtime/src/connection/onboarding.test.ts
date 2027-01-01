@@ -199,7 +199,10 @@ function layerPairingOnboarding(
       Connectivity.Connectivity,
       Connectivity.Connectivity.of({ status: Effect.succeed("online"), changes: Stream.never }),
     ),
-    Layer.mock(ConnectionDriver.ConnectionDriver)({ connect: () => Effect.never }),
+    Layer.mock(ConnectionDriver.ConnectionDriver)({
+      connect: () => Effect.never,
+      invalidatePrepared: () => Effect.void,
+    }),
     Layer.succeed(
       ConnectionWakeups.ConnectionWakeups,
       ConnectionWakeups.ConnectionWakeups.of({ changes: Stream.never }),

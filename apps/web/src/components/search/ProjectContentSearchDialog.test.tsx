@@ -211,6 +211,62 @@ it("uses singular nouns when a search finds one result in one file", async () =>
   expect(statusTexts).toContain("1 result in 1 file");
 });
 
+it("keeps the scroll position when more results load and follows a keyboard jump past them", async () => {
+  const scroll = vi.fn();
+  vi.stubGlobal("document", { querySelector: () => ({ scrollIntoView: scroll }) });
+  let reachEnd!: () => void;
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        reachEnd = () => callback([{ isIntersecting: true }]);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  state.matchLines = Array.from({ length: 250 }, (_, index) => index + 1);
+  await act(() => {
+    renderer = create(<ProjectContentSearchDialog onOpenChange={onOpenChange} />, {
+      createNodeMock: () => ({}),
+    });
+  });
+  const root = renderer!.root;
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  const rows = () => root.findAllByType("button").filter((row) => row.props.type === "button");
+  const firstPage = rows().length;
+  scroll.mockClear();
+  await act(() => reachEnd());
+  expect(rows().length).toBeGreaterThan(firstPage);
+  expect(scroll).not.toHaveBeenCalled();
+
+  const press = (key: string) =>
+    act(() =>
+      root.findByType("section").props.inputProps.onKeyDown({
+        key,
+        nativeEvent: {},
+        preventDefault() {},
+      }),
+    );
+  await press("ArrowUp");
+  expect(rows()).toHaveLength(250);
+  expect(scroll).toHaveBeenCalledOnce();
+  await press("Enter");
+  expect(state.openFile).toHaveBeenCalledWith(target.threadRef, "src/index.ts", 250);
+});
+
+it("brings the first result of a new search back into view even when the selection stayed at zero", async () => {
+  const scroll = vi.fn();
+  vi.stubGlobal("document", { querySelector: () => ({ scrollIntoView: scroll }) });
+  state.matchLines = [3, 7, 9];
+  const root = await openSearch();
+  await act(() => root.findByType("section").props.onValueChange("match"));
+  scroll.mockClear();
+  state.matchLines = [7, 9];
+  await act(() => root.findByType("section").props.onValueChange("matches"));
+  expect(scroll).toHaveBeenCalledOnce();
+});
+
 it("keeps the arrow keys' choice while the list scrolls under a resting pointer", async () => {
   state.matchLines = [3, 7, 9];
   const root = await openSearch();

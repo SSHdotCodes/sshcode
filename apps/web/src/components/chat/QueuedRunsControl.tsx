@@ -1,3 +1,4 @@
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   deriveThreadQueueWorkflowState,
@@ -538,37 +539,45 @@ export function QueuedRunsControl({
                     ) : null}
                     {item.thumbnails.length > 0 ? (
                       <span className="flex max-w-[4.375rem] shrink-0 items-center gap-0.5 overflow-hidden">
-                        {item.thumbnails.map((thumbnail) => (
-                          <button
-                            key={thumbnail.id}
-                            type="button"
-                            aria-label={`Preview ${thumbnail.name}`}
-                            disabled={!thumbnail.previewUrl}
-                            className="size-4 shrink-0 overflow-hidden rounded border border-border/70 bg-background enabled:cursor-zoom-in"
-                            onPointerDown={(event) => event.preventDefault()}
-                            onClick={() => {
-                              const preview = buildExpandedImagePreview(
-                                item.thumbnails,
-                                thumbnail.id,
-                              );
-                              if (preview) props.onImageExpand(preview);
-                            }}
-                          >
-                            {thumbnail.previewUrl ? (
-                              <img
-                                src={thumbnail.previewUrl}
-                                alt={thumbnail.name}
-                                className="size-full object-cover"
-                              />
-                            ) : (
-                              <span
-                                role="img"
-                                aria-label={thumbnail.name}
-                                className="block size-full bg-muted/60"
-                              />
-                            )}
-                          </button>
-                        ))}
+                        {item.thumbnails.map((thumbnail) => {
+                          const name = privacyLabel(
+                            privacy,
+                            "File",
+                            thumbnail.name,
+                            thumbnail.name,
+                          );
+                          return (
+                            <button
+                              key={thumbnail.id}
+                              type="button"
+                              aria-label={`Preview ${name}`}
+                              disabled={!thumbnail.previewUrl}
+                              className="size-4 shrink-0 overflow-hidden rounded border border-border/70 bg-background enabled:cursor-zoom-in"
+                              onPointerDown={(event) => event.preventDefault()}
+                              onClick={() => {
+                                const preview = buildExpandedImagePreview(
+                                  item.thumbnails,
+                                  thumbnail.id,
+                                );
+                                if (preview) props.onImageExpand(preview);
+                              }}
+                            >
+                              {thumbnail.previewUrl ? (
+                                <img
+                                  src={thumbnail.previewUrl}
+                                  alt={name}
+                                  className="size-full object-cover"
+                                />
+                              ) : (
+                                <span
+                                  role="img"
+                                  aria-label={name}
+                                  className="block size-full bg-muted/60"
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
                       </span>
                     ) : null}
                     {changedElsewhere ? (

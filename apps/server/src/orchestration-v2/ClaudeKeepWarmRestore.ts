@@ -60,7 +60,8 @@ export const readClaudeKeepWarmRestore = Effect.fn("ClaudeKeepWarmRestore.read")
   readonly now: number;
 }) {
   const since = DateTime.formatIso(DateTime.makeUnsafe(input.now - LOOKBACK_MS));
-  // Each chat's newest run, when it completed with a completed last provider turn on Claude.
+  // Check status and completion time in the dispatch index first. Starting from the
+  // provider threads opens every old Claude run to decide whether it's recent.
   const rows = yield* input.sql`
     SELECT
       r.thread_id AS "threadId",
@@ -70,9 +71,10 @@ export const readClaudeKeepWarmRestore = Effect.fn("ClaudeKeepWarmRestore.read")
       json_extract(p.payload_json, '$.tokenUsage.promptCacheTtlMs') AS "cacheTtlMs",
       json_extract(p.payload_json, '$.tokenUsage.updatedAt') AS "touchedAt"
     FROM orchestration_v2_projection_runs r
-    JOIN orchestration_v2_projection_provider_threads pt
+      INDEXED BY orchestration_v2_projection_runs_dispatch_idx
+    CROSS JOIN orchestration_v2_projection_provider_threads pt
       ON pt.provider_thread_id = r.provider_thread_id
-    JOIN orchestration_v2_projection_provider_turns p
+    CROSS JOIN orchestration_v2_projection_provider_turns p
       ON p.thread_id = r.thread_id
       AND p.run_attempt_id = json_extract(r.payload_json, '$.activeAttemptId')
     WHERE r.status = 'completed'
@@ -87,6 +89,8 @@ export const readClaudeKeepWarmRestore = Effect.fn("ClaudeKeepWarmRestore.read")
         SELECT MAX(last.ordinal) FROM orchestration_v2_projection_provider_turns last
         WHERE last.thread_id = r.thread_id AND last.run_attempt_id = p.run_attempt_id
       )
+    -- Keep the provider-thread scan's order for the few chats that qualify.
+    ORDER BY pt.rowid, r.rowid, p.rowid
   `.pipe(NodeSqliteClient.readOnly);
   const turns = rows.flatMap((row) => {
     const turn = Option.getOrUndefined(decodeTurnRow(row));

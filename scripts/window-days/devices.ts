@@ -2,6 +2,7 @@
 import * as Effect from "effect/Effect";
 import type { Page } from "playwright-core";
 import {
+  CHAT_TITLE_CHANGED,
   CommandId,
   ORCHESTRATION_V2_WS_METHODS,
   ThreadId,
@@ -12,6 +13,7 @@ import { button, editor, enter, menu, open, row } from "./controls.ts";
 import { installFaults, setHidden } from "./faults.ts";
 import { makeDay } from "./day.ts";
 import { answerCount, readDelivered, readSidebar, screen, settled, watch } from "./observe.ts";
+import { makeUndoDay, playUndo } from "./undo.ts";
 import { front } from "./paired.ts";
 import { inSandbox, type Sandbox } from "./sandbox.ts";
 import { connectPhone, phoneStorage, type Phone } from "./phone.ts";
@@ -169,12 +171,21 @@ async function play(day: Day, sandbox: Sandbox, pages: Page[], phone: Phone, sec
         .waitFor();
       if ((await field.inputValue()) !== word(1)) throw new Error("rename replaced while typing");
       await field.press("Enter");
+      // The phone won. A fresh rename may replace it, but the stale one must
+      // leave the phone's title in place and the typed words available to copy.
+      await page.getByText(CHAT_TITLE_CHANGED, { exact: true }).first().waitFor();
+      await page.getByText(word(1), { exact: true }).first().waitFor();
+      if (readSidebar(sandbox.home).get(chat) !== word(2)) throw new Error("stale title saved");
+      await menu(page, chat, "Rename");
+      if ((await field.inputValue()) !== word(2)) throw new Error("stale title in editor");
+      await field.fill(word(1));
+      await field.press("Enter");
       await both((p) =>
         row(p, chat)
           .filter({ hasText: word(1) })
           .waitFor(),
       );
-      if (readSidebar(sandbox.home).get(chat) !== word(1)) throw new Error("stale title saved");
+      if (readSidebar(sandbox.home).get(chat) !== word(1)) throw new Error("fresh rename lost");
       break;
     }
     case "preferences": {
@@ -383,7 +394,7 @@ async function play(day: Day, sandbox: Sandbox, pages: Page[], phone: Phone, sec
     throw new Error("draft crossed computers");
 }
 
-export async function playDeviceDays(seeds: readonly number[]) {
+export async function playDeviceDays(seeds: readonly number[], undo = false) {
   await inSandbox(
     async (sandbox) => {
       const { context, signIn, second } = sandbox;
@@ -391,13 +402,14 @@ export async function playDeviceDays(seeds: readonly number[]) {
       await context.addInitScript(installFaults);
       await context.clock.install();
       const errors: string[] = [];
-      let day = makeDeviceDay(seeds[0]!);
-      context.on("page", (page) => watch(page, errors, () => day.action));
+      let action = "";
+      context.on("page", (page) => watch(page, errors, () => action));
       const main = await context.newPage();
       await main.goto(signIn);
       await main.waitForURL((url) => url.pathname !== "/pair");
       await open(main, "chat-0");
       const peer = await context.newPage();
+      if (undo) await peer.addInitScript(() => sessionStorage.setItem("window-day:old-edits", "1"));
       await peer.goto(main.url());
       await open(peer, "chat-0");
       const storage = phoneStorage();
@@ -407,10 +419,12 @@ export async function playDeviceDays(seeds: readonly number[]) {
           const other = yield* connectPhone(second, storage, true);
           if (other.environmentId === phone.environmentId) throw new Error("duplicate computer id");
           for (const seed of seeds) {
-            day = makeDeviceDay(seed);
+            const day = undo ? makeUndoDay(seed) : makeDeviceDay(seed);
+            action = day.action;
             yield* Effect.log(day);
             yield* Effect.promise(async () => {
-              await play(day, sandbox, [main, peer], phone, other);
+              if ("older" in day) await playUndo(day, day.older ? peer : main, phone);
+              else await play(day, sandbox, [main, peer], phone, other);
               if (errors.length) throw new Error(errors.join("\n"));
             });
             yield* Effect.log("seed " + seed + " fine");

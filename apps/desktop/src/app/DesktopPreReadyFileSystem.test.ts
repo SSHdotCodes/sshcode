@@ -6,6 +6,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import { installDesktopEntry } from "./DesktopLinuxUrlHandler.ts";
 import * as DesktopPreReadyFileSystem from "./DesktopPreReadyFileSystem.ts";
 import * as DesktopUserData from "./DesktopUserData.ts";
 
@@ -18,6 +19,30 @@ const resolveDevelopmentUserData = (appDataDirectory: string) =>
   }).pipe(Effect.provide(DesktopPreReadyFileSystem.layer));
 
 it.layer(NodeServices.layer)("DesktopPreReadyFileSystem", (it) => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "publishes the portal entry synchronously and preserves a relative link to it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "portal-entry-" });
+        const link = path.join(root, "linked.desktop");
+        const target = path.join(root, "current.desktop");
+        yield* fs.writeFileString(target, "previous");
+        yield* fs.symlink("current.desktop", link);
+        // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- the portal reads the file before Electron is ready.
+        Effect.runSync(
+          installDesktopEntry(link, "replacement").pipe(
+            Effect.provide(DesktopPreReadyFileSystem.layer),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
+        assert.equal(yield* fs.readLink(link), "current.desktop");
+        assert.equal(yield* fs.readFileString(target), "replacement");
+        assert.sameMembers(yield* fs.readDirectory(root), ["current.desktop", "linked.desktop"]);
+      }),
+  );
+
   it.effect("clears GPU caches without yielding before Electron is ready", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -156,3 +156,12 @@ it("a late terminal reply leaves the next draft and its retry id alone", async (
   expect(ids[2]).toBe(ids[1]);
   expect(field().value).toBe("");
 });
+
+it("keeps an interrupted message and warns before another send", async () => {
+  await show("unconfirmed");
+  mocks.run.mockResolvedValueOnce({ _tag: "Failure", cause: Cause.interrupt() });
+  await type("Run the checks");
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send"]')!.click());
+  expect(field().value).toBe("Run the checks");
+  expect(container.textContent).toContain("Check the session before sending again.");
+});

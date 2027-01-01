@@ -1,6 +1,6 @@
 import { AuthSettingsWriteScope, type AuthEnvironmentScope } from "@t3tools/contracts";
 
-/** Owner clients have settings access. Guest shares and agent tokens never train owner preferences. */
+/** Owner clients have settings access. Restricted sessions and agent tokens never train owner preferences. */
 export function canRecordAutoModelFeedback(session: {
   readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;

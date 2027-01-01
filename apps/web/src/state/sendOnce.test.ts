@@ -5,6 +5,7 @@ import { AsyncResult } from "effect/reactivity";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
 import { createMemoryStorage } from "../lib/storage";
+import { deferred } from "../test/deferred";
 import { runScheduleOnce, scheduleMessageOnce } from "./sendOnce";
 
 const LATER = "2999-01-01T09:00:00.000Z";
@@ -157,5 +158,126 @@ it.each([["in the browser's storage"], ["in this window only"]])(
     await press("2026-12-28T09:00:00.000Z");
     expect(ids[1]).toBe(ids[0]);
     expect(ids[2]).not.toBe(ids[0]);
+  },
+);
+
+it("a reload during Run now finds the run the computer already started", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("sessionStorage", createMemoryStorage());
+  const task = ScheduledTaskId.make("nightly");
+  const computer = EnvironmentId.make("office");
+  const runs = new Set<string>();
+  const hold = deferred<void>();
+  const press = (run: typeof runScheduleOnce, wait = false) =>
+    run(computer, task, async ({ commandId }) => {
+      runs.add(commandId!);
+      if (wait) await hold.promise;
+      return AsyncResult.success(undefined);
+    });
+  const pending = press(runScheduleOnce, true);
+  try {
+    expect(runs.size).toBe(1);
+    vi.advanceTimersByTime(10_000);
+    vi.resetModules();
+    await press((await import("./sendOnce")).runScheduleOnce);
+    expect(runs.size).toBe(1);
+    vi.resetModules();
+    await press((await import("./sendOnce")).runScheduleOnce);
+    expect(runs.size).toBe(2);
+  } finally {
+    hold.resolve();
+    await pending;
+  }
+});
+
+it("a reload after losing a post reply keeps the request id without storing its contents", async () => {
+  const storage = createMemoryStorage();
+  vi.stubGlobal("sessionStorage", storage);
+  const words = ["computer", { repository: "tester/private", number: 1 }, "Example review"];
+  const posts = new Set<string>();
+  const post = async (id: string) => {
+    posts.add(id);
+    return AsyncResult.failure(Cause.interrupt());
+  };
+  const first = await import("./sendOnce");
+  await first.sendOnce(words, post);
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)!;
+    expect(key + storage.getItem(key)).not.toMatch(/tester|Example review/);
+  }
+  vi.resetModules();
+  const reloaded = await import("./sendOnce");
+  await reloaded.sendOnce(words, post);
+  expect(posts.size).toBe(1);
+  await reloaded.sendOnce([...words, "edit"], post);
+  expect(posts.size).toBe(2);
+});
+
+it("a reload does not extend the ten minutes for trying the same bot message again", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("sessionStorage", createMemoryStorage());
+  const words = ["computer", { type: "send", botId: "bot", threadId: "chat" }];
+  const sends = new Set<string>();
+  const send = async (id: string) => {
+    sends.add(id);
+    return AsyncResult.failure(Cause.interrupt());
+  };
+  await (await import("./sendOnce")).sendOnceWithinMinutes(words, send);
+  vi.advanceTimersByTime(10_000);
+  vi.resetModules();
+  const reloaded = await import("./sendOnce");
+  await reloaded.sendOnceWithinMinutes(words, send);
+  expect(sends.size).toBe(1);
+  vi.advanceTimersByTime(9 * 60_000);
+  vi.resetModules();
+  const again = await import("./sendOnce");
+  await again.sendOnceWithinMinutes(["other"], async () => AsyncResult.success(undefined));
+  vi.advanceTimersByTime(2 * 60_000);
+  await again.sendOnceWithinMinutes(words, send);
+  expect(sends.size).toBe(2);
+});
+
+it("still recognizes a retry when the window has no space to save ids", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("t3code:pending-sends", "broken");
+  storage.setItem = () => {
+    throw new Error("Storage full");
+  };
+  vi.stubGlobal("sessionStorage", storage);
+  const { sendOnce } = await import("./sendOnce");
+  const ids = new Set<string>();
+  const post = async (id: string) => {
+    ids.add(id);
+    return AsyncResult.failure(Cause.interrupt());
+  };
+  await sendOnce(["retry"], post);
+  await sendOnce(["retry"], post);
+  expect(ids.size).toBe(1);
+});
+
+it.each([["in one open window"], ["after a reload"]])(
+  "the same words hours after a lost answer are a new request (%s)",
+  async (when) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("sessionStorage", createMemoryStorage());
+    // The computer posted the first comment and remembers its id, so that id posts nothing more.
+    const words = ["computer", { repository: "team/app", number: 1 }, "@reviewer look again"];
+    const posted = new Set<string>();
+    const post = async (id: string) => {
+      posted.add(id);
+      return AsyncResult.failure(Cause.interrupt());
+    };
+    let window = await import("./sendOnce");
+    await window.sendOnce(words, post);
+    vi.advanceTimersByTime(20 * 60_000);
+    await window.sendOnce(words, post);
+    expect(posted.size).toBe(1);
+    vi.advanceTimersByTime(3 * 60 * 60_000);
+    if (when === "after a reload") {
+      vi.resetModules();
+      window = await import("./sendOnce");
+    }
+    await window.sendOnce(words, post);
+    expect(posted.size).toBe(2);
   },
 );

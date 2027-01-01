@@ -38,6 +38,22 @@ describe("orderDiffFiles", () => {
     ).toEqual([...source, ...tests, ...generated]);
   });
 
+  it.each([
+    "foundry.lock",
+    "conda-lock.yml",
+    "jsonnetfile.lock.json",
+    "Berksfile.lock",
+    "Policyfile.lock.json",
+    "lake-manifest.json",
+  ])("leaves the generated %s until after the source and tests", (name) => {
+    const path = `configs/${name}`;
+    expect(order([file(path), file("tests/app.ts"), file("src/app.ts")])).toEqual([
+      "src/app.ts",
+      "tests/app.ts",
+      path,
+    ]);
+  });
+
   it("keeps both diffs of a link that became a file", () => {
     const parsed = getRenderablePatch(
       `diff --git a/link b/link

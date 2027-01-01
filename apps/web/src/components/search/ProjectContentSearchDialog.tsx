@@ -153,15 +153,19 @@ function OpenContentSearchDialog(props: {
     setVisibleCount(VISIBLE_MATCH_WINDOW);
   }, [matches]);
 
+  // Follow a new search or selection. Loading another page while scrolling must
+  // not pull the reader back to the previously selected row.
+  const needsMore = selectedIndex >= visibleCount;
   useEffect(() => {
-    if (selectedIndex >= visibleCount) {
+    if (!matches[selectedIndex]) return;
+    if (needsMore) {
       setVisibleCount(selectedIndex + VISIBLE_MATCH_WINDOW);
       return;
     }
     document
       .querySelector<HTMLElement>(`[data-content-search-result="${selectedIndex}"]`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [selectedIndex, visibleCount]);
+  }, [matches, needsMore, selectedIndex]);
 
   const observeLoadMoreSentinel = useCallback((sentinel: HTMLElement | null) => {
     if (!sentinel) return;

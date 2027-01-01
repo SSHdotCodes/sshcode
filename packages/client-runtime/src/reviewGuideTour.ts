@@ -46,8 +46,13 @@ export interface DiffRow {
 
 /** Every line of a parsed file diff as the unified view lists it. */
 export function fileDiffRows(file: FileDiffMetadata): ReadonlyArray<DiffRow> {
+  return rowsForHunks(file, 0, file.hunks.length);
+}
+
+function rowsForHunks(file: FileDiffMetadata, start: number, end: number) {
   const rows: DiffRow[] = [];
-  file.hunks.forEach((hunk, hunkIndex) => {
+  for (let hunkIndex = start; hunkIndex < end; hunkIndex++) {
+    const hunk = file.hunks[hunkIndex]!;
     let oldAt = hunk.deletionStart;
     let newAt = hunk.additionStart;
     for (const content of hunk.hunkContent) {
@@ -92,8 +97,29 @@ export function fileDiffRows(file: FileDiffMetadata): ReadonlyArray<DiffRow> {
         newAt += 1;
       }
     }
-  });
+  }
   return rows;
+}
+
+type ExcerptRange = Pick<PullRequestReviewGuideExcerpt, "side" | "start" | "end">;
+
+/** Keep the full line count, including changes on the other side between two displayed hunks. */
+export function fileDiffExcerpt(file: FileDiffMetadata, excerpt: ExcerptRange) {
+  let first = file.hunks.length;
+  let end = 0;
+  let total = 0;
+  const added = excerpt.side === "new";
+  file.hunks.forEach((hunk, index) => {
+    total += hunk.unifiedLineCount;
+    const line = added ? hunk.additionStart : hunk.deletionStart;
+    const count = added ? hunk.additionCount : hunk.deletionCount;
+    if (count > 0 && line <= excerpt.end && line + count > excerpt.start) {
+      first = Math.min(first, index);
+      end = index + 1;
+    }
+  });
+  // Slice one contiguous span so opposite-side hunks inside the excerpt stay visible.
+  return { rows: excerptRows(rowsForHunks(file, first, end), excerpt), total };
 }
 
 /**
@@ -103,7 +129,7 @@ export function fileDiffRows(file: FileDiffMetadata): ReadonlyArray<DiffRow> {
  */
 export function excerptRows(
   rows: ReadonlyArray<DiffRow>,
-  excerpt: Pick<PullRequestReviewGuideExcerpt, "side" | "start" | "end">,
+  excerpt: ExcerptRange,
 ): ReadonlyArray<DiffRow> {
   const lineOf = (row: DiffRow) => (excerpt.side === "new" ? row.newLine : row.oldLine);
   const inRange = (row: DiffRow) => {

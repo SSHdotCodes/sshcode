@@ -66,11 +66,9 @@ export type EncryptedOnlyState = typeof EncryptedOnlyState.Type;
 export const EncryptedOnlyImpact = Schema.Struct({
   otherSessions: Schema.Int,
   pairingLinks: Schema.Int,
-  guestLinks: Schema.Int,
   remoteLinks: Schema.Int,
   unsignedWebhooks: Schema.Int,
   outsideAgents: Schema.Boolean,
-  cloudSessions: Schema.Int,
 });
 export type EncryptedOnlyImpact = typeof EncryptedOnlyImpact.Type;
 

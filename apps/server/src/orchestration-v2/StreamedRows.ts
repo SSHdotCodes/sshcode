@@ -110,12 +110,21 @@ const UPSERT_TURN_ITEM = `
     status = excluded.status,
     updated_at = excluded.updated_at,
     payload_json = excluded.payload_json`;
-// Only the activity timestamp changes, so the row is patched in place instead of being read,
-// decoded and re-encoded.
+// Several events at the start or end of a run share one time. Updating the row again would
+// rebuild its JSON indexes. Check both copies in SQLite so even a replay can repair a stale one.
 const TOUCH_THREAD = `
   UPDATE orchestration_v2_projection_threads
   SET updated_at = ?1, payload_json = json_set(payload_json, '$.updatedAt', ?1)
-  WHERE thread_id = ?2`;
+  WHERE thread_id = ?2
+    AND (updated_at IS NOT ?1 OR json_extract(payload_json, '$.updatedAt') IS NOT ?1)`;
+
+export function touchThread(
+  db: NodeSqliteClient.DirectSql,
+  threadId: ThreadId,
+  time: DateTime.Utc,
+) {
+  db.run(TOUCH_THREAD, DateTime.formatIso(time), threadId);
+}
 
 /** The ids added last, at most `max` of them. */
 function makeRecentIds(max: number) {
@@ -328,9 +337,7 @@ export function makeStreamedRowStore() {
       for (const event of events) {
         if (!preservesThreadActivityTime(event)) times.set(event.threadId, event.occurredAt);
       }
-      for (const [threadId, time] of times) {
-        db.run(TOUCH_THREAD, DateTime.formatIso(time), threadId);
-      }
+      for (const [threadId, time] of times) touchThread(db, threadId, time);
     },
   };
 }

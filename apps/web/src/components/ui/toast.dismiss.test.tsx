@@ -77,6 +77,25 @@ it("tells its owner nothing when the app itself takes it back", async () => {
   expect(onClose).not.toHaveBeenCalled();
 });
 
+it.each(["Newest", "Oldest"])(
+  "Escape on %s moves focus past a different chat's hidden error",
+  async (title) => {
+    await act(async () => {
+      toastManager.add({ title: "Oldest", timeout: 0 });
+      toastManager.add({ title: "Hidden", timeout: 0, data: { threadId: ThreadId.make("other") } });
+      toastManager.add({ title: "Newest", timeout: 0 });
+    });
+    expect(document.body.textContent).not.toContain("Hidden");
+    const closing = toastNamed(title);
+    const remaining = toastNamed(title === "Newest" ? "Oldest" : "Newest");
+    await act(async () => {
+      closing.focus();
+      closing.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.activeElement === remaining).toBe(true);
+  },
+);
+
 it("stays readable while newer notices belong to chats that are not open", async () => {
   await act(async () => {
     toastManager.add({ title: "Message not sent", timeout: 0 });
@@ -151,6 +170,26 @@ it("shows a chat's own notice while it stands beside the active chat in split vi
     useSplitChatStore.getState().close();
     route.current = null;
   }
+});
+
+it("clears the check and reports a refused second copy without offering to copy that error", async () => {
+  const writeText = vi
+    .fn()
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error("Denied"));
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  await act(async () => {
+    toastManager.add({ type: "error", title: "File missing", description: "No such file" });
+  });
+  const notice = toastNamed("File missing");
+  const copy = (label: string) =>
+    notice.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!;
+  await act(async () => copy("Copy error").click());
+  expect(writeText).toHaveBeenCalledWith("No such file");
+  await act(async () => copy("Copied error").click());
+  expect(document.body.textContent).toContain("Could not copy");
+  expect(copy("Copy error")).not.toBeNull();
+  expect(toastNamed("Could not copy").querySelector('[aria-label="Copy error"]')).toBeNull();
 });
 
 it("conceals a computer's command error without losing its reason when the setting changes", async () => {

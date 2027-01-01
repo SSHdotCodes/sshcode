@@ -1,3 +1,4 @@
+import type { PendingBackgroundWorkPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import { environmentFetch } from "../lib/environmentFetch";
 import { APP_MONITOR_TASK_PREFIX } from "./threadActionMenu.logic";
 import * as Option from "effect/Option";
@@ -1667,6 +1668,21 @@ export function mergeBackgroundTasks(
   }
   for (const task of shell) tasks.set(task.taskId, task);
   return tasks;
+}
+
+/** A lone subagent's name is already a link. Keep the words before and after it. */
+export function backgroundWorkTitle({ title, items }: PendingBackgroundWorkPresentation) {
+  const [only] = items;
+  if (items.length !== 1 || only?.childThreadId === undefined || only.held !== undefined)
+    return { title, titleTail: null };
+  // A paused task starts with its name. The plan that follows can have the same name.
+  const prefix = `${only.label} · `;
+  if (only.usageLimitPause && title.startsWith(prefix))
+    return { title: title.slice(prefix.length), titleTail: null };
+  const linkedName = ` ${only.label}`;
+  const at = title.lastIndexOf(linkedName);
+  if (at === -1) return { title, titleTail: null };
+  return { title: title.slice(0, at), titleTail: title.slice(at + linkedName.length) || null };
 }
 
 /** The title already names the most recently active monitor. Its Stop goes first,

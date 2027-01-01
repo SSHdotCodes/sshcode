@@ -136,7 +136,7 @@ export type AllowedAttachmentThreadIds = Iterable<ThreadId> | Effect.Effect<Read
 
 export type CallerAttachmentAccess = {
   /**
-   * True when the caller is shared with a guest, linked to another chat, or its sharing state
+   * True when the caller is linked to another chat or its link status
    * could not be read: unowned loose/subfolder files in `attachmentsDir` are refused.
    */
   readonly shared: boolean;
@@ -292,7 +292,7 @@ export class LocalFileAttachments extends Context.Service<
       /** The chat's own folder, when known. */
       readonly workspaceRoot: string | null;
       /**
-       * The chat is shared with a guest or linked to another computer, or its sharing state
+       * The chat is linked to another computer or its link status
        * could not be read: its pictures come from its workspace or its own attachments only.
        * The owner's other chats may also show a picture from a temp folder or one of his folders.
        */

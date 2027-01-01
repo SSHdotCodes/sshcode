@@ -60,6 +60,8 @@ export class ConnectionTargetStore extends Context.Service<
     readonly list: Effect.Effect<ReadonlyArray<ConnectionTarget>, ConnectionPersistenceError>;
     /** A removal already committed by another window sharing this store. */
     readonly removedElsewhere?: Stream.Stream<EnvironmentId>;
+    /** A refreshed saved list and the computers whose credentials changed. */
+    readonly changedElsewhere?: Stream.Stream<ReadonlySet<EnvironmentId>>;
     /** Saved environments the user switched off. See `ConnectionRegistrationStore.setEnabled`. */
     readonly listDisabled: Effect.Effect<ReadonlyArray<EnvironmentId>, ConnectionPersistenceError>;
   }

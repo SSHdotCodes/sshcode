@@ -293,8 +293,11 @@ export interface DesktopUpdateState {
    * not install it again; the user can retry it from the update button.
    */
   notAppliedVersion?: string;
-  /** Set while the install waits for chats to finish: how many still have an agent working. */
-  installWhenIdle?: { readonly working: number };
+  /**
+   * Set while the install waits for chats to finish: how many still have an agent working.
+   * `counting` while a computer has not answered yet; older apps then read none.
+   */
+  installWhenIdle?: { readonly working: number; readonly counting?: true };
 }
 
 export interface DesktopUpdateReleaseNote {
@@ -327,7 +330,9 @@ export const DesktopUpdateStateSchema = Schema.Struct({
   errorContext: Schema.NullOr(Schema.Literals(["check", "download", "install"])),
   canRetry: Schema.Boolean,
   notAppliedVersion: Schema.optionalKey(Schema.String),
-  installWhenIdle: Schema.optionalKey(Schema.Struct({ working: Schema.Number })),
+  installWhenIdle: Schema.optionalKey(
+    Schema.Struct({ working: Schema.Number, counting: Schema.optionalKey(Schema.Literal(true)) }),
+  ),
 });
 
 /** The desktop app's `sshcode` command on PATH, managed from Settings. */

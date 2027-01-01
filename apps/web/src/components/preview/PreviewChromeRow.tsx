@@ -40,7 +40,7 @@ interface Props {
   onForward: () => void;
   onRefresh: () => void;
   /** False keeps a rejected address in the field for correction. */
-  onSubmit: (url: string) => boolean;
+  onSubmit: (url: string) => boolean | Promise<boolean>;
   /** When provided, renders an "Open in browser" affordance to the right. */
   onOpenInBrowser?: (() => void) | undefined;
   onCapture?: ((record: boolean) => void) | undefined;
@@ -104,12 +104,13 @@ export function PreviewChromeRow({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState<{ value: string; privateEntry: boolean } | null>(null);
   const hidden = usePrivacyMode();
-  const address = draft?.value ?? url;
+  // A reconnect briefly makes the address read-only. Show the page to viewers, keep the edit.
+  const edit = inputDisabled ? null : draft;
+  const address = edit?.value ?? url;
   const label = usePrivacyLabel()("Site", address, address);
   // A fresh address can replace a concealed URL. Never seed the editor with its alias.
-  const concealed = !!address && hidden && !draft?.privateEntry && label !== address;
+  const concealed = !!address && hidden && !edit?.privateEntry && label !== address;
   const [inputFocused, setInputFocused] = useState(false);
-  if (inputDisabled && draft !== null) setDraft(null);
 
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -136,12 +137,19 @@ export function PreviewChromeRow({
     node.select();
   }, [focusUrlNonce]);
 
-  const submit = (event?: FormEvent | KeyboardEvent) => {
+  // Only the address still being submitted can give up focus when a tab opens.
+  const pending = useRef<symbol | null>(null);
+  const submit = async (event?: FormEvent | KeyboardEvent) => {
     event?.preventDefault();
-    if (inputDisabled) return;
+    if (inputDisabled || pending.current !== null) return;
     const next = address.trim();
     if (next.length === 0) return;
-    if (onSubmit(next)) inputRef.current?.blur();
+    const attempt = Symbol();
+    pending.current = attempt;
+    const opened = await onSubmit(next);
+    if (pending.current !== attempt) return;
+    pending.current = null;
+    if (opened) inputRef.current?.blur();
   };
 
   return (
@@ -215,15 +223,17 @@ export function PreviewChromeRow({
                   ref={inputRef}
                   value={concealed ? (inputDisabled ? label : "") : address}
                   onCopy={copyHiddenField(concealed, address)}
-                  onChange={(event) =>
-                    setDraft({ value: event.target.value, privateEntry: hidden })
-                  }
+                  onChange={(event) => {
+                    pending.current = null;
+                    setDraft({ value: event.target.value, privateEntry: hidden });
+                  }}
                   onFocus={() => {
                     if (!inputDisabled && !hidden) setDraft({ value: url, privateEntry: false });
                     setInputFocused(true);
                     queueMicrotask(() => inputRef.current?.select());
                   }}
                   onBlur={() => {
+                    pending.current = null;
                     setDraft(null);
                     setInputFocused(false);
                   }}

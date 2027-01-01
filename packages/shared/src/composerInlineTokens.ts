@@ -61,8 +61,8 @@ const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"[][^\s@"]*))(?
  * any common filesystem allows is 255.
  */
 const MAX_FILE_LINK_LABEL_LENGTH = 512;
-const FILE_LINK_TOKEN_REGEX = new RegExp(
-  `(^|\\s|(?<=${UNSPACED_SCRIPT}))\\[((?:\\\\.|[^[\\]\\\\]){0,${MAX_FILE_LINK_LABEL_LENGTH}})\\]\\(([^)\\s]+)\\)(?=\\s)`,
+const FILE_LINK_OPEN_REGEX = new RegExp(
+  `(^|\\s|,|(?<=${UNSPACED_SCRIPT}))\\[((?:\\\\.|[^[\\]\\\\]){0,${MAX_FILE_LINK_LABEL_LENGTH}})\\]\\(`,
   "gu",
 );
 const URI_SCHEME_REGEX = /^[A-Za-z][A-Za-z0-9+.-]*:/;
@@ -97,40 +97,64 @@ function withoutSentencePunctuation(path: string): string {
   return path.slice(0, end);
 }
 
+function fileLinkToken(
+  text: string,
+  open: RegExpExecArray,
+  close: number,
+): ComposerInlineToken | null {
+  const start = open.index + (open[1]?.length ?? 0);
+  const label = (open[2] ?? "").replace(/\\(.)/g, "$1");
+  const encodedPath = text.slice(open.index + open[0].length, close);
+  if (encodedPath.startsWith("//")) return null;
+  let path = encodedPath;
+  try {
+    path = decodeURIComponent(encodedPath);
+  } catch {
+    // Preserve malformed source rather than dropping a user-authored token.
+  }
+  if (URI_SCHEME_REGEX.test(path) && !WINDOWS_DRIVE_PATH_REGEX.test(path)) return null;
+  path = composerFileLinkPath(encodedPath, path);
+  const separatorIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (!path || label !== path.slice(separatorIndex + 1)) return null;
+  return {
+    type: "mention",
+    value: path,
+    source: text.slice(start, close + 1),
+    start,
+    end: close + 1,
+  };
+}
+
 function collectMentionTokens(text: string): ComposerInlineToken[] {
   const matches: ComposerInlineToken[] = [];
 
-  for (const match of text.matchAll(FILE_LINK_TOKEN_REGEX)) {
-    const fullMatch = match[0];
-    const prefix = match[1] ?? "";
-    const label = (match[2] ?? "").replace(/\\(.)/g, "$1");
-    const encodedPath = match[3] ?? "";
-    if (encodedPath.startsWith("//")) {
-      continue;
+  // Several unfinished links can share the same closing parenthesis. Scan that
+  // destination once and try the last opening before falling back to the outer link.
+  const destination = /[^)\s]*/y;
+  let close = -1;
+  let first: RegExpExecArray | undefined;
+  let last: RegExpExecArray | undefined;
+  const finishLink = () => {
+    if (!first || !last || text[close] !== ")" || !/\s/.test(text[close + 1] ?? "")) return;
+    const token =
+      fileLinkToken(text, last, close) ?? (first !== last && fileLinkToken(text, first, close));
+    if (token) matches.push(token);
+  };
+  for (const open of text.matchAll(FILE_LINK_OPEN_REGEX)) {
+    // A comma can separate adjacent references inside a broken destination.
+    if (open[1] === "," && open.index >= close) continue;
+    const start = open.index + open[0].length;
+    if (start > close) {
+      finishLink();
+      destination.lastIndex = start;
+      destination.exec(text);
+      close = destination.lastIndex;
+      first = last = open;
+    } else if (start < close) {
+      last = open;
     }
-    let path = encodedPath;
-    try {
-      path = decodeURIComponent(encodedPath);
-    } catch {
-      // Preserve malformed source rather than dropping a user-authored token.
-    }
-    const hasExternalScheme = URI_SCHEME_REGEX.test(path) && !WINDOWS_DRIVE_PATH_REGEX.test(path);
-    path = composerFileLinkPath(encodedPath, path);
-    const separatorIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-    const basename = separatorIndex >= 0 ? path.slice(separatorIndex + 1) : path;
-    if (!path || hasExternalScheme || label !== basename) {
-      continue;
-    }
-    const start = (match.index ?? 0) + prefix.length;
-    const end = start + fullMatch.length - prefix.length;
-    matches.push({
-      type: "mention",
-      value: path,
-      source: text.slice(start, end),
-      start,
-      end,
-    });
   }
+  finishLink();
 
   for (const match of text.matchAll(MENTION_TOKEN_REGEX)) {
     const fullMatch = match[0];

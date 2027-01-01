@@ -135,10 +135,12 @@ vi.mock("./useWorkflows", () => ({
 }));
 
 vi.mock("./workflowsBeta", () => ({ useWorkflowsBeta: () => true }));
+import { keptTextTarget, setKeptText } from "../../hooks/useKeptText";
+import { useComposerDraftStore } from "../../composerDraftStore";
 import { WorkflowRunChatsTracker } from "./WorkflowRunChatsTracker";
 import { exampleWorkflow } from "./workflowExamples";
 import { WorkflowEditorPage } from "./WorkflowEditor";
-import { unsavedDrawings } from "./workflowProposals";
+import { unsavedDrawings } from "./pendingWorkflows";
 
 const environmentId = EnvironmentId.make("desk");
 const original = exampleWorkflow("2026-12-24T00:00:00.000Z", true);
@@ -543,6 +545,12 @@ it("asks the model once when ⌘Enter is pressed twice, and never on a drawing i
   expect(commands.compile).toHaveBeenCalledTimes(1);
   // The question outlives this visit, and the next test starts without one.
   await act(async () => answer({ ok: false, interrupted: true, message: "", issues: [] }));
+  expect(mocks.toast).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      title: "Couldn't make it",
+      description: "The answer did not arrive. Try again.",
+    }),
+  );
 });
 
 it("tells the start dialog that a run with things to fix did not start", async () => {
@@ -634,6 +642,31 @@ it.each(["before", "after"])(
     expect(button("Apply")).toBeUndefined();
   },
 );
+
+it("drops unsent prompts and tasks only after this computer confirms the workflow is gone", async () => {
+  const gone = [`workflow-prompt:desk:${original.id}`, `workflow-start:desk:${original.id}`];
+  const others = [`workflow-start:other:${original.id}`, "workflow-start:desk:another"];
+  const boxes = [...gone, ...others];
+  const kept = () =>
+    boxes.filter(
+      (key) => useComposerDraftStore.getState().getComposerDraft(keptTextTarget(key))?.prompt,
+    );
+  await act(async () => root.render(null));
+  try {
+    for (const key of boxes) setKeptText(key, "half a task");
+    mocks.workflows = [original, { ...original, id: "another" }];
+    await leavePage();
+    expect(kept()).toEqual(boxes);
+    setConnected(false);
+    mocks.workflows = mocks.workflows.slice(1);
+    await leavePage();
+    expect(kept()).toEqual(boxes);
+    setConnected(true);
+    expect(kept()).toEqual(others);
+  } finally {
+    for (const key of boxes) setKeptText(key, "");
+  }
+});
 
 it("saves the name being typed when a shortcut leads to another page", async () => {
   await typeInto(container.querySelector("input[aria-label='Workflow name']")!, "Release team");

@@ -34,11 +34,9 @@ const changeFromTheMac = Effect.fail(
 const ZERO_IMPACT: EncryptedOnlyImpact = {
   otherSessions: 0,
   pairingLinks: 0,
-  guestLinks: 0,
   remoteLinks: 0,
   unsignedWebhooks: 0,
   outsideAgents: false,
-  cloudSessions: 0,
 };
 
 const encryptedOnlyErrorMessage = (error: Devices.DeviceStoreError): string => {

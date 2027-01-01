@@ -1,3 +1,4 @@
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { CONNECTION_DROPPED_MESSAGE } from "@t3tools/client-runtime/errors";
 import {
   type AtomCommandResult,
@@ -17,9 +18,23 @@ import { stackedThreadToast } from "../components/ui/toastHelpers";
 export function toastCommandFailure(
   result: AtomCommandResult<unknown, unknown>,
   title: string,
-  options: { readonly cutOffToo?: boolean; readonly hiddenTitle?: string } = {},
+  options: {
+    readonly cutOffToo?: boolean;
+    readonly hiddenTitle?: string;
+    readonly unconfirmed?: string;
+  } = {},
 ): void {
   if (result._tag !== "Failure") return;
+  if (options.unconfirmed && isUnconfirmed(result)) {
+    toastManager.add(
+      stackedThreadToast({
+        type: "warning",
+        title: "Could not confirm the change",
+        description: options.unconfirmed,
+      }),
+    );
+    return;
+  }
   const interrupted = isAtomCommandInterrupted(result);
   if (interrupted && !options.cutOffToo) return;
   const error = interrupted ? undefined : squashAtomCommandFailure(result);

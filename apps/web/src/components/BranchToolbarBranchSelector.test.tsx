@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import * as Cause from "effect/Cause";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { act, useSyncExternalStore, type ReactNode } from "react";
@@ -13,6 +14,7 @@ const git = vi.hoisted(() => ({
   listeners: new Set<() => void>(),
   version: 0,
   created: [] as string[],
+  interrupt: null as "create" | "switch" | "thread metadata update" | null,
   switched: [] as string[],
   namesHidden: false,
   isDraft: false,
@@ -122,13 +124,15 @@ vi.mock("../state/vcs", async (original) => ({
 }));
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand:
-    (command: unknown) =>
+    (command: unknown, label: unknown) =>
     async ({ input }: { input: { refName: string } }) => {
       if (command === "create") git.created.push(input.refName);
       if (command === "switch") {
         git.switched.push(input.refName);
         await git.switching;
       }
+      if (git.interrupt === command || git.interrupt === label)
+        return AsyncResult.failure(Cause.interrupt());
       return AsyncResult.success({ refName: input.refName });
     },
 }));
@@ -165,6 +169,7 @@ beforeEach(async () => {
   git.answers = { "": ["main", "old-login"] };
   git.keptRefs = [];
   git.created = [];
+  git.interrupt = null;
   git.namesHidden = false;
   git.isDraft = false;
   git.switching = null;
@@ -414,3 +419,39 @@ it("asks for a branch while names are hidden and none is chosen", async () => {
   await show("hidden");
   expect(container.textContent).toBe("Select branch");
 });
+
+it("keeps the typed branch and flags an unanswered creation", async () => {
+  git.interrupt = "create";
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  try {
+    await type("garden notes");
+    await enter();
+    await answer("garden-notes");
+    expect(git.created).toEqual(["garden-notes"]);
+    await act(async () => container.querySelector("button")!.click());
+    expect(field().value).toBe("garden notes");
+    expect(add).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "warning" }));
+  } finally {
+    add.mockRestore();
+  }
+});
+
+it.each(["switch", "thread metadata update"] as const)(
+  "warns once when the %s loses its reply and Git and the chat might disagree",
+  async (action) => {
+    git.interrupt = action;
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+    try {
+      await pick("old-login");
+      expect(git.switched).toEqual(["old-login"]);
+      expect(add).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "warning",
+          description: expect.stringMatching(/branch.*folder/i),
+        }),
+      );
+    } finally {
+      add.mockRestore();
+    }
+  },
+);

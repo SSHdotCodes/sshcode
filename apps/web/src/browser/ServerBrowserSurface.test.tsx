@@ -203,6 +203,36 @@ it("says why the browser did not start and connects again when asked", async () 
   expect(shown()).not.toContain("The disk is full.");
 });
 
+it("keeps the page text available if Copy is refused a second time", async () => {
+  reachable = true;
+  const writeText = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Denied"))
+    .mockRejectedValueOnce(new Error("Denied"))
+    .mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  await open();
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  await act(async () => {
+    sockets[0]!.dispatchEvent(
+      Object.assign(new Event("message"), {
+        data: JSON.stringify({ type: "clipboard", text: "Selected text" }),
+      }),
+    );
+  });
+  expect(toasts.at(-1)?.actionProps?.children).toBe("Copy");
+  await act(async () => toasts.at(-1)!.actionProps!.onClick());
+  expect(writeText).toHaveBeenCalledTimes(2);
+  expect(toasts.at(-1)).toMatchObject({
+    type: "error",
+    title: "Could not copy",
+    actionProps: { children: "Try again" },
+  });
+  await act(async () => toasts.at(-1)!.actionProps!.onClick());
+  expect(writeText).toHaveBeenNthCalledWith(3, "Selected text");
+  expect(toasts).toHaveLength(2);
+});
+
 it("sends and saves files with new access, however long the page has been open", async () => {
   reachable = true;
   await open();

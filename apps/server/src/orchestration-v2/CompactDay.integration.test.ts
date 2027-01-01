@@ -15,3 +15,9 @@ it.live("delivers a queue, steer and subagent report once after two restarts (se
     assert.deepEqual(problems, []),
   ),
 );
+
+// Seed 60030. The lead was already at its gate when the worker's first
+// reply arrived. A missed file event used to leave it there indefinitely.
+it.live("a Codex lead reaches compaction as soon as its worker has started", () =>
+  Effect.map(playRestartDay("Codex", true, true), (problems) => assert.deepEqual(problems, [])),
+);

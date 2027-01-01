@@ -1,5 +1,4 @@
 import { usePrivateComputers } from "../hooks/usePrivacyMode";
-import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts";
 import { useMemo, useRef, useState } from "react";
 
 import { useEnvironments } from "~/state/environments";
@@ -9,6 +8,7 @@ import {
   canOneClickUpdateProviderCandidate,
   collectProviderUpdateCandidates,
   getProviderUpdateRunToastView,
+  getProviderUpdateName,
   type ProviderUpdateRun,
 } from "./ProviderUpdateLaunchNotification.logic";
 import { Button } from "./ui/button";
@@ -52,6 +52,7 @@ export function useProviderUpdates() {
         candidates.map(async (candidate): Promise<ProviderUpdateRun> => ({
           environmentId,
           machineLabel: label,
+          providerName: getProviderUpdateName(candidate),
           driver: candidate.driver,
           instanceId: candidate.instanceId,
           result: await updateProvider({
@@ -118,9 +119,7 @@ export function ProviderUpdatesAction() {
         {machines.map((machine) => (
           <div key={machine.environmentId}>
             {machine.label}:{" "}
-            {machine.candidates
-              .map((candidate) => PROVIDER_DISPLAY_NAMES[candidate.driver] ?? candidate.driver)
-              .join(", ")}
+            {machine.candidates.map((candidate) => getProviderUpdateName(candidate)).join(", ")}
           </div>
         ))}
       </TooltipPopup>

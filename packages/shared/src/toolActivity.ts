@@ -456,6 +456,14 @@ function searchTargetName(value: string | undefined): string | undefined {
   return value.split(/[\\/]/u).findLast((part) => part.length > 0 && part !== ".");
 }
 
+/** Search previews travel on the timeline wire. Mark a cut inside the existing budget. */
+export function searchResultPreview(text: string): string {
+  const limit = 8_000;
+  if (text.length <= limit) return text;
+  const suffix = "\n[Output shortened]";
+  return text.slice(0, limit - suffix.length).replace(/\p{Surrogate}$/u, "") + suffix;
+}
+
 /** Cursor-style row: "Searched files *.{ts,tsx} in t3chat-new". */
 export function formatSearchToolLabel(
   data: Record<string, unknown> | undefined,

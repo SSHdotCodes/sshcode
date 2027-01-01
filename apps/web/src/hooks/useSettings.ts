@@ -515,6 +515,27 @@ export function mergeEnvironmentSettings(
   };
 }
 
+/** One report for one click, even if several computers never answer. */
+async function saveOnComputers(
+  persist: ReturnType<typeof useSaveServerSettings>,
+  writes: ReadonlyArray<Parameters<typeof persist>[0] & { readonly label: string }>,
+) {
+  const outcomes = await Promise.all(
+    writes.map(async ({ environmentId, label, input }) => ({
+      computer: { environmentId, label },
+      result: await persist({ environmentId, input }),
+    })),
+  );
+  const failures = outcomes.flatMap(({ computer, result }) =>
+    result._tag === "Failure" ? [{ ...computer, message: settingSaveFailure(result.cause) }] : [],
+  );
+  if (failures.length === 0) return;
+  const saved = outcomes.flatMap(({ computer, result }) =>
+    result._tag === "Success" ? [computer] : [],
+  );
+  toastManager.add(settingSaveNotice(failures, saved));
+}
+
 /**
  * Flips the Auto switch on every connected server that holds the owner's switch and lets this
  * session change settings, and in this device's own copy, which older servers still use.
@@ -524,28 +545,20 @@ export function useSetAutoModelEnabled() {
   return useCallback(
     (enabled: boolean) => {
       void persistClientSettingsPatch({ autoModelEnabled: enabled });
+      const writes = [];
       for (const [environmentId, config] of appAtomRegistry.get(environmentServerConfigsAtom)) {
         if (
           config.environment.capabilities.autoModelSwitch === true &&
           readEnvironmentScope(environmentId, AuthSettingsWriteScope)
         ) {
-          void persist({ environmentId, input: { patch: { autoModelEnabled: enabled } } }).then(
-            (result) => {
-              if (result._tag === "Failure") {
-                toastManager.add(
-                  settingSaveNotice([
-                    {
-                      environmentId,
-                      label: config.environment.label,
-                      message: settingSaveFailure(result.cause),
-                    },
-                  ]),
-                );
-              }
-            },
-          );
+          writes.push({
+            environmentId,
+            label: config.environment.label,
+            input: { patch: { autoModelEnabled: enabled } },
+          });
         }
       }
+      void saveOnComputers(persist, writes);
     },
     [persist],
   );
@@ -1020,7 +1033,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
           if (environmentId) {
             targets.add(environmentId);
           }
-          const writes: Array<Parameters<typeof persist>[0]> = [];
+          const writes = [];
           const denied: EnvironmentId[] = [];
           for (const targetId of targets) {
             const target = environments.find((candidate) => candidate.environmentId === targetId);
@@ -1043,7 +1056,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
               continue;
             }
             writes.push({
-              environmentId: targetId,
+              ...namedComputer(environments, targetId),
               input: { patch: targetPatch },
             });
           }
@@ -1057,28 +1070,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
                   : undefined,
             );
           } else {
-            void Promise.all(
-              writes.map(async (request) => ({
-                target: request.environmentId,
-                result: await persist(request),
-              })),
-            ).then((outcomes) => {
-              const failures = outcomes.flatMap(({ target, result }) =>
-                result._tag === "Failure"
-                  ? [
-                      {
-                        ...namedComputer(environments, target),
-                        message: settingSaveFailure(result.cause),
-                      },
-                    ]
-                  : [],
-              );
-              if (failures.length === 0) return;
-              const saved = outcomes.flatMap(({ target, result }) =>
-                result._tag === "Success" ? [namedComputer(environments, target)] : [],
-              );
-              toastManager.add(settingSaveNotice(failures, saved));
-            });
+            void saveOnComputers(persist, writes);
           }
         }
       }

@@ -16,10 +16,7 @@ import {
   scheduledTaskRunAction,
 } from "@t3tools/client-runtime/scheduled-message";
 import { HELD_BOT_ROUTINE } from "@t3tools/client-runtime/scheduled-task-history";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 
 import {
   ThreadDetailsFoldBody,
@@ -45,7 +42,6 @@ import { useAtomCommand } from "../../state/use-atom-command";
 
 import { readEnvironmentScope } from "../../state/session";
 import { Switch } from "../ui/switch";
-import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -115,16 +111,6 @@ export function ThreadAutomationsPanel(props: {
   // positively know there is nothing bound to it.
   if (tasksQuery.error === null && boundTasks.length === 0) return null;
 
-  const reportFailure = (title: string, error: unknown) => {
-    toastManager.add(
-      stackedThreadToast({
-        type: "error",
-        title,
-        description: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  };
-
   const toggleEnabled = async (task: ScheduledTask, enabled: boolean) => {
     if (
       busyTaskId !== null ||
@@ -139,9 +125,9 @@ export function ThreadAutomationsPanel(props: {
       input: { id: task.id, enabled },
     });
     setBusyTaskId(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure("Could not update scheduled task", squashAtomCommandFailure(result));
-    }
+    toastCommandFailure(result, "Could not update scheduled task", {
+      unconfirmed: "Check the task before trying again.",
+    });
   };
 
   const runNow = async (task: ScheduledTask) => {
@@ -158,9 +144,9 @@ export function ThreadAutomationsPanel(props: {
       runTaskNow({ environmentId: props.environmentId, input }),
     );
     setBusyTaskId(null);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure("Could not run scheduled task", squashAtomCommandFailure(result));
-    }
+    toastCommandFailure(result, "Could not run scheduled task", {
+      unconfirmed: "Check run history before trying again.",
+    });
   };
 
   const row = (task: ScheduledTask) => {

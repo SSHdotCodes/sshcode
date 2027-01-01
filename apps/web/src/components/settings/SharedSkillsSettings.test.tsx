@@ -151,6 +151,25 @@ it.each([
   expect(field.value).toBe("");
 });
 
+it.each([
+  ["Skill folder path", "Add folder", "/skills/review"],
+  ["Git URL", "Add Git URL", "https://example.invalid/review"],
+])("keeps the %s until installation is confirmed", async (label, action, value) => {
+  h.run.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await show("other", "Computer");
+  const field = host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await press(action);
+  expect(field.value).toBe(value);
+  expect(host.querySelector("[role=alert]")?.textContent).toContain("Check the skill list");
+  await press(action);
+  expect(field.value).toBe("");
+  expect(host.querySelector("[role=alert]")).toBeNull();
+});
+
 it("takes a typed path for another computer, whose folders the picker can't show", async () => {
   await show("tower", "Tower");
   expect(host.textContent).not.toContain("Add from a folder");

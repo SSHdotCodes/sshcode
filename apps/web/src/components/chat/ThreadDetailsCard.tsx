@@ -19,6 +19,7 @@ import {
   resolveThreadDetailsCardDensity,
   resolveThreadDetailsCardLayout,
 } from "./threadDetailsCardLayout";
+import { PopupPortalRef, usePopupLayout } from "../../lib/popupLayout";
 import { observeResize } from "../../lib/observeResize";
 import { useElementState } from "../../hooks/useElementState";
 
@@ -74,7 +75,7 @@ export function ThreadDetailsCard({
           topInset: canvas.detailsCardTopInset,
         })
       : null;
-  const placement =
+  const nextPlacement =
     canvas && !forcePopover
       ? resolveThreadDetailsCardLayout({
           container: canvas.container,
@@ -84,7 +85,6 @@ export function ThreadDetailsCard({
           topInset: canvas.detailsCardTopInset,
         })
       : null;
-  const mode = placement ? "inline" : "popover";
   const topInset = canvas?.detailsCardTopInset ?? 0;
   const inlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(
@@ -106,8 +106,12 @@ export function ThreadDetailsCard({
   });
   const contentHeights =
     measurements.key === measurementKey ? measurements.heights : { full: 0, compact: 0 };
-  const height = placement?.height ?? Math.max(0, (canvas?.container.height ?? 0) - 52);
-  const density = resolveThreadDetailsCardDensity(height, contentHeights);
+  const height = nextPlacement?.height ?? Math.max(0, (canvas?.container.height ?? 0) - 52);
+  const [{ placement, density }, portalRef] = usePopupLayout({
+    placement: nextPlacement,
+    density: resolveThreadDetailsCardDensity(height, contentHeights),
+  });
+  const mode = placement ? "inline" : "popover";
   const reportDetailsCard = canvas?.reportDetailsCard;
   const cardLeft = preferredPlacement?.x;
   const cardRight = preferredPlacement
@@ -195,7 +199,9 @@ export function ThreadDetailsCard({
     >
       <ScrollArea scrollFade className="min-h-0">
         <div ref={setContentElement}>
-          <CardContents density={density}>{children}</CardContents>
+          <PopupPortalRef value={portalRef}>
+            <CardContents density={density}>{children}</CardContents>
+          </PopupPortalRef>
         </div>
       </ScrollArea>
     </div>

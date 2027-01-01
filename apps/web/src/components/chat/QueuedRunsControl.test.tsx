@@ -523,6 +523,43 @@ describe("QueuedRunsControl attachments and edit mode", () => {
     ],
   });
 
+  it("announces a queued thumbnail by its private file label and still opens the original", async () => {
+    state.projection = { projection: { messages: [] } };
+    const workflow = workflowWithAttachment();
+    const name = "private-folder/capture.png";
+    workflow.queuedRuns[0]!.attachments[0]!.name = name;
+    state.workflow = workflow;
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const expand = vi.fn();
+    try {
+      await act(async () =>
+        root.render(
+          <QueuedRunsControl
+            environmentId={EnvironmentId.make("environment:test")}
+            threadId={ThreadId.make("thread:test")}
+            optimisticMessages={[]}
+            editingRunId={null}
+            onEditQueuedRun={vi.fn()}
+            onCancelEdit={vi.fn()}
+            onImageExpand={expand}
+          />,
+        ),
+      );
+      const preview = host.querySelector<HTMLButtonElement>('button[aria-label^="Preview "]')!;
+      const label = privacyLabel(true, "File", name, name);
+      expect(preview.getAttribute("aria-label")).toBe(`Preview ${label}`);
+      expect(preview.querySelector("img")!.alt).toBe(label);
+      await act(() => preview.click());
+      expect(expand.mock.calls[0]![0].images[0].name).toBe(name);
+    } finally {
+      await act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders an attachment thumbnail on the queued row", () => {
     state.projection = { projection: { messages: [] } };
     state.workflow = workflowWithAttachment();

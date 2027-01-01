@@ -6,7 +6,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
-import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { ListChecksIcon, MessagesSquareIcon, QuoteIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -54,7 +54,7 @@ function SaveSelectionToNotes({
     if (result._tag !== "Success") {
       toastManager.add({
         type: "error",
-        title: isUnanswered(result)
+        title: isUnconfirmed(result)
           ? "Couldn’t confirm the save. Check Notes."
           : "Couldn’t save to Notes",
       });

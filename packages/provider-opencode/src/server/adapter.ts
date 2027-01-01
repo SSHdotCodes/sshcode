@@ -52,6 +52,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Random from "effect/Random";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
@@ -277,7 +278,9 @@ function accumulateOpenCodeStepUsage(
   accumulator.cacheCreationTokens += part.tokens.cache.write;
   accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
   accumulator.reasoningTokens += part.tokens.reasoning;
-  accumulator.lastStep = part;
+  // OpenCode can end a step without sending a model request.
+  const { input, output, reasoning, cache } = part.tokens;
+  if (input + output + reasoning + cache.read + cache.write > 0) accumulator.lastStep = part;
 }
 
 // The last step's prompt plus output is the context the next request starts from.
@@ -398,15 +401,15 @@ const isOpenCodeCompaction = (message: OpenCodeMessageWithParts) =>
   (message.info.role === "assistant" && message.info.summary === true) ||
   message.parts.some((part) => part.type === "compaction");
 
-/** The copy's summary when it holds exactly the cut's messages, then one finished compaction. */
-function openCodeCopySummary(
-  copy: ReadonlyArray<OpenCodeMessageWithParts>,
-  cutIndex: number,
+/** A finished compaction at the end of the chat, immediately after the cut for a copy. */
+function completedCompactionSummary(
+  messages: ReadonlyArray<OpenCodeMessageWithParts>,
+  cutIndex?: number,
 ): Extract<OpenCodeMessage, { role: "assistant" }> | undefined {
-  const request = copy[cutIndex + 1];
-  const summary = copy[cutIndex + 2];
-  return copy.length === cutIndex + 3 &&
-    request?.parts.some((part) => part.type === "compaction") === true &&
+  if (cutIndex !== undefined && messages.length !== cutIndex + 3) return undefined;
+  const request = messages.at(-2);
+  const summary = messages.at(-1);
+  return request?.parts.some((part) => part.type === "compaction") === true &&
     summary?.info.role === "assistant" &&
     summary.info.summary === true &&
     summary.info.finish !== undefined &&
@@ -480,7 +483,8 @@ const openCodeTokenEstimate = (text: string) => Math.round(text.length / 4);
 const OPENCODE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 
 interface ActiveOpenCodeTurn {
-  readonly manualCompaction?: boolean;
+  /** "unanswered" once the summarize request timed out: only events or the saved chat tell. */
+  manualCompaction?: "pending" | "unanswered" | "compacted";
   contextOverflow: OrchestrationV2ProviderFailure | null;
   /** The API retry OpenCode is on, until the model answers or the turn ends. */
   retry: {
@@ -505,6 +509,8 @@ interface ActiveOpenCodeTurn {
   readonly startedAt: DateTime.Utc;
   readonly itemOrdinals: Map<string, number>;
   readonly parts: Map<string, Exclude<OpenCodePart, ToolPart>>;
+  /** Complete text and reasoning read ahead of the reconnecting event stream. */
+  recoveredText?: Set<string>;
   readonly partIdsByMessage: Map<string, Set<string>>;
   readonly toolNamesByCallId: Map<string, string>;
   /** Tool calls that have not ended, by part id. */
@@ -1063,6 +1069,11 @@ export function openCodeBoundaryAfterProviderTurn(
     .find((nativeId): nativeId is string => nativeId !== null && nativeId !== undefined);
 }
 
+// OpenCode 1 reports a stopped Bash call as completed with a null exit. Only
+// its final metadata block distinguishes a timeout from a user interruption.
+const bashEndNote =
+  /\n\n<(bash|shell)_metadata>\n(?:\1 tool terminated command after exceeding timeout \d+ ms[^\n]*|(User aborted the command))\n<\/\1_metadata>$/;
+
 function toolStatus(part: ToolPart): {
   readonly node: OrchestrationV2ExecutionNode["status"];
   readonly item: OrchestrationV2TurnItem["status"];
@@ -1073,6 +1084,11 @@ function toolStatus(part: ToolPart): {
     case "running":
       return { node: "running", item: "running" };
     case "completed":
+      if (part.tool === "bash" && part.state.metadata?.["exit"] === null) {
+        const note = bashEndNote.exec(part.state.output.slice(-1_000));
+        if (note?.[2]) return { node: "interrupted", item: "interrupted" };
+        if (note) return { node: "failed", item: "failed" };
+      }
       return { node: "completed", item: "completed" };
     case "error":
       // Stop marks in-flight tools this way; OpenCode's own UI shows them as cancelled.
@@ -1185,6 +1201,17 @@ function openCodeErrorMessage(event: Extract<OpenCodeEvent, { type: "session.err
   const error = event.properties.error;
   if (error === undefined) return "OpenCode session failed without an error payload.";
   return recordString(error.data, "message") ?? error.name;
+}
+
+function sessionErrorFailure(event: Extract<OpenCodeEvent, { type: "session.error" }>) {
+  const error = event.properties.error;
+  return openCodeProviderFailure({
+    message: openCodeErrorMessage(event),
+    code: error?.name,
+    ...(error?.name === "APIError"
+      ? { statusCode: error.data.statusCode, responseBody: error.data.responseBody }
+      : {}),
+  });
 }
 
 function terminalStatusForError(
@@ -2727,6 +2754,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             terminal = { failure: turn.contextOverflow };
             lastError = turn.contextOverflow.message;
           }
+          // A reconnect can report idle before OpenCode even starts summarizing.
+          // Only session.compacted or its saved summary proves success.
+          if (
+            status === "completed" &&
+            turn.manualCompaction !== undefined &&
+            turn.manualCompaction !== "compacted"
+          )
+            return;
           turn.finalized = true;
           if (turn.manualCompaction && status === "interrupted")
             yield* emitCompactionItem(state, turn, "interrupted");
@@ -3092,6 +3127,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           turn: ActiveOpenCodeTurn,
           status: "completed" | "interrupted" = "completed",
         ) {
+          if (turn.manualCompaction && status === "completed") turn.manualCompaction = "compacted";
           const nativeItemId = `${turn.providerTurnId}:compaction`;
           if (turn.itemOrdinals.has(nativeItemId)) return;
           const now = yield* DateTime.now;
@@ -3121,6 +3157,62 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             },
           });
         });
+
+        /** Ends /compact by how OpenCode saved its summary: it answers `true` after a failed one
+         *  too, and its answer and last events can get lost. */
+        const settleCompaction = Effect.fnUntraced(function* (
+          state: OpenCodeThreadState,
+          turn: ActiveOpenCodeTurn,
+          answered: boolean,
+        ) {
+          const params = { sessionID: state.nativeSessionId, limit: 2 };
+          const messages = yield* sdkCall("session.messages", params, (signal) =>
+            client.session.messages(params, { signal }),
+          ).pipe(
+            Effect.map(({ data }) => data),
+            Effect.retry({ times: 1 }),
+            Effect.timeout("10 seconds"),
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (turn.finalized) return;
+          const last = messages?.at(-1)?.info;
+          const error = last?.role === "assistant" && last.summary ? last.error : undefined;
+          if (turn.interrupted || turn.contextOverflow !== null) {
+            yield* finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "completed");
+            return;
+          }
+          if (!error && (answered || completedCompactionSummary(messages ?? []))) {
+            yield* emitCompactionItem(state, turn);
+            yield* finalizeTurn(state, turn, "completed");
+            return;
+          }
+          const failed = {
+            id: "",
+            type: "session.error" as const,
+            properties: {
+              sessionID: state.nativeSessionId,
+              error: error ?? {
+                name: "UnknownError" as const,
+                data: {
+                  message: messages
+                    ? "OpenCode stopped before it finished the summary."
+                    : "SSHCode could not read whether OpenCode finished the summary.",
+                },
+              },
+            },
+          };
+          if (!isMessageAbortedError(failed))
+            yield* updateProviderSession("error", openCodeErrorMessage(failed));
+          yield* finalizeTurn(state, turn, terminalStatusForError(failed, turn), {
+            failure: sessionErrorFailure(failed),
+            threadDisposition: "reusable",
+          });
+        });
+
+        const finishIdleTurn = (state: OpenCodeThreadState, turn: ActiveOpenCodeTurn) =>
+          turn.manualCompaction === "unanswered"
+            ? settleCompaction(state, turn, false)
+            : finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "completed");
 
         /** An error of OpenCode's that belongs to no session, such as a skill it cannot read. */
         const emitNotice = Effect.fnUntraced(function* (
@@ -3225,6 +3317,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           if (part?.messageID !== messageId || (part.type !== "text" && part.type !== "reasoning"))
             return;
           turn.parts.delete(partId);
+          turn.recoveredText?.delete(partId);
           turn.partIdsByMessage.get(messageId)?.delete(partId);
           if (turn.itemOrdinals.has(partId))
             yield* emitTextPart(state, turn, { ...part, text: "" }, "cancelled");
@@ -3303,6 +3396,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             turn === null ||
             turn === undefined ||
             current === undefined ||
+            turn.recoveredText?.has(current.id) ||
             (current.type !== "text" && current.type !== "reasoning")
           ) {
             return;
@@ -3333,7 +3427,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
         });
 
-        const handleEvent = Effect.fnUntraced(function* (event: OpenCodeEvent) {
+        const handleEvent = Effect.fnUntraced(function* (event: OpenCodeEvent, source?: "history") {
           // Native writes can be reported before session.messages contains them. Invalidate
           // a switch before any logging or processing can yield to the writer.
           if (
@@ -3390,12 +3484,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             case "message.part.updated": {
               const { part } = event.properties;
               const state = threads.get(part.sessionID);
+              const turn = state?.activeTurn;
+              if (!state || !turn) return;
+              if (part.type === "text" || part.type === "reasoning") {
+                if (source === "history") (turn.recoveredText ??= new Set()).add(part.id);
+                else if (part.time?.end === undefined && turn.recoveredText?.has(part.id)) return;
+              }
               if (
-                state?.activeTurn?.retry &&
+                turn.retry &&
                 (part.type === "text" || part.type === "reasoning" || part.type === "tool") &&
-                part.messageID !== state.activeTurn.nativeUserMessageId
+                part.messageID !== turn.nativeUserMessageId
               ) {
-                yield* emitRetry(state, state.activeTurn, "completed");
+                yield* emitRetry(state, turn, "completed");
               }
               yield* handlePartUpdated(event);
               return;
@@ -3498,11 +3598,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
                   return;
                 }
-                yield* finalizeTurn(
-                  state,
-                  state.activeTurn,
-                  state.activeTurn.interrupted ? "interrupted" : "completed",
-                );
+                yield* finishIdleTurn(state, state.activeTurn);
               }
               if (event.properties.status.type === "idle") {
                 yield* settleLaunchedSubagents(sessionId);
@@ -3519,11 +3615,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
                   return;
                 }
-                yield* finalizeTurn(
-                  state,
-                  state.activeTurn,
-                  state.activeTurn.interrupted ? "interrupted" : "completed",
-                );
+                yield* finishIdleTurn(state, state.activeTurn);
               }
               yield* settleLaunchedSubagents(event.properties.sessionID);
               return;
@@ -3569,19 +3661,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 state,
                 state.activeTurn,
                 terminalStatusForError(event, state.activeTurn),
-                {
-                  failure: openCodeProviderFailure({
-                    message,
-                    code: event.properties.error?.name,
-                    ...(event.properties.error?.name === "APIError"
-                      ? {
-                          statusCode: event.properties.error.data.statusCode,
-                          responseBody: event.properties.error.data.responseBody,
-                        }
-                      : {}),
-                  }),
-                  threadDisposition: "reusable",
-                },
+                { failure: sessionErrorFailure(event), threadDisposition: "reusable" },
               );
               return;
             }
@@ -3595,21 +3675,73 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const recoverMissedEvents = Effect.fnUntraced(function* () {
           const read = <A>(method: string, call: (signal: AbortSignal) => Promise<{ data?: A }>) =>
             sdkCall(method, {}, call).pipe(
-              Effect.map((response) => unwrapData(method, response)),
+              Effect.flatMap(({ data }) =>
+                data == null
+                  ? Effect.fail(
+                      new OpenCodeRuntime.OpenCodeRuntimeError({
+                        operation: method,
+                        detail: `OpenCode ${method} returned no response payload.`,
+                      }),
+                    )
+                  : Effect.succeed(data),
+              ),
+              Effect.retry({ times: 1 }),
               Effect.timeout("10 seconds"),
             );
+          // An idle status belongs only to the prompt that was running when we asked, not to a
+          // turn or a steer sent since.
+          const waiting = new Map<string, { turn: ActiveOpenCodeTurn; generation: number }>();
+          for (const { activeTurn: turn, nativeSessionId } of threads.values()) {
+            if (turn) waiting.set(nativeSessionId, { turn, generation: turn.admissionGeneration });
+          }
           // Before the messages, so that those of an idle session are complete.
           const statuses = yield* read("session.status", (signal) =>
             client.session.status(undefined, { signal }),
           );
-          const waiting = [...threads.values()].filter((state) => state.activeTurn !== null);
-          for (const state of waiting) {
-            const turn = state.activeTurn;
-            if (turn === null) continue;
-            const sessionID = state.nativeSessionId;
-            const messages = yield* read("session.messages", (signal) =>
+          for (const [sessionID, { turn, generation }] of waiting) {
+            const state = threads.get(sessionID);
+            if (state?.activeTurn !== turn) continue;
+            const history = yield* read("session.messages", (signal) =>
               client.session.messages({ sessionID }, { signal }),
+            ).pipe(
+              Effect.tapError((error) =>
+                Effect.logWarning("Could not read OpenCode history after reconnecting", error),
+              ),
+              Effect.orElseSucceed(() => undefined),
             );
+            if (state.activeTurn !== turn) continue;
+            const messages = history ?? [];
+            if (turn.manualCompaction) {
+              // summarize has no client-chosen prompt id. Match a request seen
+              // on this turn so a previous compacted session cannot answer it.
+              const request = messages.at(-2);
+              const summary = messages.at(-1)?.info;
+              if (
+                turn.manualCompaction !== "compacted" &&
+                summary?.role === "assistant" &&
+                summary.summary &&
+                summary.time.completed !== undefined &&
+                request?.info.id === summary.parentID &&
+                Array.from(turn.parts.values()).some(
+                  (part) =>
+                    part.type === "compaction" && !part.auto && part.messageID === summary.parentID,
+                )
+              ) {
+                if (summary.error)
+                  yield* handleEvent({
+                    id: "",
+                    type: "session.error",
+                    properties: { sessionID, error: summary.error },
+                  });
+                else if (completedCompactionSummary(messages))
+                  yield* handleEvent({
+                    id: "",
+                    type: "session.compacted",
+                    properties: { sessionID },
+                  });
+              }
+              continue;
+            }
             const first = messages.findIndex(({ info }) =>
               turn.usage.promptMessageIds.has(info.id),
             );
@@ -3642,11 +3774,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     info.time.completed === undefined
                   )
                     continue;
-                  yield* handleEvent({
-                    id: "",
-                    type: "message.part.updated",
-                    properties: { sessionID, part, time: 0 },
-                  });
+                  yield* handleEvent(
+                    {
+                      id: "",
+                      type: "message.part.updated",
+                      properties: { sessionID, part, time: 0 },
+                    },
+                    "history",
+                  );
                 }
               }
               yield* handleEvent({
@@ -3656,14 +3791,29 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               });
             }
             const last = missed.at(-1)?.info;
-            if (statuses[sessionID] !== undefined || turn.admissionPending || last === undefined)
+            const status = statuses[sessionID];
+            if (
+              (status && status.type !== "idle") ||
+              turn.admissionPending ||
+              turn.admissionGeneration !== generation ||
+              turn.interrupted
+            )
               continue;
+            // Some servers ignore the message id we sent.
+            // Only an id OpenCode confirmed can prove that the saved turn disappeared.
+            if (last === undefined && turn.nativeUserMessageId === null) continue;
             const error =
-              last.role === "assistant" && last.time.completed !== undefined
+              last?.role === "assistant" && last.time.completed !== undefined
                 ? last.error
                 : {
                     name: "UnknownError" as const,
-                    data: { message: "OpenCode stopped before it finished the answer." },
+                    data: {
+                      message: !history
+                        ? "SSHCode reconnected to OpenCode but could not read the end of this turn. Check what ran before trying again."
+                        : last === undefined
+                          ? "OpenCode's saved chat no longer contains this turn. Check what ran before trying again."
+                          : "OpenCode stopped before it finished the answer.",
+                    },
                   };
             if (error !== undefined)
               yield* handleEvent({
@@ -3673,10 +3823,17 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               });
           }
           for (const sessionID of new Set([
-            ...waiting.map((state) => state.nativeSessionId),
+            ...waiting.keys(),
             ...busySessionIds,
             ...unstartedSessionIds,
           ])) {
+            const current = threads.get(sessionID)?.activeTurn;
+            const asked = waiting.get(sessionID);
+            if (
+              current &&
+              (current !== asked?.turn || current.admissionGeneration !== asked.generation)
+            )
+              continue;
             yield* handleEvent({
               id: "",
               type: "session.status",
@@ -4494,7 +4651,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               );
               const compacted = yield* readMessages(prepared.nativeThreadId);
               if (
-                openCodeCopySummary(compacted, cutIndex) === undefined ||
+                completedCompactionSummary(compacted, cutIndex) === undefined ||
                 encodeMessages(compacted.slice(0, fork.length)) !== encodeMessages(fork)
               ) {
                 return yield* backgroundCompactionError("OpenCode did not compact the copy");
@@ -4583,7 +4740,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               (yield* openCodeSnapshot(sourceMessages.slice(0, cutIndex + 1))) !== prepared.cutPoint
             )
               return null;
-            const summary = openCodeCopySummary(copyMessages, cutIndex);
+            const summary = completedCompactionSummary(copyMessages, cutIndex);
             if (summary === undefined) return null;
             const tail = sourceMessages.slice(cutIndex + 1);
             if (
@@ -4940,7 +5097,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 providerTurn,
                 nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
                 nativeUserMessageId: null,
-                manualCompaction: isCompaction,
+                ...(isCompaction ? { manualCompaction: "pending" } : {}),
                 unsentRootPrompt: !isCompaction,
                 admissionMessageId,
                 interrupted: false,
@@ -4985,19 +5142,46 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       { signal: AbortSignal.any([signal, admissionAbortController!.signal]) },
                     ),
                 ).pipe(
-                  Effect.tap(() =>
-                    turn.interrupted ||
-                    turn.finalized ||
-                    turn.contextOverflow !== null ||
-                    nativeStreamFailure !== null
-                      ? Effect.void
-                      : emitCompactionItem(state, turn),
+                  Effect.filterOrFail(
+                    ({ data }) => data === true,
+                    () =>
+                      new OpenCodeRuntime.OpenCodeRuntimeError({
+                        operation: "session.summarize",
+                        detail: "OpenCode did not confirm the compaction.",
+                      }),
                   ),
-                  Effect.tap(() =>
-                    finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "completed"),
+                  Effect.andThen(
+                    Effect.suspend(() =>
+                      turn.manualCompaction === "compacted"
+                        ? finishIdleTurn(state, turn)
+                        : settleCompaction(state, turn, true),
+                    ),
                   ),
-                  // OpenCode answers once it has compacted. Until then its events own the turn.
-                  Effect.catchIf(isOpenCodeRequestTimeout, () => Effect.void),
+                  // OpenCode answers once it has compacted. Until then its events own the turn,
+                  // unless the last of them was lost before the request timed out.
+                  Effect.catchIf(isOpenCodeRequestTimeout, () =>
+                    Effect.suspend(() => {
+                      if (turn.manualCompaction === "pending") turn.manualCompaction = "unanswered";
+                      return sdkCall("session.status", { sessionID: sessionId }, (signal) =>
+                        client.session.status(undefined, { signal }),
+                      );
+                    }).pipe(
+                      Effect.flatMap(({ data }) =>
+                        data ? Effect.succeed(data[sessionId]) : Effect.fail("no status"),
+                      ),
+                      Effect.timeout("10 seconds"),
+                      Effect.retry({
+                        schedule: Schedule.spaced("5 seconds"),
+                        while: () => !turn.finalized,
+                      }),
+                      Effect.flatMap((status) =>
+                        turn.finalized || (status && status.type !== "idle")
+                          ? Effect.void
+                          : finishIdleTurn(state, turn),
+                      ),
+                      Effect.ignore,
+                    ),
+                  ),
                   Effect.catch((cause) =>
                     turn.interrupted
                       ? finalizeTurn(state, turn, "interrupted")
@@ -5307,6 +5491,43 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     cause,
                   }),
               ),
+            ),
+          hasRestartPrompt: ({ providerThread, turn }) =>
+            Effect.gen(function* () {
+              // The synthetic id lasts until OpenCode reports the prompt. An external
+              // server can still be taking it, so only compare an idle session's head.
+              const sessionID = providerThread.nativeThreadRef?.nativeId;
+              if (
+                !sessionID ||
+                turn.nativeTurnRef?.nativeId !== `${sessionID}:attempt:${turn.runAttemptId}`
+              )
+                return;
+              const statuses = yield* sdkCall("session.status", {}, (signal) =>
+                client.session.status(undefined, { signal }),
+              );
+              if (!statuses.data || (statuses.data[sessionID]?.type ?? "idle") !== "idle") return;
+              const params = { sessionID, limit: 1 };
+              const { data } = yield* sdkCall("session.messages", params, (signal) =>
+                client.session.messages(params, { signal }),
+              );
+              if (!Array.isArray(data)) return;
+              const previous = providerThread.nativeConversationHeadRef?.nativeId;
+              if (data.length === 0) return previous == null ? false : undefined;
+              const last = data.at(-1)?.info;
+              if (!last) return;
+              // A steer or a compaction leaves a later message than the head. By the same clock,
+              // one from before this turn still proves that the request is missing.
+              if (
+                !connection.external &&
+                turn.startedAt !== null &&
+                last.time.created < DateTime.toEpochMillis(turn.startedAt)
+              )
+                return false;
+              const prompt = last.role === "user" ? last.id : last.parentID;
+              return prompt ? prompt !== previous : undefined;
+            }).pipe(
+              Effect.timeout("10 seconds"),
+              Effect.orElseSucceed(() => undefined),
             ),
           readThreadSnapshot: (snapshotInput) =>
             readSnapshot(snapshotInput.providerThread).pipe(

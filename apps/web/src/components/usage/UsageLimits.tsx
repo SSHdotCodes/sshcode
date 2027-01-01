@@ -25,6 +25,7 @@ import { Fragment, useRef, useState } from "react";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { serverEnvironment } from "../../state/server";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import {
@@ -237,9 +238,8 @@ export function useResetCredit(
       return;
     }
     setStatus(
-      "error" in result.cause && result.cause.error instanceof Error
-        ? result.cause.error.message
-        : "Could not use the reset credit.",
+      commandFailureMessage(result.cause, "Could not use the reset credit.") ??
+        "Reset not confirmed. Check your credits before trying again.",
     );
   };
 

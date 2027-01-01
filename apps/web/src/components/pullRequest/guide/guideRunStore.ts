@@ -7,7 +7,12 @@
  * a guide opened beside a new thread picks up at the same stop. Not persisted: a reload forgets
  * both, and the guide is still there when the reader comes back.
  */
-import type { EnvironmentId, PullRequestRef, PullRequestReviewGuide } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  PullRequestRef,
+  PullRequestReviewGuide,
+  PullRequestReviewGuideResult,
+} from "@t3tools/contracts";
 import { create } from "zustand";
 
 import { pullRequestReviewKey } from "../pullRequestReviewStore";
@@ -21,6 +26,33 @@ export interface GuideRunWatch {
   readonly previousGuideAt: string | null;
   readonly previousFailedAt: string | null;
   readonly since: number;
+}
+
+/** A run never seen running after this long was dropped before the first read. */
+const UNSEEN_RUN_MS = 60_000;
+
+/**
+ * How a watched run ended, null while it may still go on. The server keeps runs in memory, so a
+ * restart drops one: its reader was promised word and has to hear that too.
+ */
+export function guideRunEnd(
+  data: Pick<PullRequestReviewGuideResult, "guide" | "run">,
+  watch: GuideRunWatch,
+  sawRunning: boolean,
+  now: number,
+):
+  | null
+  | { readonly kind: "ready" | "unseen" }
+  | { readonly kind: "failed" | "dropped"; readonly detail: string } {
+  if (data.run?._tag === "Running") return null;
+  if (data.run?._tag === "Failed" && data.run.failedAt !== watch.previousFailedAt)
+    return { kind: "failed", detail: data.run.detail };
+  if (data.guide !== null && data.guide.generatedAt !== watch.previousGuideAt)
+    return { kind: "ready" };
+  if (sawRunning)
+    return { kind: "dropped", detail: "SSHCode restarted while it was written. Write it again." };
+  // A read from before the run started says nothing yet.
+  return now - watch.since > UNSEEN_RUN_MS ? { kind: "unseen" } : null;
 }
 
 /** Where a reader is in one guide, kept per written guide so any panel showing it agrees. */

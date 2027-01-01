@@ -1,9 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off -- Synthetic owner homes, release slots and Sigstore certificates on disk and in memory.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { NPM_TRUST_POLICY } from "@t3tools/provider-core/server/HarnessNpmTrust";
+import { VIBE_SESSION_MAIN, VIBE_STEERING } from "@t3tools/provider-acp-registry/server";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -266,14 +266,15 @@ const GITHUB: Record<string, Uint8Array | undefined> = {
   [VIBE_API + "/git/ref/tags/v3.3.0"]: json({ object: { type: "commit", sha: COMMIT } }),
 };
 
-/** Offline stand-ins for git, pnpm, npm, uv, the venv's Python, GitHub and PyPI. */
+/** Offline stand-ins for git, npm, uv, the venv's Python, GitHub and PyPI. */
 function fakeHost(input: {
   readonly checkout: Record<string, string>;
   readonly commit?: string;
   readonly packedIntegrity?: string;
+  readonly packedName?: string;
+  readonly packedVersion?: string;
+  readonly tarball?: string;
   readonly conflict?: boolean;
-  /** Run `git apply` for real on the checked-out files. */
-  readonly applyWithGit?: boolean;
   readonly downloads?: Record<string, Uint8Array | undefined>;
 }) {
   const calls: Call[] = [];
@@ -287,12 +288,18 @@ function fakeHost(input: {
         for (const [name, body] of Object.entries(input.checkout))
           write(NodePath.join(cwd, name), body);
       if (git?.[0] === "apply" && input.conflict) throw new Error("conflict");
-      if (git?.[0] === "apply" && input.applyWithGit)
-        return NodeChildProcess.execFileSync("git", git, { cwd, stdio: "pipe", encoding: "utf8" });
       if (program === "npm" && args[0] === "pack") {
-        write(NodePath.join(args[4]!, "moonshot-ai-kimi-code-2.10.2.tgz"), "tarball");
+        write(
+          NodePath.join(args[4]!, "moonshot-ai-kimi-code-2.10.2.tgz"),
+          input.tarball ?? "tarball",
+        );
         return JSON.stringify([
-          { filename: "moonshot-ai-kimi-code-2.10.2.tgz", integrity: input.packedIntegrity },
+          {
+            name: input.packedName ?? "@moonshot-ai/kimi-code",
+            version: input.packedVersion ?? "2.10.2",
+            filename: "moonshot-ai-kimi-code-2.10.2.tgz",
+            integrity: input.packedIntegrity ?? sri512("tarball"),
+          },
         ]);
       }
       if (program === "uv" && args[1] === "venv")
@@ -338,6 +345,7 @@ function ownerFixture(tool: "kimiCode" | "vibePython") {
   write(NodePath.join(tools, "lib/steering_contract.py"), "# contract");
   write(NodePath.join(tools, "lib/smoke.py"), "# smoke");
   write(NodePath.join(tools, "lib/update.py"), "raise SystemExit('never run')");
+  // What an older SSHCode applied. A patch that doesn't fit must not matter any more.
   write(NodePath.join(tools, "patches/0001-steer.patch"), "vibe patch");
   return {
     home,
@@ -370,9 +378,38 @@ const runsCode = (calls: ReadonlyArray<Call>) =>
   calls.filter((call) => call.program !== "/usr/bin/git" && call.program !== "download");
 
 describe("Kimi Code steering stage", () => {
-  it("builds the attested tag in a private clone with the owner's patch series", async () => {
+  it.each([true, false])(
+    "uses the published CLI without a source build or steering scripts (advertised in source: %s)",
+    async (native) => {
+      const fixture = ownerFixture("kimiCode");
+      NodeFS.rmSync(fixture.patches, { recursive: true });
+      NodeFS.rmSync(NodePath.join(fixture.home, ".t3/tools/kimi-code-steer/bin/acp-smoke.mjs"));
+      const { host, calls } = fakeHost({
+        checkout: kimiSource(native),
+      });
+
+      await stageMacSteeringWith(
+        host,
+        "kimiCode",
+        fixture.command,
+        fixture.folder,
+        "2.10.2",
+        new AbortController().signal,
+        approvedKimi,
+      );
+
+      expect(runsCode(calls).map(({ program, args }) => [program, args[0]])).toEqual([
+        ["npm", "pack"],
+        ["npm", "install"],
+      ]);
+      expect(calls.some((call) => call.args.includes("apply"))).toBe(false);
+      expect(NodeFS.existsSync(fixture.patches)).toBe(false);
+    },
+  );
+
+  it("checks the attested tag and installs the published release even when an old patch conflicts", async () => {
     const fixture = ownerFixture("kimiCode");
-    const { host, calls } = fakeHost({ checkout: kimiSource() });
+    const { host, calls } = fakeHost({ checkout: kimiSource(), conflict: true });
     const signal = new AbortController().signal;
 
     const launch = await stageMacSteeringWith(
@@ -395,11 +432,10 @@ describe("Kimi Code steering stage", () => {
       "https://github.com/MoonshotAI/kimi-code.git",
       "+" + ref + ":" + ref,
     ]);
-    const applied = calls.filter((call) => call.args[4] === "apply" && call.args.length === 6);
-    expect(applied.map((call) => NodePath.basename(call.args[5]!))).toEqual([
-      "0001-steer-server.patch",
-      "0002-steer-session.patch",
-    ]);
+    expect(calls.some((call) => call.args.includes("apply"))).toBe(false);
+    expect(
+      NodeFS.readFileSync(NodePath.join(fixture.patches, "0001-steer-server.patch"), "utf8"),
+    ).toBe("first");
     // Nothing runs in, or writes to, the owner's live clone or home.
     for (const call of calls.filter((entry) => entry.program !== "download")) {
       expect(call.cwd.startsWith(fixture.folder + "/")).toBe(true);
@@ -408,11 +444,15 @@ describe("Kimi Code steering stage", () => {
       expect(call.env).toMatchObject({ GIT_DEFAULT_HASH: "sha1", GIT_DEFAULT_REF_FORMAT: "files" });
     }
     expect(NodeFS.readdirSync(fixture.live)).toEqual(["README.md"]);
-    const firstBuild = calls.findIndex((call) => call.program === "pnpm");
-    expect(firstBuild).toBeGreaterThan(calls.indexOf(applied.at(-1)!));
-    expect(
-      calls.find((call) => call.args[0] === "install" && call.program === "npm")?.args.at(-1),
-    ).toBe(NodePath.join(fixture.folder, "work/packed/moonshot-ai-kimi-code-2.10.2.tgz"));
+    const pack = calls.find((call) => call.program === "npm" && call.args[0] === "pack");
+    expect(pack?.args[1]).toBe("@moonshot-ai/kimi-code@2.10.2");
+    const installArgs = calls.find(
+      (call) => call.program === "npm" && call.args[0] === "install",
+    )?.args;
+    expect(installArgs).toContain("--ignore-scripts");
+    expect(installArgs?.at(-1)).toBe(
+      NodePath.join(fixture.folder, "work/packed/moonshot-ai-kimi-code-2.10.2.tgz"),
+    );
     expect(
       JSON.parse(
         NodeFS.readFileSync(NodePath.join(install, ".kimi-code-steer-install.json"), "utf8"),
@@ -421,9 +461,10 @@ describe("Kimi Code steering stage", () => {
       owner: "kimi-code-steer-updater-v1",
       verified: true,
       version: "2.10.2",
-      mode: "patched",
+      mode: "published",
       sourceSha: COMMIT,
-      patchHash: sha256("firstsecond"),
+      patchHash: null,
+      npmIntegrity: approvedKimi.integrity,
     });
     expect(NodeFS.readlinkSync(NodePath.join(fixture.folder, "steer/current"))).toBe("2.10.2");
   });
@@ -535,14 +576,40 @@ describe("Kimi Code steering stage", () => {
     }
   });
 
-  it("installs upstream's own steering only from the tarball npm provenance approved", async () => {
-    for (const [packed, succeeds] of [
-      [sri512("other tarball"), false],
-      [approvedKimi.integrity, true],
+  it.each([{ packedName: "@other/kimi-code" }, { packedVersion: "2.10.1" }])(
+    "refuses a different package in npm's pack result (%j) even with matching bytes",
+    async (reply) => {
+      const fixture = ownerFixture("kimiCode");
+      const { host, calls } = fakeHost({ checkout: kimiSource(), ...reply });
+      await expect(
+        stageMacSteeringWith(
+          host,
+          "kimiCode",
+          fixture.command,
+          fixture.folder,
+          "2.10.2",
+          new AbortController().signal,
+          approvedKimi,
+        ),
+      ).rejects.toThrow(/Unexpected Kimi Code tarball/);
+      expect(calls.some(({ args }) => args[0] === "install")).toBe(false);
+    },
+  );
+
+  it("installs only the tarball npm provenance approved", async () => {
+    for (const [packed, tarball, succeeds] of [
+      [sri512("other tarball"), "tarball", false],
+      [approvedKimi.integrity, "other tarball", false],
+      [approvedKimi.integrity, "tar", false],
+      [approvedKimi.integrity, "tarball", true],
     ] as const) {
       const fixture = ownerFixture("kimiCode");
       NodeFS.rmSync(fixture.patches, { recursive: true });
-      const { host, calls } = fakeHost({ checkout: kimiSource(true), packedIntegrity: packed });
+      const { host, calls } = fakeHost({
+        checkout: kimiSource(true),
+        packedIntegrity: packed,
+        tarball,
+      });
       const staged = stageMacSteeringWith(
         host,
         "kimiCode",
@@ -570,166 +637,42 @@ describe("Kimi Code steering stage", () => {
             "utf8",
           ),
         ),
-      ).toMatchObject({ mode: "native", patchHash: null, npmIntegrity: approvedKimi.integrity });
+      ).toMatchObject({ mode: "published", patchHash: null, npmIntegrity: approvedKimi.integrity });
     }
   });
 
-  it("keeps current when a patch conflicts or the series is not the owner's", async () => {
-    const conflict = ownerFixture("kimiCode");
-    const first = fakeHost({ checkout: kimiSource(), conflict: true });
-    await expect(
-      stageMacSteeringWith(
-        first.host,
+  it.each(["empty", "writable", "symlink", "missing"])(
+    "leaves old patches alone when the local patch folder is %s",
+    async (kind) => {
+      const fixture = ownerFixture("kimiCode");
+      const legacy = NodePath.join(fixture.home, ".t3/scratch/kimi-steering/kimi-code-patches");
+      const patch = "0001-steer-server.patch";
+      write(NodePath.join(legacy, patch), "legacy", 0o664);
+      NodeFS.rmSync(fixture.patches, { recursive: true });
+      if (kind === "empty") NodeFS.mkdirSync(fixture.patches);
+      if (kind === "writable") write(NodePath.join(fixture.patches, patch), "local", 0o666);
+      if (kind === "symlink") NodeFS.symlinkSync(legacy, fixture.patches);
+      const { host, calls } = fakeHost({ checkout: kimiSource(), conflict: true });
+
+      await stageMacSteeringWith(
+        host,
         "kimiCode",
-        conflict.command,
-        conflict.folder,
+        fixture.command,
+        fixture.folder,
         "2.10.2",
         new AbortController().signal,
         approvedKimi,
-      ),
-    ).rejects.toThrow(/0001-steer-server.patch no longer applies \(conflict\)/);
-    expect(runsCode(first.calls)).toEqual([]);
+      );
 
-    const writable = ownerFixture("kimiCode");
-    NodeFS.chmodSync(NodePath.join(writable.patches, "0002-steer-session.patch"), 0o666);
-    const second = fakeHost({ checkout: kimiSource() });
-    await expect(
-      stageMacSteeringWith(
-        second.host,
-        "kimiCode",
-        writable.command,
-        writable.folder,
-        "2.10.2",
-        new AbortController().signal,
-        approvedKimi,
-      ),
-    ).rejects.toThrow(/Unrecognized steering updater/);
-    expect(runsCode(second.calls)).toEqual([]);
-  });
-
-  it("migrates legacy scratch patches into the tool home once while preserving trust checks", async () => {
-    const fixture = ownerFixture("kimiCode");
-    NodeFS.rmSync(fixture.patches, { recursive: true });
-    const legacy = NodePath.join(fixture.home, ".t3/scratch/kimi-steering/kimi-code-patches");
-    write(NodePath.join(legacy, "0001-steer-server.patch"), "first");
-    write(NodePath.join(legacy, "0002-steer-session.patch"), "second");
-    const { host } = fakeHost({ checkout: kimiSource() });
-
-    await stageMacSteeringWith(
-      host,
-      "kimiCode",
-      fixture.command,
-      fixture.folder,
-      "2.10.2",
-      new AbortController().signal,
-      approvedKimi,
-    );
-
-    expect(NodeFS.readdirSync(fixture.patches).sort()).toEqual([
-      "0001-steer-server.patch",
-      "0002-steer-session.patch",
-    ]);
-    expect(NodeFS.lstatSync(fixture.patches).mode & 0o077).toBe(0);
-    expect(
-      NodeFS.lstatSync(NodePath.join(fixture.patches, "0001-steer-server.patch")).mode & 0o077,
-    ).toBe(0);
-    expect(NodeFS.existsSync(legacy)).toBe(false);
-
-    // Subsequent runs read directly from the tool home without scratch.
-    const nextSlot = NodePath.join(NodePath.dirname(fixture.folder), "slot-2");
-    NodeFS.mkdirSync(NodePath.join(nextSlot, "home"), { recursive: true, mode: 0o700 });
-    NodeFS.mkdirSync(NodePath.join(nextSlot, "tmp"), { mode: 0o700 });
-    const second = fakeHost({ checkout: kimiSource() });
-    await stageMacSteeringWith(
-      second.host,
-      "kimiCode",
-      fixture.command,
-      nextSlot,
-      "2.10.2",
-      new AbortController().signal,
-      approvedKimi,
-    );
-    expect(
-      JSON.parse(
-        NodeFS.readFileSync(
-          NodePath.join(nextSlot, "steer/2.10.2/.kimi-code-steer-install.json"),
-          "utf8",
-        ),
-      ),
-    ).toMatchObject({ patchHash: sha256("firstsecond") });
-  });
-
-  it("refuses untrusted legacy scratch patches and never falls back when the durable path exists", async () => {
-    // Symlinked legacy patches directory is refused before creating source/patches.
-    const symlinked = ownerFixture("kimiCode");
-    NodeFS.rmSync(symlinked.patches, { recursive: true });
-    const realLegacy = NodePath.join(symlinked.home, "other-patches");
-    write(NodePath.join(realLegacy, "0001-steer.patch"), "first");
-    const legacyLink = NodePath.join(symlinked.home, ".t3/scratch/kimi-steering/kimi-code-patches");
-    NodeFS.mkdirSync(NodePath.dirname(legacyLink), { recursive: true });
-    NodeFS.symlinkSync(realLegacy, legacyLink);
-    const first = fakeHost({ checkout: kimiSource() });
-    await expect(
-      stageMacSteeringWith(
-        first.host,
-        "kimiCode",
-        symlinked.command,
-        symlinked.folder,
-        "2.10.2",
-        new AbortController().signal,
-        approvedKimi,
-      ),
-    ).rejects.toThrow(/steering patches are missing/);
-    expect(NodeFS.existsSync(symlinked.patches)).toBe(false);
-    expect(runsCode(first.calls)).toEqual([]);
-
-    // Group-writable legacy patch file is refused.
-    const writable = ownerFixture("kimiCode");
-    NodeFS.rmSync(writable.patches, { recursive: true });
-    const legacyWritable = NodePath.join(
-      writable.home,
-      ".t3/scratch/kimi-steering/kimi-code-patches",
-    );
-    write(NodePath.join(legacyWritable, "0001-steer.patch"), "first", 0o664);
-    const second = fakeHost({ checkout: kimiSource() });
-    await expect(
-      stageMacSteeringWith(
-        second.host,
-        "kimiCode",
-        writable.command,
-        writable.folder,
-        "2.10.2",
-        new AbortController().signal,
-        approvedKimi,
-      ),
-    ).rejects.toThrow(/Unrecognized steering updater/);
-    expect(NodeFS.existsSync(writable.patches)).toBe(false);
-    expect(runsCode(second.calls)).toEqual([]);
-
-    // Existing durable path (even empty or symlinked) never falls back to legacy.
-    const emptyPrimary = ownerFixture("kimiCode");
-    for (const file of NodeFS.readdirSync(emptyPrimary.patches)) {
-      NodeFS.unlinkSync(NodePath.join(emptyPrimary.patches, file));
-    }
-    const legacyValid = NodePath.join(
-      emptyPrimary.home,
-      ".t3/scratch/kimi-steering/kimi-code-patches",
-    );
-    write(NodePath.join(legacyValid, "0001-steer.patch"), "first");
-    const third = fakeHost({ checkout: kimiSource() });
-    await expect(
-      stageMacSteeringWith(
-        third.host,
-        "kimiCode",
-        emptyPrimary.command,
-        emptyPrimary.folder,
-        "2.10.2",
-        new AbortController().signal,
-        approvedKimi,
-      ),
-    ).rejects.toThrow(/patch series is empty/);
-    expect(runsCode(third.calls)).toEqual([]);
-  });
+      expect(calls.some((call) => call.args.includes("apply"))).toBe(false);
+      expect(NodeFS.readFileSync(NodePath.join(legacy, patch), "utf8")).toBe("legacy");
+      if (kind === "missing") expect(NodeFS.existsSync(fixture.patches)).toBe(false);
+      if (kind === "empty") expect(NodeFS.readdirSync(fixture.patches)).toEqual([]);
+      if (kind === "writable")
+        expect(NodeFS.readFileSync(NodePath.join(fixture.patches, patch), "utf8")).toBe("local");
+      if (kind === "symlink") expect(NodeFS.readlinkSync(fixture.patches)).toBe(legacy);
+    },
+  );
 });
 
 describe("Mistral Vibe steering stage", () => {
@@ -948,10 +891,11 @@ describe("Mistral Vibe steering stage", () => {
     expect(calls.filter((call) => call.program !== "download")).toEqual([]);
   });
 
-  it("builds the steering release from the verified wheel, never the updater's pip install", async () => {
+  it("installs the verified wheel as published and steers it the way SSHCode starts it", async () => {
     const fixture = ownerFixture("vibePython");
     const { host, calls } = fakeHost({
       checkout: vibeSource,
+      conflict: true,
       downloads: {
         [metadataUrl]: metadata(sha256(wheel)),
         [provenanceUrl]: provenance(sha256(wheel)),
@@ -977,10 +921,26 @@ describe("Mistral Vibe steering stage", () => {
     expect(
       installs.flatMap((call) => call.args).some((arg) => arg.startsWith("mistral-vibe==")),
     ).toBe(false);
-    expect(
-      calls.findIndex((call) => call.args[4] === "apply" && call.args.length === 6),
-    ).toBeLessThan(firstInstall);
-    expect(calls.some((call) => call.args.join(" ").includes("pyright"))).toBe(true);
+    expect(calls.some((call) => call.args[4] === "apply")).toBe(false);
+    expect(calls.some((call) => call.program === "uv" && call.args[1] === "build")).toBe(false);
+    // The steering test and the start check both run what a chat runs.
+    const support = NodePath.join(fixture.folder, "work/installed-test-support");
+    const contract = calls.find((call) => call.args.at(-1)?.includes("steering_contract"));
+    expect(contract).toMatchObject({ cwd: support, env: { PYTHONPATH: support } });
+    expect(contract!.args.slice(0, -1)).toEqual([
+      "-m",
+      "pytest",
+      "-n",
+      "0",
+      "-p",
+      "sshcode_steering",
+    ]);
+    const added = NodeFS.readFileSync(NodePath.join(support, "sshcode_steering.py"), "utf8");
+    expect(added).toContain(VIBE_STEERING);
+    expect(added.endsWith("\nadd_steering()\n")).toBe(true);
+    const smoke = calls.find((call) => call.args[0]?.endsWith("/smoke.py"));
+    expect(smoke?.args.slice(1)).toEqual([python, "-IB", "-c", VIBE_SESSION_MAIN]);
+    expect(calls.indexOf(contract!)).toBeGreaterThan(firstInstall);
     expect(calls.some((call) => call.args.some((arg) => arg.endsWith("update.py")))).toBe(false);
     expect(
       NodeFS.readFileSync(
@@ -997,86 +957,11 @@ describe("Mistral Vibe steering stage", () => {
       version: "3.3.0",
       tag: "v3.3.0",
       sourceSha: COMMIT,
-      mode: "patched",
+      mode: "published",
       upstreamWheelSha256: sha256(wheel),
-      patches: { "0001-steer.patch": sha256("vibe patch") },
     });
     for (const call of calls.filter((entry) => entry.program !== "download"))
       expect(call.env.UV_PYTHON_INSTALL_DIR).toBe(NodePath.join(fixture.folder, "steer/python"));
-  });
-
-  it("applies the steering patch after upstream edits lines next to a hunk", async () => {
-    // Vibe 3.2.7 added a refusal check right above the `finally:` the patch removes,
-    // so the hunk's leading context no longer matches line for line.
-    const released = [
-      "class Agent:",
-      "    async def prompt(self, session):",
-      "        try:",
-      "            started = await self.run(session)",
-      "        except Exception as exc:",
-      "            if isinstance(exc, ResponseError):",
-      "                raise reply from exc",
-      "            if refused(exc):",
-      "                raise InvalidRequestError(str(exc)) from exc",
-      "            report(exc)",
-      "            raise InternalError(str(exc)) from exc",
-      "        finally:",
-      "            session.end_prompt()",
-      "        send_usage(session)",
-      "        if not started:",
-      "            return cancelled()",
-      "        return done()",
-      "",
-    ].join("\n");
-    const patch = [
-      "diff --git a/vibe/acp/agent.py b/vibe/acp/agent.py",
-      "--- a/vibe/acp/agent.py",
-      "+++ b/vibe/acp/agent.py",
-      "@@ -7,8 +7,6 @@ class Agent:",
-      "                 raise reply from exc",
-      "             report(exc)",
-      "             raise InternalError(str(exc)) from exc",
-      "-        finally:",
-      "-            session.end_prompt()",
-      "         send_usage(session)",
-      "         if not started:",
-      "             return cancelled()",
-      "",
-    ].join("\n");
-    const downloads = {
-      [metadataUrl]: metadata(sha256(wheel)),
-      [provenanceUrl]: provenance(sha256(wheel)),
-      [wheelUrl]: wheel,
-    };
-    const fixture = ownerFixture("vibePython");
-    write(NodePath.join(fixture.patches, "0001-steer.patch"), patch);
-    const { host } = fakeHost({
-      checkout: { ...vibeSource, "vibe/acp/agent.py": released },
-      applyWithGit: true,
-      downloads,
-    });
-
-    await stage(host, fixture);
-
-    expect(
-      NodeFS.readFileSync(NodePath.join(fixture.folder, "work/source/vibe/acp/agent.py"), "utf8"),
-    ).toBe(released.replace("        finally:\n            session.end_prompt()\n", ""));
-
-    // A hunk whose own lines are gone still refuses, naming the patch.
-    const gone = ownerFixture("vibePython");
-    write(NodePath.join(gone.patches, "0001-steer.patch"), patch);
-    const conflict = fakeHost({
-      checkout: {
-        ...vibeSource,
-        "vibe/acp/agent.py": released.replace("        finally:\n", "        else:\n"),
-      },
-      applyWithGit: true,
-      downloads,
-    });
-    await expect(stage(conflict.host, gone)).rejects.toThrow(
-      /Steering patch 0001-steer.patch no longer applies/,
-    );
-    expect(runsCode(conflict.calls)).toEqual([]);
   });
 });
 
@@ -1092,6 +977,9 @@ describe("steering release checks", () => {
         "error: patch failed: vibe/acp/agent.py:1270\nerror: vibe/acp/agent.py: patch does not apply\n",
       ),
     ).toBe("git exited with code 1: error: vibe/acp/agent.py: patch does not apply");
+    expect(
+      execFailure("npm", exit(1), "", "npm error code ENOSPC\nnpm error A log can be found in: /x"),
+    ).toContain("npm error ENOSPC");
     // pytest reports to stdout; its summary is the last line.
     expect(
       execFailure("/slot/venv/bin/python", exit(1), "FAILED a\n=== 1 failed in 2s ===\n\n", ""),

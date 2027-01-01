@@ -3,6 +3,7 @@ import type {
   ServerSettingsPatch,
   UsageModelPriceOverride,
 } from "@t3tools/contracts";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 
 export interface UsagePriceTarget {
   readonly environmentId: EnvironmentId;
@@ -20,7 +21,14 @@ export type UsagePriceChange =
 
 export type UsagePriceWriteResult =
   | { readonly status: "saved" }
+  | { readonly status: "unconfirmed" }
   | { readonly status: "failed"; readonly error: string };
+
+function writeFailure(cause: unknown): UsagePriceWriteResult {
+  return settingSaveFailure(cause) === null
+    ? { status: "unconfirmed" }
+    : { status: "failed", error: "Could not save. Try again." };
+}
 
 /**
  * Each destination settles independently; retry callers pass only the failed destinations.
@@ -32,7 +40,7 @@ export async function writeUsagePrices(input: {
   readonly write: (input: {
     environmentId: EnvironmentId;
     input: { patch: ServerSettingsPatch };
-  }) => Promise<{ readonly _tag: "Success" | "Failure" }>;
+  }) => Promise<{ readonly _tag: "Success" | "Failure"; readonly cause?: unknown }>;
   readonly onResult: (environmentId: EnvironmentId, result: UsagePriceWriteResult) => void;
 }) {
   await Promise.all(
@@ -67,12 +75,9 @@ export async function writeUsagePrices(input: {
                     },
                   },
                 });
-          result =
-            saved._tag === "Success"
-              ? { status: "saved" }
-              : { status: "failed", error: "Could not save. Try again." };
-        } catch {
-          result = { status: "failed", error: "Could not save. Try again." };
+          result = saved._tag === "Success" ? { status: "saved" } : writeFailure(saved.cause);
+        } catch (cause) {
+          result = writeFailure(cause);
         }
       }
       input.onResult(target.environmentId, result);

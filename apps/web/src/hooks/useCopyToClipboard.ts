@@ -4,6 +4,7 @@ import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
 } from "@t3tools/shared/composerContextClipboard";
+import { toastManager } from "../components/ui/toastHelpers";
 
 export class ClipboardApiUnavailableError extends Schema.TaggedError<ClipboardApiUnavailableError>()(
   "ClipboardApiUnavailableError",
@@ -233,6 +234,7 @@ export function useCopyToClipboard<TContext = void>({
   extraFlavors?: Readonly<Record<string, string>>;
 } = {}): { copyToClipboard: (value: string, ctx: TContext) => void; isCopied: boolean } {
   const [isCopied, setIsCopied] = React.useState(false);
+  const latestCopy = React.useRef(0);
   const timeoutIdRef = React.useRef<NodeJS.Timeout | null>(null);
   const onCopyRef = React.useRef(onCopy);
   const onErrorRef = React.useRef(onError);
@@ -247,9 +249,11 @@ export function useCopyToClipboard<TContext = void>({
   extraFlavorsRef.current = extraFlavors;
 
   const copyToClipboard = React.useCallback((value: string, ctx: TContext): void => {
+    const attempt = ++latestCopy.current;
+    setIsCopied(false);
     void writeTextToClipboard(value, targetRef.current, extraFlavorsRef.current).then(
       (didCopy) => {
-        if (!didCopy) return;
+        if (!didCopy || attempt !== latestCopy.current) return;
         if (timeoutIdRef.current) {
           clearTimeout(timeoutIdRef.current);
         }
@@ -265,8 +269,14 @@ export function useCopyToClipboard<TContext = void>({
         }
       },
       (error) => {
-        console.error(error);
-        onErrorRef.current?.(error, ctx);
+        if (attempt !== latestCopy.current) return;
+        if (onErrorRef.current) return onErrorRef.current(error, ctx);
+        toastManager.add({
+          type: "error",
+          title: "Could not copy",
+          description: error instanceof Error ? error.message : undefined,
+          data: { hideCopyButton: true },
+        });
       },
     );
   }, []);

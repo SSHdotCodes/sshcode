@@ -150,6 +150,33 @@ describe("tool text output formatting", () => {
     expect(turnItemOutputText({ ...screenshot, output })).toBe("2 projects");
   });
 
+  it("shows the text Codex kept as structured X results with line breaks and one post link", () => {
+    const url = "https://x.com/example/status/123";
+    const post = `First line\nSecond line\n\n${url}\n\nReplies unavailable.`;
+    const search = { ...screenshot, toolName: "t3-code.search_x", output: { posts: post } };
+    const read = { ...screenshot, toolName: "mcp__t3-code__read_x_post", output: { url, post } };
+    expect(turnItemOutputText(search)).toBe(post);
+    expect(turnItemOutputText(read)).toBe(post);
+    expect(turnItemOutputText({ ...read, output: { url, post: "Text" } })).toBe(`Text\n\n${url}`);
+    expect(turnItemOutputText({ ...search, toolName: "other.search_x" })).toBe(
+      JSON.stringify(search.output, null, 2),
+    );
+  });
+
+  it("shows a failed MCP call's message without dropping a partial result or extra data", () => {
+    const error = "Search failed.\nTry again later.";
+    const failed = { ...screenshot, status: "failed" as const };
+    expect(turnItemOutputText({ ...failed, output: { error } })).toBe(error);
+    expect(
+      turnItemOutputText({
+        ...failed,
+        output: { error, result: [{ type: "text", text: "Partial" }] },
+      }),
+    ).toBe(`${error}\n\nPartial`);
+    const output = { error, code: 42 };
+    expect(turnItemOutputText({ ...failed, output })).toBe(JSON.stringify(output, null, 2));
+  });
+
   it("displays Codex dynamic tool text blocks as plain output", () => {
     const item = {
       ...screenshot,

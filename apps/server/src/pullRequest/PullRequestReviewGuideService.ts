@@ -44,6 +44,10 @@ import { sourceControlRepositorySelector } from "@t3tools/shared/sourceControl";
 
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as ServerConfig from "../config.ts";
+import {
+  finishTemporaryCheckout,
+  makeTemporaryCheckout,
+} from "../retention/unfinishedCheckouts.ts";
 import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -318,10 +322,15 @@ const make = Effect.gen(function* () {
     );
     const directory = yield* fileSystem.makeDirectory(checkoutParent, { recursive: true }).pipe(
       Effect.andThen(
-        fileSystem.makeTempDirectoryScoped({
+        fileSystem.makeTempDirectory({
           directory: checkoutParent,
           prefix: "review-guide-",
         }),
+      ),
+      Effect.tap((folder) =>
+        makeTemporaryCheckout(folder, resolvedHead.commitSha).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+        ),
       ),
       Effect.mapError(
         (cause) =>
@@ -333,6 +342,11 @@ const make = Effect.gen(function* () {
       ),
     );
     const path = paths.join(directory, "checkout");
+    yield* Effect.addFinalizer(() =>
+      finishTemporaryCheckout(directory, resolvedHead.commitSha, () =>
+        git.removeWorktree({ cwd: workspaceRoot, path, force: true }),
+      ).pipe(Effect.ignore({ log: true })),
+    );
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",
       cwd: workspaceRoot,
@@ -349,11 +363,6 @@ const make = Effect.gen(function* () {
       ],
       timeoutMs: 5 * 60_000,
     });
-    yield* Effect.addFinalizer(() =>
-      git
-        .removeWorktree({ cwd: workspaceRoot, path, force: true })
-        .pipe(Effect.ignore({ log: true })),
-    );
     // Measured from where the head left the base, so a stacked change is briefed alone rather
     // than with everything below it that the base has not taken yet.
     const mergeBase = yield* git.execute({

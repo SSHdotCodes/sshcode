@@ -1,7 +1,4 @@
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -74,10 +71,9 @@ export function TellSubagentButton(props: {
     });
     setSending(false);
     if (result._tag === "Failure") {
-      if (isAtomCommandInterrupted(result)) return;
-      const cause = squashAtomCommandFailure(result);
       setError(
-        cause instanceof Error && cause.message.length > 0 ? cause.message : TELL_SUBAGENT_FAILED,
+        commandFailureMessage(result.cause, TELL_SUBAGENT_FAILED) ??
+          "Check the subagent’s chat before sending again.",
       );
       return;
     }

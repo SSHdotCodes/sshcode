@@ -47,6 +47,7 @@ import { ServerActivation } from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { hideReplayedHistory } from "./ReplayedHistory.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -315,6 +316,233 @@ it.effect.each(["startup", "shutdown"] as const)(
         new Set([...userThreads, ...agentThreads]),
       );
     }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+it.effect("hides a second copy of old steps and leaves every other failed turn", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.UTC(2026, 11, 31, 23));
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const now = yield* DateTime.now;
+    const addSteps = Effect.fn(function* (
+      threadId: ThreadId,
+      runId: RunId,
+      ordinal: number,
+      calls: ReadonlyArray<string>,
+      agent: ProviderDriverKind,
+      change?: "input" | "output" | "anonymous",
+    ) {
+      for (const [index, call] of calls.entries()) {
+        const id = TurnItemId.make(`item:${runId}:${call}`);
+        yield* projections.apply({
+          id: EventId.make(`event:${id}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id,
+            threadId,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef:
+              index === 0 && change === "anonymous"
+                ? null
+                : { driver: agent, nativeId: call, strength: "strong" },
+            parentItemId: null,
+            ordinal: ordinal * 1_000_000 + index + 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: index === 0 && change === "input" ? "different command" : call,
+            output: index === 0 && change === "output" ? "new result" : "",
+            exitCode: 0,
+          },
+        });
+      }
+    });
+    const calls = Array.from({ length: 120 }, (_, index) => `call-${index}`);
+    const chat = Effect.fn(function* (
+      name: string,
+      copy: ReadonlyArray<string>,
+      creationSource: "provider" | "web",
+      options: {
+        driver?: ProviderDriverKind;
+        change?: "input" | "output" | "anonymous";
+        noRestart?: boolean;
+        later?: boolean;
+      } = {},
+    ) {
+      const agent = options.driver ?? ProviderDriverKind.make("antigravity");
+      const threadId = yield* createThread(`copied:${name}`);
+      const original = yield* createRun(threadId, "completed", {
+        restartContinuationOfRunId: options.noRestart ? undefined : RunId.make("cut"),
+      });
+      yield* addSteps(threadId, original, 1, calls, agent);
+      const messageId = MessageId.make(`message:${threadId}:2`);
+      const copied = yield* createRun(threadId, "failed", {
+        ordinal: 2,
+        userMessageId: messageId,
+        completedAt: now,
+        ...(options.later ? { requestedAt: DateTime.add(now, { days: 90 }) } : {}),
+      });
+      yield* projections.apply({
+        id: EventId.make(`event:${messageId}`),
+        type: "message.updated",
+        threadId,
+        runId: copied,
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId: copied,
+          nodeId: null,
+          role: "user",
+          text: "Background activity updated",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: creationSource === "provider" ? "agent" : "user",
+          creationSource,
+        },
+      });
+      yield* addSteps(threadId, copied, 2, copy, agent, options.change);
+      yield* createRun(threadId, "completed", { ordinal: 3 });
+      return threadId;
+    });
+    const copied = yield* chat("all", calls, "provider");
+    const answer = yield* chat("answer", calls, "provider");
+    const extra = yield* chat("extra-work", calls, "provider");
+    const extraRun = RunId.make(`run:${extra}:2`);
+    yield* projections.apply({
+      id: EventId.make("event:extra"),
+      type: "turn-item.updated",
+      threadId: extra,
+      runId: extraRun,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("extra-work"),
+        threadId: extra,
+        runId: extraRun,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2_000_121,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "file_search",
+        pattern: "fresh",
+      },
+    });
+    const addReply = Effect.fn(function* (threadId: ThreadId, ordinal: number, text: string) {
+      const runId = RunId.make(`run:${threadId}:${ordinal}`);
+      const id = MessageId.make(`reply:${runId}`);
+      yield* projections.apply({
+        id: EventId.make(`event:${id}`),
+        type: "message.updated",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id,
+          threadId,
+          runId,
+          nodeId: null,
+          role: "assistant",
+          text,
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: "agent",
+          creationSource: "provider",
+        },
+      });
+    });
+    // An agent can tell an old reply and an old result a little differently.
+    yield* addReply(copied, 1, "All tests pass.\n\nDone.");
+    yield* addReply(copied, 2, "All tests pass. Done.");
+    const retold = yield* chat("changed-output", calls, "provider", { change: "output" });
+    yield* addReply(answer, 1, "All tests pass.");
+    yield* addReply(answer, 2, "Here is a new result");
+    const kept = [
+      extra,
+      answer,
+      yield* chat("changed-input", calls, "provider", { change: "input" }),
+      yield* chat("unidentified", calls, "provider", { change: "anonymous" }),
+      yield* chat("no-restart", calls, "provider", { noRestart: true }),
+      yield* chat("later", calls, "provider", { later: true }),
+      yield* chat("other-provider", calls, "provider", { driver }),
+      yield* chat("new-step", [...calls, "call-new"], "provider"),
+      yield* chat("short", calls.slice(0, 20), "provider"),
+      yield* chat("own-message", calls, "web"),
+    ];
+    const statuses = (threadId: ThreadId) =>
+      projections
+        .getThreadProjection(threadId)
+        .pipe(Effect.map(({ runs }) => runs.map((run) => run.status)));
+
+    yield* TestClock.adjust("1 day");
+    // A second startup finishes while the first one waits for its write transaction.
+    const sink = yield* EventSink.EventSinkV2;
+    yield* hideReplayedHistory().pipe(
+      Effect.provideService(EventSink.EventSinkV2, {
+        ...sink,
+        write: (input) => recovery.hideReplayedHistory.pipe(Effect.andThen(sink.write(input))),
+      }),
+    );
+    const { runs, visibleTurnItems } = yield* projections.getThreadProjection(copied);
+    assert.deepEqual(
+      runs.map((run) => run.status),
+      ["completed", "rolled_back", "completed"],
+    );
+    assert.deepEqual(
+      new Set(visibleTurnItems.map((row) => row.item.runId)),
+      new Set([runs[0]!.id]),
+    );
+    assert.lengthOf(visibleTurnItems, calls.length);
+    assert.deepEqual(yield* statuses(retold), ["completed", "rolled_back", "completed"]);
+    for (const threadId of kept)
+      assert.deepEqual(yield* statuses(threadId), ["completed", "failed", "completed"], threadId);
+
+    const fork = yield* createThread("fork-after-copy", {
+      lineage: { parentThreadId: copied, relationshipToParent: "fork", rootThreadId: copied },
+      forkedFrom: { type: "run", threadId: copied, runId: runs[2]!.id },
+    });
+    const inherited = yield* projections.getThreadProjection(fork);
+    const page = yield* projections.getThreadSnapshotWindow(fork, { rowLimit: 500 });
+    for (const history of [inherited, page.projection]) {
+      assert.equal(
+        history.visibleTurnItems.filter(({ item }) => item.runId === runs[1]!.id).length,
+        0,
+      );
+      assert.equal(
+        history.visibleTurnItems.filter(({ item }) => item.runId === runs[0]!.id).length,
+        calls.length,
+      );
+    }
+    assert.deepEqual((yield* projections.getThreadShell(copied))?.updatedAt, now);
+
+    // The next start finds nothing more to do.
+    yield* recovery.hideReplayedHistory;
+    assert.deepEqual(yield* statuses(copied), ["completed", "rolled_back", "completed"]);
+    const store = yield* EventStore.EventStoreV2;
+    const writes = yield* store
+      .read({ threadId: copied, eventType: "run.updated" })
+      .pipe(Stream.runCollect);
+    assert.lengthOf(writes, 1);
+  }).pipe(Effect.provide(Layer.fresh(layerRecoveryTest))),
 );
 
 it.effect.each(["startup", "shutdown"] as const)(
@@ -1629,6 +1857,15 @@ it.effect("finds cut turns and completed turns with unread news without reading 
     // The outbox keeps every steer for a week, thousands of them in a busy one.
     assert.isFalse(
       plan.some((row) => row.detail.startsWith("SCAN steer") || row.detail.startsWith("SCAN item")),
+      JSON.stringify(plan),
+    );
+    // A single cut at the end of a long chat should not read each earlier run's body.
+    assert.isTrue(
+      plan.some(({ detail }) =>
+        detail.includes(
+          "SEARCH latest USING INDEX orchestration_v2_projection_runs_dispatch_idx (thread_id=?)",
+        ),
+      ),
       JSON.stringify(plan),
     );
     yield* notice(unread, unreadRun, "completed");

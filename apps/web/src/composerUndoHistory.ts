@@ -13,7 +13,9 @@ const historyOnly = [history()];
 
 export function saveComposerHistory(key: string, state: EditorState) {
   histories.delete(key);
-  if (!undoDepth(state) && !redoDepth(state)) return;
+  // A draft loaded from storage may have a selection but no edits in this window.
+  const keepSelection = !state.selection.eq(Selection.atEnd(state.doc));
+  if (!keepSelection && !undoDepth(state) && !redoDepth(state)) return;
 
   let remaining = MAX_BYTES;
   const snapshot = (current: EditorState) => {
@@ -48,7 +50,7 @@ export function saveComposerHistory(key: string, state: EditorState) {
   };
   const past = read(undo, MAX_EDITS);
   const future = read(redo, MAX_EDITS - past.length);
-  if (!past.length && !future.length) return;
+  if (!keepSelection && !past.length && !future.length) return;
   if (histories.size >= MAX_CHATS) histories.delete(histories.keys().next().value!);
   histories.set(key, { past, present, future });
 }
@@ -74,5 +76,6 @@ export function restoreComposerHistory(key: string, initial: EditorState): Edito
     undo(state, (tr) => {
       state = state.apply(tr);
     });
-  return state.reconfigure({ plugins: initial.plugins });
+  // Replayed edits are timestamped now. Keep the next keystroke out of the last saved edit.
+  return state.apply(closeHistory(state.tr)).reconfigure({ plugins: initial.plugins });
 }

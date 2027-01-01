@@ -86,6 +86,23 @@ describe("DesktopUpdates", () => {
     }).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("keeps checking after a check that broke, as when a window is just closing", () => {
+    let checks = 0;
+    const harness = makeHarness({
+      checkForUpdates: Effect.suspend(() =>
+        ++checks === 2 ? Effect.die(new Error("Object has been destroyed")) : Effect.void,
+      ),
+    });
+    return Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      yield* updates.configure;
+      yield* TestClock.adjust("5 minutes");
+      assert.equal(checks, 2);
+      yield* TestClock.adjust("4 minutes");
+      assert.equal(checks, 3);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("updates Linux .deb installs and leaves other non-AppImage installs off", () =>
     Effect.gen(function* () {
       const linuxState = (packageType: string | undefined) =>
@@ -1448,6 +1465,25 @@ describe("install when idle", () => {
     );
   });
 
+  it.effect("shows a cancellable wait even before a computer reports its first chat count", () => {
+    const { harness, settle, run } = downloaded(() => Option.none());
+    return run((updates) =>
+      Effect.gen(function* () {
+        const result = yield* updates.installWhenIdle;
+        assert.isTrue(result.accepted);
+        assert.deepEqual(result.state.installWhenIdle, { working: 0, counting: true });
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.deepEqual((yield* updates.getState).installWhenIdle, { working: 0, counting: true });
+        const cancelled = yield* updates.cancelInstallWhenIdle;
+        assert.isUndefined(cancelled.installWhenIdle);
+        yield* TestClock.adjust(Duration.seconds(15));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 0);
+      }),
+    );
+  });
+
   // Ruling 2: unknown is not idle. With no count ever seen, three silent polls install.
   it.effect("installs after three unanswered polls when no backend ever said", () => {
     const { harness, settle, run } = downloaded(() => Option.none());
@@ -1483,6 +1519,7 @@ describe("install when idle", () => {
           yield* TestClock.adjust(Duration.seconds(5));
           yield* settle;
         }
+        assert.deepEqual((yield* updates.getState).installWhenIdle, { working: 0, counting: true });
         assert.equal(harness.quitAndInstalls(), 0);
       }),
     );
@@ -1542,6 +1579,29 @@ describe("install when idle", () => {
         assert.equal(harness.quitAndInstalls(), 1);
       }),
     );
+  });
+
+  it.effect("a startup check cannot displace an install already waiting for chats", () => {
+    let working = 1;
+    const harness: ReturnType<typeof makeHarness> = makeHarness({
+      workingChats: () => Option.some(working),
+      checkForUpdates: Effect.sync(() => harness.emit("update-available", { version: "1.2.5" })),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* flushCallbacks;
+        assert.isTrue((yield* updates.installWhenIdle).accepted);
+        yield* TestClock.adjust("16 seconds");
+        assert.equal((yield* updates.getState).downloadedVersion, "1.2.4");
+        working = 0;
+        yield* TestClock.adjust("7 seconds");
+        yield* Effect.repeat(flushCallbacks, { times: 20 });
+        assert.equal(harness.quitAndInstalls(), 1);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
   // A newer release found meanwhile would throw the downloaded one away, and
@@ -1671,13 +1731,14 @@ describe("install when idle", () => {
         Effect.gen(function* () {
           const updates = yield* DesktopUpdates.DesktopUpdates;
           yield* updates.configure;
-          harness.emit("update-downloaded", { version: "1.2.4" });
-          yield* settle;
-          yield* updates.installWhenIdle;
-          // The check of the app's start comes during the wait and gets no answer yet.
+          // Let the startup check begin before the download is reported. Once
+          // the idle install is armed it prevents a new check from starting.
           yield* TestClock.adjust(Duration.seconds(16));
           yield* settle;
           assert.equal(harness.checkCount(), 1);
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          yield* settle;
+          assert.isTrue((yield* updates.installWhenIdle).accepted);
           working = 0;
           yield* TestClock.adjust(Duration.seconds(5));
           yield* settle;

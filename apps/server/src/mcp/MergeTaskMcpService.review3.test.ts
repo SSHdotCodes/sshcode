@@ -148,6 +148,7 @@ const serviceLayer = (
   )({
     runForThread: () => Effect.succeed({ status: "no-script" as const }),
   }),
+  beforeUpdateRef?: () => void,
 ) => {
   const home = serviceHomes.get(repo) ?? tempDir("merge-task-home-");
   serviceHomes.set(repo, home);
@@ -176,7 +177,10 @@ const serviceLayer = (
       return ProcessRunner.ProcessRunner.of({
         ...inner,
         run: (input) =>
-          inner.run(input).pipe(
+          Effect.sync(() => {
+            if (input.command === "git" && input.args?.includes("update-ref")) beforeUpdateRef?.();
+          }).pipe(
+            Effect.andThen(inner.run(input)),
             Effect.onExit((exit) =>
               Effect.sync(() => {
                 if (input.command === "git" && input.args?.includes("worktree"))
@@ -459,6 +463,127 @@ it.effect("a merge with a long check answers in time, and the next call joins th
     }).pipe(Effect.provide(serviceLayer(repo)));
     assert.isTrue(noTempMergeWorktrees(repo));
   }),
+);
+
+it.effect.each(["base", "task"] as const)(
+  "refuses to publish a merge if the %s moves at the last write",
+  (which) =>
+    Effect.gen(function* () {
+      const repo = makeRepo();
+      const worktree = makeTask(repo);
+      const changed = which === "base" ? repo : worktree;
+      const original = gitSync(changed, ["rev-parse", "HEAD"]);
+      const layer = serviceLayer(repo, "lead", undefined, () => {
+        gitSync(changed, ["commit", "--allow-empty", "-m", "Concurrent change"]);
+      });
+      const result = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+        Effect.flatMap((service) =>
+          service.merge(
+            scopeFor(leadId),
+            { taskId: NodeId.make("task-1") },
+            taskDetails("task/one", worktree),
+          ),
+        ),
+        Effect.provide(layer),
+        Effect.result,
+      );
+      assert.notEqual(gitSync(changed, ["rev-parse", "HEAD"]), original);
+      assert.equal(result._tag, "Failure");
+      if (result._tag === "Failure") {
+        assert.include(result.failure.message, "Call merge_task again");
+        assert.include(result.failure.message, "Nothing changed.");
+        assert.notInclude(result.failure.message, "fatal: verify");
+      }
+      assert.equal(gitSync(repo, ["for-each-ref", "refs/t3/merge-task"]), "");
+    }),
+);
+
+it.effect("refuses cleanly when a ref lock is held without advising manual lock removal", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const baseHead = gitSync(repo, ["rev-parse", "HEAD"]);
+    // Owner has both staged and unstaged edits in the base checkout.
+    NodeFS.writeFileSync(NodePath.join(repo, "owner.txt"), "staged\n");
+    gitSync(repo, ["add", "owner.txt"]);
+    NodeFS.writeFileSync(NodePath.join(repo, "owner.txt"), "unstaged\n");
+    const lockPath = NodePath.join(repo, ".git/refs/heads/main.lock");
+    const layer = serviceLayer(repo, "lead", undefined, () => {
+      NodeFS.writeFileSync(lockPath, "");
+    });
+    const result = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+      Effect.flatMap((service) =>
+        service.merge(
+          scopeFor(leadId),
+          { taskId: NodeId.make("task-1") },
+          taskDetails("task/one", worktree),
+        ),
+      ),
+      Effect.provide(layer),
+      Effect.result,
+    );
+    NodeFS.rmSync(lockPath, { force: true });
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure") {
+      assert.include(result.failure.message, "lock");
+      assert.include(result.failure.message, "Nothing changed.");
+      assert.notInclude(result.failure.message, "remove the file manually");
+    }
+    assert.equal(gitSync(repo, ["rev-parse", "HEAD"]), baseHead);
+    assert.equal(gitSync(repo, ["diff", "--cached", "--name-only"]), "owner.txt");
+    assert.equal(NodeFS.readFileSync(NodePath.join(repo, "owner.txt"), "utf8"), "unstaged\n");
+    assert.equal(gitSync(repo, ["for-each-ref", "refs/t3/merge-task"]), "");
+  }),
+);
+
+it.effect(
+  "handles odd branch names, packed refs, detached base, base in another worktree, empty-diff merge, and owner edits without touching user files",
+  () =>
+    Effect.gen(function* () {
+      const repo = makeRepo();
+      const oddBranch = `task/odd#1+2@3'"café`;
+      const worktree = NodePath.join(tempDir("merge-r3-odd-"), "wt");
+      gitSync(repo, ["worktree", "add", "-b", oddBranch, worktree, "HEAD"]);
+      NodeFS.writeFileSync(NodePath.join(worktree, "file.txt"), "temp\n");
+      gitSync(worktree, ["commit", "-am", "add change"]);
+      // Revert the change so the merge commit has an empty tree diff against base.
+      NodeFS.writeFileSync(NodePath.join(worktree, "file.txt"), "base\n");
+      gitSync(worktree, ["commit", "-am", "revert change"]);
+      // Pack all refs and detach base so main is not checked out anywhere.
+      gitSync(repo, ["pack-refs", "--all"]);
+      gitSync(repo, ["checkout", "--detach", "HEAD"]);
+      // Owner has uncommitted edits in repo.
+      NodeFS.writeFileSync(NodePath.join(repo, "file.txt"), "owner-wip\n");
+
+      const detached = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+        Effect.flatMap((service) =>
+          service.merge(
+            scopeFor(leadId),
+            { taskId: NodeId.make("task-odd") },
+            taskDetails(oddBranch, worktree),
+          ),
+        ),
+        Effect.provide(serviceLayer(repo)),
+      );
+      assert.include(detached.text, "not checked out anywhere");
+      assert.equal(NodeFS.readFileSync(NodePath.join(repo, "file.txt"), "utf8"), "owner-wip\n");
+
+      // Now check main out in another worktree; merge_task must point at that checkout.
+      const otherCheckout = NodePath.join(tempDir("merge-r3-other-"), "base-wt");
+      gitSync(repo, ["worktree", "add", otherCheckout, "main"]);
+      const inOther = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+        Effect.flatMap((service) =>
+          service.merge(
+            scopeFor(leadId),
+            { taskId: NodeId.make("task-odd") },
+            taskDetails(oddBranch, worktree),
+          ),
+        ),
+        Effect.provide(serviceLayer(repo)),
+      );
+      assert.include(inOther.text, otherCheckout);
+      assert.equal(NodeFS.readFileSync(NodePath.join(repo, "file.txt"), "utf8"), "owner-wip\n");
+    }),
 );
 
 it.effect("a call after the task's branch moved checks the new commit, not the old one", () =>

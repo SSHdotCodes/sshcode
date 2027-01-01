@@ -34,6 +34,13 @@ const ThreadSearchCursor = Schema.Struct({
   corrections: Schema.optionalKey(Schema.NullOr(NameSearchPosition)),
   /** The first page read "today" or "yesterday" beside the topic as a day. */
   dated: Schema.optionalKey(Schema.Boolean),
+  /** Keep the first page's ranking across midnight and changes of time zone. */
+  activityWindow: Schema.optionalKey(
+    Schema.Struct({
+      start: Schema.String.check(Schema.isMaxLength(32)),
+      end: Schema.String.check(Schema.isMaxLength(32)),
+    }),
+  ),
 });
 
 // Bound input and payload size for remote clients as well as local search.

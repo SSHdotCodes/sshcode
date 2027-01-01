@@ -1939,6 +1939,25 @@ describe("orchestrator MCP toolkit", () => {
               .scheduledTaskId;
             const storedAfterCreate = yield* Ref.get(scheduledStore);
             expect(storedAfterCreate).toHaveLength(1);
+            const mixedTriggers = yield* invoke("schedule_task", {
+              scheduledTaskId,
+              schedule: { type: "once", runAt: "2035-01-01T14:30:00Z", everyMs: 60_000 },
+            });
+            expect(mixedTriggers.isError).toBe(true);
+            expect(mixedTriggers.content[0]).toMatchObject({
+              text: expect.stringContaining("everyMs"),
+            });
+            for (const schedule of [
+              { type: "weekly", time: "09:00" },
+              JSON.stringify({ type: "Weekly", timeOfDay: "09:00", days: "[]" }),
+            ]) {
+              const missingDay = yield* invoke("schedule_task", { scheduledTaskId, schedule });
+              expect(missingDay.isError).toBe(true);
+              expect(missingDay.content[0]).toMatchObject({
+                text: expect.stringContaining("weekdays"),
+              });
+            }
+            expect(yield* Ref.get(scheduledStore)).toEqual(storedAfterCreate);
             expect(storedAfterCreate[0]).toMatchObject({
               threadId: parentThreadId,
               projectId,
@@ -1976,6 +1995,25 @@ describe("orchestrator MCP toolkit", () => {
               input: {},
             });
             expect(dispatched.structuredContent).toEqual(scheduledListCall.structuredContent);
+            const split = yield* invokeAs(museScope, "t3_tool", {
+              name: "schedule_task",
+              input: {
+                prompt: "A second schedule",
+                schedule: { type: "interval", everyMs: 60_000 },
+              },
+              clientRequestId: "retry",
+            });
+            expect(split.isError).toBe(true);
+            expect(split.content[0]).toMatchObject({
+              text: expect.stringContaining("inside input"),
+            });
+            expect(yield* Ref.get(scheduledStore)).toEqual(storedAfterCreate);
+            const withMetadata = yield* invokeAs(museScope, "t3_tool", {
+              name: "list_scheduled_tasks",
+              input: "{}",
+              toolSummary: "Check schedules",
+            });
+            expect(withMetadata.structuredContent).toEqual(dispatched.structuredContent);
             const invalid = yield* invokeAs(museScope, "t3_tool", {
               name: "list_scheduled_tasks",
               input: { scheduledTaskId: { id: 123 } },
@@ -2335,6 +2373,15 @@ describe("orchestrator MCP toolkit", () => {
             const delegated = yield* decodeDelegateTaskResult(delegatedCall.structuredContent).pipe(
               Effect.orDie,
             );
+            const retriedByRequestId = yield* invoke("delegate_task", {
+              attachmentPaths: ["clip.mov"],
+              task: delegatedPrompt,
+              target: { providerInstanceId: claudeInstanceId, model: claudeModel },
+              request_id: "delegate-claude-1",
+            });
+            expect(retriedByRequestId.structuredContent).toMatchObject({
+              taskId: delegated.taskId,
+            });
             const parentAfterDelegate = yield* orchestrator.getThreadProjection(parentThreadId);
             const delegatedChildThreadId = childThreadIdForReference(
               parentAfterDelegate,
@@ -2383,6 +2430,21 @@ describe("orchestrator MCP toolkit", () => {
             // A council asks each member the same question blind and returns
             // their answers side by side for the lead to weigh.
             const councilQuestion = "Should the API boundary use a queue or direct calls?";
+            const invalidCouncil = yield* invoke("council", {
+              question: councilQuestion,
+              members: [
+                { providerInstanceId: claudeInstanceId, model: claudeModel },
+                { providerInstanceId: codexInstanceId, model: "mistyped-model" },
+              ],
+              clientRequestId: "council-boundary",
+            });
+            expect(declaredFailure(invalidCouncil)).toMatchObject({
+              code: "model_unavailable",
+              message: expect.stringContaining("orchestrator_capabilities"),
+            });
+            expect(
+              (yield* orchestrator.getThreadProjection(parentThreadId)).subagents,
+            ).toHaveLength(completedParent.subagents.length);
             const councilCall = yield* invoke("council", {
               question: councilQuestion,
               context: "Both options were prototyped last week.",

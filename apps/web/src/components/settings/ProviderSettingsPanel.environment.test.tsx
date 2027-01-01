@@ -8,8 +8,9 @@ import {
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { toastManager } from "../ui/toast";
@@ -86,6 +87,7 @@ vi.mock("../../state/server", () => ({
   EMPTY_SERVER_PROVIDERS: [],
   serverEnvironment: {
     providersValueAtom: () => atoms.providersAtom,
+    settingsValueAtom: () => Atom.make(null),
     refreshProviders: atoms.refreshProviders,
     updateProvider: atoms.updateProvider,
     uninstallAcpRegistryManagedBinary: atoms.uninstallAcpRegistryManagedBinary,
@@ -683,6 +685,102 @@ describe("EnvironmentProviderSettings routing", () => {
       {},
     );
   });
+
+  it("keeps an unanswered provider rename available to copy even if the editor closed", async () => {
+    const instance = { driver: ProviderDriverKind.make("codex"), displayName: "Old" };
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [customId]: instance },
+    };
+    settingsState.mutateProviderInstance.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+    const toast = vi.spyOn(toastManager, "add").mockReturnValue("");
+    try {
+      const panel = renderPanel({ targetInstanceId: customId });
+      const card = visitElements(panel, (element) => element.props.mode === "editor");
+      const next = { ...instance, displayName: "Night shift" };
+      await (card!.props.onUpdate as (instance: typeof next) => Promise<boolean>)(next);
+      expect(toast).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          description: "Night shift",
+          timeout: 0,
+          title: expect.stringMatching(/check/i),
+        }),
+      );
+      expect(JSON.stringify(toast.mock.calls[0]![0].data)).not.toContain("Night shift");
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  it("keeps a typed provider name next to the reason when the computer refuses it", async () => {
+    const instance = { driver: ProviderDriverKind.make("codex"), displayName: "Old" };
+    settingsState.value = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: { [customId]: instance },
+    };
+    settingsState.mutateProviderInstance.mockResolvedValue(
+      AsyncResult.failure(
+        Cause.fail(
+          new EnvironmentRpcUnavailableError({
+            environmentId: "mac",
+            message: "Mac was not connected.",
+            notSent: true,
+          }),
+        ),
+      ),
+    );
+    const toast = vi.spyOn(toastManager, "add").mockReturnValue("");
+    try {
+      const panel = renderPanel({ targetInstanceId: customId });
+      const card = visitElements(panel, (element) => element.props.mode === "editor");
+      const next = { ...instance, displayName: "Night shift" };
+      await (card!.props.onUpdate as (instance: typeof next) => Promise<boolean>)(next);
+      expect(toast).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          description: "Night shift",
+          title: "Could not update provider instance: Mac was not connected.",
+        }),
+      );
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  it.each(["remove", "cleanup"] as const)(
+    "warns once after an unanswered provider %s",
+    async (step) => {
+      const id = ProviderInstanceId.make("acpRegistry_kilo_one");
+      settingsState.value = {
+        ...DEFAULT_UNIFIED_SETTINGS,
+        providerInstances: {
+          [id]: {
+            driver: ProviderDriverKind.make("acpRegistry"),
+            enabled: true,
+            config: { agentId: "kilo" },
+          },
+        },
+      };
+      (step === "remove"
+        ? settingsState.mutateProviderInstance
+        : commands.uninstall
+      ).mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+      const toast = vi.spyOn(toastManager, "add").mockReturnValue("");
+      try {
+        const panel = renderPanel({ targetInstanceId: id });
+        const card = visitElements(panel, (element) => element.props.mode === "editor");
+        await (card!.props.onDelete as () => Promise<void>)();
+        expect(commands.uninstall).toHaveBeenCalledTimes(step === "remove" ? 0 : 1);
+        expect(toast).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            type: "warning",
+            description: expect.stringMatching(/files/),
+          }),
+        );
+      } finally {
+        toast.mockRestore();
+      }
+    },
+  );
 
   it("lets the server decide managed ACP cleanup after an atomic delete", async () => {
     const firstId = ProviderInstanceId.make("acpRegistry_kilo_one");

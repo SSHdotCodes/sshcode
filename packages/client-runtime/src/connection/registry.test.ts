@@ -200,6 +200,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     /** Routes whose connection is end-to-end encrypted. */
     readonly encrypted?: (target: ConnectionTarget) => boolean;
     readonly removedElsewhere?: Stream.Stream<EnvironmentId>;
+    readonly changedElsewhere?: Stream.Stream<ReadonlySet<EnvironmentId>>;
     /** Runs before each read of the saved list. */
     readonly beforeList?: Effect.Effect<void, Persistence.ConnectionPersistenceError>;
   },
@@ -242,6 +243,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
   );
   const targetStore = Persistence.ConnectionTargetStore.of({
     ...(options?.removedElsewhere ? { removedElsewhere: options.removedElsewhere } : {}),
+    ...(options?.changedElsewhere ? { changedElsewhere: options.changedElsewhere } : {}),
     list: Effect.andThen(options?.beforeList ?? Effect.void, Ref.get(storedTargets)),
     listDisabled: Ref.get(storedDisabled).pipe(Effect.map((ids) => [...ids])),
   });
@@ -901,6 +903,298 @@ describe("EnvironmentRegistry", () => {
     }),
   );
 
+  it.effect(
+    "follows another window's additions, labels and removal without restarting healthy sessions",
+    () =>
+      Effect.gen(function* () {
+        const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+        const removals = yield* Queue.unbounded<EnvironmentId>();
+        const harness = yield* makeHarness([RELAY_TARGET], [BEARER_PROFILE], [], {
+          changedElsewhere: Stream.fromQueue(changes),
+          removedElsewhere: Stream.fromQueue(removals),
+          initialDisabled: [SECOND_RELAY_TARGET.environmentId],
+          beforeRegistrationRegister: () => Effect.die("must not echo a save"),
+          beforeRegistrationRemove: () => Effect.die("must not echo a removal"),
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          const id = RELAY_TARGET.environmentId;
+          yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+          const supervisor = yield* registry.run(id, EnvironmentSupervisor.EnvironmentSupervisor);
+          const renamed = new RelayConnectionTarget({ ...RELAY_TARGET, label: "Renamed" });
+          yield* Ref.set(harness.storedTargets, [renamed, BEARER_TARGET, SECOND_RELAY_TARGET]);
+          yield* Queue.offer(changes, new Set([id]));
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter(
+              (entries) => entries.size === 3 && entries.get(id)?.target.label === "Renamed",
+            ),
+            Stream.runHead,
+          );
+          const entries = yield* SubscriptionRef.get(registry.entries);
+          expect(entries.get(SECOND_RELAY_TARGET.environmentId)?.enabled).toBe(false);
+          expect(Option.getOrThrow(entries.get(BEARER_TARGET.environmentId)!.profile)).toEqual(
+            BEARER_PROFILE,
+          );
+          yield* awaitConnectionState(
+            registry,
+            BEARER_TARGET.environmentId,
+            (state) => state.phase === "connected",
+          );
+          expect(yield* registry.run(id, EnvironmentSupervisor.EnvironmentSupervisor)).toBe(
+            supervisor,
+          );
+          expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+          expect(yield* Ref.get(harness.sessions)).toHaveLength(2);
+          yield* Ref.set(harness.storedTargets, [renamed, SECOND_RELAY_TARGET]);
+          yield* Queue.offer(removals, BEARER_TARGET.environmentId);
+          yield* SubscriptionRef.changes(registry.entries).pipe(
+            Stream.filter((entries) => !entries.has(BEARER_TARGET.environmentId)),
+            Stream.runHead,
+          );
+          expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
+          expect(yield* registry.run(id, EnvironmentSupervisor.EnvironmentSupervisor)).toBe(
+            supervisor,
+          );
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("renaming a saved computer in this window keeps its healthy session", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([RELAY_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const id = RELAY_TARGET.environmentId;
+        yield* registry.start;
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+        yield* registry.register(
+          new RelayConnectionRegistration({
+            target: new RelayConnectionTarget({ ...RELAY_TARGET, label: "Studio" }),
+          }),
+        );
+        expect((yield* Ref.get(harness.storedTargets))[0]?.label).toBe("Studio");
+        expect((yield* SubscriptionRef.get(registry.entries)).get(id)?.target.label).toBe("Studio");
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect.each([
+    ["a fresh sign-in", [BEARER_TARGET.environmentId]],
+    ["any change", []],
+  ] as const)("uses %s in another window to retry just the blocked computer", ([, signIns]) =>
+    Effect.gen(function* () {
+      const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+      let signedIn = false;
+      const id = BEARER_TARGET.environmentId;
+      const harness = yield* makeHarness([BEARER_TARGET, RELAY_TARGET], [BEARER_PROFILE], [], {
+        changedElsewhere: Stream.fromQueue(changes),
+        prepareRoute: (target) =>
+          target.environmentId === id && !signedIn
+            ? new ConnectionBlockedError({ reason: "authentication", detail: "signed out" })
+            : undefined,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "blocked");
+        yield* awaitConnectionState(
+          registry,
+          RELAY_TARGET.environmentId,
+          (state) => state.phase === "connected",
+        );
+        signedIn = true;
+        yield* Queue.offer(changes, new Set(signIns));
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+        expect(yield* Ref.get(harness.sessions)).toHaveLength(2);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  const MOVED_TARGET = new BearerConnectionTarget({
+    ...BEARER_TARGET,
+    connectionId: "moved-connection",
+  });
+  const MOVED_PROFILE = new BearerConnectionProfile({
+    ...BEARER_PROFILE,
+    connectionId: MOVED_TARGET.connectionId,
+    httpBaseUrl: "https://moved.example.test",
+    wsBaseUrl: "wss://moved.example.test",
+  });
+
+  it.effect.each(["blocked", "backoff"] as const)(
+    "reaches a %s computer at the address another window saved for it",
+    (phase) =>
+      Effect.gen(function* () {
+        const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+        const id = BEARER_TARGET.environmentId;
+        const harness = yield* makeHarness([BEARER_TARGET], [BEARER_PROFILE], [], {
+          changedElsewhere: Stream.fromQueue(changes),
+          beforePrepareRoute: (target) =>
+            Effect.succeed(
+              connectionRouteId(target) === MOVED_TARGET.connectionId
+                ? undefined
+                : phase === "blocked"
+                  ? new ConnectionBlockedError({ reason: "configuration", detail: "gone" })
+                  : new ConnectionTransientError({ reason: "timeout", detail: "gone" }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(registry, id, (state) => state.phase === phase);
+          yield* Ref.set(harness.storedTargets, [MOVED_TARGET]);
+          yield* Ref.set(harness.storedProfiles, new Map([["moved-connection", MOVED_PROFILE]]));
+          yield* Queue.offer(changes, new Set());
+          yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+          expect(yield* Ref.get(harness.connectedRoutes)).toEqual([MOVED_TARGET.connectionId]);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("keeps a healthy session when its address changes elsewhere, and redials there", () =>
+    Effect.gen(function* () {
+      const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+      const id = BEARER_TARGET.environmentId;
+      const harness = yield* makeHarness([BEARER_TARGET], [BEARER_PROFILE], [], {
+        changedElsewhere: Stream.fromQueue(changes),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+        yield* Ref.set(harness.storedTargets, [MOVED_TARGET]);
+        yield* Ref.set(harness.storedProfiles, new Map([["moved-connection", MOVED_PROFILE]]));
+        yield* Queue.offer(changes, new Set([id]));
+        yield* SubscriptionRef.changes(registry.entries).pipe(
+          Stream.filter((entries) => entries.get(id)?.target === MOVED_TARGET),
+          Stream.runHead,
+        );
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+        yield* Deferred.fail(
+          (yield* Ref.get(harness.sessions))[0]!.closed,
+          new ConnectionTransientError({ reason: "transport", detail: "dropped" }),
+        );
+        yield* awaitConnectionState(
+          registry,
+          id,
+          (state) => state.phase === "connected" && state.generation === 2,
+        );
+        expect(yield* Ref.get(harness.connectedRoutes)).toEqual([
+          BEARER_TARGET.connectionId,
+          MOVED_TARGET.connectionId,
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("a sign-in saved elsewhere also helps an attempt already under way", () =>
+    Effect.gen(function* () {
+      const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+      const trying = yield* Deferred.make<void>();
+      const refuse = yield* Deferred.make<void>();
+      const id = BEARER_TARGET.environmentId;
+      let attempts = 0;
+      const harness = yield* makeHarness([BEARER_TARGET], [BEARER_PROFILE], [], {
+        changedElsewhere: Stream.fromQueue(changes),
+        beforePrepareRoute: () =>
+          Effect.gen(function* () {
+            if (++attempts > 1) return undefined;
+            yield* Deferred.succeed(trying, undefined);
+            yield* Deferred.await(refuse);
+            return new ConnectionBlockedError({ reason: "authentication", detail: "replaced" });
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* Deferred.await(trying);
+        yield* Ref.set(harness.storedTargets, [BEARER_TARGET, RELAY_TARGET]);
+        yield* Queue.offer(changes, new Set([id]));
+        yield* SubscriptionRef.changes(registry.entries).pipe(
+          Stream.filter((entries) => entries.has(RELAY_TARGET.environmentId)),
+          Stream.runHead,
+        );
+        yield* Deferred.succeed(refuse, undefined);
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("follows a change that arrives while this window saves the same computer", () =>
+    Effect.gen(function* () {
+      const changes = yield* Queue.unbounded<ReadonlySet<EnvironmentId>>();
+      const saving = yield* Deferred.make<void>();
+      const save = yield* Deferred.make<void>();
+      const id = BEARER_TARGET.environmentId;
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        {
+          changedElsewhere: Stream.fromQueue(changes),
+          beforeRegistrationRegister: () =>
+            Deferred.succeed(saving, undefined).pipe(Effect.andThen(Deferred.await(save))),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+        const rename = yield* Effect.forkChild(
+          registry.register(
+            new BearerConnectionRegistration({
+              target: new BearerConnectionTarget({ ...BEARER_TARGET, label: "Studio" }),
+              profile: BEARER_PROFILE,
+              credential: BEARER_CREDENTIAL,
+            }),
+          ),
+        );
+        yield* Deferred.await(saving);
+        yield* Queue.offer(changes, new Set());
+        yield* Effect.yieldNow.pipe(Effect.repeat({ times: 20 }));
+        yield* Deferred.succeed(save, undefined);
+        yield* Fiber.join(rename);
+        // Another window's newer name, saved before the change above was looked at.
+        yield* Ref.update(harness.storedTargets, (targets) =>
+          targets.map(() => new BearerConnectionTarget({ ...BEARER_TARGET, label: "Desk" })),
+        );
+        yield* SubscriptionRef.changes(registry.entries).pipe(
+          Stream.filter((entries) => entries.get(id)?.target.label === "Desk"),
+          Stream.runHead,
+        );
+        expect(yield* Ref.get(harness.releasedSessions)).toBe(0);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("adding a blocked computer again under another name still tries it", () =>
+    Effect.gen(function* () {
+      let answers = false;
+      const id = RELAY_TARGET.environmentId;
+      const harness = yield* makeHarness([RELAY_TARGET], [], [], {
+        prepareRoute: () =>
+          answers
+            ? undefined
+            : new ConnectionBlockedError({ reason: "authentication", detail: "signed out" }),
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "blocked");
+        answers = true;
+        yield* registry.register(
+          new RelayConnectionRegistration({
+            target: new RelayConnectionTarget({ ...RELAY_TARGET, label: "Studio" }),
+          }),
+        );
+        yield* awaitConnectionState(registry, id, (state) => state.phase === "connected");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("persists and starts a newly registered environment", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness([]);
@@ -1470,11 +1764,15 @@ describe("EnvironmentRegistry", () => {
 
   it.effect("moves durable streams to a replacement supervisor", () =>
     Effect.gen(function* () {
-      const replacement = new RelayConnectionTarget({
-        environmentId: RELAY_TARGET.environmentId,
-        label: "Replacement relay environment",
+      const replacement = new BearerConnectionTarget({
+        ...BEARER_TARGET,
+        label: "Replacement environment",
       });
-      const harness = yield* makeHarness([RELAY_TARGET]);
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
 
       yield* Effect.gen(function* () {
         const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
@@ -1485,14 +1783,14 @@ describe("EnvironmentRegistry", () => {
         yield* registry.start;
         yield* awaitConnectionState(
           registry,
-          RELAY_TARGET.environmentId,
+          BEARER_TARGET.environmentId,
           (state) => state.phase === "connected",
         );
 
         const subscription = yield* Effect.forkChild(
           registry
             .followStream(
-              RELAY_TARGET.environmentId,
+              BEARER_TARGET.environmentId,
               Stream.unwrap(
                 EnvironmentSupervisor.EnvironmentSupervisor.pipe(
                   Effect.map((supervisor) =>
@@ -1520,14 +1818,20 @@ describe("EnvironmentRegistry", () => {
         );
 
         yield* Deferred.await(firstObserved).pipe(Effect.timeout("1 second"));
-        yield* registry.register(new RelayConnectionRegistration({ target: replacement }));
+        yield* registry.register(
+          new BearerConnectionRegistration({
+            target: replacement,
+            profile: BEARER_PROFILE,
+            credential: new BearerConnectionCredential({ token: "replacement" }),
+          }),
+        );
         yield* Deferred.await(secondObserved).pipe(Effect.timeout("1 second"));
-        expect(yield* Ref.get(released)).toEqual([RELAY_TARGET.label]);
+        expect(yield* Ref.get(released)).toEqual([BEARER_TARGET.label]);
         yield* Fiber.interrupt(subscription);
 
         expect(Exit.hasInterrupts(yield* Fiber.await(subscription))).toBe(true);
-        expect(yield* Ref.get(released)).toEqual([RELAY_TARGET.label, replacement.label]);
-        expect(yield* Ref.get(labels)).toEqual([RELAY_TARGET.label, replacement.label]);
+        expect(yield* Ref.get(released)).toEqual([BEARER_TARGET.label, replacement.label]);
+        expect(yield* Ref.get(labels)).toEqual([BEARER_TARGET.label, replacement.label]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );

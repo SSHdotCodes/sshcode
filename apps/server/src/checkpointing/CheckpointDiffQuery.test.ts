@@ -392,7 +392,7 @@ it.effect("preserves the typed missing-baseline-ref error contract", () => {
 });
 
 it.effect(
-  "guest turn and full-thread diffs fail closed when authored paths are unavailable",
+  "restricted turn and full-thread diffs fail closed when authored paths are unavailable",
   () => {
     const diffCheckpoints = vi.fn(() => Effect.succeed("PRIVATE_IMPORTED_DIFF"));
     return Effect.gen(function* () {

@@ -4891,7 +4891,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   // servers only do this on a network blip, so these are driven here.
   const reconnected = (
     active: Record<string, unknown>,
-    ended?: "succeeded",
+    ended?: "succeeded" | "failed",
     assistant: Record<string, unknown> = {},
   ) => [
     { type: "runtime_exit", status: "success" } as const,
@@ -4904,7 +4904,15 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         // OpenCode appends an `idle` item after each execution it ends.
         ...(ended === undefined
           ? []
-          : [{ id: "msg_idle_gap", time: { created: 3 }, type: "idle", outcome: ended }]),
+          : [
+              {
+                id: "msg_idle_gap",
+                time: { created: 3 },
+                type: "idle",
+                outcome: ended,
+                error: assistant.error,
+              },
+            ]),
         {
           id: "msg_assistant_gap",
           time: { created: 2 },
@@ -5090,51 +5098,61 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     ]),
   );
 
-  it.effect("shows a failed shell command inside a successful OpenCode turn", () =>
-    Effect.gen(function* () {
-      const tool = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-shell" };
-      const { runtime, thread } = yield* resumed([
-        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
-        promptAccepted,
-        event("session.execution.started", { sessionID: SESSION }),
-        event("session.tool.input.started", { ...tool, name: "shell" }),
-        event("session.tool.called", {
-          ...tool,
-          name: "shell",
-          input: { command: "exit 7" },
-          executed: false,
-        }),
-        event(
-          "session.tool.success",
-          {
+  it.effect.each([
+    { command: "exit 7", text: "Exit code: 7", metadata: { exit: 7 }, exitCode: 7 },
+    {
+      command: "sleep 30",
+      text: "Command timed out",
+      metadata: { timeout: true, status: "timeout", signal: "SIGTERM" },
+      exitCode: undefined,
+    },
+  ])(
+    "shows a failed shell command ($command) inside a successful OpenCode turn",
+    ({ command, text, metadata, exitCode }) =>
+      Effect.gen(function* () {
+        const tool = { sessionID: SESSION, assistantMessageID: "msg_assistant", id: "call-shell" };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.started", { sessionID: SESSION }),
+          event("session.tool.input.started", { ...tool, name: "shell" }),
+          event("session.tool.called", {
             ...tool,
-            content: [{ type: "text", text: "Exit code: 7" }],
-            metadata: { exit: 7, truncated: false },
-            executed: true,
-          },
-          undefined,
-          2,
-        ),
-        event("session.execution.succeeded", { sessionID: SESSION }),
-      ]);
-      const events = yield* runtime.events.pipe(
-        Stream.takeUntil((e) => e.type === "turn.terminal"),
-        Stream.runCollect,
-        Effect.forkScoped,
-      );
-      yield* runtime.startTurn(turnInput(thread));
-      const collected = yield* Fiber.join(events);
-      assert.isTrue(
-        collected.some(
-          (event) =>
-            event.type === "turn_item.updated" &&
-            event.turnItem.type === "command_execution" &&
-            event.turnItem.status === "failed" &&
-            event.turnItem.exitCode === 7,
-        ),
-      );
-      assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
-    }).pipe(Effect.scoped),
+            name: "shell",
+            input: { command },
+            executed: false,
+          }),
+          event(
+            "session.tool.success",
+            {
+              ...tool,
+              content: [{ type: "text", text }],
+              metadata: { ...metadata, truncated: false },
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((e) => e.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = yield* Fiber.join(events);
+        assert.isTrue(
+          collected.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "command_execution" &&
+              event.turnItem.status === "failed" &&
+              event.turnItem.exitCode === exitCode,
+          ),
+        );
+        assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
+      }).pipe(Effect.scoped),
   );
 
   it.effect("shows a shell command that Stop killed as stopped, not as failed", () =>
@@ -5211,6 +5229,40 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect.each([true, false])(
+    "recovers a failed execution from history with error details available (%s)",
+    (withError) =>
+      Effect.gen(function* () {
+        const error = {
+          type: "provider.quota",
+          status: 429,
+          message: "Subscription quota exceeded.",
+          response: {
+            body: JSON.stringify({ status: "rejected", resetsAt: Date.parse(resetsAt) / 1000 }),
+          },
+        };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          ...reconnected({}, "failed", {
+            content: [],
+            finish: "error",
+            ...(withError ? { error } : {}),
+          }),
+        ]);
+        const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+        yield* runtime.startTurn(turnInput(thread));
+        const ended = yield* Fiber.join(terminal);
+        assert.equal(ended?.status, "failed");
+        assert.deepInclude(
+          ended?.failure,
+          withError
+            ? { class: "usage_limit", code: error.type, message: error.message, resetAt: resetsAt }
+            : { class: "provider_error" },
+        );
+      }).pipe(Effect.scoped),
+  );
+
   it.effect.each(["ended", "running"] as const)(
     "counts the tokens of steps it missed while the stream was down once (%s)",
     (state) =>
@@ -5237,6 +5289,13 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
                 ...openRequests([]),
                 // The new stream was already open when the history was read, so it carries it too.
                 step("msg_assistant_gap", 200),
+                event("session.step.ended", {
+                  sessionID: SESSION,
+                  assistantMessageID: "msg_without_model_request",
+                  finish: "stop",
+                  cost: 0,
+                  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                }),
                 event("session.execution.succeeded", { sessionID: SESSION }),
               ]),
         ]);
@@ -7098,6 +7157,174 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("a reconnect never repeats a reply and command that already finished", () =>
+    Effect.gen(function* () {
+      const block = { sessionID: SESSION, assistantMessageID: "msg_assistant_gap", ordinal: 0 };
+      const tool = {
+        sessionID: SESSION,
+        assistantMessageID: block.assistantMessageID,
+        id: "call_gap",
+      };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        event("session.text.ended", { ...block, text: "Sent while the stream was down." }),
+        event("session.tool.input.started", { ...tool, name: "shell" }),
+        event("session.tool.called", {
+          ...tool,
+          name: "shell",
+          input: { command: "echo GAP" },
+          executed: true,
+        }),
+        event(
+          "session.tool.success",
+          { ...tool, content: [{ type: "text", text: "GAP" }], metadata: {}, executed: true },
+          undefined,
+          2,
+        ),
+        ...reconnected({ [SESSION]: { type: "running" } }),
+        ...openRequests([]),
+        ...reconnected({}, "succeeded"),
+      ]);
+      const recorded = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const events = yield* Fiber.join(recorded);
+      assert.deepEqual(
+        turnItems(events).filter((item) => item.endsWith(":completed")),
+        ["assistant_message:completed", "command_execution:completed"],
+      );
+      assert.deepInclude(events.at(-1), { type: "turn.terminal", status: "completed" });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["live", "gap"] as const)(
+    "a tool interrupted by a retry can finish under the same id (%s)",
+    (source) =>
+      Effect.gen(function* () {
+        const step = { sessionID: SESSION, assistantMessageID: "msg_assistant_gap" };
+        const call = { ...step, id: "call_gap", name: "shell" };
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+          promptAccepted,
+          event("session.tool.input.started", call),
+          event("session.retry.scheduled", {
+            ...step,
+            attempt: 2,
+            at: 0,
+            error: { type: "provider.overloaded", message: "Overloaded" },
+          }),
+          ...(source === "live"
+            ? [
+                event("session.tool.input.started", call),
+                event("session.tool.called", {
+                  ...call,
+                  input: { command: "echo GAP" },
+                  executed: true,
+                }),
+                event("session.tool.success", {
+                  ...call,
+                  content: [{ type: "text", text: "GAP" }],
+                  executed: true,
+                }),
+              ]
+            : []),
+          ...reconnected({ [SESSION]: { type: "running" } }),
+          ...openRequests([]),
+          ...reconnected({}, "succeeded"),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const tools = (yield* Fiber.join(events)).flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "command_execution"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          tools.map((item) => item.status),
+          [
+            "running",
+            "interrupted",
+            ...(source === "live" ? ["running", "running"] : []),
+            "completed",
+          ],
+        );
+        assert.equal(tools.at(-1)!.id, tools[0]!.id);
+        assert.equal(tools.at(-1)!.input, "echo GAP");
+        assert.equal(tools.at(-1)!.output, "GAP");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("a reply replaced by a retry during a gap is the one that stays", () =>
+    Effect.gen(function* () {
+      const block = { sessionID: SESSION, assistantMessageID: "msg_assistant_gap", ordinal: 0 };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        event("session.text.ended", { ...block, text: "First try." }),
+        ...reconnected({}, "succeeded", {
+          time: { created: 2, streamed: 3 },
+          content: [{ type: "text", text: "Second try, complete." }],
+        }),
+      ]);
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const texts = (yield* Fiber.join(events)).flatMap((event) =>
+        event.type === "message.updated" ? [[event.message.text, event.message.streaming]] : [],
+      );
+      assert.deepEqual(texts, [
+        ["First try.", false],
+        ["Second try, complete.", false],
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a retry after a reconnect still shows its own reply", () =>
+    Effect.gen(function* () {
+      const block = { sessionID: SESSION, assistantMessageID: "msg_assistant_gap", ordinal: 0 };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        ...reconnected({ [SESSION]: { type: "running" } }, undefined, {
+          time: { created: 2, streamed: 3 },
+          content: [{ type: "text", text: "First try." }],
+        }),
+        ...openRequests([]),
+        event("session.retry.scheduled", {
+          sessionID: SESSION,
+          assistantMessageID: block.assistantMessageID,
+          attempt: 2,
+          at: 0,
+          error: { type: "provider.overloaded", message: "Overloaded" },
+        }),
+        event("session.text.delta", { ...block, delta: "Second try, " }),
+        event("session.text.ended", { ...block, text: "Second try, complete." }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const texts = (yield* Fiber.join(events)).flatMap((event) =>
+        event.type === "message.updated" ? [event.message.text] : [],
+      );
+      assert.equal(texts.at(-1), "Second try, complete.");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps a turn still running after a reconnect open for its next events", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -7130,6 +7357,51 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         "Arrived on the new stream.",
       ]);
       assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("queued deltas after reconnect never replace a complete reply with a suffix", () =>
+    Effect.gen(function* () {
+      const block = { sessionID: SESSION, assistantMessageID: "msg_assistant_gap", ordinal: 0 };
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+        ...reconnected({ [SESSION]: { type: "running" } }, undefined, {
+          time: { created: 2, streamed: 3 },
+          content: [
+            { type: "reasoning", text: "Checked." },
+            { type: "text", text: "All done." },
+          ],
+        }),
+        ...openRequests([]),
+        event("session.reasoning.delta", { ...block, delta: "ed." }),
+        event("session.reasoning.ended", { ...block, text: "Checked." }),
+        event("session.text.delta", { ...block, delta: "done." }),
+        event("session.text.ended", { ...block, text: "All done." }),
+        event("session.text.ended", {
+          ...block,
+          assistantMessageID: "msg_next",
+          text: "Another answer.",
+        }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      const texts = (yield* Fiber.join(events)).flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        (event.turnItem.type === "assistant_message" || event.turnItem.type === "reasoning")
+          ? [[event.turnItem.text, event.turnItem.status]]
+          : [],
+      );
+      assert.deepEqual(texts, [
+        ["Checked.", "completed"],
+        ["All done.", "completed"],
+        ["Another answer.", "completed"],
+      ]);
     }).pipe(Effect.scoped),
   );
 
@@ -8632,7 +8904,47 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   );
 
   const steerInboxId = `msg_t3_steer_${SESSION}:message:opencode2-adapter:steer`;
+  const reconnectAfterFirstReply = (read: boolean): ReadonlyArray<ProviderReplayEntry> => [
+    { type: "runtime_exit", status: "success" },
+    out("event.subscribe"),
+    out("session.active"),
+    replyData("session.active", {}),
+    out("message.list", { sessionID: SESSION, order: "desc", limit: "50" }),
+    reply("message.list", {
+      data: [
+        ...(read
+          ? [{ id: steerInboxId, time: { created: 4 }, type: "user", text: "Also say STEERED." }]
+          : []),
+        { id: "msg_first_idle", time: { created: 3 }, type: "idle", outcome: "succeeded" },
+        { id: PROMPT_ID, time: { created: 1 }, type: "user", text: "hi" },
+      ],
+      cursor: {},
+    }),
+    // A later cancellation must not turn the old execution's success into an answer.
+    ...(read
+      ? []
+      : [event("session.inbox.cancelled", { sessionID: SESSION, inboxID: steerInboxId })]),
+  ];
   it.effect.each([
+    {
+      until: "the same server cancels it after a dropped stream",
+      sameServer: true,
+      wire: reconnectAfterFirstReply(false),
+      terminal: "completed",
+      settled: [{ status: "cancelled" }],
+    },
+    {
+      until: "the server exits after reading the steer but before answering",
+      wire: reconnectAfterFirstReply(true),
+      terminal: "interrupted",
+      settled: [{ status: "completed", atPromptStart: true }],
+    },
+    {
+      until: "the server exits before reading the steer after the first reply",
+      wire: reconnectAfterFirstReply(false),
+      terminal: "interrupted",
+      settled: [],
+    },
     {
       until: "OpenCode reads it",
       wire: [
@@ -8668,12 +8980,13 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       terminal: "failed",
       settled: [],
     },
-  ] as const)("reports a steer unread until $until", ({ wire, terminal, settled }) =>
+  ] as const)("reports a steer unread until $until", (row) =>
     Effect.gen(function* () {
+      const { wire, terminal, settled } = row;
       const gate = makeProviderReplayGate(["after-steer"]);
       const { runtime, thread } = yield* resumed(
         [
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
           promptAccepted,
           event("session.execution.started", { sessionID: SESSION }),
           out("session.prompt", { sessionID: SESSION, id: steerInboxId, delivery: "steer" }),
@@ -8688,7 +9001,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           event("session.usage.updated", { sessionID: SESSION }, "after-steer"),
           ...wire,
         ],
-        { replayGate: gate },
+        { replayGate: gate, ...("sameServer" in row ? { processExit: Effect.never } : {}) },
       );
       const collected = yield* runtime.events.pipe(
         Stream.takeUntil((event) => event.type === "turn.terminal"),

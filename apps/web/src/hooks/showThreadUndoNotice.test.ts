@@ -154,6 +154,30 @@ describe("thread undo notice", () => {
     expect(undoLatestThreadAction()).toBe(false);
   });
 
+  it("clears the reconnect instruction before Undo can act on a different group", async () => {
+    const { add, options, undo } = setup();
+    const close = vi.spyOn(toastManager, "close");
+    let offline = true;
+    showThreadUndoNotice(options);
+    showThreadUndoNotice({
+      ...options,
+      action: "Archived",
+      claim: ThreadUndo.begin("archive", "second/chat"),
+      offlineComputer: () => (offline ? "Studio" : null),
+    });
+    await notice().undo();
+    await notice().undo();
+    expect(undo).not.toHaveBeenCalled();
+    const warning = add.mock.calls[0]![0].id;
+    expect(warning).toBeTruthy();
+    expect(add.mock.calls[1]![0].id).toBe(warning);
+    offline = false;
+    await notice().undo();
+    expect(close).toHaveBeenCalledWith(warning);
+    expect(notice().action).toBe("Unpinned");
+    expect(undo).toHaveBeenCalledOnce();
+  });
+
   it("expires the offline retry five seconds after pressing Undo", async () => {
     const { options, undo, claim } = setup();
     showThreadUndoNotice({ ...options, offlineComputer: () => "Studio" });

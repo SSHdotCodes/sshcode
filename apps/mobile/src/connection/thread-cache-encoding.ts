@@ -36,6 +36,8 @@ const {
   updatedAt: UpdatedAtJson,
   // Only for the first screen of a load from the server; the app never asks for it.
   openingImages: _openingImages,
+  // Tells the next load which saved turns were undone since.
+  rolledBackRuns: RolledBackRuns,
   ...lists
 } = OrchestrationV2ThreadProjection.fields;
 const encodeEnvelope = Schema.encodeEffect(
@@ -46,6 +48,7 @@ const encodeEnvelope = Schema.encodeEffect(
       projection: Schema.Struct({
         thread: Schema.toCodecJson(ThreadJson),
         updatedAt: Schema.toCodecJson(UpdatedAtJson),
+        rolledBackRuns: RolledBackRuns,
       }),
     })),
   })),

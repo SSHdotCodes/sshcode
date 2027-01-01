@@ -154,13 +154,6 @@ export const OTHER_MCP_APPS: readonly McpApp[] = [
   },
 ];
 
-/** The server supplies URL.host. Strip its port, then compare the whole hostname. */
-export function mcpDestinationMismatch(app: McpApp, destination: string): boolean {
-  if (app.expectedDestinations === undefined) return false;
-  const hostname = destination.replace(/:\d+$/, "").toLowerCase();
-  return !app.expectedDestinations.includes(hostname);
-}
-
 /** One copy action per paste; hosted apps that need it copy the URL and open their add page. */
 export function mcpHandoffAction(app: McpApp, mcpUrl: string) {
   switch (app.handoff.kind) {

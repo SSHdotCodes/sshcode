@@ -280,6 +280,8 @@ const MODEL_ANSWER_EVENTS: ReadonlySet<string> = new Set([
 ]);
 
 interface SteerInTurn {
+  /** Set when the prompt goes out, after skills and images have been read. */
+  server?: OpenCode2Client.OpenCode2Api["client"];
   readonly sent: Pick<ProviderAdapter.ProviderAdapterV2SteerInput, "threadId" | "runId"> & {
     readonly messageId: MessageId;
   };
@@ -287,12 +289,18 @@ interface SteerInTurn {
 }
 
 interface ActiveTurn {
+  /** The owner lends the same API client until it replaces the process. */
+  server: OpenCode2Client.OpenCode2Api["client"];
   readonly input: TurnOwner;
   providerTurn: OrchestrationV2ProviderTurn;
-  /** Open text and reasoning blocks, keyed `<assistantMessageID>:<kind>:<ordinal>`. */
   /** Last completed assistant text, which OpenCode quotes in the parent report. */
   answer: string | undefined;
+  /** Open text and reasoning blocks, keyed `<assistantMessageID>:<kind>:<ordinal>`. */
   readonly texts: Map<string, OpenBlock>;
+  /** The text of each finished block. A retry during a gap can put another one in its place. */
+  readonly completedBlocks: Map<string, string>;
+  /** Messages confirmed by history to have finished streaming before the new stream caught up. */
+  recoveredStreams?: Set<string>;
   /** Tool inputs still being written, by call id and the assistant message writing them. */
   readonly pendingInputs: Map<string, { readonly id: string; readonly assistantMessageID: string }>;
   readonly tools: Map<
@@ -1591,11 +1599,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       entry.text = update(entry.text);
       const completed = status !== "running";
       if (status === "completed" && kind === "text") turn.answer = entry.text;
+      if (status !== "completed") turn.completedBlocks.delete(nativeId);
       if (completed) turn.texts.delete(nativeId);
       else turn.texts.set(nativeId, entry);
       if (entry.text.length === 0 && (!completed || !turn.ordinals.has(nativeId))) return;
       // Some models send a "\n\n" text block before tool calls; publishing it leaves an empty message.
       if (kind === "text" && !turn.ordinals.has(nativeId) && entry.text.trim().length === 0) return;
+      if (status === "completed") turn.completedBlocks.set(nativeId, entry.text);
       const completedAt = completed ? updatedAt : null;
       const nodeKind = kind === "text" ? "assistant_message" : "reasoning";
       yield* emitNode(state, turn, nativeId, nodeKind, status, entry.startedAt, completedAt);
@@ -1844,6 +1854,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       tokens: Tokens,
       source: "event" | "history",
     ) {
+      // A step without a model request says nothing about the size of the context.
+      const { input, output, reasoning, cache } = tokens;
+      if (input + output + reasoning + cache.read + cache.write === 0) return;
       const counted = turn.steps.get(messageId);
       if (counted !== undefined && (source === "history" || counted === "history")) return;
       turn.steps.set(messageId, source);
@@ -1870,9 +1883,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       options: { readonly scope: string; readonly awaitingStart: boolean },
     ): ActiveTurn => ({
       input: owner,
+      server: client,
       providerTurn,
       answer: undefined,
       texts: new Map(),
+      completedBlocks: new Map(),
       pendingInputs: new Map(),
       tools: new Map(),
       ordinals: new Map(),
@@ -3024,6 +3039,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.text.ended":
         case "session.reasoning.ended": {
           const data = event.data;
+          if (turn.recoveredStreams?.has(data.assistantMessageID)) return;
           const kind = event.type.startsWith("session.text.") ? "text" : "reasoning";
           return yield* emitText(state, turn, data, kind, (text) =>
             "delta" in data ? text + data.delta : "text" in data ? data.text : text,
@@ -3036,7 +3052,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const key = toolKey(assistantMessageID, id);
           // The same message can replay after a reconnect, including a settled
           // subagent whose call has already left state.calls.
-          if (turn.ordinals.has(`${turn.scope}${key}`)) return;
+          if (
+            turn.tools.has(key) ||
+            (name === "subagent" && turn.ordinals.has(`${turn.scope}${key}`))
+          )
+            return;
           turn.pendingInputs.set(key, { id, assistantMessageID });
           if (name === "subagent") return yield* startCall(state, turn, key, id);
           turn.tools.set(key, { id, name, input: {}, startedAt: yield* DateTime.now, open: true });
@@ -3119,6 +3139,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         case "session.retry.scheduled": {
           const { attempt, at, error, assistantMessageID } = event.data;
+          turn.recoveredStreams?.delete(assistantMessageID);
           // A retry can reuse the same block ordinals or open new ones. Neither
           // continues the unfinished blocks of the request it replaces.
           for (const open of turn.texts.values()) {
@@ -3131,9 +3152,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             const call = state.calls.get(id);
             if (call !== undefined) yield* settleCall(call, "interrupted");
             else {
-              const tool = turn.tools.get(id);
-              if (tool !== undefined) tool.open = false;
               yield* emitTool(state, turn, id, "interrupted");
+              // This was only a draft. Keep its row, but let the retry reuse the id
+              // whether it arrives on the live stream or in reconnect history.
+              turn.tools.delete(id);
             }
           }
           const now = yield* DateTime.now;
@@ -3175,6 +3197,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         case "session.execution.started":
           // The execution that delivers steers the last one ended without.
+          turn.server = client;
           turn.heldEnd = undefined;
           return;
         case "session.execution.succeeded":
@@ -3400,9 +3423,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* finishTurn(state, end);
     });
 
-    /** Ends a turn held for its steers once none is left to deliver. */
+    const sentBeforeRestart = (steer: SteerInTurn) =>
+      steer.server !== undefined && steer.server !== client;
+
+    /** Ends a held turn when no pending steer can start another execution. */
     const endIfSettled = (state: ThreadState, turn: ActiveTurn) =>
-      turn.heldEnd !== undefined && turn.steers.size === 0
+      turn.heldEnd !== undefined &&
+      (turn.steers.size === 0 ||
+        (turn.heldEnd.status === "interrupted" &&
+          turn.server !== client &&
+          Array.from(turn.steers.values()).every(sentBeforeRestart)))
         ? finishTurn(state, turn.heldEnd)
         : Effect.void;
 
@@ -3656,6 +3686,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         const turn = threads.get(event.sessionID)?.active;
         if (turn !== undefined) {
           turn.awaitingStart = false;
+          turn.server = client;
           turn.heldEnd = undefined;
           return;
         }
@@ -3875,10 +3906,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const idle = recent.find((message) => message.type === "idle");
           for (const message of recent.toReversed()) {
             if (message.type !== "assistant" || state.active !== turn) continue;
+            if (message.time.streamed !== undefined) {
+              (turn.recoveredStreams ??= new Set()).add(message.id);
+            }
             const ordinals = { text: 0, reasoning: 0 };
             for (const [index, part] of message.content.entries()) {
               if (part.type === "text" || part.type === "reasoning") {
                 const block = { assistantMessageID: message.id, ordinal: ordinals[part.type]++ };
+                const shown = turn.completedBlocks.get(
+                  `${message.id}:${part.type}:${block.ordinal}`,
+                );
+                if (shown !== undefined && (part.text === "" || part.text === shown)) continue;
                 // OpenCode saves a block's text only when the block ends, and several can be open at
                 // once, so one without saved text stays open and keeps the text that already arrived.
                 const open =
@@ -3897,6 +3935,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               if (part.type !== "tool") continue;
               if (part.name === "question") continue;
               const key = toolKey(message.id, part.id);
+              if (turn.tools.get(key)?.open === false) continue;
+              // Settled subagents leave the call map but keep their ordinal.
+              if (
+                part.name === "subagent" &&
+                turn.ordinals.has(`${turn.scope}${key}`) &&
+                !state.calls.has(key)
+              )
+                continue;
               turn.pendingInputs.delete(key);
               if (!turn.tools.has(key)) {
                 turn.tools.set(key, {
@@ -3936,7 +3982,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (message.tokens !== undefined)
               yield* countStep(turn, message.id, message.tokens, "history");
           }
-          return idle === undefined ? undefined : { outcome: idle.outcome };
+          if (idle === undefined) return undefined;
+          // The session history is newest first. An earlier success cannot answer a later steer.
+          const latest = recent.find(
+            (message) =>
+              message.type === "idle" || message.type === "user" || message.type === "assistant",
+          );
+          return { outcome: idle.outcome, error: idle.error, moreAfterIdle: latest !== idle };
         }),
       );
     });
@@ -3999,11 +4051,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           Effect.gen(function* () {
             if (state.active !== turn) return;
             if (sessionId in active) {
+              turn.server = client;
               turn.heldEnd = undefined;
               return;
             }
             if (ended?.outcome === "missing") {
               return yield* finishTurn(state, { status: "interrupted" }, "broken");
+            }
+            if (
+              ended?.outcome === "succeeded" &&
+              !turn.unsent &&
+              !connection.external &&
+              turn.server !== client &&
+              (ended.moreAfterIdle || Array.from(turn.steers.values()).some(sentBeforeRestart))
+            ) {
+              // A replacement never starts on its own for an old inbox entry. A new steer
+              // can still start an execution that reads both, even while we read history.
+              turn.heldEnd = { status: "interrupted" };
+              return yield* endIfSettled(state, turn);
             }
             const serverDied =
               ended === undefined && !turn.interrupted && state.subagent === undefined;
@@ -4013,11 +4078,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 : ended?.outcome === "failed"
                   ? {
                       status: "failed",
-                      failure: makeProviderFailure({
-                        message:
-                          "OpenCode ended the turn with an error while SSHCode was reconnecting.",
-                        class: "provider_error",
-                      }),
+                      failure:
+                        ended.error === undefined
+                          ? makeProviderFailure({
+                              message:
+                                "OpenCode ended the turn with an error while SSHCode was reconnecting.",
+                              class: "provider_error",
+                            })
+                          : openCode2ProviderFailure(ended.error),
                     }
                   : serverDied
                     ? {
@@ -5235,6 +5303,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (busy.has(sessionId) && !turn.awaitingStart) {
         const { threadId, runId, message } = turnInput;
         turn.steers.set(id, {
+          server: client,
           sent: { threadId, runId, messageId: message.messageId },
           waiting: false,
         });
@@ -5273,6 +5342,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const state = nativeId == null ? undefined : threads.get(nativeId);
           return state !== undefined && (hasBackground(state) || state.leftovers.size > 0);
         }),
+      // All chats of an account share this server, which keeps its version while it runs.
+      programReplaced: Effect.suspend(() => connection.programMoved ?? Effect.succeed(false)),
       // A caller that names no directory gets the one this session opened in.
       getModelContextWindow: (selection, cwd) =>
         selection.instanceId === instanceId
@@ -5611,14 +5682,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const inboxID = steerPromptId(sessionId, steerInput.message.messageId);
           // A retried steer that already reached the model is not sent again.
           if (turn.settledInbox.has(inboxID)) return;
-          turn.steers.set(inboxID, {
+          const admission: SteerInTurn = {
             sent: {
               threadId: steerInput.threadId,
               runId: steerInput.runId,
               messageId: steerInput.message.messageId,
             },
             waiting: false,
-          });
+          };
+          turn.steers.set(inboxID, admission);
           state.strandedSteers.delete(inboxID);
           const skills = yield* promptSkills(
             steerInput.message.text,
@@ -5648,8 +5720,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* PromptImages.promptWithoutDamagedImages(
             images,
             () => state.active === turn && turn.stopRequests === stopRequests,
-            (images, leftOut) =>
-              client.session.prompt({
+            (images, leftOut) => {
+              admission.server = client;
+              return client.session.prompt({
                 sessionID: Session.ID.make(sessionId),
                 id: inboxID,
                 text: PromptImages.withLeftOutImages(
@@ -5663,7 +5736,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 ...PromptImages.promptImageFiles(images),
                 ...(skills.length === 0 ? {} : { skills }),
                 delivery: "steer",
-              }),
+              });
+            },
           ).pipe(
             Effect.tap(() =>
               lock.withPermit(

@@ -617,6 +617,19 @@ export function ThemeLibrary({
     if (removesBase && !persistTheme(appearanceMode === "system" ? "system" : appearanceMode)) {
       return;
     }
+    // Selection and library are separate writes. If a later one fails, put back
+    // the selection we cleared, including halves that have not loaded yet.
+    const restoreSelection = () => {
+      if (removesBase) setTheme(theme);
+      const current = readThemeHalvesRaw();
+      for (const appearance of ["light", "dark"] as const) {
+        const half = storedHalves[appearance];
+        if (half && !current[appearance] && (removesBase || removedIds.has(half))) {
+          setThemeHalf(appearance, half);
+        }
+      }
+      notifyThemeRemovalFailure();
+    };
     for (const appearance of ["light", "dark"] as const) {
       const half = storedHalves[appearance];
       if (half === undefined) continue;
@@ -624,14 +637,14 @@ export function ThemeLibrary({
       // a surviving theme are written back; removed halves fall back to base.
       const next = half && removedIds.has(half) ? null : removesBase ? half : undefined;
       if (next !== undefined && !setThemeHalf(appearance, next)) {
-        notifyThemeRemovalFailure();
+        restoreSelection();
         return;
       }
     }
     try {
       removeCustomThemes([...removedIds]);
     } catch {
-      notifyThemeRemovalFailure();
+      restoreSelection();
       return;
     }
     setIsThemeRemovalOpen(false);
@@ -639,6 +652,7 @@ export function ThemeLibrary({
     appearanceMode,
     notifyThemeRemovalFailure,
     persistTheme,
+    setTheme,
     setThemeHalf,
     theme,
     themeIdsToRemove,
@@ -963,7 +977,7 @@ export function ThemeLibrary({
           // side of the mix instead of becoming the base for both.
           const modes = getThemeModes(importedTheme);
           if (modes.length === 1) {
-            assignHalf(modes[0]!, importedTheme.id);
+            if (!setThemeHalf(modes[0]!, importedTheme.id)) return false;
             toastManager.add(
               stackedThreadToast({
                 type: "success",

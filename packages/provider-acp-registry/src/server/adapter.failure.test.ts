@@ -140,6 +140,121 @@ describe("ACP account failures", () => {
   });
 
   it.each([
+    ["streaming", "stream_drop", "Details: Connection reset by peer"],
+    ["provider", "rate_limit", "Provider said: HTTP 429. Limit resets at 2027-01-01T04:12:00Z"],
+  ])("does not retry a Hermes %s error once tools may have run", (layer, code, reply) => {
+    const failure = acpRegistryPromptFailure(
+      "local",
+      new AcpErrors.AcpRequestError({
+        code: -32603,
+        errorMessage: "Internal error",
+        data: {
+          details: "admitted_turn_failed",
+          error_surface: { layer, code, retryable: false, tools_may_have_run: true },
+        },
+      }),
+      false,
+      undefined,
+      reply,
+    );
+    expect(failure.retryable).toBe(false);
+    expect(failure.resetAt).toBeUndefined();
+    expect(failure.summary ?? failure.message).toContain("Check what ran");
+  });
+
+  describe("Hermes ACP error_surface", () => {
+    const now = Date.parse("2026-12-31T21:00:00Z");
+    const reset = now / 1000 + 90.5;
+    const fail = (surface: Record<string, unknown>, reply?: string) =>
+      acpRegistryPromptFailure(
+        "hermes",
+        new AcpErrors.AcpRequestError({
+          code: -32603,
+          errorMessage: "Internal error",
+          data: { details: "admitted_turn_failed", error_surface: surface },
+        }),
+        false,
+        now,
+        reply,
+      );
+
+    it.each([
+      ["billing", "usage_window"],
+      ["provider", "rate_limit"],
+    ])("uses the %s reset time when the reply gives no reason", (layer, code) => {
+      const failure = fail({ layer, code, retryable: true, resets_at: reset });
+      expect(failure).toMatchObject({
+        class: "usage_limit",
+        resetAt: "2026-12-31T21:01:30.500Z",
+        retryable: false,
+      });
+    });
+
+    it.each([
+      ["billing", "usage_window", false],
+      ["provider", "rate_limit", false],
+      ["provider", "rate_limit", true],
+    ] as const)(
+      "explains the %s limit when Hermes withholds its reset (%s, tools %s)",
+      (layer, code, tools) => {
+        const failure = fail({ layer, code, retryable: !tools, tools_may_have_run: tools });
+        expect(failure).toMatchObject({ class: "usage_limit", retryable: false });
+        expect(failure.resetAt).toBeUndefined();
+        const shown = failure.summary ?? failure.message;
+        expect(shown).toContain("limit");
+        expect(shown).toContain("The reset time is not known.");
+        if (tools) expect(shown).toContain("Check what ran");
+      },
+    );
+
+    it("keeps an exhausted balance separate from a usage window", () => {
+      const failure = fail(
+        { layer: "billing", code: "billing", retryable: false },
+        "Provider said: HTTP 429: insufficient balance.",
+      );
+      expect(failure.class).toBe("billing_error");
+      expect(failure.resetAt).toBeUndefined();
+    });
+
+    it.each([undefined, null, "later", now / 1000, now, 1e30])(
+      "does not invent a reset from %s",
+      (resets_at) => {
+        const failure = fail({
+          layer: "billing",
+          code: "usage_window",
+          retryable: true,
+          resets_at,
+        });
+        expect(failure.class).toBe("usage_limit");
+        expect(failure.resetAt).toBeUndefined();
+      },
+    );
+
+    it("never schedules a reset Hermes says cannot be retried", () => {
+      const failure = fail({
+        layer: "provider",
+        code: "rate_limit",
+        retryable: false,
+        resets_at: reset,
+      });
+      expect(failure.class).toBe("usage_limit");
+      expect(failure.resetAt).toBeUndefined();
+    });
+
+    it("preserves the reply fallback for unknown codes", () => {
+      expect(
+        fail(
+          { layer: "provider", code: "other", resets_at: reset },
+          "Details: A provider refused this.",
+        ),
+      ).toMatchObject({
+        class: "provider_error",
+        message: "A provider refused this.",
+      });
+    });
+  });
+
+  it.each([
     [
       "You've used your weekly included Vibe usage · resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to keep going.",
       undefined,

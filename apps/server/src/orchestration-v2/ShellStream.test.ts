@@ -6,7 +6,7 @@ import type {
   OrchestrationV2StoredEvent,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
-import { ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { MessageId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -860,6 +860,21 @@ describe("omitIdleSubagentShells", () => {
       "btw",
       "side",
     ]);
+  });
+
+  it("keeps pinned replies from idle provider subagents in both cold snapshots", () => {
+    const pin = { messageId: MessageId.make("message:receipt"), pinnedAt: DateTime.makeUnsafe(0) };
+    const threads = [
+      row("root", null),
+      row("saved", "root", { pinnedMessages: [pin] }),
+      row("cleared", "root", { pinnedMessages: [] }),
+    ];
+    for (const mode of ["provider", "all"] as const) {
+      expect(omitIdleSubagentShells(threads, mode).map((thread) => thread.id)).toEqual([
+        "root",
+        "saved",
+      ]);
+    }
   });
 
   it("drops idle leaf children but keeps live ones and the middle of nested chains", () => {

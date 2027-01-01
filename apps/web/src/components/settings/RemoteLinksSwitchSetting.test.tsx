@@ -38,7 +38,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("shows the switch without guest sharing, renders a single control, and toggles remoteLinks", () => {
+it("renders a single switch, and toggles remoteLinks", () => {
   act(() => root.render(<RemoteLinksSwitchSetting environmentId={environmentId} />));
   expect(container.textContent).toContain("Link chats with other computers");
   expect(container.textContent).toContain(

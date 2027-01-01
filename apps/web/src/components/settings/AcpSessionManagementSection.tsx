@@ -13,11 +13,7 @@ import type {
   ProviderInstanceId,
   ServerProvider,
 } from "@t3tools/contracts";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { ensureLocalApi } from "../../localApi";
@@ -37,16 +33,6 @@ interface AcpSessionProject {
 
 function needsImport(session: AcpRegistrySession) {
   return session.importedThreadId === null || session.nativeHistoryPending === true;
-}
-
-function reportFailure(title: string, result: AtomCommandResult<unknown, unknown>) {
-  if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
-  const error = squashAtomCommandFailure(result);
-  toastManager.add({
-    type: "error",
-    title,
-    description: error instanceof Error ? error.message : "The ACP operation failed.",
-  });
 }
 
 interface AcpSessionManagementProps {
@@ -179,7 +165,7 @@ function InstanceSessionManagement(
       setNextCursor(result.value.nextCursor);
       return;
     }
-    reportFailure("Could not list ACP sessions", result);
+    toastCommandFailure(result, "Could not list ACP sessions");
   };
 
   const importNativeSession = async (session: AcpRegistrySession) => {
@@ -217,7 +203,9 @@ function InstanceSessionManagement(
       });
       return;
     }
-    reportFailure("Could not import ACP session", result);
+    toastCommandFailure(result, "Could not import ACP session", {
+      unconfirmed: "Refresh the session list before trying again.",
+    });
   };
 
   const deleteNativeSession = async (session: AcpRegistrySession) => {
@@ -248,7 +236,9 @@ function InstanceSessionManagement(
       toastManager.add({ type: "success", title: "ACP session deleted" });
       return;
     }
-    reportFailure("Could not delete ACP session", result);
+    toastCommandFailure(result, "Could not delete ACP session", {
+      unconfirmed: "Refresh the session list before trying again.",
+    });
   };
 
   const loadProviders = async (resetProviderId?: string) => {
@@ -279,7 +269,7 @@ function InstanceSessionManagement(
       );
       return;
     }
-    reportFailure("Could not list ACP providers", result);
+    toastCommandFailure(result, "Could not list ACP providers");
   };
 
   const saveProvider = async (provider: AcpRegistryConfigurableProvider) => {
@@ -334,7 +324,9 @@ function InstanceSessionManagement(
       await loadProviders(provider.providerId);
       return;
     }
-    reportFailure("Could not configure ACP provider", result);
+    toastCommandFailure(result, "Could not configure ACP provider", {
+      unconfirmed: "Check the provider settings before trying again.",
+    });
   };
 
   const disableConfiguredProvider = async (provider: AcpRegistryConfigurableProvider) => {
@@ -363,7 +355,9 @@ function InstanceSessionManagement(
       await loadProviders(provider.providerId);
       return;
     }
-    reportFailure("Could not disable ACP provider", result);
+    toastCommandFailure(result, "Could not disable ACP provider", {
+      unconfirmed: "Check the provider settings before trying again.",
+    });
   };
 
   const logoutProvider = async () => {
@@ -384,7 +378,9 @@ function InstanceSessionManagement(
       toastManager.add({ type: "success", title: "Signed out of this agent" });
       return;
     }
-    reportFailure("Could not sign out of this agent", result);
+    toastCommandFailure(result, "Could not sign out of this agent", {
+      unconfirmed: "Check the sign-in status before trying again.",
+    });
   };
 
   return (

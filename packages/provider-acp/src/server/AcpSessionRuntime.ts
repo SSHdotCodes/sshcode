@@ -1250,6 +1250,8 @@ export class AcpSessionRuntime extends Context.Service<
      * @see https://agentclientprotocol.com/protocol/schema#session/update
      */
     readonly handleSessionUpdate: EffectAcpClient.AcpClient["Service"]["handleSessionUpdate"];
+    /** During start() only the runtime knows whether it negotiated load or resume. */
+    readonly isLoadingSession?: (sessionId: string) => boolean;
     /**
      * Registers a handler for `session/elicitation/complete`.
      * @see https://agentclientprotocol.com/protocol/schema#session/elicitation/complete
@@ -1364,6 +1366,8 @@ export class AcpSessionRuntime extends Context.Service<
     /** Extension workers end with this process, including on unexpected transport loss. */
     readonly forkInRuntime: (work: Effect.Effect<void>) => Effect.Effect<void>;
     readonly isPromptActive: Effect.Effect<boolean>;
+    /** A transport that queues requests asynchronously can register a prompt before sending it. */
+    readonly awaitPromptQueued?: Effect.Effect<void>;
     /** A short prompt can start and end between two background checks. */
     readonly promptGeneration?: () => number;
     readonly scopeUnit?: string | undefined;
@@ -3054,6 +3058,10 @@ export const make = (
       handleTerminalKill: acp.handleTerminalKill,
       handleTerminalRelease: acp.handleTerminalRelease,
       handleSessionUpdate: acp.handleSessionUpdate,
+      isLoadingSession: (sessionId) => {
+        const gate = Ref.getUnsafe(sessionLoadGateRef);
+        return Option.isSome(gate) && gate.value.sessionId === sessionId;
+      },
       handleElicitationComplete: acp.handleElicitationComplete,
       handleUnknownExtRequest: acp.handleUnknownExtRequest,
       handleUnknownExtNotification: acp.handleUnknownExtNotification,
@@ -3420,6 +3428,13 @@ export const make = (
           Effect.asVoid,
         ),
 
+      awaitPromptQueued: Ref.get(activePromptRef).pipe(
+        Effect.flatMap((active) =>
+          Option.isSome(active) && !Deferred.isDoneUnsafe(active.value.queued)
+            ? awaitPromptQueued(active.value)
+            : Effect.void,
+        ),
+      ),
       request: (method, payload) =>
         ensureConnected.pipe(
           Effect.andThen(runLoggedRequest(method, payload, acp.raw.request(method, payload))),

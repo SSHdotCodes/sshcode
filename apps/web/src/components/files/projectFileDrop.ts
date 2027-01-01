@@ -1,4 +1,5 @@
-import { gotNoAnswer } from "@t3tools/client-runtime/errors";
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { isTagged } from "effect/Predicate";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   deletePendingAttachmentUpload,
@@ -79,6 +80,7 @@ function numbered(name: string, number: number) {
 }
 
 type Upload = Extract<ProjectSaveFileInput, { upload: unknown }>["upload"];
+/** The path saved, null when the person left the file out, undefined when nobody can tell. */
 async function save(
   { environmentId, cwd, folder }: Destination,
   name: string,
@@ -114,7 +116,7 @@ async function save(
     const result = await write(false);
     if (result._tag !== "Success") {
       const error = squashAtomCommandFailure(result);
-      if (!gotNoAnswer(error)) throw error;
+      if (!isUnanswered(result) && !isTagged(error, "SchemaError")) throw error;
       const progress = toastManager.add({
         type: "loading",
         title: `Checking ${relativePath}…`,
@@ -127,7 +129,7 @@ async function save(
         title: `Could not confirm the copy of ${relativePath}`,
         description: "Check the folder before trying again.",
       });
-      return null;
+      return undefined;
     }
     const conflict = result.value.conflict;
     if (!conflict) return result.value.relativePath;
@@ -253,12 +255,15 @@ async function copyFile(target: Destination, file: File, stop: AbortController) 
 export async function copyFilesIntoProject(target: Destination, files: readonly File[]) {
   const stop = new AbortController();
   const saved: string[] = [];
+  let missing = 0;
   for (const file of files) {
     if (stop.signal.aborted) break;
     try {
       const path = await copyFile(target, file, stop);
       if (path) saved.push(path);
+      else if (path === undefined) missing++;
     } catch (error) {
+      missing++;
       toastManager.add({
         type: "error",
         title: `Could not copy ${file.name}`,
@@ -266,7 +271,12 @@ export async function copyFilesIntoProject(target: Destination, files: readonly 
       });
     }
   }
-  if (saved.length)
+  if (saved.length && missing)
+    toastManager.add({
+      type: "warning",
+      title: `Confirmed ${saved.length} of ${saved.length + missing} copies`,
+    });
+  else if (saved.length)
     toastManager.add({
       type: "success",
       title: saved.length === 1 ? `Copied ${saved[0]}` : `Copied ${saved.length} files`,

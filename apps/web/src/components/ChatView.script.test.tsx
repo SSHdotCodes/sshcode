@@ -28,6 +28,7 @@ import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { makeThreadFixture } from "../test-fixtures";
 import { deferred } from "../test/deferred";
 import ChatView from "./ChatView";
+import { toastManager } from "./ui/toast";
 import type { RightPanelTabs } from "./RightPanelTabs";
 
 const thread = makeThreadFixture();
@@ -38,10 +39,13 @@ const project = {
   environmentId: thread.environmentId,
   title: "Project",
   workspaceRoot: "/work/project",
-  scripts: [],
+  scripts: [
+    { id: "test", name: "Test", command: "pnpm test", icon: "test", runOnWorktreeCreate: false },
+  ] satisfies ProjectScript[],
 };
 const state = vi.hoisted(() => ({
   failClose: false,
+  interruptScript: null as "open" | "write" | "delete" | null,
   focusedShells: null as string[] | null,
   drawer: null as null | {
     onCloseTerminal: (id: string, end?: { status: "exited" | "closed"; shellId: string }) => void;
@@ -54,6 +58,7 @@ const state = vi.hoisted(() => ({
   sessions: [] as ReadonlyArray<unknown>,
   panel: null as unknown as {
     readonly onRunProjectScript: (script: ProjectScript) => void;
+    readonly onDeleteProjectScript: (id: string) => Promise<unknown>;
     readonly onOpenChanges: () => void;
   },
   tabs: null as unknown as Pick<
@@ -91,6 +96,14 @@ vi.mock("../state/use-atom-command", async (load) => ({
   ...(await load<typeof import("../state/use-atom-command")>()),
   useAtomCommand: () => async (command: { readonly input: (typeof state.sent)[number] }) => {
     state.sent.push(command.input);
+    if (state.interruptScript === "delete" && command.input && "patch" in command.input)
+      return AsyncResult.failure(Cause.interrupt());
+    if (
+      state.interruptScript &&
+      command.input?.terminalId &&
+      (command.input.data ? "write" : "open") === state.interruptScript
+    )
+      return AsyncResult.failure(Cause.interrupt());
     if (state.failClose && command.input && "deleteHistory" in command.input)
       return AsyncResult.failure(Cause.fail(new Error("Connection lost")));
     return AsyncResult.success({ shellId: "opened" });
@@ -164,6 +177,7 @@ afterEach(async () => {
     suppressedTerminalIdsByThreadKey: {},
   });
   state.failClose = false;
+  state.interruptScript = null;
   state.focusedShells = null;
   state.drawer = null;
   state.config = null;
@@ -186,7 +200,7 @@ const show = () =>
     ),
   );
 /** Runs an action and says which terminal its command went to. */
-async function runAction() {
+async function startAction() {
   await show();
   state.sent.length = 0;
   await act(async () =>
@@ -198,6 +212,10 @@ async function runAction() {
       runOnWorktreeCreate: false,
     }),
   );
+}
+
+async function runAction() {
+  await startAction();
   const typed = state.sent.find((input) => input.data !== undefined)!;
   expect(typed.data).toBe("pnpm test\r");
   expect(typed.expectedShellId).toBe("opened");
@@ -530,4 +548,44 @@ it("a held shortcut settles one chat and opens one terminal", async () => {
   await press("j", {});
   expect(isOpen()).toBe(false);
   forget();
+});
+
+it.each(["open", "write"] as const)(
+  "says whether the command left when terminal %s is interrupted",
+  async (step) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    try {
+      state.sessions = [];
+      state.interruptScript = step;
+      await startAction();
+      expect(state.sent.filter((input) => input?.data)).toHaveLength(step === "write" ? 1 : 0);
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.mock.calls[0]![0]).toMatchObject(
+        step === "write"
+          ? { type: "warning", description: expect.stringMatching(/check the terminal/i) }
+          : { type: "error", title: "The command was not sent" },
+      );
+    } finally {
+      add.mockRestore();
+    }
+  },
+);
+
+it("warns once to check both the action and its shortcut after an unanswered delete", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    await show();
+    state.interruptScript = "delete";
+    await act(async () => {
+      await state.panel.onDeleteProjectScript("test");
+    });
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        description: expect.stringMatching(/actions.*shortcut/i),
+      }),
+    );
+  } finally {
+    add.mockRestore();
+  }
 });

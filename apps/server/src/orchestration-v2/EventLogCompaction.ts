@@ -27,6 +27,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
+import { logFailureStreak } from "../failureStreak.ts";
 import { reclaimIdleDatabasePages } from "../storageDatabase.ts";
 import { deleteEvents } from "./EventLogDelete.ts";
 import * as EventLogRetention from "./EventLogRetention.ts";
@@ -378,6 +379,7 @@ const layerReclaim = Layer.effectDiscard(
   forkParked(
     Effect.forever(
       reclaimIdleDatabasePages.pipe(
+        logFailureStreak("could not give free database pages back"),
         Effect.orElseSucceed(() => false),
         Effect.flatMap((more) => Effect.sleep(more ? "100 millis" : COMPACTION_INTERVAL)),
       ),

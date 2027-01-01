@@ -6,6 +6,8 @@ import { formatUsd } from "@t3tools/shared/usageFormat";
 export interface TeamRowFacts {
   readonly needsYou: boolean;
   readonly working: boolean;
+  /** The computer can't be reached, so the last work status is unconfirmed. */
+  readonly away: boolean;
   /** Waits for its plan's limit to reset, then goes on by itself. */
   readonly paused: boolean;
   readonly failed: boolean;
@@ -15,12 +17,20 @@ export interface TeamRowFacts {
   readonly finishedAt: number;
 }
 
-export type TeamGroup = "needsYou" | "failed" | "working" | "paused" | "finished" | "stopped";
+export type TeamGroup =
+  | "needsYou"
+  | "failed"
+  | "working"
+  | "away"
+  | "paused"
+  | "finished"
+  | "stopped";
 
 export const TEAM_GROUPS: ReadonlyArray<{ readonly group: TeamGroup; readonly label: string }> = [
   { group: "needsYou", label: "Needs you" },
   { group: "failed", label: "Failed" },
   { group: "working", label: "Running" },
+  { group: "away", label: "Unreachable" },
   { group: "paused", label: "Paused" },
   { group: "finished", label: "Finished" },
   { group: "stopped", label: "Stopped" },
@@ -30,6 +40,7 @@ export const TEAM_GROUPS: ReadonlyArray<{ readonly group: TeamGroup; readonly la
 const teamGroupOf = (row: TeamRowFacts): TeamGroup => {
   if (row.needsYou) return "needsYou";
   if (row.paused) return "paused";
+  if (row.away) return "away";
   if (row.working) return "working";
   if (row.failed) return "failed";
   return row.stopped ? "stopped" : "finished";
@@ -47,6 +58,7 @@ export function groupTeamRows<Row extends TeamRowFacts>(
     needsYou: [],
     failed: [],
     working: [],
+    away: [],
     paused: [],
     finished: [],
     stopped: [],
@@ -58,6 +70,7 @@ export function groupTeamRows<Row extends TeamRowFacts>(
     needsYou: groups.needsYou.toSorted(byStart),
     failed: groups.failed.toSorted(newestFirst),
     working: groups.working.toSorted(byStart),
+    away: groups.away.toSorted(byStart),
     paused: groups.paused.toSorted(byStart),
     finished: groups.finished.toSorted(newestFirst),
     stopped: groups.stopped.toSorted(newestFirst),
@@ -74,12 +87,13 @@ export function teamSummary(
   older = 0,
   cost: string | null = null,
 ): string {
-  const { needsYou, working, paused, finished, failed, stopped } = groupTeamRows(rows);
+  const { needsYou, working, away, paused, finished, failed, stopped } = groupTeamRows(rows);
   const parts = [
     needsYou.length > 0
       ? `${needsYou.length} ${needsYou.length === 1 ? "needs" : "need"} you`
       : null,
     working.length > 0 ? `${working.length} running` : null,
+    away.length > 0 ? `${away.length} unreachable` : null,
     paused.length > 0 ? `${paused.length} paused` : null,
     finished.length > 0 ? `${finished.length} finished` : null,
     failed.length > 0 ? `${failed.length} failed` : null,

@@ -8,7 +8,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import type * as AcpSchema from "effect-acp/compat";
 
-import { kimiToolInput, parseKimiWireOutcome, registerKimiTurns } from "./kimiAcp.ts";
+import {
+  kimiCompactionReport,
+  kimiToolInput,
+  parseKimiWireOutcome,
+  registerKimiTurns,
+} from "./kimiAcp.ts";
 
 // The updates of one command in Kimi Code 2.11, recorded from the real program.
 const text = (value: string) => [
@@ -55,6 +60,129 @@ describe("kimiToolInput", () => {
     expect(read(output)).toBe(output);
     expect(read(result)).toBe(result);
   });
+});
+
+describe("Kimi Code 2.12 compaction", () => {
+  const local = (text: string, messageId = "local_75a33877-cb3f-4010-9d8b-f124a7efa728") =>
+    ({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } }) as const;
+  const completed =
+    "Compaction completed.\n- Messages compacted: 4\n- Tokens before: 32,122\n- Tokens after: 1,234";
+
+  it("keeps local reports apart from the same words in a reply", () => {
+    expect(kimiCompactionReport(local("Compacting conversation context…"))).toEqual({
+      status: "running",
+    });
+    expect(kimiCompactionReport(local(completed))).toEqual({
+      status: "completed",
+      beforeTokens: 32122,
+      afterTokens: 1234,
+    });
+    expect(kimiCompactionReport(local("Compaction failed: summary refused."))).toEqual({
+      status: "failed",
+      error: "Compaction failed: summary refused.",
+    });
+    expect(kimiCompactionReport(local(completed, "msg_1"))).toBeUndefined();
+    expect(kimiCompactionReport(local("Model: current"))).toBeUndefined();
+  });
+
+  it.effect.each(["answer", "tool", "silent end", "late flush"] as const)(
+    "the final reading can match compaction when its own reading was lost (%s)",
+    (after) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fileSystem.makeTempDirectoryScoped();
+        const sessionId = "compact";
+        const dir = path.join(home, "sessions", "work", sessionId, "agents", "main");
+        yield* fileSystem.makeDirectory(dir, { recursive: true });
+        const wire = path.join(dir, "wire.jsonl");
+        yield* fileSystem.writeFileString(
+          wire,
+          '{"type":"turn.ended","turnId":1,"reason":"completed"}\n',
+        );
+        const workers: Fiber.Fiber<void>[] = [];
+        const scope = yield* Effect.scope;
+        const flush = Effect.gen(function* () {
+          yield* TestClock.adjust("150 millis");
+          for (const worker of workers.splice(0)) yield* Fiber.join(worker);
+        });
+        let handle!: (notice: AcpSchema.SessionNotification) => Effect.Effect<void>;
+        const reports: string[] = [];
+        yield* registerKimiTurns(
+          {
+            runtime: {
+              forkInRuntime: (work: Effect.Effect<void>) =>
+                Effect.forkIn(work, scope).pipe(Effect.map((fiber) => void workers.push(fiber))),
+              handleSessionUpdate: (fn: typeof handle) => {
+                handle = fn;
+                return Effect.void;
+              },
+            },
+            reportForegroundWork: ({ state }: { state: string }) =>
+              Effect.sync(() => void reports.push(state)),
+          } as never,
+          after === "silent end" || after === "late flush"
+            ? { fileSystem, path, environment: { KIMI_CODE_HOME: home } }
+            : undefined,
+        );
+        const send = (update: AcpSchema.SessionUpdate) => handle({ sessionId, update });
+        const usage = { sessionUpdate: "usage_update", used: 1234, size: 40000 } as const;
+        yield* send(local("Checking.", "msg_2_1"));
+        yield* send(local(completed));
+        if (after === "answer") yield* send(local("All done.", "msg_2_2"));
+        if (after === "tool")
+          yield* send({ sessionUpdate: "tool_call", title: "Read", toolCallId: "2:read" });
+        if (after === "silent end" || after === "late flush") {
+          // A late compaction reading and an earlier turn's end cannot finish this turn.
+          yield* send(local("Still checking.", "msg_2_2"));
+          yield* send(usage);
+          yield* flush;
+          expect(reports).toEqual(["running"]);
+          yield* send(local(completed));
+          if (after === "late flush") yield* send(usage);
+          yield* fileSystem.writeFileString(
+            wire,
+            '{"type":"turn.ended","turnId":2,"reason":"completed"}\n',
+            { flag: "a" },
+          );
+        }
+        if (after !== "late flush") yield* send(usage);
+        yield* flush;
+        expect(reports).toEqual(["running", "idle"]);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a compaction neither starts a background turn nor ends one halfway", () =>
+    Effect.gen(function* () {
+      let handle!: (notice: AcpSchema.SessionNotification) => Effect.Effect<void>;
+      const reports: string[] = [];
+      yield* registerKimiTurns({
+        runtime: {
+          handleSessionUpdate: (fn: typeof handle) => {
+            handle = fn;
+            return Effect.void;
+          },
+        },
+        reportForegroundWork: ({ state }: { state: string }) =>
+          Effect.sync(() => void reports.push(state)),
+      } as never);
+      const send = (update: AcpSchema.SessionUpdate) => handle({ sessionId: "session", update });
+      const compact = Effect.gen(function* () {
+        yield* send(local("Compacting conversation context…"));
+        yield* send(local(completed));
+        yield* send({ sessionUpdate: "notice", severity: "warning", title: "Configuration" });
+        yield* send({ sessionUpdate: "usage_update", used: 1234, size: 40000 });
+      });
+      yield* compact;
+      expect(reports).toEqual([]);
+      yield* send(local("Checking.", "msg_1"));
+      yield* compact;
+      expect(reports).toEqual(["running"]);
+      yield* send(local("All done.", "msg_2"));
+      yield* send({ sessionUpdate: "usage_update", used: 1456, size: 40000 });
+      expect(reports).toEqual(["running", "idle"]);
+    }),
+  );
 });
 
 describe("parseKimiWireOutcome and registerKimiTurns", () => {

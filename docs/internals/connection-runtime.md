@@ -30,12 +30,16 @@ long, spread-out waits. When it answers that only the computer behind it is away
 that computer's clients wait, and they retry in step with the outage.
 
 Foregrounding, an explicit retry, and an offline report probe the established
-session, and only a failed probe reconnects. Offline reports are often wrong, for
-example for a loopback server. A long mobile background suspension is the one
-exception: it replaces the session at once, because the OS can kill a socket
-without reporting closure, and a probe would hold a dead socket in "Resuming"
-until it times out. That fresh attempt runs even while the network reports
-offline. Foregrounding also wakes a pending retry immediately and
+session. A slow link needs a patient probe, but a path change can strand both
+the probe and the first spare socket. The supervisor can try another spare
+while both are silent. A pushed update can still arrive when requests cannot
+get out, so a missed heartbeat matters even while the chat updates. Partial
+replies still count as progress.
+
+A long mobile suspension starts a spare immediately because the OS can kill a
+socket without reporting closure. An offline report can be wrong, so a long
+resume or explicit retry gets one fresh attempt even then. Further attempts
+wait for a new path or a retry. Foregrounding also wakes a pending retry and
 leaves an ordinary in-flight attempt alone.
 
 The [registry](../../packages/client-runtime/src/connection/registry.ts) scopes

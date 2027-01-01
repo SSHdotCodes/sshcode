@@ -12,6 +12,7 @@ import {
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   RESTART_WAIT_AFTER_SECONDS,
+  resolveProjectProviderInstanceEnabled,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -25,12 +26,13 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import { appDurableJobs } from "../monitors/appMonitorCounts.ts";
-import { moveQueue } from "./AccountMove.ts";
+import { accountMoveCalledOff, moveQueue } from "./AccountMove.ts";
 import { readRunningCommands } from "./RunningCommands.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { hideReplayedHistory } from "./ReplayedHistory.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLIENT_REQUESTED, makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { isProviderStorageFailure } from "../persistence/retrySqliteFull.ts";
@@ -93,6 +95,8 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
     readonly beginShutdown: Effect.Effect<void>;
     readonly prepareForShutdown: Effect.Effect<void, ProviderRuntimeRecoveryError>;
     readonly recover: Effect.Effect<ProviderRuntimeRecoverySummary, ProviderRuntimeRecoveryError>;
+    /** Takes copies of old steps that a restart once put in a chat out of sight. */
+    readonly hideReplayedHistory: Effect.Effect<void>;
   }
 >()("t3/orchestration-v2/ProviderRuntimeRecoveryService") {}
 
@@ -426,7 +430,21 @@ export const make = Effect.gen(function* () {
       const { pendingAccountMove: deferred, ...thread } = projection.thread;
       const pendingMove =
         thread.archivedAt === null && thread.deletedAt === null ? deferred : undefined;
-      const applyingMove = trigger === "startup" ? pendingMove : undefined;
+      const settledMove = trigger === "startup" ? pendingMove : undefined;
+      // Its account was turned off or removed: the chat goes on where it is.
+      const lostMove =
+        settledMove !== undefined &&
+        !(yield* settings.getProviderPolicy.pipe(
+          Effect.map((policy) =>
+            resolveProjectProviderInstanceEnabled(
+              policy,
+              thread.projectId,
+              settledMove.modelSelection.instanceId,
+            ),
+          ),
+          Effect.orElseSucceed(() => true),
+        ));
+      const applyingMove = lostMove ? undefined : settledMove;
       const latestRun = latestExecutedRun(projection.runs);
       const requestedSource =
         pendingMove && projection.runs.find((run) => run.id === pendingMove.sourceRunId);
@@ -1084,6 +1102,23 @@ export const make = Effect.gen(function* () {
           for (const event of movedQueue) events.push({ ...event, id: yield* allocateEventId() });
         }
       }
+      if (settledMove && lostMove) {
+        events.push(
+          {
+            id: yield* allocateEventId(),
+            type: "thread.metadata-updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: { ...thread, updatedAt: now },
+          },
+          accountMoveCalledOff(
+            settledMove,
+            thread.id,
+            `${settledMove.accountName} was turned off or removed.`,
+            now,
+          ),
+        );
+      }
       const cut = restartContinuationRun(projection, now);
       // A steer is recorded as read when it is sent. One the provider was never handed goes
       // back to unread for the continuation to repeat, or text the turn wrote meanwhile would
@@ -1148,20 +1183,20 @@ export const make = Effect.gen(function* () {
           ? cut
           : undefined;
       const continuationRun =
-        applyingMove &&
+        settledMove &&
         moveSource &&
         (runs.some((run) => run.id === moveSource.id) ||
           moveSource.status === "interrupted" ||
           moveSource.status === "cancelled" ||
           ((moveSource.status === "waiting" || moveSource.status === "completed") &&
             moveSource.providerThreadId !== null &&
-            ((applyingMove.waitingForAgentWake && moveSource.id === applyingMove.sourceRunId) ||
+            ((settledMove.waitingForAgentWake && moveSource.id === settledMove.sourceRunId) ||
               [
                 ...(cancelledBackgroundWork.get(moveSource.providerThreadId) ?? []),
                 ...(moveSource.restartCancelledBackgroundWork ?? []),
               ].some((work) => work.kind === "shell"))))
           ? moveSource
-          : !applyingMove &&
+          : !settledMove &&
               candidate &&
               // A clean stop saves it either way: the next start continues it or lists it.
               (trigger === "shutdown" ||
@@ -1452,6 +1487,17 @@ export const make = Effect.gen(function* () {
     beginShutdown: eventSink.stopWaitingForStorage,
     prepareForShutdown,
     recover,
+    hideReplayedHistory:
+      sql === undefined
+        ? Effect.void
+        : hideReplayedHistory().pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.provideService(ProjectionStore.ProjectionStoreV2, projections),
+            Effect.provideService(EventSink.EventSinkV2, eventSink),
+            Effect.provideService(IdAllocator.IdAllocatorV2, ids),
+            Effect.catch((cause) => Effect.logWarning("Could not hide copied steps", { cause })),
+            Effect.asVoid,
+          ),
   });
 });
 

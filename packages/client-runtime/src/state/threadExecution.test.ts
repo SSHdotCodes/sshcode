@@ -14,9 +14,10 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
+import { pausedSubagentsLine, subagentUsageLimitStatusLine } from "./subagentDisplay.ts";
 import { threadDetailToShell } from "./threadShell.ts";
 import {
   antigravityCommandWaitLine,
@@ -745,6 +746,43 @@ describe("threadRuntimeCanArchive", () => {
 });
 
 describe("presentPendingBackgroundWork", () => {
+  it("shows a lone subagent's reset in the same clock format as the team", () => {
+    const task = {
+      taskId: "pause",
+      kind: "subagent" as const,
+      description: "Review",
+      usageLimitPause: { resetAt: "2026-10-27T22:00:00.000Z", planName: "Plan" },
+    };
+    expect(presentPendingBackgroundWork([task], { formatClockTime: () => "18:00" })?.title).toBe(
+      "Review · Paused · Plan limit · resumes 18:00",
+    );
+  });
+
+  it("names the day of a timer or a weekly limit that is not over today", () => {
+    vi.useFakeTimers({ now: Date.parse("2026-11-24T15:00:00Z") });
+    try {
+      const at = "2026-11-27T06:00:00Z";
+      const options = { timeZone: "America/New_York" };
+      const timer = { taskId: "timer", kind: "background_task", wakeAt: at } as const;
+      expect(presentPendingBackgroundWork([timer], options)?.title).toBe(
+        "Waiting on a timer · Fri 1:00 AM",
+      );
+      const pause = { planName: "Max", resetAt: "2026-11-27T12:00:00Z" };
+      expect(subagentUsageLimitStatusLine(pause, () => "7:00 AM")).toBe(
+        "Paused · Max limit · resumes Fri 7:00 AM",
+      );
+      expect(
+        pausedSubagentsLine(
+          [pause, { ...pause, resetAt: "2026-12-03T12:00:00Z" }],
+          "",
+          () => "7:00",
+        ),
+      ).toBe("2 paused until Fri 7:00");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows the timer's local wake time and counts it separately from commands", () => {
     const timer = {
       taskId: "timer",
@@ -1185,6 +1223,31 @@ describe("waiting chat progress", () => {
   const nowMs = Date.parse("2026-07-28T12:22:00Z");
   const monitor = { kind: "monitor" as const, taskId: "m", description: "Train" };
   const agent = { kind: "subagent" as const, taskId: "a", startedAt: "2026-07-28T12:00:00Z" };
+
+  it("times only work on reachable computers without losing a failed sibling or a monitor", () => {
+    const other = EnvironmentId.make("other");
+    const remote = { ...agent, remoteEnvironmentId: other };
+    const local = { ...agent, taskId: "b", startedAt: "2026-07-28T12:17:00Z" };
+    const phases = new Map([[other, "offline" as const]]);
+    expect(waitingChatProgress([remote], nowMs, undefined, phases)).toMatchObject({
+      line: "1 subagent unreachable",
+      elapsed: "",
+    });
+    expect(
+      waitingChatProgress(
+        [{ ...remote, failedSiblingCount: 1 }, local, monitor],
+        nowMs,
+        undefined,
+        phases,
+      ),
+    ).toMatchObject({
+      line: "1 failed · 1 unreachable · 1 subagent running · 5m · Watching Train",
+      elapsed: "5m",
+    });
+    expect(
+      waitingChatProgress([local, remote], nowMs, undefined, new Map([[other, "connected"]]))?.line,
+    ).toBe("2 subagents running · longest 22m");
+  });
 
   it("shows a monitor immediately, with its latest notification", () => {
     expect(waitingChatProgress([monitor], nowMs)?.line).toBe("Watching Train");

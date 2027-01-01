@@ -9,7 +9,7 @@ import {
 import { toastManager } from "./ui/toast";
 import { usePrivacyLabel } from "../hooks/usePrivacyMode";
 import { useDesktopUpdateState } from "../state/desktopUpdate";
-import { usePendingWorkflows } from "./workflows/workflowProposals";
+import { usePendingWorkflows } from "./workflows/pendingWorkflows";
 
 type DesktopUpdateShell = Pick<DesktopBridge, "openExternal">;
 
@@ -74,6 +74,7 @@ export function useWorkflowUpdateWait(waiting: DesktopUpdateState["installWhenId
   if (typeof pending === "string")
     return `Waiting for the workflow "${label("Task", pending, pending)}" to save`;
   if (pending !== null) return `Waiting for ${pending} workflows to save`;
+  if (waiting?.counting) return formatWorkingChats(waiting);
   // Another window can still be saving or slow to answer.
   return waiting?.working === 0 ? "Waiting for SSHCode to finish saving" : null;
 }
@@ -85,7 +86,7 @@ function WaitingDescription({
 }) {
   const waiting = useDesktopUpdateState()?.installWhenIdle ?? initial;
   const saving = useWorkflowUpdateWait(waiting);
-  return saving ?? `${formatWorkingChats(waiting.working)} working, at most 30 minutes.`;
+  return saving ?? `${formatWorkingChats(waiting)}, at most 30 minutes.`;
 }
 
 export function showDesktopUpdateWaitingToast(

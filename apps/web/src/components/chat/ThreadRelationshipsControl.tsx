@@ -105,6 +105,7 @@ import { hasSubagentsToMessage, openBroadcast } from "../../state/broadcast";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import {
+  readThreadShell,
   useChildThreadInputs,
   useProjects,
   useServerConfigs,
@@ -125,6 +126,7 @@ import {
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
+import { useConnectedEnvironmentIds, useEnvironmentIds } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SubagentsOffDialog } from "./ComposerAddMenu";
 import { NewSubagentControl } from "./NewSubagentControl";
@@ -144,6 +146,7 @@ import {
 } from "../ui/menu";
 import { randomUUID } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { toastCommandFailure } from "../../state/commandFailureToast";
 import { arriveAtChat } from "../ModelComparisonView.logic";
 import { toastManager } from "../ui/toast";
@@ -238,9 +241,9 @@ function FinishedSubagents(props: {
   const total = entries.length + olderCount;
   const failedTotal = entries.filter((entry) => entry.failed).length;
   const stoppedTotal = entries.filter((entry) => entry.stopped).length;
-  const finishedTotal = Math.max(0, total - failedTotal - stoppedTotal);
+  // Under "Finished", and short enough for the panel with thousands of them.
   const outcomeLabel = [
-    finishedTotal > 0 ? `${finishedTotal.toLocaleString("en-US")} finished` : null,
+    `All ${total.toLocaleString("en-US")}`,
     failedTotal > 0 ? `${failedTotal.toLocaleString("en-US")} failed` : null,
     stoppedTotal > 0 ? `${stoppedTotal.toLocaleString("en-US")} stopped` : null,
   ]
@@ -344,9 +347,11 @@ function FinishedSubagents(props: {
               }}
             >
               <SearchIcon aria-hidden className="size-4 shrink-0" />
-              {failedTotal === 0 && stoppedTotal === 0
-                ? `All ${total.toLocaleString("en-US")} finished`
-                : outcomeLabel}
+              <span className="min-w-0 truncate">
+                {failedTotal === 0 && stoppedTotal === 0
+                  ? `All ${total.toLocaleString("en-US")} finished`
+                  : outcomeLabel}
+              </span>
             </ThreadDetailsControl>
           ) : null}
         </>
@@ -581,6 +586,8 @@ export function ThreadRelationshipsPanel(props: {
     reportFailure: false,
   });
   const canOperateChat = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+  const computers = useEnvironmentIds();
+  const connected = useConnectedEnvironmentIds();
   const loadTakeoverSources = useAtomCommand(orchestrationEnvironment.subagentTakeoverSources, {
     reportFailure: false,
   });
@@ -652,14 +659,20 @@ export function ThreadRelationshipsPanel(props: {
         related.push(row);
         continue;
       }
-      const agent = subagentsByThreadId.get(threadId);
+      const projected = subagentsByThreadId.get(threadId);
       const rowEnvironmentId =
-        agent?.remote?.environmentId ??
+        projected?.remote?.environmentId ??
         graph.nodes.get(threadId)?.environmentId ??
         props.environmentId;
       const child = scopeThreadRef(rowEnvironmentId, threadId);
       const childKey = scopedThreadKey(child);
       const shell = shellsByKey.get(childKey);
+      // The graph only sees local shells. A follow-up in a remote chat can outlive the lead's report.
+      const agent =
+        projected?.remote && projected.kind !== "workflow"
+          ? currentSubagent(projected, shell?.source)
+          : projected;
+      const status = agent && agent.status !== projected?.status ? agent.status : edge.status;
       // The panel keeps reports even after their chats are deleted. Team only shows the rest.
       if (
         (!agent?.remote && deleted.has(threadId)) ||
@@ -669,7 +682,7 @@ export function ThreadRelationshipsPanel(props: {
       ) {
         deletedCount++;
       }
-      const settled = SETTLED_ROW_STATUSES.has(edge.status ?? "");
+      const settled = SETTLED_ROW_STATUSES.has(status ?? "");
       // Its own question, one from a subagent under it, or one on the other computer.
       const needsYou = subagentNeedsYou(shell?.source, {
         approval: approvals.has(threadId),
@@ -678,12 +691,12 @@ export function ThreadRelationshipsPanel(props: {
       const completed = Date.parse(agent?.completedAt ?? "") || 0;
       const childCompleted = shell?.source.latestRunCompletedAt;
       const entry: SubagentRowEntry = {
-        row,
+        row: status === edge.status ? row : { ...row, edge: { ...edge, status } },
         live: !settled || needsYou !== null,
         needsYou,
         pause: subagentPause(agent, shell?.source),
-        failed: edge.status === "failed" || edge.status === "error",
-        stopped: edge.status === "cancelled" || edge.status === "interrupted",
+        failed: status === "failed" || status === "error",
+        stopped: status === "cancelled" || status === "interrupted",
         startedAt:
           Date.parse(agent?.startedAt ?? agent?.firstSeenAt ?? shell?.createdAt ?? "") || 0,
         finishedAt: Math.max(
@@ -848,14 +861,17 @@ export function ThreadRelationshipsPanel(props: {
     if (!latestMergeBackRun || mergeTargetThreadId === null || busyAction !== null) return;
     setBusyAction("merge");
     const sentFrom = router.state.location.pathname;
-    const result = await mergeBack({
-      environmentId: props.environmentId,
-      input: {
-        sourceThreadId: props.threadId,
-        targetThreadId: mergeTargetThreadId,
-        runId: latestMergeBackRun.id,
-      },
-    });
+    const input = {
+      sourceThreadId: props.threadId,
+      targetThreadId: mergeTargetThreadId,
+      runId: latestMergeBackRun.id,
+    };
+    const result = await sendOnceWithinMinutes(["merge back", props.environmentId, input], (id) =>
+      mergeBack({
+        environmentId: props.environmentId,
+        input: { ...input, commandId: CommandId.make(id) },
+      }),
+    );
     setBusyAction(null);
     if (result._tag === "Success") {
       arriveAtChat(
@@ -864,14 +880,9 @@ export function ThreadRelationshipsPanel(props: {
         resolveRelatedThreadRef(props.environmentId, projection, mergeTargetThreadId),
         parentTitle ? `Merged back into “${parentTitle}”` : "Merged back",
       );
-    } else if (!isAtomCommandInterrupted(result)) {
-      const cause = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: "Could not merge back",
-        ...(cause instanceof Error && cause.message.length > 0
-          ? { description: cause.message }
-          : {}),
+    } else {
+      toastCommandFailure(result, "Could not merge back", {
+        unconfirmed: "Check the parent chat before merging again.",
       });
     }
   };
@@ -904,18 +915,38 @@ export function ThreadRelationshipsPanel(props: {
     title: string,
   ) => {
     if (stoppingId !== null) return;
+    const environmentId = agent.remote?.environmentId ?? props.environmentId;
+    const child = scopeThreadRef(environmentId, childThreadId);
+    // The task's run belongs to the lead. Stop must follow the turn in the child's own chat.
+    const readChild = () =>
+      agent.origin === "app_owned" ? readThreadShell(child)?.source : undefined;
+    const before = readChild();
     const words = stopSubagentWords(title);
     const confirmation = requestConfirmDialog(`${words.title}\n${words.effect}`, {
       variant: "destructive",
     });
     if (confirmation !== undefined && !(await confirmation)) return;
+    const current = readChild();
+    if (
+      (before?.activeRunId ?? before?.latestRunId) !==
+      (current?.activeRunId ?? current?.latestRunId)
+    ) {
+      toastManager.add({
+        type: "info",
+        title: "The subagent’s turn changed. Nothing was stopped.",
+      });
+      return;
+    }
     setStoppingId(childThreadId);
     const result = await interruptTurn({
-      environmentId: agent.remote?.environmentId ?? props.environmentId,
+      environmentId,
       input:
         agent.origin === "provider_native"
           ? { threadId: agent.threadId, subagentId: agent.id }
-          : { threadId: childThreadId },
+          : {
+              threadId: childThreadId,
+              ...(current?.activeRunId ? { runId: current.activeRunId } : {}),
+            },
     });
     setStoppingId(null);
     toastCommandFailure(result, words.failed);
@@ -1023,15 +1054,23 @@ export function ThreadRelationshipsPanel(props: {
           graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? "",
         );
 
-  const askingCount = live.filter((entry) => entry.needsYou !== null).length;
-  const pausedCount = live.filter(
-    (entry) => entry.needsYou === null && entry.pause !== undefined,
-  ).length;
-  const runningCount = activeCount - askingCount - pausedCount;
+  let askingCount = 0;
+  let pausedCount = 0;
+  let unreachableCount = 0;
+  for (const { row, needsYou, pause } of live) {
+    if (needsYou !== null) askingCount++;
+    else if (pause !== undefined) pausedCount++;
+    else if (computers.length !== connected.length) {
+      const computer = graph.nodes.get(row.threadId)?.environmentId ?? props.environmentId;
+      if (computers.includes(computer) && !connected.includes(computer)) unreachableCount++;
+    }
+  }
+  const runningCount = activeCount - askingCount - pausedCount - unreachableCount;
   const subagentsTitle = [
     "Subagents",
     askingCount > 0 ? `${askingCount} ${askingCount === 1 ? "needs" : "need"} you` : null,
     runningCount > 0 ? `${runningCount} running` : null,
+    unreachableCount > 0 ? `${unreachableCount} unreachable` : null,
     pausedCount > 0 ? `${pausedCount} paused` : null,
   ]
     .filter(Boolean)

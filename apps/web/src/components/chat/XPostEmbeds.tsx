@@ -3,25 +3,24 @@ import {
   watchXPostPreview,
 } from "@t3tools/client-runtime/state/xPostPreviews";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { localShortDateFormatter } from "@t3tools/shared/dayTime";
 import { xPostLinks, type XPostLink } from "@t3tools/shared/xPostLinks";
 import { PlayIcon } from "lucide-react";
 import { memo, useEffect, useMemo, useState, type MouseEvent } from "react";
 
 import { isElectron } from "../../env";
+import { useLocalYear } from "../../hooks/useNowMinute";
 import { readLocalApi } from "../../localApi";
 import { useConnectedEnvironmentIds } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 
-function postDate(createdAt: string | null): string | null {
+const shortDate = localShortDateFormatter();
+
+function postDate(createdAt: string | null, year: number): string | null {
   const time = createdAt === null ? Number.NaN : Date.parse(createdAt);
   if (!Number.isFinite(time)) return null;
-  const date = new Date(time);
-  return date.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    ...(date.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }),
-  });
+  return shortDate(new Date(time), year);
 }
 
 function XLogo({ className }: { className?: string }) {
@@ -40,6 +39,7 @@ function XPostCard(props: { environmentId: EnvironmentId; link: XPostLink }) {
   const [, redraw] = useState(0);
   const [imageFailed, setImageFailed] = useState(false);
   const preview = rememberedXPostPreview(key) ?? null;
+  const year = useLocalYear();
 
   // A lookup that failed is made again once the computer, or the network, is back.
   const connected = useConnectedEnvironmentIds().includes(environmentId);
@@ -61,7 +61,7 @@ function XPostCard(props: { environmentId: EnvironmentId; link: XPostLink }) {
   }, [connected, environmentId, key, link.url, read]);
 
   if (preview === null) return null;
-  const date = postDate(preview.createdAt);
+  const date = postDate(preview.createdAt, year);
   const open = (event: MouseEvent<HTMLAnchorElement>) => {
     if (!isElectron) return;
     event.preventDefault();

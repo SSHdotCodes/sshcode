@@ -463,7 +463,7 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 
-  it.effect("guest sessions and guest links are revoked at the switch", () =>
+  it.effect("the switch revokes non-owner sessions and pairing links", () =>
     Effect.gen(function* () {
       const dir = yield* tempDir;
       yield* onServer(

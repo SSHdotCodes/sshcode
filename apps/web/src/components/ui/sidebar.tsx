@@ -3,12 +3,14 @@ import { useRender } from "@base-ui/react/use-render";
 import { cva, type VariantProps } from "class-variance-authority";
 import { PanelLeft, PanelLeftClose } from "lucide";
 import * as React from "react";
+import { isEditableFocused } from "~/lib/editableFocus";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
 import { Input, type InputProps } from "~/components/ui/input";
 import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import {
+  inSheetScope,
   Sheet,
   SheetDescription,
   SheetHeader,
@@ -24,8 +26,8 @@ import * as Schema from "effect/Schema";
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state";
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
+const SIDEBAR_SCOPE = "sidebar";
 const SIDEBAR_WIDTH = "16rem";
-const SIDEBAR_WIDTH_MOBILE = "calc(100vw - var(--spacing(3)))";
 const SIDEBAR_WIDTH_ICON = "3rem";
 const SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH = 16 * 16;
 const SIDEBAR_TITLEBAR_CONTROL_SIZE = "max-sm:[--workspace-titlebar-control-size:--spacing(8)]";
@@ -107,11 +109,10 @@ function SidebarProvider({
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
-  const isMobile = useIsMobile();
+  const narrow = useIsMobile();
+  const [isMobile, setIsMobile] = React.useState(narrow);
   const [openMobile, setOpenMobile] = React.useState(false);
   const [mobileSheetMounted, setMobileSheetMounted] = React.useState(false);
-  // A sheet left open would come back over the page when the window narrows again.
-  if (!isMobile && openMobile) setOpenMobile(false);
   const setMobileSheetElement = React.useCallback((element: HTMLDivElement | null) => {
     setMobileSheetMounted(element !== null);
   }, []);
@@ -139,6 +140,22 @@ function SidebarProvider({
     },
     [setOpenProp, open],
   );
+
+  // Read focus before changing the sidebar's visibility. Only an edit or a
+  // popup in use should follow the user into the narrow sheet.
+  React.useLayoutEffect(() => {
+    if (narrow === isMobile) return;
+    const target = document.activeElement;
+    const editing = Boolean(
+      target &&
+      inSheetScope(target, SIDEBAR_SCOPE) &&
+      (isEditableFocused(target) ||
+        target.closest('[role="menu"],[role="dialog"][data-slot="dialog-popup"]')),
+    );
+    setIsMobile(narrow);
+    setOpenMobile(narrow && editing);
+    if (!narrow && editing && !open) void setOpen(true);
+  }, [narrow, isMobile, open, setOpen]);
 
   // Helper to toggle the sidebar.
   const toggleSidebar = React.useCallback(() => {
@@ -215,7 +232,12 @@ function Sidebar({
   collapsible?: "offcanvas" | "icon" | "none";
   resizable?: boolean | SidebarResizableOptions;
 }) {
-  const { isMobile, state, openMobile, setOpenMobile, setMobileSheetElement } = useSidebar();
+  const { isMobile, state, openMobile, setOpenMobile, mobileSheetMounted, setMobileSheetElement } =
+    useSidebar();
+  // Skip the list entirely on a narrow first load. Once shown, put it to
+  // sleep behind a closed sheet without throwing away filters and edits.
+  const [hasShown, setHasShown] = React.useState(!isMobile || openMobile);
+  if (!hasShown && (!isMobile || openMobile)) setHasShown(true);
   const resolvedResizable = React.useMemo<SidebarResolvedResizableOptions | null>(() => {
     if (isMobile || collapsible === "none" || !resizable) {
       return null;
@@ -252,54 +274,13 @@ function Sidebar({
     );
   }
 
-  if (isMobile) {
-    return (
-      <SidebarInstanceContext value={instanceContextValue}>
-        <Sheet onOpenChange={setOpenMobile} open={openMobile}>
-          <SheetPopup
-            ref={setMobileSheetElement}
-            className={cn(
-              "w-(--sidebar-width) max-w-none bg-sidebar surface-grain p-0 text-sidebar-foreground",
-              className,
-            )}
-            data-mobile="true"
-            data-sidebar="sidebar"
-            data-slot="sidebar"
-            showCloseButton={false}
-            side={side}
-            style={
-              {
-                "--sidebar-width": SIDEBAR_WIDTH_MOBILE,
-              } as React.CSSProperties
-            }
-          >
-            <SheetHeader className="sr-only">
-              <SheetTitle>Sidebar</SheetTitle>
-              <SheetDescription>Displays the mobile sidebar.</SheetDescription>
-            </SheetHeader>
-            <div
-              className={cn(
-                "flex h-full w-full flex-col pb-safe pt-safe",
-                SIDEBAR_TITLEBAR_CONTROL_SIZE,
-                side === "left" ? "pl-safe" : "pr-safe",
-              )}
-              {...props}
-            >
-              {children}
-            </div>
-          </SheetPopup>
-        </Sheet>
-      </SidebarInstanceContext>
-    );
-  }
-
   const isPeeking = (props as { "data-peek"?: string })["data-peek"] === "true";
   const offcanvasHidden = collapsible === "offcanvas" && state === "collapsed" && !isPeeking;
 
   return (
     <SidebarInstanceContext value={instanceContextValue}>
       <div
-        className="group peer hidden text-sidebar-foreground md:block"
+        className={isMobile ? "contents" : "group peer text-sidebar-foreground"}
         data-collapsible={state === "collapsed" ? collapsible : ""}
         data-side={side}
         data-slot="sidebar"
@@ -307,47 +288,100 @@ function Sidebar({
         data-variant={variant}
       >
         {/* This is what handles the sidebar gap on desktop */}
-        <div
-          className={cn(
-            // The gap never animates: its width re-wraps the whole page beside it, so it
-            // changes in one step and only the sidebar itself slides (below).
-            "relative w-(--sidebar-width) bg-transparent",
-            "group-data-[collapsible=offcanvas]:w-0",
-            "group-data-[side=right]:rotate-180",
-            variant === "floating" || variant === "inset"
-              ? "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
-              : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)",
-          )}
-          data-slot="sidebar-gap"
-        />
-        <div
-          aria-hidden={offcanvasHidden || undefined}
-          className={cn(
-            "fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) md:flex",
-            "data-[peek=true]:z-40 data-[peek=true]:translate-x-0! data-[peek=true]:shadow-sidebar-peek",
-            // Slides with `translate`, which the compositor animates without laying out.
-            "[[data-panel-animations=true]_&]:motion-safe:transition-[translate,width,box-shadow] [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-motion",
-            side === "left"
-              ? "left-0 group-data-[collapsible=offcanvas]:-translate-x-full"
-              : "right-0 group-data-[collapsible=offcanvas]:translate-x-full",
-            // Adjust the padding for floating and inset variants.
-            variant === "floating" || variant === "inset"
-              ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]"
-              : "group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[side=left]:border-r group-data-[side=right]:border-l",
-            className,
-          )}
-          data-slot="sidebar-container"
-          inert={offcanvasHidden || undefined}
-          {...props}
-        >
+        {!isMobile && (
           <div
-            className="flex h-full w-full flex-col bg-sidebar surface-grain group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:shadow-sm/5"
-            data-sidebar="sidebar"
-            data-slot="sidebar-inner"
+            className={cn(
+              // The gap never animates: its width re-wraps the whole page beside it, so it
+              // changes in one step and only the sidebar itself slides (below).
+              "relative w-(--sidebar-width) bg-transparent",
+              "group-data-[collapsible=offcanvas]:w-0",
+              "group-data-[side=right]:rotate-180",
+              variant === "floating" || variant === "inset"
+                ? "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
+                : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)",
+            )}
+            data-slot="sidebar-gap"
+          />
+        )}
+        <Sheet
+          onOpenChange={setOpenMobile}
+          open={openMobile}
+          onOpenChangeComplete={(open) => {
+            if (!open) setMobileSheetElement(null);
+          }}
+        >
+          <SheetPopup
+            scope={SIDEBAR_SCOPE}
+            inline={!isMobile}
+            keepMounted={hasShown}
+            finalFocus={isMobile}
+            initialFocus={() => !inSheetScope(document.activeElement, SIDEBAR_SCOPE)}
+            aria-label="Sidebar"
+            className={cn(
+              "w-full max-w-none bg-sidebar surface-grain p-0 text-sidebar-foreground",
+              className,
+            )}
+            {...(isMobile && {
+              "data-mobile": "true",
+              "data-sidebar": "sidebar",
+              "data-slot": "sidebar",
+            })}
+            showCloseButton={false}
+            side={side}
           >
-            {children}
-          </div>
-        </div>
+            {isMobile && (
+              <SheetHeader className="sr-only">
+                <SheetTitle>Sidebar</SheetTitle>
+                <SheetDescription>Displays the mobile sidebar.</SheetDescription>
+              </SheetHeader>
+            )}
+            <React.Activity
+              mode={isMobile && !openMobile && !mobileSheetMounted ? "hidden" : "visible"}
+            >
+              <div
+                ref={isMobile ? setMobileSheetElement : undefined}
+                aria-hidden={(!isMobile && offcanvasHidden) || undefined}
+                className={
+                  isMobile
+                    ? cn(
+                        "flex h-full w-full flex-col pb-safe pt-safe",
+                        SIDEBAR_TITLEBAR_CONTROL_SIZE,
+                        side === "left" ? "pl-safe" : "pr-safe",
+                      )
+                    : cn(
+                        "fixed inset-y-0 z-10 flex h-svh w-(--sidebar-width)",
+                        "data-[peek=true]:z-40 data-[peek=true]:translate-x-0! data-[peek=true]:shadow-sidebar-peek",
+                        // Slides with `translate`, which the compositor animates without laying out.
+                        "[[data-panel-animations=true]_&]:motion-safe:transition-[translate,width,box-shadow] [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-motion",
+                        side === "left"
+                          ? "left-0 group-data-[collapsible=offcanvas]:-translate-x-full"
+                          : "right-0 group-data-[collapsible=offcanvas]:translate-x-full",
+                        // Adjust the padding for floating and inset variants.
+                        variant === "floating" || variant === "inset"
+                          ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]"
+                          : "group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[side=left]:border-r group-data-[side=right]:border-l",
+                        className,
+                      )
+                }
+                data-slot={isMobile ? undefined : "sidebar-container"}
+                inert={(!isMobile && offcanvasHidden) || undefined}
+                {...props}
+              >
+                <div
+                  className={
+                    isMobile
+                      ? "contents"
+                      : "flex h-full w-full flex-col bg-sidebar surface-grain group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:shadow-sm/5"
+                  }
+                  data-sidebar={isMobile ? undefined : "sidebar"}
+                  data-slot={isMobile ? undefined : "sidebar-inner"}
+                >
+                  {children}
+                </div>
+              </div>
+            </React.Activity>
+          </SheetPopup>
+        </Sheet>
       </div>
     </SidebarInstanceContext>
   );

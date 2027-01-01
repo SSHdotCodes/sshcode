@@ -1,6 +1,7 @@
 "use client";
 
 import { ArrowDownIcon, ArrowUpIcon, PencilIcon, PlusIcon, StarIcon, XIcon } from "lucide-react";
+import * as Equal from "effect/Equal";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ProviderDriverKind,
@@ -21,6 +22,8 @@ import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { CustomModelEditor } from "./CustomModelEditor";
+import type { KeptModelEdit } from "./customModelEditor.logic";
+import { useRefusedText } from "./refusedSettings";
 
 /**
  * Placeholder text for the "add a custom model" input, keyed by driver
@@ -112,6 +115,8 @@ export function nextHiddenModelsForBulkToggle(
 }
 
 interface ProviderModelsSectionProps {
+  /** Tells this provider on this computer from others, for text kept after a failed save. */
+  readonly draftKey?: string;
   /** Identifier used to namespace input ids within the DOM. */
   readonly instanceId: ProviderInstanceId;
   /**
@@ -143,7 +148,9 @@ interface ProviderModelsSectionProps {
    * write to the correct storage (legacy `settings.providers[kind]` vs.
    * `providerInstances[id].config`).
    */
-  readonly onChange: (next: ReadonlyArray<CustomModelDefinition>) => void;
+  readonly onChange: (
+    next: ReadonlyArray<CustomModelDefinition>,
+  ) => void | boolean | Promise<void | boolean>;
   readonly onHiddenModelsChange: (
     next: ReadonlyArray<string>,
     affectedModels?: ReadonlyArray<string>,
@@ -166,6 +173,7 @@ interface ProviderModelsSectionProps {
  */
 export function ProviderModelsSection({
   instanceId,
+  draftKey = instanceId,
   driverKind,
   models,
   customModels,
@@ -181,11 +189,43 @@ export function ProviderModelsSection({
   onModelOrderChange,
 }: ProviderModelsSectionProps) {
   const [input, setInput] = useState("");
+  const [saving, setSaving] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   // Slug of the custom model whose inline editor is open, if any.
   const [editingSlug, setEditingSlug] = useState<string | null>(null);
+  // A dropped connection takes this page away before the save fails, so what was typed is kept
+  // by Settings and opens its form again.
+  const [keptSlug, setKeptSlug, keepSlug] = useRefusedText(`${draftKey}-new-model`);
+  const [keptEdit, setKeptEdit, keepEdit] = useRefusedText(`${draftKey}-edited-model`);
+  const [reopened, setReopened] = useState<{ slug: string | null; edit: string | null }>({
+    slug: null,
+    edit: null,
+  });
+  const keptModel = useMemo(
+    () => (keptEdit === null ? null : (JSON.parse(keptEdit) as KeptModelEdit)),
+    [keptEdit],
+  );
+  if (reopened.slug !== keptSlug || reopened.edit !== keptEdit) {
+    setReopened({ slug: keptSlug, edit: keptEdit });
+    if (keptSlug !== null && keptSlug !== reopened.slug) {
+      setInput(keptSlug);
+      setIsAdding(true);
+    }
+    if (keptModel !== null && keptEdit !== reopened.edit) setEditingSlug(keptModel.next.slug);
+  }
+  const slugArrived = keptSlug !== null && customModels.some((entry) => entry.slug === keptSlug);
+  const editArrived =
+    keptModel !== null && customModels.some((entry) => Equal.equals(entry, keptModel.next));
+  useEffect(() => {
+    if (slugArrived) {
+      setKeptSlug(null);
+      setInput("");
+      setIsAdding(false);
+    }
+    if (editArrived) setKeptEdit(null);
+  }, [slugArrived, editArrived, setKeptSlug, setKeptEdit]);
   const listRef = useRef<HTMLDivElement>(null);
   // Slug of a just-added custom model, scrolled into view once its row exists.
   const scrollToSlugRef = useRef<string | null>(null);
@@ -213,6 +253,7 @@ export function ProviderModelsSection({
   const visibleModels = isFiltering
     ? displayModels.filter(
         (model) =>
+          (saving && model.slug === editingSlug) ||
           model.name.toLowerCase().includes(normalizedFilter) ||
           model.slug.toLowerCase().includes(normalizedFilter),
       )
@@ -231,8 +272,19 @@ export function ProviderModelsSection({
     row.scrollIntoView({ block: "nearest" });
   }, [displayModels]);
 
-  const handleAdd = () => {
-    if (!canManageCustomModels || driverKind === "antigravity") return;
+  // The list can show an optimistic update before the computer confirms it. Keep the editor
+  // and its draft mounted until the save has an answer. Every save writes the whole list, so
+  // other changes to custom models wait for it; a computer that sleeps can take a minute.
+  const saveModels = async (next: ReadonlyArray<CustomModelDefinition>) => {
+    if (saving) return false;
+    setSaving(true);
+    // Not `try/finally`: the React Compiler would skip the whole list.
+    const saved = await Promise.resolve(onChange(next)).finally(() => setSaving(false));
+    return saved !== false;
+  };
+
+  const handleAdd = async () => {
+    if (saving || !canManageCustomModels || driverKind === "antigravity") return;
     const normalized = normalizeCustomModelSlug(input);
     if (!normalized) {
       setError("Enter a model slug.");
@@ -255,13 +307,23 @@ export function ProviderModelsSection({
     // which is also what lets the pending scroll target resolve and clear.
     scrollToSlugRef.current = normalized;
     setFilter("");
-    onChange([...customModels, { slug: normalized, name: normalized, capabilities: null }]);
+    const answer = saveModels([
+      ...customModels,
+      { slug: normalized, name: normalized, capabilities: null },
+    ]);
+    void keepSlug(normalized, answer);
+    const saved = await answer;
+    if (!saved) {
+      scrollToSlugRef.current = null;
+      return;
+    }
     setInput("");
     setError(null);
     setIsAdding(false);
   };
 
   const cancelAdd = () => {
+    setKeptSlug(null);
     setInput("");
     setError(null);
     setIsAdding(false);
@@ -276,10 +338,16 @@ export function ProviderModelsSection({
     setError(null);
   };
 
-  const handleSaveEdit = (next: CustomModelDefinition) => {
+  const handleSaveEdit = async (next: CustomModelDefinition) => {
     if (!canManageCustomModels) return;
-    onChange(customModels.map((entry) => (entry.slug === next.slug ? next : entry)));
-    setEditingSlug(null);
+    const before = customModels.find((entry) => entry.slug === next.slug);
+    if (!before) return;
+    const answer = saveModels(
+      customModels.map((entry) => (entry.slug === next.slug ? next : entry)),
+    );
+    void keepEdit(JSON.stringify({ before, next } satisfies KeptModelEdit), answer);
+    const saved = await answer;
+    if (saved) setEditingSlug(null);
   };
 
   const setHidden = (slug: string, hidden: boolean) => {
@@ -394,7 +462,7 @@ export function ProviderModelsSection({
                 <Button
                   size="icon-micro"
                   variant="ghost-muted"
-                  disabled={!canManageCustomModels}
+                  disabled={!canManageCustomModels || saving}
                   aria-label={`Edit ${model.slug}`}
                   onClick={() => {
                     if (!canManageCustomModels) return;
@@ -413,7 +481,7 @@ export function ProviderModelsSection({
                 <Button
                   size="icon-micro"
                   variant="ghost-muted"
-                  disabled={!canManageCustomModels}
+                  disabled={!canManageCustomModels || saving}
                   aria-label={`Remove ${model.slug}`}
                   onClick={() => handleRemove(model.slug)}
                 />
@@ -554,6 +622,7 @@ export function ProviderModelsSection({
             size="xs"
             variant="ghost-muted"
             className="ml-auto"
+            disabled={saving}
             onClick={() => setIsAdding(true)}
           >
             <PlusIcon className="size-3" />
@@ -591,15 +660,22 @@ export function ProviderModelsSection({
                 : null}
               {renderRow(model)}
               {editingEntry ? (
-                <CustomModelEditor
-                  key={`${instanceId}:${model.slug}:editor`}
-                  instanceId={instanceId}
-                  driverKind={driverKind}
-                  entry={editingEntry}
-                  builtInModels={builtInModels}
-                  onSave={handleSaveEdit}
-                  onCancel={() => setEditingSlug(null)}
-                />
+                <div inert={saving}>
+                  <CustomModelEditor
+                    key={`${instanceId}:${model.slug}:editor`}
+                    instanceId={instanceId}
+                    driverKind={driverKind}
+                    entry={editingEntry}
+                    kept={keptModel?.next.slug === model.slug ? keptModel : null}
+                    saveConfirmed={editArrived && keptModel?.next.slug === model.slug}
+                    builtInModels={builtInModels}
+                    onSave={handleSaveEdit}
+                    onCancel={() => {
+                      setKeptEdit(null);
+                      setEditingSlug(null);
+                    }}
+                  />
+                </div>
               ) : null}
             </div>
           );
@@ -612,9 +688,11 @@ export function ProviderModelsSection({
             id={`provider-instance-${instanceId}-custom-model`}
             size="sm"
             autoFocus
+            readOnly={saving}
             value={input}
             onChange={(event) => {
               setInput(event.target.value);
+              setKeptSlug(null);
               if (error) setError(null);
             }}
             onKeyDown={(event) => {
@@ -631,7 +709,7 @@ export function ProviderModelsSection({
             spellCheck={false}
           />
           <div className="flex shrink-0 gap-2">
-            <Button size="sm" variant="outline" onClick={handleAdd}>
+            <Button size="sm" variant="outline" disabled={saving} onClick={handleAdd}>
               Add
             </Button>
             <Button size="sm" variant="ghost" onClick={cancelAdd}>

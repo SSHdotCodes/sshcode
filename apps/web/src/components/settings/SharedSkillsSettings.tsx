@@ -1,9 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
   ServerProvider,
@@ -19,6 +14,7 @@ import { ensureLocalApi } from "../../localApi";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 import { useSharedSkillsCatalog } from "../../state/useSharedSkills";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -40,12 +36,6 @@ import { useEnvironmentSettingsSave } from "./useEnvironmentSettingsSave";
 /** More rows than this start folded, so MCP servers and tools below stay within reach. */
 const SHOWN_SKILLS = 10;
 const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
-
-function commandError(result: AtomCommandResult<unknown, unknown>): string | null {
-  if (result._tag === "Success" || isAtomCommandInterrupted(result)) return null;
-  const cause = squashAtomCommandFailure(result);
-  return cause instanceof Error ? cause.message : "Could not update skills.";
-}
 
 interface SkillsProps {
   readonly environmentLabel: string | null;
@@ -111,12 +101,11 @@ function ComputerSkills({
     setError("");
     try {
       const result = await run({ environmentId, input });
-      const message = commandError(result);
-      if (message) {
-        setError(message);
-        return false;
-      }
-      return true;
+      if (result._tag === "Success") return true;
+      setError(
+        settingSaveFailure(result.cause) ?? "No reply. Check the skill list before trying again.",
+      );
+      return false;
     } finally {
       setRunning(false);
     }

@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import { beginAcpMockPrompt, makeQaDelays } from "./acpMockCancellationState.ts";
+import { qaActionPrompt } from "./qaFixture.ts";
 
 const mockAgentPath = NodePath.join(
   NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
@@ -14,6 +15,49 @@ const mockAgentPath = NodePath.join(
 );
 
 describe("acp-mock-agent", () => {
+  it("does not hold a queued message on an interrupted turn's gate (device day 11552)", () => {
+    const prompt = [
+      {
+        type: "text" as const,
+        text: [
+          "<user_request>",
+          "Context handoff (delta_since_target_last_seen):",
+          "[Historical user; user_message]",
+          "qa:hold wait-for-stop",
+          "[Historical assistant; run_interrupt_result; interrupted]",
+          "Run interrupted before provider start",
+          "",
+          "User message:",
+          "qa:hold next-gate",
+          "</user_request>",
+        ].join("\n"),
+      },
+    ];
+    expect(qaActionPrompt(prompt)).toEqual([
+      { type: "text", text: "<user_request>\nqa:hold next-gate\n</user_request>" },
+    ]);
+    expect(qaActionPrompt([{ type: "text", text: "qa:hold now" }])).toEqual([
+      { type: "text", text: "qa:hold now" },
+    ]);
+  });
+
+  it("does not hold again when a restart repeats the cut request", () => {
+    const text = [
+      "<user_request>",
+      "This request may not have reached you. If it is in your chat already, don't start it again.",
+      "Work on it. qa:hold gate",
+      "",
+      "SSHCode restarted and cut your last turn short. Continue the task from where it stopped.",
+      "</user_request>",
+    ].join("\n");
+    expect(qaActionPrompt([{ type: "text", text }])).toEqual([
+      {
+        type: "text",
+        text: "<user_request>\nSSHCode restarted and cut your last turn short. Continue the task from where it stopped.\n</user_request>",
+      },
+    ]);
+  });
+
   it.effect("wakes only the stopped QA turn and starts the next one with a clean delay", () =>
     Effect.gen(function* () {
       const cancelled = new Set<string>();

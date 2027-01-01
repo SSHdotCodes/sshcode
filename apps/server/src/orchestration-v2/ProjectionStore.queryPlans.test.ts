@@ -251,16 +251,6 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
   },
   {
-    name: "phone alerts look up the latest run and recent user messages without scanning history",
-    capture: ({ store, now }) => store.getPhoneAlertBaseline(now),
-    selectStatement: (q) => q.includes("END AS phase"),
-    requiredPlans: [
-      /SEARCH latest USING (?:COVERING )?INDEX orchestration_v2_projection_runs_thread_ordinal_idx/,
-      /SEARCH message USING (?:COVERING )?INDEX orchestration_v2_projection_messages_latest_user_authored_idx/,
-      /orchestration_v2_pending_secret_requests_thread_idx/,
-    ],
-  },
-  {
     name: "chat list: getShellSnapshot active preselect",
     capture: ({ store }) =>
       store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
@@ -545,6 +535,15 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
   })),
 
   // --- Recovery reads ---
+  {
+    name: "recovery: check delegated task status before reading past reports",
+    capture: ({ store, now }) => store.getIdleDelegatedTaskThreadIds(now),
+    selectStatement: (q) => q.includes("SELECT DISTINCT task.child_thread_id"),
+    requiredPlans: [
+      /SCAN task USING INDEX orchestration_v2_projection_subagents_thread_idx/,
+      /SEARCH run USING (?:COVERING )?INDEX .*\(thread_id=\?\)/,
+    ],
+  },
   {
     name: "recovery: getRecoveryThreadIds uses partial recovery indexes",
     capture: ({ store }) => store.getRecoveryThreadIds("runtime"),
@@ -845,11 +844,11 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
   },
   // --- Search backfill query ---
   {
-    name: "search backfill: CROSS JOIN walks messages in rowid order without temp B-tree sort",
+    name: "search backfill: walk messages in rowid order without scanning chats for every batch",
     capture: ({ sql }) => readSearchBackfillBatch(sql, 0),
     selectStatement: (q) => q.includes("FROM orchestration_v2_projection_messages m"),
     requiredPlans: [/SEARCH m USING INTEGER PRIMARY KEY \(rowid>\?\)/],
-    forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/],
+    forbiddenPlans: [/USE TEMP B-TREE FOR ORDER BY/, /BLOOM FILTER ON t /, /SCAN t\b/],
   },
 ];
 

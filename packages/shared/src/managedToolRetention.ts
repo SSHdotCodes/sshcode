@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as HostProcess from "./HostProcess.ts";
 import { compareSemverVersions } from "./semver.ts";
@@ -112,15 +113,24 @@ const safeDirectory = async (directory: string, expected: string) => {
 
 const io = <A>(run: () => Promise<A>) => Effect.tryPromise(run);
 
+/** The folders the installers fill before they publish a version; a server killed meanwhile leaves them. */
+const STAGING = /^\.(?:[\w.-]+-)?(?:install|staging)-[A-Za-z0-9]{6}$/u;
+/** Far longer than any install. Writing below such a folder does not renew its date. */
+const STAGING_GRACE_MS = 24 * 60 * 60_000;
+
 export interface ManagedToolPruneResult {
+  /** Old versions and abandoned installs that went, or would go in a dry run. */
   readonly candidates: ReadonlyArray<string>;
   readonly skippedInUse: ReadonlyArray<string>;
+  /** These could not be deleted. They never keep the others. */
+  readonly failed: ReadonlyArray<string>;
   readonly processScanFailed: boolean;
 }
 
 const nothingToPrune: ManagedToolPruneResult = {
   candidates: [],
   skippedInUse: [],
+  failed: [],
   processScanFailed: false,
 };
 
@@ -170,19 +180,27 @@ export const pruneManagedToolVersions = Effect.fn("pruneManagedToolVersions")(fu
   const root = yield* inspectRoot;
   if (root === null) return nothingToPrune;
   const versions = yield* io(() => NodeFSP.readdir(root));
+  const now = yield* Clock.currentTimeMillis;
   const completed = [];
+  const abandoned = [];
   for (const name of versions) {
-    if (!isVersion(name)) continue;
     const directory = NodePath.join(root, name);
+    if (STAGING.test(name)) {
+      const info = yield* io(() => safeDirectory(directory, directory)).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (info && now - info.mtimeMs >= STAGING_GRACE_MS) abandoned.push({ name, directory, info });
+      continue;
+    }
+    if (!isVersion(name)) continue;
     const info = yield* io(() => safeDirectory(directory, directory)).pipe(
       Effect.orElseSucceed(() => null),
     );
     if (info && (yield* input.completed(name, directory)))
       completed.push({ name, directory, info });
   }
-  if (!completed.some(({ name }) => name === input.current)) return nothingToPrune;
 
-  const others = completed
+  const others = (completed.some(({ name }) => name === input.current) ? completed : [])
     .filter(({ name }) => name !== input.current)
     .sort((a, b) =>
       input.compareVersions
@@ -190,18 +208,19 @@ export const pruneManagedToolVersions = Effect.fn("pruneManagedToolVersions")(fu
         : b.info.mtimeMs - a.info.mtimeMs || compareSemverVersions(b.name, a.name),
     );
   const rollback = others.find(({ name }) => name === input.rollback) ?? others[0];
-  const obsolete = others.filter(({ name }) => name !== rollback?.name);
+  const obsolete = [...abandoned, ...others.filter(({ name }) => name !== rollback?.name)];
   if (obsolete.length === 0) return nothingToPrune;
 
   const processes = yield* input.processes ?? scanManagedToolProcesses;
   if (processes === null) return { ...nothingToPrune, processScanFailed: true };
   const candidates: string[] = [];
   const skippedInUse: string[] = [];
+  const failed: string[] = [];
   for (const { name, directory, info } of obsolete) {
     if (
       processes.uses(directory) ||
       processes.uses(NodePath.join(tools, relative, name)) ||
-      (input.leased && (yield* input.leased(name)))
+      (input.leased && isVersion(name) && (yield* input.leased(name)))
     ) {
       skippedInUse.push(directory);
       continue;
@@ -211,9 +230,25 @@ export const pruneManagedToolVersions = Effect.fn("pruneManagedToolVersions")(fu
     const current = yield* io(() => safeDirectory(directory, directory)).pipe(
       Effect.orElseSucceed(() => null),
     );
-    if (current?.dev !== info.dev || current.ino !== info.ino) continue;
-    if (!input.dryRun) yield* io(() => NodeFSP.rm(directory, { recursive: true, force: true }));
-    candidates.push(directory);
+    // An installer can resume in the same directory during a slow process scan.
+    if (
+      current?.dev !== info.dev ||
+      current.ino !== info.ino ||
+      current.mtimeMs !== info.mtimeMs ||
+      current.ctimeMs !== info.ctimeMs
+    )
+      continue;
+    const removed =
+      input.dryRun === true ||
+      (yield* io(() => NodeFSP.rm(directory, { recursive: true, force: true })).pipe(
+        Effect.isSuccess,
+      ));
+    (removed ? candidates : failed).push(directory);
   }
-  return { candidates, skippedInUse, processScanFailed: false } satisfies ManagedToolPruneResult;
+  return {
+    candidates,
+    skippedInUse,
+    failed,
+    processScanFailed: false,
+  } satisfies ManagedToolPruneResult;
 });

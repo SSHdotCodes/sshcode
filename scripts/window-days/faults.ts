@@ -6,7 +6,8 @@ declare global {
     day: {
       reply: Reply;
       delayDispatch: boolean;
-      holdNext?: "answer" | "draft";
+      holdNext?: "answer" | "draft" | "undo-time";
+      oldReceipt?: boolean;
       releaseWrite?: () => void;
       dropDispatch: boolean;
       full: boolean;
@@ -70,6 +71,8 @@ export function installFaults(secondHost?: string) {
     return set.call(this, key, value);
   };
   window.WebSocket = class extends WebSocket {
+    oldEdits = sessionStorage.getItem("window-day:old-edits") === "1";
+    editRequests = new Set<string>();
     requests = new Set<string>();
     pending = new Map<string, Reply>();
     constructor(url: string | URL, protocols?: string | string[]) {
@@ -97,10 +100,23 @@ export function installFaults(secondHost?: string) {
             );
             return;
           }
+          // Earlier computers advertised no checked edits, and returned just a sequence.
+          if (this.oldEdits && event.data.includes('"checked')) {
+            const value = event.data
+              .replaceAll('"checkedEdits":true', '"checkedEdits":false')
+              .replaceAll('"checkedSettleUndo":true', '"checkedSettleUndo":false');
+            if (value !== event.data) Object.defineProperty(event, "data", { value });
+          }
           if (!this.requests.size) return;
           const message = JSON.parse(event.data);
           if (message._tag !== "Exit") return;
           const key = String(message.requestId);
+          if (this.editRequests.delete(key) && message.exit._tag === "Success") {
+            window.day.oldReceipt = true;
+            delete message.exit.value.archivedAt;
+            delete message.exit.value.settledAt;
+            Object.defineProperty(event, "data", { value: JSON.stringify(message) });
+          }
           const action = this.pending.get(key);
           if (!action) {
             this.requests.delete(key);
@@ -124,6 +140,16 @@ export function installFaults(secondHost?: string) {
     override send(data: Parameters<WebSocket["send"]>[0]) {
       if (typeof data === "string" && data.includes('"Request"')) {
         const request = JSON.parse(data);
+        if (this.oldEdits && request.tag === "orchestration.dispatchCommand") {
+          const edit = request.payload;
+          if (edit.type === "thread.archive" || edit.type === "thread.settle")
+            this.editRequests.add(String(request.id));
+          if (edit.expectedArchivedAt || edit.expectedSettledAt) {
+            delete edit.expectedArchivedAt;
+            delete edit.expectedSettledAt;
+            data = JSON.stringify(request);
+          }
+        }
         if (
           request.tag === "orchestration.dispatchCommand" ||
           request.tag === "scheduledTasks.upsert"
@@ -132,7 +158,10 @@ export function installFaults(secondHost?: string) {
         if (
           (request.payload?.type === "runtime-request.respond" &&
             window.day.holdNext === "answer") ||
-          (request.tag === "drafts.write" && window.day.holdNext === "draft")
+          (request.tag === "drafts.write" && window.day.holdNext === "draft") ||
+          (request.tag === "orchestration.getThreadShell" &&
+            window.day.oldReceipt &&
+            window.day.holdNext === "undo-time")
         ) {
           delete window.day.holdNext;
           window.day.releaseWrite = () => {

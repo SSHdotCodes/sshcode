@@ -44,14 +44,19 @@ child.on("error", error => { console.error(error.message); process.exitCode = 1;
 child.on("exit", code => { process.exitCode = code ?? 1; });
 `,
   );
+  // An agent can use this path from a clean shell. Both the launcher and its child
+  // need the desktop executable to run as Node even there.
+  const electron = process.versions.electron !== undefined;
   if (platform === "win32") {
-    const script = `@echo off\r\n"${node}" "${launcherPath}" %*\r\n`;
+    const mode = electron ? 'setlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n' : "";
+    const script = `@echo off\r\n${mode}"${node}" "${launcherPath}" %*\r\n`;
     yield* fs.writeFileString(path.join(shimDir, "agent-device.cmd"), script);
   } else {
     const command = [node, launcherPath]
       .map((value) => "'" + value.replaceAll("'", "'\"'\"'") + "'")
       .join(" ");
-    const script = `#!/bin/sh\nexec ${command} "$@"\n`;
+    const mode = electron ? "ELECTRON_RUN_AS_NODE=1 " : "";
+    const script = `#!/bin/sh\n${mode}exec ${command} "$@"\n`;
     const shimPath = path.join(shimDir, "agent-device");
     yield* fs.writeFileString(shimPath, script);
     yield* fs.chmod(shimPath, 0o755);

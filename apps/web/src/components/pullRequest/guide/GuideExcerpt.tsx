@@ -34,8 +34,7 @@ import {
 import type { PendingReviewComment } from "../pullRequestReviewStore";
 import {
   excerptExpansionOldContents,
-  excerptRows,
-  fileDiffRows,
+  fileDiffExcerpt,
   rowsToPatch,
 } from "@t3tools/client-runtime/review-guide-tour";
 import { GuideNoteMarker } from "./GuideNotes";
@@ -116,8 +115,7 @@ export function GuideExcerpt({
   const resolvedTheme = useResolvedTheme();
   const slice = useMemo(() => {
     if (file === null) return null;
-    const rows = fileDiffRows(file);
-    const shown = excerptRows(rows, excerpt);
+    const { rows: shown, total } = fileDiffExcerpt(file, excerpt);
     if (shown.length === 0) return null;
     const parsed = getRenderablePatch(
       rowsToPatch(excerpt.path, resolveFileDiffPreviousPath(file), shown),
@@ -130,7 +128,7 @@ export function GuideExcerpt({
       additions: new Set(shown.flatMap((row) => (row.newLine === null ? [] : [row.newLine]))),
       deletions: new Set(shown.flatMap((row) => (row.oldLine === null ? [] : [row.oldLine]))),
     };
-    return { fileDiff, rows: shown, shown: shown.length, total: rows.length, drawn };
+    return { fileDiff, rows: shown, shown: shown.length, total, drawn };
   }, [excerpt, file]);
 
   // The excerpt expands against an old side of its own: the file's real old side differs from

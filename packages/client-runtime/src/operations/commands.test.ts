@@ -132,12 +132,23 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseServerResolvedCommandContext?: boolean;
+  readonly checkedEdits?: boolean;
+  readonly archivedAt?: string;
+  readonly archiveReads?: ThreadId[];
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
-        return { sequence: input.commands.length };
+        return {
+          sequence: input.commands.length,
+          ...(input.archivedAt ? { archivedAt: input.archivedAt } : {}),
+        };
+      }),
+    [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: ({ threadId }: { threadId: ThreadId }) =>
+      Effect.sync(() => {
+        input.archiveReads?.push(threadId);
+        return { id: threadId, archivedAt: v2Now, settledAt: v2Now };
       }),
     [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (requestInput: {
       readonly threadId: ThreadId;
@@ -179,7 +190,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
       environment: {
         capabilities: {
           repositoryIdentity: true,
-          checkedEdits: true,
+          ...(input.checkedEdits === false ? {} : { checkedEdits: true }),
           ...(input.advertiseServerResolvedCommandContext === false
             ? {}
             : { serverResolvedCommandContext: true }),
@@ -272,6 +283,18 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
+  it.effect("sends the original title with an inline rename", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const input = { threadId: v2ThreadId, expectedTitle: "Plan", title: "Reviewed" };
+      yield* updateThreadMetadata(input).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(commands).toMatchObject([{ type: "thread.metadata.update", ...input }]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
   it.effect("scopes deleting and restoring to the archive the reader saw", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
@@ -287,6 +310,70 @@ describe("V2 environment commands", () => {
         { type: "thread.delete", threadId: v2ThreadId, expectedArchivedAt: v2Now },
         { type: "thread.unarchive", threadId: v2ThreadId, expectedArchivedAt: v2Now },
       ]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect("takes the archive time from the reply, reading it only for an older computer", () =>
+    Effect.gen(function* () {
+      const reads: ThreadId[] = [];
+      const original = "2026-01-01T10:00:00.000Z";
+      for (const archivedAt of [original, undefined]) {
+        const supervisor = yield* makeSupervisor({
+          commands: [],
+          projects: [],
+          archiveReads: reads,
+          ...(archivedAt ? { archivedAt } : {}),
+        });
+        const result = yield* archiveThread({ threadId: v2ThreadId }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        );
+        expect(result.archivedAt).toBe(archivedAt ?? DateTime.formatIso(v2Now));
+        expect(reads).toEqual(archivedAt ? [] : [v2ThreadId]);
+      }
+      // Older computers without checkedEdits still need the archive and settle times for client-side legacy checks.
+      const legacyReads: ThreadId[] = [];
+      const legacy = yield* makeSupervisor({
+        commands: [],
+        projects: [],
+        checkedEdits: false,
+        archiveReads: legacyReads,
+      });
+      const legacyArchived = yield* archiveThread({ threadId: v2ThreadId }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, legacy),
+      );
+      const legacySettled = yield* settleThread({ threadId: v2ThreadId }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, legacy),
+      );
+      expect(legacyArchived.archivedAt).toBe(DateTime.formatIso(v2Now));
+      expect(legacySettled.settledAt).toBe(DateTime.formatIso(v2Now));
+      expect(legacyReads).toEqual([v2ThreadId, v2ThreadId]);
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect.each([
+    ["drops during the follow-up read", () => Effect.fail(socketClosed())],
+    // What a server from before that request answers.
+    ["cannot read one chat", () => Effect.die("Unknown request tag: orchestration.getThreadShell")],
+  ] as const)("keeps a confirmed archive when the older computer %s", ([, getThreadShell]) =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...session,
+          client: {
+            ...session.client,
+            [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: getThreadShell,
+          },
+        }),
+      );
+      const result = yield* archiveThread({ threadId: v2ThreadId }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      );
+      expect(result).toEqual({ sequence: 1 });
+      expect(commands).toHaveLength(1);
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
@@ -1189,6 +1276,47 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
+  it.effect("confirming Stop all background work cannot interrupt a new reply", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const projection: OrchestrationV2ThreadProjection = {
+        ...v2Projection,
+        runs: [
+          {
+            id: RunId.make("new-reply"),
+            threadId: v2ThreadId,
+            ordinal: 2,
+            providerInstanceId: v2Projection.thread.providerInstanceId,
+            modelSelection: v2Projection.thread.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("new-message"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: v2Now,
+            startedAt: v2Now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        ],
+      };
+      const supervisor = yield* makeSupervisor({ commands, projects: [], projection });
+      const result = yield* interruptThreadTurn({
+        threadId: v2ThreadId,
+        backgroundOnly: true,
+      }).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.result,
+      );
+      expect(commands).toEqual([]);
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { message: expect.stringContaining("reply") },
+      });
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
   it.effect.each(["cancelled", "queued", "subagent"] as const)(
     "stops background work with a %s follow-up or child",
     (scenario) =>
@@ -1654,10 +1782,11 @@ describe("V2 environment commands", () => {
       const dispatched: OrchestrationV2Command[] = [];
       const supervisor = yield* makeSupervisor({ commands: dispatched, projects: [] });
 
-      yield* settleThread({
+      const confirmation = yield* settleThread({
         commandId: CommandId.make("settle-command"),
         threadId: ThreadId.make("thread-1"),
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(confirmation.settledAt).toBe(DateTime.formatIso(v2Now));
       yield* unsettleThread({
         commandId: CommandId.make("unsettle-command"),
         threadId: ThreadId.make("thread-1"),
@@ -1667,6 +1796,7 @@ describe("V2 environment commands", () => {
         commandId: CommandId.make("undo-settle-command"),
         threadId: ThreadId.make("thread-1"),
         reason: "user",
+        expectedSettledAt: DateTime.formatIso(v2Now),
         unsettledAt: "2026-01-01T00:00:00.000Z",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
@@ -1687,6 +1817,7 @@ describe("V2 environment commands", () => {
           commandId: "undo-settle-command",
           threadId: "thread-1",
           reason: "user",
+          expectedSettledAt: v2Now,
           unsettledAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
         },
       ]);

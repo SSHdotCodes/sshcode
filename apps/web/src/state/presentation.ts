@@ -7,7 +7,7 @@ import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
 } from "@t3tools/client-runtime/state/presentation";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2PendingBackgroundTask } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -34,6 +34,14 @@ export const environmentSummaries = createEnvironmentSummaryAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   presentationAtom: environmentPresentations.presentationAtom,
 });
+
+const noRemoteWork = Atom.make(undefined);
+export function useBackgroundComputerPhases(
+  tasks: readonly OrchestrationV2PendingBackgroundTask[],
+) {
+  const remote = tasks.some((task) => task.kind === "subagent" && task.remoteEnvironmentId);
+  return useAtomValue(remote ? environmentSummaries.shownPhasesAtom : noRemoteWork);
+}
 
 const EMPTY_ENVIRONMENT_PRESENTATION_ATOM = Atom.make<EnvironmentPresentation | null>(null).pipe(
   Atom.withLabel("web-environment-presentation:empty"),

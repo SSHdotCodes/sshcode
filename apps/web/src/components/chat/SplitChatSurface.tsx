@@ -13,6 +13,7 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { SidebarInset } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useElementState } from "../../hooks/useElementState";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "../../rightPanelLayout";
@@ -245,6 +246,10 @@ function SplitPaneControls(props: { overlap: SplitHeaderOverlap; onClose: () => 
   );
 }
 
+/** Marks where a chat dragged from the sidebar would open. */
+const SPLIT_DROP_MARK =
+  "before:pointer-events-none before:absolute before:inset-0 before:z-40 before:hidden before:bg-primary/6 before:ring-2 before:ring-inset before:ring-primary/60 data-[thread-context-over=split]:before:block";
+
 /** A new chat being prepared runs like the other pane of a split: it takes no keys or focus. */
 const WARMING_UP_PANE = { focused: false, splitShown: false, dock: null, controls: null };
 
@@ -282,16 +287,24 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
   const container = useRef<HTMLDivElement>(null);
   const divider = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<SplitLayoutResolution>({ kind: "collapsed" });
-  const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  const [dock, setDock] = useElementState<HTMLDivElement>();
+  // A focused chat uses the same portal before, during and after a split.
+  // Returning a panel to the chat column would rebuild its tab and lose edits.
+  const singlePane = useMemo(
+    () => ({ focused: true, splitShown: false, dock, controls: null }),
+    [dock],
+  );
   const desktopSize = useMediaQuery("md");
   const dockOpen = useRightPanelStore(
-    (state) => remembered !== null && selectThreadRightPanelState(state.byThreadKey, active).isOpen,
-  );
-  const dockMaximized = useRightPanelStore(
-    (state) =>
-      dockOpen && selectThreadRightPanelState(state.byThreadKey, active).maximized === true,
+    (state) => selectThreadRightPanelState(state.byThreadKey, active ?? draftSession).isOpen,
   );
   const rightPanelIsSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  const dockMaximized = useRightPanelStore(
+    (state) =>
+      dockOpen &&
+      !rightPanelIsSheet &&
+      selectThreadRightPanelState(state.byThreadKey, active ?? draftSession).maximized === true,
+  );
   const rightPanelDocked = dockOpen && !rightPanelIsSheet;
   const shown = remembered !== null && layout.kind === "split" && desktopSize;
   const orientation = layout.kind === "split" ? layout.orientation : savedOrientation;
@@ -442,14 +455,14 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
     });
   });
   useEffect(() => {
-    const node = container.current;
+    const node = container.current?.parentElement;
     if (!node) return;
     const listener = (event: Event) => {
       if (threadContextDropKind(event.target) !== "split") return;
       const index = Number((event.target as Element).getAttribute("data-split-drop-index"));
       dropOnPane(index, (event as CustomEvent<ReadonlyArray<ScopedThreadRef>>).detail);
     };
-    // Drops are dispatched on the pane without bubbling; capture still passes the grid.
+    // Drops are dispatched on the pane without bubbling; capture still passes the row.
     node.addEventListener(THREAD_CONTEXT_DROP_EVENT, listener, true);
     return () => node.removeEventListener(THREAD_CONTEXT_DROP_EVENT, listener, true);
   }, [dropOnPane]);
@@ -469,13 +482,22 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
       {keepReadyDraft && cold && readyDraftId ? (
         <ReadyDraftWarmUp key={readyDraftId} onWarm={setWarm} />
       ) : null}
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+      {/* One chat takes a drop anywhere, on its side panel too; two chats each take their own. */}
+      <div
+        {...(!shown && target.kind === "server"
+          ? {
+              "data-split-drop-index": 0,
+              ...threadContextDropTargetProps("split", "Open in split view"),
+            }
+          : {})}
+        className={cn("relative flex min-h-0 min-w-0 flex-1 overflow-hidden", SPLIT_DROP_MARK)}
+      >
         <div
           ref={container}
           data-split-chat={shown ? orientation : undefined}
           className={cn(
             "relative grid min-h-0 min-w-0 flex-1 overflow-hidden",
-            dockMaximized && "hidden",
+            dockMaximized && remembered !== null && "hidden",
           )}
           style={{
             gridTemplateColumns:
@@ -501,7 +523,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                       warmingUp && "hidden",
                     )}
                   >
-                    <SplitChatPaneContext value={warmingUp ? WARMING_UP_PANE : null}>
+                    <SplitChatPaneContext value={warmingUp ? WARMING_UP_PANE : singlePane}>
                       <ChatPaneView target={viewTarget} redirectMissing={remembered === null} />
                     </SplitChatPaneContext>
                   </section>
@@ -555,16 +577,15 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                     shown && pane.kind === "server" ? scopedThreadKey(pane.threadRef) : undefined
                   }
                   data-split-pane-focused={shown ? focused : undefined}
-                  data-split-drop-index={index}
-                  {...(pane.kind === "server"
-                    ? threadContextDropTargetProps(
-                        "split",
-                        shown ? "Open in this pane" : "Open in split view",
-                      )
+                  {...(shown && pane.kind === "server"
+                    ? {
+                        "data-split-drop-index": index,
+                        ...threadContextDropTargetProps("split", "Open in this pane"),
+                      }
                     : {})}
                   className={cn(
                     "relative flex min-h-0 min-w-0 overflow-hidden",
-                    "before:pointer-events-none before:absolute before:inset-0 before:z-40 before:hidden before:bg-primary/6 before:ring-2 before:ring-inset before:ring-primary/60 data-[thread-context-over=split]:before:block",
+                    SPLIT_DROP_MARK,
                     // The focused pane renders the window's own buttons, which sit over the
                     // other pane's header when that one is at the window's edge.
                     shown &&
@@ -600,7 +621,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                     value={
                       remembered
                         ? { focused, splitShown: shown, dock, controls, splitMenuControl }
-                        : null
+                        : singlePane
                     }
                   >
                     <ChatPaneView target={viewTarget} redirectMissing={remembered === null} />
@@ -644,7 +665,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
         </div>
         <div
           ref={setDock}
-          className={cn("flex min-h-0 shrink-0", dockMaximized && "min-w-0 flex-1")}
+          className={cn("flex min-h-0 shrink-0", dockMaximized && "w-full min-w-0 empty:hidden")}
           data-split-chat-dock
         />
       </div>

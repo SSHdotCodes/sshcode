@@ -4,11 +4,12 @@ import {
   snoozeWakeLabel,
   type SnoozePreset,
 } from "@t3tools/client-runtime/state/thread-settled";
-import { calendarDaysUntil } from "@t3tools/shared/dayTime";
+import { calendarDaysUntil, localShortDateFormatter } from "@t3tools/shared/dayTime";
 
 import { formatShortTimestamp, parseTimestampDate } from "../timestampFormat";
 
 export { snoozeWakeLabel, type SnoozePreset };
+const wakeDate = localShortDateFormatter();
 
 function timeOfDayLabel(date: Date, timestampFormat: TimestampFormat): string {
   return formatShortTimestamp(date.toISOString(), timestampFormat);
@@ -48,6 +49,5 @@ export function snoozeWakeDescription(
   if (dayDelta === 1) return `tomorrow ${time}`;
   const weekday = wake.toLocaleDateString(undefined, { weekday: "short" });
   if (dayDelta < 7) return `${weekday} ${time}`;
-  const date = wake.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  return `${date}, ${time}`;
+  return `${wakeDate(wake, now.getFullYear())}, ${time}`;
 }

@@ -311,12 +311,14 @@ export const ChatHeader = memo(function ChatHeader({
         return;
       }
       if (resolution.action === "noop") return;
-      void renameOrOfferAgain(() =>
-        updateThreadMetadata({
-          environmentId: activeThreadEnvironmentId,
-          input: { threadId: activeThreadId, title: resolution.title },
-        }),
-      );
+      void renameOrOfferAgain(updateThreadMetadata, {
+        environmentId: activeThreadEnvironmentId,
+        input: {
+          threadId: activeThreadId,
+          title: resolution.title,
+          expectedTitle: renaming?.title ?? activeThreadTitle,
+        },
+      });
     },
     [activeThreadEnvironmentId, activeThreadId, activeThreadTitle, renaming, updateThreadMetadata],
   );

@@ -14,12 +14,10 @@ import {
 
 import { toastManager } from "../../ui/toast";
 import { readPullRequestListPreferences } from "../pullRequestListPreferences";
-import { useGuideRunStore, type GuideRunWatch } from "./guideRunStore";
+import { guideRunEnd, useGuideRunStore, type GuideRunWatch } from "./guideRunStore";
 
 /** How often a watched run is re-read. A run takes minutes, not seconds. */
 const RUN_POLL_MS = 5_000;
-/** A run never seen running after this long was dropped before the first read. */
-const UNSEEN_RUN_MS = 60_000;
 
 /**
  * Watches the guide runs this tab is waiting on and says when each ends, so the reader can leave
@@ -54,24 +52,15 @@ function GuideRunWatcher({ runKey, watch }: { runKey: string; watch: GuideRunWat
       sawRunning.current = true;
       return;
     }
-    const failure =
-      data.run?._tag === "Failed" && data.run.failedAt !== watch.previousFailedAt
-        ? data.run.detail
-        : null;
-    const written =
-      failure === null && data.guide !== null && data.guide.generatedAt !== watch.previousGuideAt;
-    // A read from before the run started says nothing yet; a run the server dropped, say on a
-    // restart, ends with nothing to say.
-    if (failure === null && !written) {
-      if (sawRunning.current || Date.now() - watch.since > UNSEEN_RUN_MS) {
-        useGuideRunStore.getState().settle(runKey);
-      }
-      return;
-    }
+    const end = guideRunEnd(data, watch, sawRunning.current, Date.now());
+    if (end === null) return;
     const store = useGuideRunStore.getState();
     store.settle(runKey);
+    if (end.kind === "unseen") return;
     const looking = document.visibilityState === "visible" && document.hasFocus();
-    if (looking && store.shownKey === runKey) return;
+    // The open guide shows how its run ended, except one that is just gone.
+    if (looking && store.shownKey === runKey && end.kind !== "dropped") return;
+    const failure = "detail" in end ? end.detail : null;
 
     const title = failure === null ? "Review guide ready" : "Review guide failed";
     const body = privateNameNow(

@@ -1999,21 +1999,37 @@ export const make = Effect.gen(function* () {
               ...document,
               decode: decodePullRequestSummariesJson,
             });
+      // One missing or unreadable pull request fails a whole batch, so each is read on its own.
+      // A host that stayed silent, refused the account or ran out of quota can't tell us any more
+      // that way. After a server error, which a large document can cause, or a connection that
+      // broke, as after sleep, one read finds out.
+      const separately = Effect.succeed(new Map<number, GitHubPullRequestSummary>());
+      const unlessHostIsDown =
+        (oneRead: typeof batched) =>
+        (error: GitHubPullRequestApiError): typeof batched => {
+          switch (error._tag) {
+            case "GitHubApiRequestError":
+              return Cause.isTimeoutError(error.cause) ? Effect.fail(error) : oneRead;
+            case "GitHubApiAuthenticationError":
+            case "GitHubApiRateLimitError":
+            case "SourceControlRateLimitPausedError":
+              return Effect.fail(error);
+            case "GitHubApiResponseError":
+              return error.status >= 500 ? oneRead : separately;
+            default:
+              return separately;
+          }
+        };
+      const [probe] = batchable;
+      const readOne =
+        probe === undefined
+          ? separately
+          : viewPullRequestSummary(probe.request).pipe(
+              Effect.map((summary) => new Map([[0, summary]])),
+              Effect.catch((error) => unlessHostIsDown(Effect.fail(error))(error)),
+            );
       return batched.pipe(
-        // A GraphQL error anywhere fails the whole document — one repository gone or out of
-        // reach — so a batch that could not be read leaves every entry to its own read. A paused
-        // budget is the exception: reading one at a time would only spend what is being saved.
-        Effect.catchCauseIf(
-          (cause) =>
-            !Cause.hasInterruptsOnly(cause) &&
-            !Cause.findErrorOption(cause).pipe(
-              Option.exists((error) => error._tag === "SourceControlRateLimitPausedError"),
-            ),
-          (cause) =>
-            Effect.logDebug("batched pull request summary read failed", { cause }).pipe(
-              Effect.as(new Map<number, GitHubPullRequestSummary>()),
-            ),
-        ),
+        Effect.catch(unlessHostIsDown(readOne)),
         Effect.flatMap((summaries) => {
           const unanswered = entries.filter((entry) => {
             const summary = summaries.get(batchable.indexOf(entry));
@@ -2568,7 +2584,20 @@ export const make = Effect.gen(function* () {
         let cursor: string | null = null;
         let page = 0;
         do {
-          const read: GitHubReviewThreadPage = yield* threadPage(cursor);
+          const result = yield* Effect.result(threadPage(cursor));
+          if (Result.isFailure(result)) {
+            const error = result.failure;
+            const unreadable =
+              error._tag === "GitHubApiRequestError" ||
+              error._tag === "GitHubPullRequestReadError" ||
+              (error._tag === "GitHubApiResponseError" && error.status >= 500);
+            if (page === 0 || !unreadable) return yield* error;
+            // Leave the cursor in place. The view can show what arrived and the
+            // watch must not advance past a gap. Don't ask the host for more pages.
+            dismissalCursor = null;
+            break;
+          }
+          const read: GitHubReviewThreadPage = result.success;
           // Read from the newest page back, and shown oldest first.
           entries.unshift(...read.threads);
           for (const login of read.botLogins) botLogins.add(login);

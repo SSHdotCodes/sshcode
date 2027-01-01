@@ -80,6 +80,8 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 import {
   ACTION_FAILURE_HINTS,
   ACTION_FAILURE_LABELS,
+  checkoutForDraft,
+  showQuestionDraftToast,
   usePullRequestDefaultMergeMethodResolver,
 } from "./usePullRequestActions";
 import {
@@ -1042,8 +1044,15 @@ export function PullRequestDetailPanel({
 
   const finishAction = async (
     action: PullRequestAction,
-    method?: PullRequestMergeMethod,
-    updateMethod?: PullRequestUpdateMethod,
+    {
+      method,
+      updateMethod,
+      commentPosted,
+    }: {
+      method?: PullRequestMergeMethod | undefined;
+      updateMethod?: PullRequestUpdateMethod | undefined;
+      commentPosted?: boolean;
+    },
   ) => {
     onActed?.(action, "sent");
     const isMerge = action === "merge" || action === "enable-auto-merge";
@@ -1073,21 +1082,22 @@ export function PullRequestDetailPanel({
       // branch policy forbids is refused at completion and nowhere earlier — Azure DevOps
       // publishes no per-strategy availability to hide the control with — so "action failed"
       // would leave the reader pressing the same button again.
-      const failure = squashAtomCommandFailure(result);
       // The hint stands for what was actually asked for: a reader who pressed Update branch is
       // told to check their access, not offered the merge commit they already chose.
       const hint =
         updateMethod === "rebase"
           ? UPDATE_BRANCH_REBASE_FAILURE_HINT
           : ACTION_FAILURE_HINTS[action];
-      toastManager.add({
-        type: "error",
-        title: ACTION_FAILURE_LABELS[action],
-        description: readableFailure(failure, hint),
-      });
+      const notice = refusedPostToast(ACTION_FAILURE_LABELS[action], result, hint);
+      toastManager.add(
+        commentPosted
+          ? { ...notice, title: `Comment posted on #${reference.number}. ${notice.title}` }
+          : notice,
+      );
       // A refused merge usually means the pull request is no longer what this page shows. Its
       // stack is left alone: where the host cannot be reached, a failed lookup hides "Merge".
-      if (isMerge || action === "approve-workflows") detailQuery.refresh();
+      if (commentPosted || notice.type === "warning") refreshDetail();
+      else if (isMerge || action === "approve-workflows") detailQuery.refresh();
       onActed?.(action, "failed");
       return false;
     }
@@ -1124,7 +1134,7 @@ export function PullRequestDetailPanel({
   ) => {
     if (!canWriteSourceControl || pendingAction !== null) return false;
     setPendingAction(action);
-    return finishAction(action, method, updateMethod);
+    return finishAction(action, { method, updateMethod });
   };
 
   const performCommentAction = async (body: string, action: "close" | "reopen") => {
@@ -1138,10 +1148,9 @@ export function PullRequestDetailPanel({
       toastManager.add(refusedPostToast("Could not post the comment", commentResult));
       return { commentPosted: false };
     }
-    const actionSucceeded = await finishAction(action);
-    // The comment is durable even if the state change was refused, so make it visible while the
-    // shared action failure explains why the pull request stayed where it was.
-    if (!actionSucceeded) refreshDetail();
+    // Retire the posted draft now. The action keeps its own pending state and may
+    // still be waiting when the reader returns to the page.
+    void finishAction(action, { commentPosted: true });
     return { commentPosted: true };
   };
 
@@ -1173,6 +1182,7 @@ export function PullRequestDetailPanel({
         type: "error",
         title: "The title could not be saved",
         description: readableFailure(failure, "The host refused the new title."),
+        data: { whenNamesHidden: { description: "Error details hidden." } },
       });
       return;
     }
@@ -1291,14 +1301,7 @@ export function PullRequestDetailPanel({
     if (!detail || handoff !== null) return;
     if (attachTarget !== null) {
       writeTaskToComposer(attachTarget, task);
-      toastManager.add({
-        type: "success",
-        title: "Added to the composer",
-        description:
-          task.prompt.length > 0
-            ? "The question is in the composer — read it over, then send."
-            : "The pull request is in the composer — type your question, then send.",
-      });
+      showQuestionDraftToast(task.prompt);
       return;
     }
     if (checkoutProjectId === undefined || checkoutRoot === null) return;
@@ -1330,16 +1333,7 @@ export function PullRequestDetailPanel({
       });
       return;
     }
-    toastManager.add({
-      type: "success",
-      title: "Asked in a chat",
-      // "Ask" leaves the composer empty on purpose, so saying the question is in it would send
-      // the reader looking for something that is not there. The chips are what landed.
-      description:
-        task.prompt.length > 0
-          ? "The question is in the composer — read it over, then send."
-          : "The pull request is in the composer — type your question, then send.",
-    });
+    showQuestionDraftToast(task.prompt);
   };
 
   // Every handoff works the same way: check the pull request out into its own worktree, open a
@@ -1406,6 +1400,7 @@ export function PullRequestDetailPanel({
       });
       return;
     }
+    const applyCheckout = checkoutForDraft(projectRef, opened);
     const prepared = await prepareThread.run({
       reference: handoffSummary.url,
       mode,
@@ -1419,27 +1414,20 @@ export function PullRequestDetailPanel({
       );
       return;
     }
-    // The same thread again, now that there is somewhere to point it at. A local checkout has
-    // no worktree of its own, so the thread runs where the repository already is.
-    const pointed = await newThread(projectRef, {
-      branch: prepared.value.branch,
-      worktreePath:
-        prepared.value.worktreePath ??
-        (acting === null && checkoutRoot !== project?.workspaceRoot ? checkoutRoot : null),
-      envMode: prepared.value.worktreePath === null ? "local" : "worktree",
-    }).then(
-      (session) => session !== null,
-      () => false,
-    );
-    if (!pointed) {
+    if (
+      !applyCheckout(
+        prepared.value,
+        acting === null && checkoutRoot !== project?.workspaceRoot ? checkoutRoot : null,
+      )
+    ) {
       setHandoff(null);
       // The checkout is on disk; only the thread failed to move onto it. Writing the task now
       // would send the agent at whatever the thread was already open on — which is the one
       // outcome worth stopping for, since it reads as success and is not.
       toastManager.update(toastId, {
         type: "error",
-        title: "Checked out, but the chat stayed where it was",
-        description: `The checkout is ready on \`${prepared.value.branch}\`. Point a chat at it from the branch picker, then ask again.`,
+        title: "Checked out, but the chat changed",
+        description: "Choose the checkout in the branch picker, then ask again.",
       });
       return;
     }
@@ -1472,7 +1460,7 @@ export function PullRequestDetailPanel({
         ? {
             type: "success",
             title: "Checkout ready",
-            description: "The task is in the composer — read it over, then send.",
+            description: "Review the task in the draft for this checkout, then send it.",
           }
         : OFF_HEAD_PULL_REQUEST_CHECKOUT_TOAST,
     );

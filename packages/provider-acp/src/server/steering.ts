@@ -33,7 +33,7 @@ export const steerAcpTurn = Effect.fn("steerAcpTurn")(function* (
   const result = yield* runtime
     .request("_session/steering", {
       sessionId,
-      prompt: [{ type: "text", text }],
+      prompt: [{ type: "text", text }, ...(input.images ?? [])],
       // The extension selects host-owned idle delivery per request, without
       // adding a separate initialize capability (claude-agent-acp#919).
       _meta: { steering: { idleBehavior: "promptRequired" } },

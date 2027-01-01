@@ -72,12 +72,19 @@ describe("add project shared logic", () => {
     for (const url of [
       "https://example.test/group/app.git",
       "ssh://git@example.test/group/app",
+      "git://example.test/pub/group/app.git",
+      "git+ssh://build@example.test:2222/team/app.git",
+      "ssh+git://example.test/team/app.git",
       "git@example.test:group/app.git",
+      "build-user@forge:team/app.git",
+      "team@ssh.example.test:v3/team/project/app",
     ]) {
       expect(normalizePastedCloneUrl(`  git clone ${url}  `)).toBe(url);
     }
     for (const other of [
       "git clone ./local",
+      "git clone --upload-pack=user@forge:app",
+      "git clone ./data@forge:app",
       "git clone --bare https://example.test/a",
       "git clone https://example.test/a dest",
       "git clone https://example.test/a&&more",

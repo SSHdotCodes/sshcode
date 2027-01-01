@@ -56,7 +56,7 @@ import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import { forkParked, forkParkedChore, forkParkedFiber } from "./serverActivation.ts";
-import { pruneLocalManagedTools } from "./provider/ManagedToolStartup.ts";
+import { logManagedToolPrune, pruneLocalManagedTools } from "./provider/ManagedToolStartup.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
@@ -622,11 +622,15 @@ const make = (options?: StartupOptions) =>
       const acpCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       yield* runStartupPhase(
         "tools.prune",
-        Effect.andThen(
+        Effect.all([
           acpCatalog.pruneManagedVersions(),
           pruneLocalManagedTools(serverConfig.baseDir),
-        ),
-      ).pipe(forkParkedChore);
+        ]).pipe(Effect.flatMap((results) => logManagedToolPrune(results.flat()))),
+      ).pipe(
+        // A version in use right after a start, or a look at the programs that failed, gets its turn.
+        Effect.repeat(Schedule.spaced("1 day")),
+        forkParkedChore,
+      );
       if (launcher.managed) {
         const path = yield* Path.Path;
         yield* runStartupPhase(
@@ -657,6 +661,10 @@ const make = (options?: StartupOptions) =>
         ),
         forkParkedChore,
       );
+      yield* runStartupPhase(
+        "orchestration-v2.replayed-history",
+        providerRuntimeRecovery.hideReplayedHistory,
+      ).pipe(forkParked);
       // Runs after activation: the status check fetches every enabled project's
       // remote, and awaiting it here held command readiness for that long.
       yield* runStartupPhase(

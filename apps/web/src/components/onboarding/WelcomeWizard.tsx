@@ -11,6 +11,7 @@ import type {
   ServerConfig,
   ServerProvider,
 } from "@t3tools/contracts";
+import { isUnanswered, isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
@@ -192,7 +193,7 @@ export function WelcomeWizard({
           if (importWarning) {
             toastManager.add({
               type: "warning",
-              title: "Some history was not imported",
+              title: "Check the imported chat history",
               description: importWarning,
               timeout: 0,
             });
@@ -1441,6 +1442,7 @@ function ImportStep({
   );
   const [addError, setAddError] = useState<{
     added: number;
+    unconfirmed: boolean;
     total: number;
     reason: string;
   } | null>(null);
@@ -1450,11 +1452,17 @@ function ImportStep({
     : addError === null
       ? ""
       : [
-          partial
-            ? `Could not add ${addError.total - addError.added} of ${addError.total} projects.`
-            : "Could not add the projects.",
-          hideNames ? "Check folder access and disk space, then try again." : addError.reason,
-        ].join(" ");
+          addError.unconfirmed
+            ? "The computer did not answer. Check the projects before trying again."
+            : partial
+              ? `Could not add ${addError.total - addError.added} of ${addError.total} projects.`
+              : "Could not add the projects.",
+          addError.reason && hideNames
+            ? "Check folder access and disk space, then try again."
+            : addError.reason,
+        ]
+          .filter(Boolean)
+          .join(" ");
 
   const finishAfterImport = () => {
     const projectRef = resolveOnboardingLandingProject(
@@ -1506,6 +1514,8 @@ function ImportStep({
     let skippedThreadCount = 0;
     let addedProjects = 0;
     let addFailure: unknown;
+    let projectUnconfirmed = false;
+    let historyUnconfirmed = false;
     const refreshEnvironments = new Set<EnvironmentId>();
     for (const candidate of selection) {
       const { environmentId } = candidate;
@@ -1556,8 +1566,9 @@ function ImportStep({
           return;
         }
         if (result._tag !== "Success") {
-          if (!isAtomCommandInterrupted(result)) {
-            addFailure = squashAtomCommandFailure(result);
+          if (isUnconfirmed(result)) projectUnconfirmed = true;
+          else addFailure = squashAtomCommandFailure(result);
+          if (!isUnanswered(result)) {
             projectAttempts.delete(candidate.key);
             refreshEnvironments.add(environmentId);
           }
@@ -1593,7 +1604,9 @@ function ImportStep({
           importedProjectsCount += 1;
           importedProjects.set(candidate.key, imported);
         }
-      } else if (!isAtomCommandInterrupted(threadImportResult)) {
+      } else if (isUnanswered(threadImportResult)) {
+        if (isUnconfirmed(threadImportResult)) historyUnconfirmed = true;
+      } else {
         projectAttempts.delete(candidate.key);
         refreshEnvironments.add(environmentId);
       }
@@ -1604,15 +1617,23 @@ function ImportStep({
     setIsImporting(false);
     importedThreadCountRef.current = importedThreadCount;
     if (importedProjectsCount < addedProjects) {
-      if (importedThreadCount > 0 && skippedThreadCount > 0) {
-        importWarningRef.current = `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "chat" : "chats"}. ${skippedThreadCount} ${skippedThreadCount === 1 ? "chat" : "chats"} could not be imported.`;
-      } else if (skippedThreadCount > 0) {
-        importWarningRef.current = `${skippedThreadCount} ${skippedThreadCount === 1 ? "chat could" : "chats could"} not be imported.`;
-      } else if (importedThreadCount > 0) {
-        importWarningRef.current = `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "chat" : "chats"}. Some chat history could not be imported.`;
-      } else {
-        importWarningRef.current = "Could not import chat history.";
-      }
+      const summary = [];
+      if (importedThreadCount > 0)
+        summary.push(
+          `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "chat" : "chats"}.`,
+        );
+      if (skippedThreadCount > 0)
+        summary.push(
+          `${skippedThreadCount} ${skippedThreadCount === 1 ? "chat" : "chats"} could not be imported.`,
+        );
+      if (historyUnconfirmed) summary.push("Could not confirm all chat imports.");
+      else if (!skippedThreadCount)
+        summary.push(
+          importedThreadCount
+            ? "Some chat history could not be imported."
+            : "Could not import chat history.",
+        );
+      importWarningRef.current = summary.join(" ");
     }
     // A folder that could not be added can only be retried here. History
     // skipped inside a project that did open still gets its own warning.
@@ -1620,7 +1641,8 @@ function ImportStep({
       setAddError({
         added: addedProjects,
         total: selection.length,
-        reason: addFailure instanceof Error ? addFailure.message : "The computer did not answer.",
+        unconfirmed: projectUnconfirmed,
+        reason: addFailure instanceof Error ? addFailure.message : "",
       });
       return;
     }

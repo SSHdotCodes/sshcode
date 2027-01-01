@@ -321,6 +321,8 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
     return null;
   }
 
+  // Normalizing an escape such as \.ts would turn it into an absolute path. Keep UNC paths.
+  if (trimmed[0] === "\\" && trimmed[1] !== "\\") return null;
   const authored = isWindowsAbsolutePath(trimmed) ? trimmed : trimmed.replaceAll("\\", "/");
   const candidate = withoutRangeEnd(authored);
   const hasPosition = POSITION_SUFFIX_PATTERN.test(candidate);

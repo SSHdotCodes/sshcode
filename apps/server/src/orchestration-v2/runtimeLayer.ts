@@ -44,6 +44,8 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CommandPolicy from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ClaudeTimers from "./ClaudeTimers.ts";
+import * as ClaudeTimerWorker from "./ClaudeTimerWorker.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -171,6 +173,8 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       layerProviderEventIngestorProvided,
       ProjectionStore.layer,
       SharedSkills.layer,
+      // The same instance as its worker's: what a process reports is what the worker sends.
+      ClaudeTimers.layer,
       // Keep-warm restores reopen idle chats with their turn's runtime policy.
       layerRuntimePolicyProvided,
     ),
@@ -265,6 +269,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       BackgroundCompactionService.layer,
+      ClaudeTimers.layer,
       layerCheckpointServiceProvided,
       CommandPolicy.layer,
       layerStores,
@@ -448,6 +453,7 @@ const layerSideChatServiceProvided = SideChatService.layer.pipe(
 
 export const layer = Layer.mergeAll(
   BackgroundCompactionService.layer,
+  EffectOutbox.layer,
   layerEventSinkProvided,
   layerCommandOutputHubProvided,
   layerOrchestratorProvided,
@@ -524,6 +530,11 @@ export const layerProduction = Layer.mergeAll(
   ProviderRecentUseReactor.layer,
   layerAccountLoad,
   EventLogCompaction.layer,
+  ClaudeTimerWorker.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(ClaudeTimers.layer, ProjectionStore.layer, layerThreadManagementProvided),
+    ),
+  ),
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerThreadManagementProvided)),
   ),

@@ -22,6 +22,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import { OrchestratorProjectionError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -115,6 +116,7 @@ const callerScope: McpInvocationContext.McpInvocationScope = {
 };
 
 function makeHarness(options: {
+  readonly unreadable?: ThreadId;
   readonly parentShell?: OrchestrationV2ThreadShell;
   readonly childShell?: OrchestrationV2ThreadShell;
   readonly parentSubagents?: ReadonlyArray<OrchestrationV2Subagent>;
@@ -241,7 +243,16 @@ function makeHarness(options: {
       mayHaveThreadLink: () => Effect.succeed(false),
       getOwnSubagentIds: (id) => Effect.succeed(projectionFor(id).subagents),
       getThreadRecords: (id) => Effect.succeed(projectionFor(id)),
-      getProjectThreadRecords: ({ threadId }) => Effect.succeed(projectionFor(threadId)),
+      getProjectThreadRecords: ({ projectId, threadId }) =>
+        threadId === options.unreadable
+          ? Effect.fail(
+              new ThreadManagementService.ThreadManagementProjectionLoadError({
+                projectId,
+                threadId,
+                cause: new OrchestratorProjectionError({ threadId }),
+              }),
+            )
+          : Effect.succeed(projectionFor(threadId)),
       dispatch: (command) =>
         Effect.sync(() => {
           dispatched.push(command as unknown as OrchestrationV2Command);
@@ -394,14 +405,17 @@ describe("pending request tools fallback to owned subagents", () => {
         // Unrelated thread must never be found when threadId is omitted.
         assert.deepInclude(yield* runRead({ requestId: unrelatedReq }), {
           code: "invalid_request",
-          message: "The pending user-input request was not found.",
+          message: "No open question matches, so use a requestId from t3_pending_request_list.",
         });
         assert.deepInclude(
           yield* runRespond({
             requestId: unrelatedReq,
             answers: { q1: "Allow (Recommended)" },
           }),
-          { code: "invalid_request" },
+          {
+            code: "invalid_request",
+            message: "No open question matches, so use a requestId from t3_pending_request_list.",
+          },
         );
 
         // Explicit threadId pointing at parent must NOT silently redirect to child.
@@ -517,6 +531,24 @@ describe("pending request tools fallback to owned subagents", () => {
         );
         assert.equal(dispatched.length, 1);
       }),
+  );
+
+  it.effect("does not answer the other local child when a question lookup fails", () =>
+    Effect.gen(function* () {
+      const requestId = RuntimeRequestId.make("native-shared-req");
+      const { runRespond, dispatched } = makeHarness({
+        unreadable: childId,
+        parentSubagents: [childId, child2Id].map((id) =>
+          makeSubagent({ id: NodeId.make("task:" + id), childThreadId: id, status: "waiting" }),
+        ),
+        requestsByThread: new Map(
+          [childId, child2Id].map((id) => [id, [makePendingUserInput(id, requestId)]]),
+        ),
+      });
+      const result = yield* runRespond({ requestId, answers: { q1: "Go" } });
+      assert.deepEqual(dispatched, []);
+      assert.include(result && "message" in result ? result.message : "", "threadId");
+    }),
   );
 });
 

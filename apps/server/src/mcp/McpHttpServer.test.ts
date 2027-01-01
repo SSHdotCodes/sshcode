@@ -488,6 +488,35 @@ it.effect("rejects invalid snapshot options with the reason, before selecting a 
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { page: "as wide as its picture", pageWidth: 1280, clickAt: undefined },
+  { page: "wider than its picture", pageWidth: 1360, clickAt: "picture x/y × 1.0625" },
+  { page: "narrower than its picture", pageWidth: 390, clickAt: "picture x/y × 0.3047" },
+  { page: "from an older app", pageWidth: undefined, clickAt: undefined },
+])("says where to click on a page $page", ({ pageWidth, clickAt }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* serveSnapshots("mcp-picture-size-client", {
+        ...snapshotResult,
+        screenshot: {
+          ...snapshotResult.screenshot,
+          width: 1280,
+          height: 800,
+          ...(pageWidth === undefined ? {} : { pageWidth }),
+        },
+      });
+      const shown = yield* callSnapshot({ includeImage: true });
+      const { screenshot } = shown.structuredContent as {
+        readonly screenshot: { readonly clickAt?: string };
+      };
+      expect(screenshot.clickAt).toBe(clickAt);
+      expect(screenshot).not.toHaveProperty("pageWidth");
+      const saved = yield* callSnapshot({ save: true });
+      expect((saved.structuredContent as { readonly clickAt?: string }).clickAt).toBe(clickAt);
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("saves the snapshot PNG on request and reports its path", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1130,6 +1159,9 @@ it.effect("registers annotated tools and preserves authenticated request context
 
       const routedBeforeInvalid = routedRequests.length;
       for (const arguments_ of [
+        { action: "press", key: "Enter", locator: "text=Send" },
+        { action: "type", x: 50, y: 100, text: "hello" },
+        { action: "click", selector: "button", text: "Save" },
         { action: "type" },
         { action: "click", x: 10, y: 10, clickCount: 4 },
         { action: "select", locator: "aria-ref=field" },
@@ -1146,6 +1178,25 @@ it.effect("registers annotated tools and preserves authenticated request context
         expect(invalid.isError).toBe(true);
       }
       expect(routedRequests).toHaveLength(routedBeforeInvalid);
+      // Fields of other actions that hold nothing don't stop a call.
+      const filledIn = yield* server
+        .callTool({
+          name: "preview_act",
+          arguments: {
+            action: "click",
+            tabId: alternateTabId,
+            selector: "button",
+            text: "",
+            values: [],
+            modifiers: [],
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(filledIn.isError).not.toBe(true);
+      expect(routedRequests.length).toBeGreaterThan(routedBeforeInvalid);
 
       const snapshot = yield* server
         .callTool({

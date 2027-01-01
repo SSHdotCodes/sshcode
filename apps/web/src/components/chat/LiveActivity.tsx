@@ -3,6 +3,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode
 
 import { cn } from "../../lib/utils";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
+import { readNowSecond, subscribeNowSecond } from "../../hooks/useNowSecond";
 import { WorkLogRow } from "./WorkLog";
 
 export function ActivityShimmerOverlay({ children }: { children: ReactNode }) {
@@ -95,6 +96,27 @@ function ActivityElapsed({ elapsedMs, visible }: { elapsedMs: StatusClock; visib
       className="min-w-0 flex-1 truncate text-muted-foreground tabular-nums"
     />
   );
+}
+
+/** How long a tool has been running, once that is long enough to wonder. */
+export function ToolElapsed({
+  startedAtMs,
+  serverClockOffsetMs = 0,
+}: {
+  startedAtMs: number;
+  serverClockOffsetMs?: number;
+}) {
+  const text = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const show = (nowMs: number) => {
+      const seconds = Math.floor((nowMs + serverClockOffsetMs - startedAtMs) / 1_000);
+      if (text.current)
+        text.current.textContent = seconds >= 10 ? `· ${formatLiveElapsed(seconds)}` : "";
+    };
+    show(readNowSecond());
+    return subscribeNowSecond(show);
+  }, [startedAtMs, serverClockOffsetMs]);
+  return <span ref={text} aria-hidden className="shrink-0 text-muted-foreground tabular-nums" />;
 }
 
 export function LiveStatusRow({

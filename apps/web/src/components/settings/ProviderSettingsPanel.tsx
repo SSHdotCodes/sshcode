@@ -8,6 +8,10 @@ import {
 } from "@t3tools/contracts";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import { closeOnceSaved } from "../../lib/closeOnceSaved";
+import { keepTypedName } from "../../lib/renameFailedToast";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
   isAtomCommandInterrupted,
@@ -64,7 +68,7 @@ import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useEnvironmentSessionState } from "../../state/session";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { getRelativeTimeState } from "../../timestampFormat";
+import { formatDayAwareTimestamp, getRelativeTimeState } from "../../timestampFormat";
 import {
   ConnectionStatusDot,
   connectionPhaseDotClassName,
@@ -628,15 +632,14 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const lastUpdate = serverProviders
+  const finishedUpdates = serverProviders
     .filter(
       (provider) =>
         provider.enabled &&
         provider.updateState?.previousVersion &&
         provider.updateState.finishedAt,
     )
-    .sort((a, b) => b.updateState!.finishedAt!.localeCompare(a.updateState!.finishedAt!))[0];
-  const updateReceipt = lastUpdate?.updateState;
+    .sort((a, b) => b.updateState!.finishedAt!.localeCompare(a.updateState!.finishedAt!));
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider, {
     reportFailure: false,
   });
@@ -927,6 +930,46 @@ export function EnvironmentProviderSettings({
   const selectedRow =
     rows.find((row) => row.instanceId === selectedInstanceId) ??
     (targetInstanceMissing ? null : (rows[0] ?? null));
+  // The newest update stands above the list, the picked provider's own in its panel when that can
+  // still be undone. Accounts of one agent share its update, so they share the line too.
+  const lastUpdate = finishedUpdates[0];
+  const selectedUpdate = finishedUpdates.find(
+    (provider) =>
+      provider.instanceId === selectedRow?.instanceId &&
+      provider.updateState?.undoId &&
+      provider.updateState.undoId !== lastUpdate?.updateState?.undoId,
+  );
+  const updateNote = (
+    provider: (typeof serverProviders)[number] | undefined,
+    className?: string,
+  ) => {
+    const receipt = provider?.updateState;
+    if (!provider || !receipt?.message || !receipt.finishedAt) return null;
+    return (
+      <div
+        className={cn("flex min-w-0 items-center gap-2 text-xs text-muted-foreground", className)}
+        role="status"
+      >
+        <span className="min-w-0 break-words">
+          {receipt.message} ·{" "}
+          <time dateTime={receipt.finishedAt}>
+            {formatDayAwareTimestamp(receipt.finishedAt, settings.timestampFormat)}
+          </time>
+        </span>
+        {receipt.undoId && canManageProviders ? (
+          <Button
+            variant="ghost-muted"
+            size="xs"
+            disabled={updatingProviderInstanceIds.has(provider.instanceId)}
+            title={`Restore ${receipt.previousVersion}`}
+            onClick={() => void runProviderUpdate(provider, undefined, receipt.undoId)}
+          >
+            Undo
+          </Button>
+        ) : null}
+      </div>
+    );
+  };
 
   const updateProviderInstance = async (
     row: InstanceRow,
@@ -952,14 +995,34 @@ export function EnvironmentProviderSettings({
       ),
       patch,
     );
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: "Could not update provider instance",
-        description: error instanceof Error ? error.message : "The settings update failed.",
-      });
+    const name = next.displayName === row.instance.displayName ? undefined : next.displayName;
+    if (result._tag === "Failure" && name) {
+      const unconfirmed = isUnconfirmed(result);
+      const error = unconfirmed ? null : squashAtomCommandFailure(result);
+      const toastId = keepTypedName(
+        unconfirmed
+          ? "Check the provider name before trying again"
+          : "Could not update provider instance",
+        name,
+        "Provider name hidden.",
+        error instanceof Error ? error.message : undefined,
+      );
+      if (unconfirmed)
+        closeOnceSaved(
+          toastId,
+          serverEnvironment.settingsValueAtom(environmentId),
+          (saved) => saved?.providerInstances[row.instanceId]?.displayName === name,
+        );
+    } else {
+      toastCommandFailure(
+        result,
+        "Could not update provider instance",
+        next.config !== row.instance.config || next.environment !== row.instance.environment
+          ? { unconfirmed: "Check the provider settings before trying again." }
+          : undefined,
+      );
     }
+    return result._tag === "Success";
   };
 
   const deleteProviderInstance = async (row: InstanceRow) => {
@@ -967,19 +1030,22 @@ export function EnvironmentProviderSettings({
       operation: "remove",
       instanceId: row.instanceId,
     });
+    const agentId =
+      row.driver === ProviderDriverKind.make("acpRegistry") &&
+      providerConfigString(row.instance.config, "source") !== "local"
+        ? providerConfigString(row.instance.config, "agentId")
+        : null;
     if (updateResult._tag === "Failure") {
-      const error = squashAtomCommandFailure(updateResult);
-      toastManager.add({
-        type: "error",
-        title: "Could not delete provider instance",
-        description: error instanceof Error ? error.message : "The settings update failed.",
-      });
+      toastCommandFailure(
+        updateResult,
+        "Could not delete provider instance",
+        agentId !== null
+          ? { unconfirmed: "Check whether the provider was deleted. Its managed files may remain." }
+          : undefined,
+      );
       return;
     }
 
-    if (row.driver !== ProviderDriverKind.make("acpRegistry")) return;
-    if (providerConfigString(row.instance.config, "source") === "local") return;
-    const agentId = providerConfigString(row.instance.config, "agentId");
     if (agentId === null) return;
 
     // The server decides from its latest settings whether this was the last
@@ -989,7 +1055,11 @@ export function EnvironmentProviderSettings({
       environmentId,
       input: { agentId },
     });
-    if (uninstallResult._tag === "Failure" && !isAtomCommandInterrupted(uninstallResult)) {
+    if (isUnconfirmed(uninstallResult)) {
+      toastCommandFailure(uninstallResult, "Provider deleted, but managed files remain", {
+        unconfirmed: "Provider deleted. Its managed files may still be on the computer.",
+      });
+    } else if (uninstallResult._tag === "Failure") {
       const error = squashAtomCommandFailure(uninstallResult);
       toastManager.add({
         type: "warning",
@@ -1169,7 +1239,7 @@ export function EnvironmentProviderSettings({
             isDisabling &&
             textGenInstanceId === row.instanceId &&
             readEnvironmentScope(environmentId, AuthSettingsWriteScope);
-          updateProviderInstance(
+          return updateProviderInstance(
             row,
             next,
             shouldClearTextGen
@@ -1183,6 +1253,7 @@ export function EnvironmentProviderSettings({
         onDelete={
           mode === "editor" && !row.isDefault ? () => deleteProviderInstance(row) : undefined
         }
+        updateNote={mode === "editor" ? updateNote(selectedUpdate, "px-3 sm:px-4") : undefined}
         headerAction={
           mode === "editor" && row.isDefault && row.isDirty ? (
             <SettingResetButton
@@ -1304,33 +1375,7 @@ export function EnvironmentProviderSettings({
         {deviceTabs ? (
           <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">{deviceTabs}</div>
         ) : null}
-        {lastUpdate && updateReceipt?.message && updateReceipt.finishedAt ? (
-          <div
-            className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-xs text-muted-foreground sm:px-4"
-            role="status"
-          >
-            <span className="min-w-0 break-words">
-              {updateReceipt.message} ·{" "}
-              <time dateTime={updateReceipt.finishedAt}>
-                {new Date(updateReceipt.finishedAt).toLocaleTimeString(undefined, {
-                  hour: "numeric",
-                  minute: "2-digit",
-                })}
-              </time>
-            </span>
-            {updateReceipt.undoId && canManageProviders ? (
-              <Button
-                variant="ghost-muted"
-                size="xs"
-                disabled={updatingProviderInstanceIds.has(lastUpdate.instanceId)}
-                title={`Restore ${updateReceipt.previousVersion}`}
-                onClick={() => void runProviderUpdate(lastUpdate, undefined, updateReceipt.undoId)}
-              >
-                Undo
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
+        {updateNote(lastUpdate, "px-3 py-1.5 sm:px-4")}
         {readOnly ? (
           <SettingsGroup divided={false} className="overflow-hidden">
             <SettingsRow

@@ -5,6 +5,8 @@ import * as Fiber from "effect/Fiber";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { terminalRunRecord } from "../subagentRankings/recording.ts";
 import { projectThreadProjectionForWire } from "./WireProjection.ts";
+import { dispatchResult } from "./ThreadMessageIntake.ts";
+import { AUTO_TITLE_COMMAND_PREFIX } from "../sessionBoxes/boxNamerCache.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -70,6 +72,170 @@ const layerTest = Layer.mergeAll(
   ),
 );
 
+it.effect(
+  "a delayed rename or a retry after a lost reply cannot replace another window's title",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("two-windows");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create"),
+        threadId,
+        projectId: ProjectId.make("project:rename"),
+        title: "Draft",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const rename = (id: string, expectedTitle: string, title: string) =>
+        orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(id),
+          threadId,
+          expectedTitle,
+          title,
+        });
+      yield* rename("first", "Draft", "Plan");
+      yield* rename("same", "Draft", "Plan");
+      yield* rename("second", "Plan", "Reviewed");
+      const stale = yield* rename("retry", "Draft", "Plan").pipe(Effect.flip);
+      assert.match(userFacingDispatchErrorMessage(stale) ?? "", /renamed/);
+      assert.strictEqual((yield* store.getThread(threadId)).title, "Reviewed");
+      yield* rename("fresh", "Reviewed", "Final");
+      assert.strictEqual((yield* store.getThread(threadId)).title, "Final");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a generated title can never refuse a typed name, but the next explicit rename can", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("typed-title");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make("project"),
+      title: "New chat",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const edit = (id: string, title: string, expectedTitle?: string) =>
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(id),
+        threadId,
+        title,
+        expectedTitle,
+      });
+    const start = (id: string) =>
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(id),
+        threadId,
+        regenerateTitle: true,
+      });
+    const finish = (id: string) =>
+      orchestrator.dispatch({
+        type: "thread.title.regeneration.complete",
+        commandId: CommandId.make(id + ":title-complete"),
+        threadId,
+        requestId: CommandId.make(id),
+        title: "Generated " + id,
+      });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("initial"),
+      threadId,
+      messageId: MessageId.make("first-message"),
+      text: "Find the slow test",
+      titleSeed: "Find the slow test",
+      attachments: [],
+      modelSelection,
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    assert.equal((yield* store.getThread(threadId)).title, "Find the slow test");
+    yield* finish("initial");
+    yield* start("again");
+    yield* finish("again");
+    yield* start("requested");
+    yield* finish("requested");
+    yield* edit("typed", "Chosen", "New chat");
+    assert.equal((yield* store.getThread(threadId)).title, "Chosen");
+    yield* edit(AUTO_TITLE_COMMAND_PREFIX + "late", "Topic", "Generated requested").pipe(
+      Effect.flip,
+    );
+    assert.equal((yield* store.getThread(threadId)).title, "Chosen");
+    yield* start("pending");
+    yield* edit("agent", "Explicit");
+    yield* finish("pending");
+    const stale = yield* edit("retry", "Later", "Chosen").pipe(Effect.flip);
+    assert.match(userFacingDispatchErrorMessage(stale) ?? "", /renamed/);
+    assert.equal((yield* store.getThread(threadId)).title, "Explicit");
+    yield* edit(AUTO_TITLE_COMMAND_PREFIX + "topic", "Topic");
+    yield* edit("typed-again", "Final", "Explicit");
+    assert.equal((yield* store.getThread(threadId)).title, "Final");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("Undo cannot un-settle a chat settled again by another window", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("two-settles");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make("project"),
+      title: "Draft",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const first = { type: "thread.settle" as const, threadId, commandId: CommandId.make("first") };
+    yield* orchestrator.dispatch(first);
+    const expectedSettledAt = (yield* store.getThread(threadId)).settledAt!;
+    const undo = {
+      type: "thread.unsettle" as const,
+      threadId,
+      reason: "user" as const,
+      expectedSettledAt,
+    };
+    yield* orchestrator.dispatch({ ...undo, commandId: CommandId.make("restore") });
+    yield* TestClock.adjust("1 second");
+    yield* orchestrator.dispatch({ ...first, commandId: CommandId.make("second") });
+    const stale = yield* orchestrator
+      .dispatch({ ...undo, commandId: CommandId.make("late") })
+      .pipe(Effect.flip);
+    assert.match(userFacingDispatchErrorMessage(stale) ?? "", /changed/i);
+    assert.equal(
+      dispatchResult(first, yield* orchestrator.dispatch(first)).settledAt,
+      DateTime.formatIso(expectedSettledAt),
+    );
+    const current = (yield* store.getThread(threadId)).settledAt;
+    assert.isNotNull(current);
+    assert.notDeepEqual(current, expectedSettledAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect.each(["thread.delete", "thread.unarchive"] as const)(
   "a stale archive row cannot apply %s to the chat after it was restored",
   (type) =>
@@ -91,14 +257,19 @@ it.effect.each(["thread.delete", "thread.unarchive"] as const)(
         createdBy: "user",
         creationSource: "web",
       });
-      const archive = (id: string) =>
-        orchestrator.dispatch({
-          type: "thread.archive",
+      const archive = (id: string) => {
+        const command = {
+          type: "thread.archive" as const,
           threadId,
           commandId: CommandId.make(id),
-        });
-      yield* archive("first");
+        };
+        return orchestrator
+          .dispatch(command)
+          .pipe(Effect.map((result) => dispatchResult(command, result)));
+      };
+      const confirmation = yield* archive("first");
       const expectedArchivedAt = (yield* store.getThread(threadId)).archivedAt!;
+      assert.equal(confirmation.archivedAt, DateTime.formatIso(expectedArchivedAt));
       yield* orchestrator.dispatch({
         type: "thread.unarchive",
         threadId,
@@ -120,6 +291,8 @@ it.effect.each(["thread.delete", "thread.unarchive"] as const)(
       yield* TestClock.adjust("1 second");
       yield* archive("second");
       const current = (yield* store.getThread(threadId)).archivedAt!;
+      // A lost reply from the first archive must not give Undo the second archive's time.
+      assert.deepEqual(yield* archive("first"), confirmation);
       const refused = yield* orchestrator
         .dispatch({
           type,

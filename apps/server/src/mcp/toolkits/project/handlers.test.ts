@@ -223,6 +223,8 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
     } as OrchestrationV2ThreadShell;
     const named: Array<string> = [];
     const registered: Array<string> = [];
+    let failAfterCreate: false | "operation" | "refused" = false;
+    let registeredId: ProjectId | undefined;
     const createdProject = {
       id: createdProjectId,
       title: "Pinball Stats",
@@ -256,13 +258,26 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
         create: (input) =>
           Effect.sync(() => {
             registered.push(input.workspaceRoot);
+            registeredId = input.projectId;
             return { ...createdProject, id: input.projectId, workspaceRoot: input.workspaceRoot };
           }),
         update: ({ projectId, defaultModelSelection = null }) =>
-          Effect.succeed({ ...createdProject, id: projectId, defaultModelSelection }),
+          failAfterCreate === "operation"
+            ? Effect.fail(
+                new Project.ProjectOperationError({
+                  operation: "dispatch-project-command",
+                  projectId,
+                  cause: new Error("disk full"),
+                }),
+              )
+            : failAfterCreate === "refused"
+              ? Effect.fail(new Project.ProjectNotFoundError({ projectId }))
+              : Effect.succeed({ ...createdProject, id: projectId, defaultModelSelection }),
         getById: (projectId) =>
           Effect.succeed(
-            projectId === createdProjectId ? Option.some(createdProject) : Option.none(),
+            !failAfterCreate && projectId === createdProjectId
+              ? Option.some(createdProject)
+              : Option.none(),
           ),
       }),
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
@@ -337,6 +352,35 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
     expect(named).toEqual(["Pinball Stats", "Replay"]);
     yield* handle({ ...request, clientRequestId: "second" });
     expect(named).toEqual(["Pinball Stats", "Replay", "Replay"]);
+
+    // Neither a read after registration nor a second write can undo the create.
+    failAfterCreate = "operation";
+    const partial = yield* handle({
+      title: "Partial",
+      workspaceRoot: "/work/partial",
+      defaultModelSelection,
+    });
+    expect.soft(partial.at(-1)?.result).toMatchObject({
+      code: "orchestration_error",
+      message: expect.stringContaining(`Created ${registeredId}. Check the default model`),
+    });
+    failAfterCreate = "refused";
+    const modelRefused = yield* handle({
+      title: "ModelRefused",
+      workspaceRoot: "/work/model-refused",
+      defaultModelSelection,
+    });
+    expect.soft(modelRefused.at(-1)?.result).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringMatching(
+        new RegExp(`Created ${registeredId}.*not found.*t3_project_read`, "i"),
+      ),
+    });
+    failAfterCreate = "operation";
+    const vanished = yield* handle({ title: "Vanished" });
+    expect.soft(vanished.at(-1)?.result).toMatchObject({
+      message: expect.stringContaining(`Created ${createdProjectId}. Could not read it`),
+    });
   }),
 );
 

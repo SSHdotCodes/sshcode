@@ -35,9 +35,22 @@ beforeEach(async () => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   forgetKeptState(() => true);
   document.body.replaceChildren();
   vi.unstubAllGlobals();
+});
+
+it("adds the year to a note left open past midnight", async () => {
+  await act(() => root.render(null));
+  vi.useFakeTimers({ now: new Date(2026, 11, 31, 23, 59, 50) });
+  await memory("Original");
+  expect(host.textContent).toContain("Dec 25");
+  expect(host.textContent).not.toContain("Dec 25, 2026");
+  await act(() => {
+    vi.advanceTimersByTime(20_000);
+  });
+  expect(host.textContent).toContain("Dec 25, 2026");
 });
 
 const memory = (text: string | null, id = "bot") =>

@@ -345,6 +345,15 @@ describe("codexMessageResetAt", () => {
     );
   });
 
+  it("keeps the exact UTC retry second regardless of the local zone", () => {
+    const reset = (when: string) =>
+      codexMessageResetAt(`Try again at ${when} UTC.`, failedAt, dhaka);
+    expect(reset("2026-11-07 03:00:04")).toBe("2026-11-07T03:00:04.000Z");
+    expect(reset("2026-11-07 03:00:00")).toBeNull();
+    expect(reset("2026-11-06 23:59:59")).toBeNull();
+    expect(reset("2026-11-31 12:00:00")).toBeNull();
+  });
+
   it("dates today's form by when Codex failed, across local midnight", () => {
     expect(codexMessageResetAt("Try again at 11:59 PM.", at("2026-11-07T17:59:59Z"), dhaka)).toBe(
       "2026-11-07T18:00:00.000Z",

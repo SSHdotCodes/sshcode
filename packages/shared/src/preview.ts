@@ -63,6 +63,8 @@ function previewUrlProtocol(rawUrl: string): string | undefined {
 const SEARCH_URL = "https://duckduckgo.com/?q=";
 /** A bare host that is always an address: localhost, an IPv4 literal, or a bracketed IPv6 one. */
 const ADDRESS_HOST_PATTERN = /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[\da-f:.]+\])$/i;
+const BARE_VERSION_PATTERN =
+  /^(?:[a-z\d][a-z\d._-]*@v?)?\d+(?:\.\d+){1,2}(?:[-+][a-z\d-]+(?:\.\d+)*)?\.?$/i;
 const BARE_HOST_PORT_PATTERN = /^[^/?#:@]+:\d+(?:[/?#]|$)/;
 /**
  * Registered schemes that are never a bare host, so `ftp:21` or `tel:5551234`
@@ -117,14 +119,16 @@ export function resolveAddressBarInput(rawInput: string): string {
     const authority = trimmed.split(/[/?#]/, 1)[0] ?? "";
     const host = authority.replace(/^[^@]*@/, "").replace(/:\d+$/, "");
     const hasPort = host.length < authority.replace(/^[^@]*@/, "").length;
-    const isNumber = /^\d+(?:\.\d+){1,2}$/.test(host);
-    if (
-      hasPort ||
-      ADDRESS_HOST_PATTERN.test(host) ||
-      (!isNumber && /^[^.]+(?:\.[^.]+)+\.?$/.test(host))
-    ) {
+
+    if (hasPort || ADDRESS_HOST_PATTERN.test(host) || /^[^.]+(?:\.[^.]+)+\.?$/.test(host)) {
       try {
-        return normalizePreviewUrl(trimmed);
+        const url = normalizePreviewUrl(trimmed);
+        // A version can stand alone or follow a package name. Keep paths, queries and short private
+        // addresses (127.1, for example) out of search.
+        if (!BARE_VERSION_PATTERN.test(trimmed)) return url;
+        const { hostname } = new URL(url);
+        if (!trimmed.includes("@") && !hostname.startsWith("0.") && isPrivateNetworkHost(hostname))
+          return url;
       } catch {
         // Not a usable address after all; search for it.
       }

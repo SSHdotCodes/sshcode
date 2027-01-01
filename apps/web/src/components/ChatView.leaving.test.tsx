@@ -178,6 +178,7 @@ const sendContext = (prompt: string) => ({
   }),
   validateProviderInput: () => true,
   resetCursorState: () => {},
+  focus: () => {},
   focusAtEnd: () => {},
 });
 let root: Root;
@@ -496,7 +497,7 @@ it("switches a disconnected computer back on from its chat without offering to d
       enabled: false,
       target: { _tag: "BearerConnectionTarget", connectionId: "bearer:garden" },
     },
-    connection: { phase: "available", resting: false, error: null, traceId: null },
+    connection: { phase: "available", error: null, traceId: null },
     serverConfig: null,
   };
   await render();
@@ -528,7 +529,7 @@ it.each([
       enabled: true,
       target: { _tag: "BearerConnectionTarget", connectionId: "bearer:tower" },
     },
-    connection: { phase: "offline", resting: false, error: null, traceId: null },
+    connection: { phase: "offline", error: null, traceId: null },
     serverConfig: null,
   };
   await render();
@@ -613,7 +614,7 @@ it("lets the press that activates the window start a selection before refocusing
   const frame = () => act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
   await frame();
   const focus = vi.fn();
-  state.composer.composerRef.current = { ...sendContext(""), focusAtEnd: focus };
+  state.composer.composerRef.current = { ...sendContext(""), focus, focusAtEnd: focus };
   const output = document.body.appendChild(document.createElement("p"));
   output.textContent = "Select this";
   const press = (type: string) =>
@@ -640,12 +641,40 @@ it("lets the press that activates the window start a selection before refocusing
   }
 });
 
+it("comes back to the word selected in a kept chat", async () => {
+  const box = document.body.appendChild(document.createElement("textarea"));
+  box.value = "keep this sentence";
+  try {
+    await render();
+    const focus = () => box.focus();
+    state.composer.composerRef.current = {
+      ...sendContext(box.value),
+      focus,
+      focusAtEnd: () => {
+        focus();
+        box.setSelectionRange(box.value.length, box.value.length);
+      },
+    };
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    box.setSelectionRange(5, 9);
+    await render(true);
+    box.blur();
+    await render(false);
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    expect(document.activeElement).toBe(box);
+    box.setRangeText("the");
+    expect(box.value).toBe("keep the sentence");
+  } finally {
+    box.remove();
+  }
+});
+
 it("leaves the keyboard to a chat's name that a double click opened for editing", async () => {
   const focus = vi.fn();
   const title = document.body.appendChild(document.createElement("input"));
   title.dataset.chatTitleInput = "";
   await render();
-  state.composer.composerRef.current = { ...sendContext(""), focusAtEnd: focus };
+  state.composer.composerRef.current = { ...sendContext(""), focus, focusAtEnd: focus };
   const frame = () => act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
   await render(true);
   title.focus();

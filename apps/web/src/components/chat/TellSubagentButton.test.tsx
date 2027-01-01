@@ -135,3 +135,13 @@ it("a message sent again after a lost answer is the same message", async () => {
   await send();
   expect(sent()[3]).not.toEqual(sent()[0]);
 });
+
+it("warns before sending again when the subagent may already have the message", async () => {
+  await show(["one"], []);
+  await press("Message one");
+  await type("Check the report");
+  startTurn.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  await act(async () => box()!.form!.requestSubmit());
+  expect(box()?.value).toBe("Check the report");
+  expect(document.body.textContent).toContain("Check the subagent’s chat");
+});

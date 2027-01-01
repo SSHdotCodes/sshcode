@@ -45,7 +45,10 @@ export function SourceControlHostSettings({
         input: { patch: { sourceControlHosts: { [definition.kind]: fields } } },
       });
       if (result._tag === "Success") onSaved();
-      toastCommandFailure(result, `Could not save the ${definition.label} settings`);
+      toastCommandFailure(result, `Could not save the ${definition.label} settings`, {
+        unconfirmed: `Check the ${definition.label} settings before trying again.`,
+      });
+      return result._tag === "Success";
     } finally {
       setSaving(false);
     }
@@ -74,7 +77,7 @@ export function SourceControlHostSettings({
             Object.entries(fields).filter(([key, value]) => saved?.[key] !== value),
           );
           const cleared = Object.keys(saved ?? {}).filter((key) => !(key in fields));
-          void save({ ...changed, ...Object.fromEntries(cleared.map((key) => [key, ""])) });
+          return save({ ...changed, ...Object.fromEntries(cleared.map((key) => [key, ""])) });
         }}
       />
       {hasSaved ? (

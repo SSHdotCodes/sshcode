@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { formatOutOfCredit } from "@t3tools/client-runtime/providerHealth";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
+import { agentUsageLimits } from "./agentAnswers.ts";
 import { collectUsageLimits, UsageLimitsResult } from "./OrchestratorUsageLimits.ts";
 
 const decodeUsageLimits = Schema.decodeUnknownSync(UsageLimitsResult);
@@ -682,6 +683,50 @@ describe("usage limits report", () => {
       label: "Weekly Fable",
       unusedExpiresAt: "2026-11-10T14:00:00.000Z",
     });
+  });
+
+  it.each([{ refreshing: true }, { unavailable: { reason: "probeFailed" } }] as const)(
+    "a cached reading cannot predict exhaustion during a refresh or failure: %j",
+    (probe) => {
+      const result = collectUsageLimits(
+        [{ ...provider, usageLimits: { checkedAt, windows: [window], ...probe } }],
+        [],
+        now,
+        {},
+      );
+      const compact = agentUsageLimits(result).providers[0]!;
+      expect.soft(compact.stale || compact.unavailable !== undefined).toBe(true);
+      expect.soft(result.providers[0]?.windows[0]?.runOutInMinutes).toBeUndefined();
+      expect(compact.windows.join(" ")).not.toContain("runs out");
+    },
+  );
+
+  it("keeps near-100% usage warnings on a stale, refreshing, or failed reading while dropping only the forecast", () => {
+    const nearFull = { ...window, usedPercent: 98.5, limited: false, recentPercentPerHour: 13 };
+    const maxed = { ...window, usedPercent: 100, limited: true, recentPercentPerHour: 13 };
+    for (const variant of [
+      { checkedAt: "2026-11-10T10:00:00.000Z" }, // stale by age
+      { checkedAt, refreshing: true as const },
+      { checkedAt, unavailable: { reason: "probeFailed" as const } },
+    ]) {
+      const result = collectUsageLimits(
+        [
+          {
+            ...provider,
+            usageLimits: { ...variant, windows: [nearFull, maxed] },
+          },
+        ],
+        [],
+        now,
+        {},
+      );
+      const compact = agentUsageLimits(result).providers[0]!;
+      expect(result.providers[0]?.windows[0]?.runOutInMinutes).toBeUndefined();
+      expect(compact.windows[0]).toContain("98.5% used");
+      expect(compact.windows[0]).not.toContain("runs out");
+      expect(compact.windows[1]).toContain("100% used, limited");
+      expect(compact.windows[1]).not.toContain("runs out");
+    }
   });
 
   it("withholds pace figures while a probe is in progress or failed", () => {

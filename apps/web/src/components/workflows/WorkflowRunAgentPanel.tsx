@@ -22,6 +22,7 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
+import { reportWorkflowFailure } from "./workflowFailure";
 import { toastManager } from "../ui/toast";
 import { STATUS_DOT, ModelChip } from "./WorkflowStatus";
 import { useNow } from "./useNow";
@@ -176,15 +177,14 @@ function AgentDetail({
     setBusy(type === "stopAgent" ? "stop" : "retry");
     const result = await commands.mutate({ type, runId, threadId: agent.threadId });
     setBusy(null);
-    if (!result.ok && !result.interrupted) {
-      toastManager.add({
-        type: "error",
-        title:
-          type === "stopAgent"
-            ? `Couldn't stop ${agent.title}`
-            : `Couldn't start ${agent.title} again`,
-        description: result.message,
-      });
+    if (!result.ok) {
+      reportWorkflowFailure(
+        result,
+        type === "stopAgent"
+          ? `Couldn't stop ${agent.title}`
+          : `Couldn't start ${agent.title} again`,
+        type === "stopAgent" ? "Couldn't stop the agent" : "Couldn't start the agent again",
+      );
     }
   };
 

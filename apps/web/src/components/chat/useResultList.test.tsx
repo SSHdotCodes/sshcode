@@ -14,6 +14,23 @@ const ref = { environmentId: EnvironmentId.make("desk"), threadId: ThreadId.make
 
 it("comes back to the same row when older results arrive and earlier rows change height", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  let layout = () => {};
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly notify: ResizeObserverCallback) {}
+      observe(target: Element) {
+        layout = () =>
+          this.notify(
+            [{ target, contentRect: new DOMRect(0, 0, 480, 600) } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+      }
+      disconnect() {
+        layout = () => {};
+      }
+    },
+  );
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   const chosen = ThreadId.make("chosen");
@@ -40,6 +57,15 @@ it("comes back to the same row when older results arrive and earlier rows change
     await act(() => root.render(<List />));
     await act(() => root.render(<List before={6280} />));
     expect(host.querySelector("button")!.getBoundingClientRect().top).toBe(200);
+    // The browser replaces the estimated sizes of wrapped rows and open reports before paint.
+    const button = host.querySelector("button")!;
+    button.dataset.before = "6690";
+    await act(() => layout());
+    expect(button.getBoundingClientRect().top).toBe(200);
+    // Later resizes must not pull a reader back after scrolling away.
+    host.firstElementChild!.scrollTop = 5000;
+    await act(() => layout());
+    expect(host.firstElementChild!.scrollTop).toBe(5000);
   } finally {
     await act(() => root.unmount());
     host.remove();

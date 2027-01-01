@@ -5,8 +5,10 @@ import { Tool } from "effect/ai";
 
 import { toolInputReader } from "./repairToolInput.ts";
 import { CardToolkit } from "./toolkits/cards/tools.ts";
+import { DeviceToolkit } from "./toolkits/device/tools.ts";
 import { DelegateTaskTool, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit, ThreadSearchToolkit } from "./toolkits/thread/tools.ts";
 import { XPostToolkit } from "./toolkits/xPost/tools.ts";
 
@@ -84,7 +86,9 @@ it.each([
 const allTools: Readonly<Record<string, Tool.Any>> = {
   ...tools,
   ...PreviewToolkit.tools,
+  ...ProjectListToolkit.tools,
   ...CardToolkit.tools,
+  ...DeviceToolkit.tools,
   ...XPostToolkit.tools,
   ...PendingRequestToolkit.tools,
   ...ThreadSearchToolkit.tools,
@@ -104,9 +108,23 @@ it.each<[string, unknown, unknown]>([
   ["delegate_task", { task: "p", description: "t" }, { task: "p", title: "t" }],
   ["delegate_task", { task: "p", run_in_background: true }, { task: "p", mode: "async" }],
   ["delegate_task", { task: "p", worktree: true }, { task: "p", isolation: "worktree" }],
+  [
+    "delegate_task",
+    { task: "p", background: true, mode: "parallel" },
+    { task: "p", mode: "async" },
+  ],
+  [
+    "monitor_start",
+    { command: "make", description: "Build", requestId: "job" },
+    { command: "make", description: "Build", clientRequestId: "job" },
+  ],
+  ["t3_pending_request_read", { request_id: "card" }, { requestId: "card" }],
   ["t3_thread_read", { taskId: "t", nextPosition: 9 }, { threadId: "t", afterPosition: 9 }],
   ["task_status", { threadId: "t", timeoutMs: 5 }, { taskId: "t", waitForChangeMs: 5 }],
   ["task_status", { team: true, cursor: 12 }, { team: 12 }],
+  ["task_status", { team: true, nextCursor: "12" }, { team: 12 }],
+  ["task_status", { team: "true", cursor: "12" }, { team: 12 }],
+  ["t3_project_list", { nextCursor: "20" }, { cursor: 20 }],
   ["t3_thread_list", { status: "running" }, { statuses: ["running"] }],
   ["t3_thread_search", { search: "blue door" }, { query: "blue door" }],
   ["scheduled_task_runs", { scheduledTaskId: "s" }, { id: "s" }],
@@ -158,10 +176,39 @@ it.each<[string, unknown, unknown]>([
   ],
   ["preview_resize", { width: 800, height: 600 }, { mode: "freeform", width: 800, height: 600 }],
   ["preview_dialog", { action: "dismiss" }, { accept: false }],
+  ["qa_sandbox", { action: "start", cwd: "/repo" }, { action: "start", repositoryPath: "/repo" }],
+  ["qa_sandbox", { action: "stop", sandboxId: "one" }, { action: "stop", id: "one" }],
+  ["device_open", { udid: "sim" }, { deviceId: "sim" }],
+  ["device_screenshot", { id: "sim", hostId: "host" }, { deviceId: "sim", hostId: "host" }],
+  [
+    "device_close",
+    { serial: "emulator", shutdown: "true" },
+    { deviceId: "emulator", shutdown: true },
+  ],
 ])("reads %s %j", (name, sent, meant) => {
   const tool = allTools[name]!;
   expect(toolInputReader(tool)(sent)).toEqual({ input: meant });
   expect(Option.isSome(decoders[name]!(meant))).toBe(true);
+});
+
+it("takes fields a model filled in with nothing as not sent", () => {
+  for (const [name, sent] of [
+    ["delegate_task", { task: "p", priority: null, subagent_type: "", tags: [], extra: {} }],
+    ["qa_sandbox", { action: "start", repositoryPath: "/repo", id: "" }],
+    ["qa_sandbox", { action: "status", id: "", repositoryPath: "/repo", seed: "" }],
+  ] as const) {
+    const { input, problem } = toolInputReader(allTools[name]!)(sent);
+    expect(problem).toBeUndefined();
+    expect(Option.isSome(decoders[name]!(input))).toBe(true);
+  }
+});
+
+it("never turns a scoped QA stop into stopping all sandboxes", () => {
+  const stop = (target: object) => decoders.qa_sandbox!({ action: "stop", ...target });
+  expect(Option.isSome(stop({}))).toBe(true);
+  expect(Option.isNone(stop({ repositoryPath: "/repo" }))).toBe(true);
+  expect(Option.isNone(stop({ seed: "chat" }))).toBe(true);
+  expect(Option.isNone(stop({ id: " " }))).toBe(true);
 });
 
 it("accepts explicit catch-up for one-shot schedules and keeps the fixed-time choice", () => {
@@ -175,6 +222,16 @@ it("accepts explicit catch-up for one-shot schedules and keeps the fixed-time ch
     const schedule = { type: "fixed_time", timeOfDay: "09:00", runMissed };
     expect(scheduleTask({ schedule })).toEqual({ input: { schedule } });
   }
+});
+
+it.each<[string, unknown, string]>([
+  ["delegate_task", { task: "p", isolation: "shared", worktree: true }, "isolation"],
+  ["delegate_task", { task: "p", background: false, mode: "async" }, "mode"],
+  ["delegate_task", { task: "p", wait: true, background: true }, "mode"],
+  ["preview_act", { action: "fill", selector: "input", text: "x", clear: false }, "clear"],
+  ["preview_dialog", { action: "dismiss", accept: true }, "accept"],
+])("refuses conflicting shortcuts for %s %j", (name, sent, field) => {
+  expect(toolInputReader(allTools[name]!)(sent).problem).toContain(field);
 });
 
 it("names what a call sent in vain, once, with what is taken there", () => {

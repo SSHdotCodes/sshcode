@@ -13,19 +13,25 @@ import { normalizeProviderAccentColor } from "../../providerInstances";
 
 const FALLBACK_ACCENT_COLOR = "#2563eb";
 
+type AccentColorCommitResult = void | boolean | Promise<void | boolean>;
+
 function ProviderCustomColorPanel(props: {
   readonly value: string;
-  readonly onCommit: (value: string) => void;
+  readonly onCommit: (value: string) => AccentColorCommitResult;
 }) {
-  const { onCommit } = props;
-  const [hsv, setHsv] = useState(() => hexToHsv(props.value));
+  const { onCommit, value } = props;
+  const [hsvState, setHsvState] = useState<{ readonly hex: string; readonly hsv: HsvColor }>(
+    () => ({ hex: value, hsv: hexToHsv(value) }),
+  );
+  const hsv = hsvState.hex === value ? hsvState.hsv : hexToHsv(value);
   const currentColor = hsvToHex(hsv.h, hsv.s, hsv.v);
   const [hexDraft, setHexDraft] = useState<string | null>(null);
 
   const commitHsv = useCallback(
     (nextHsv: HsvColor) => {
-      setHsv(nextHsv);
-      onCommit(hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v));
+      const nextHex = hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v);
+      setHsvState({ hex: nextHex, hsv: nextHsv });
+      void onCommit(nextHex);
     },
     [onCommit],
   );
@@ -52,8 +58,9 @@ function ProviderCustomColorPanel(props: {
             const nextColor = event.currentTarget.value;
             setHexDraft(nextColor);
             if (!/^#[\da-f]{6}$/i.test(nextColor)) return;
-            setHsv(hexToHsv(nextColor));
-            props.onCommit(nextColor);
+            const normalized = nextColor.toLowerCase();
+            setHsvState({ hex: normalized, hsv: hexToHsv(normalized) });
+            void onCommit(normalized);
           }}
           onBlur={() => setHexDraft(null)}
           font="mono"
@@ -68,7 +75,7 @@ function ProviderCustomColorPanel(props: {
 function ProviderCustomColorPicker(props: {
   readonly displayName: string;
   readonly value: string | undefined;
-  readonly onCommit: (value: string) => void;
+  readonly onCommit: (value: string) => AccentColorCommitResult;
   readonly onClear: () => void;
 }) {
   const normalized = normalizeProviderAccentColor(props.value);
@@ -130,7 +137,7 @@ function ProviderCustomColorPicker(props: {
 export function ProviderAccentColorPicker(props: {
   readonly displayName: string;
   readonly value: string | undefined;
-  readonly onCommit: (value: string) => void;
+  readonly onCommit: (value: string) => AccentColorCommitResult;
   readonly description?: string;
   readonly commitDelayMs?: number;
   /** `inline` renders only the swatch row, for callers that supply their own label. */
@@ -147,6 +154,9 @@ export function ProviderAccentColorPicker(props: {
   const [optimisticValue, setOptimisticValue] = useState(() => value ?? "");
   const commitTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingCommitRef = useRef<string | null>(null);
+  const commitVersionRef = useRef(0);
+  const committedValueRef = useRef(value ?? "");
+  const mountedRef = useRef(true);
   const onCommitRef = useRef(onCommit);
 
   useEffect(() => {
@@ -154,25 +164,60 @@ export function ProviderAccentColorPicker(props: {
   }, [onCommit]);
 
   useEffect(() => {
+    committedValueRef.current = value ?? "";
     if (pendingCommitRef.current !== null) return;
     setOptimisticValue(value ?? "");
   }, [value]);
 
+  const dispatchCommit = useCallback((nextValue: string, version: number) => {
+    const revertIfCurrent = () => {
+      if (
+        !mountedRef.current ||
+        commitVersionRef.current !== version ||
+        pendingCommitRef.current !== null
+      ) {
+        return;
+      }
+      setOptimisticValue(committedValueRef.current);
+    };
+    try {
+      const outcome = onCommitRef.current(nextValue);
+      if (outcome === false) {
+        revertIfCurrent();
+        return;
+      }
+      if (outcome && typeof (outcome as PromiseLike<void | boolean>).then === "function") {
+        void Promise.resolve(outcome).then(
+          (saved) => {
+            if (saved === false) revertIfCurrent();
+          },
+          () => revertIfCurrent(),
+        );
+      }
+    } catch {
+      revertIfCurrent();
+    }
+  }, []);
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (commitTimeoutRef.current !== null) {
         clearTimeout(commitTimeoutRef.current);
       }
       const pendingCommit = pendingCommitRef.current;
       if (pendingCommit !== null) {
-        onCommitRef.current(pendingCommit);
+        pendingCommitRef.current = null;
+        void onCommitRef.current(pendingCommit);
       }
     };
   }, []);
 
   const commitAccentColor = useCallback(
-    (value: string) => {
-      const normalizedValue = normalizeProviderAccentColor(value) ?? "";
+    (nextRaw: string) => {
+      const normalizedValue = normalizeProviderAccentColor(nextRaw) ?? "";
+      const version = ++commitVersionRef.current;
       setOptimisticValue(normalizedValue);
 
       if (commitDelayMs <= 0) {
@@ -181,7 +226,7 @@ export function ProviderAccentColorPicker(props: {
           clearTimeout(commitTimeoutRef.current);
           commitTimeoutRef.current = null;
         }
-        onCommit(normalizedValue);
+        dispatchCommit(normalizedValue, version);
         return;
       }
 
@@ -194,11 +239,11 @@ export function ProviderAccentColorPicker(props: {
         const pendingCommit = pendingCommitRef.current;
         pendingCommitRef.current = null;
         if (pendingCommit !== null) {
-          onCommitRef.current(pendingCommit);
+          dispatchCommit(pendingCommit, version);
         }
       }, commitDelayMs);
     },
-    [commitDelayMs, onCommit],
+    [commitDelayMs, dispatchCommit],
   );
 
   const normalized = normalizeProviderAccentColor(optimisticValue);

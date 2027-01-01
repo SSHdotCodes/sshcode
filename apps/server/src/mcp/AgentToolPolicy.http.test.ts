@@ -119,6 +119,7 @@ const externalScope: McpInvocationContext.McpInvocationScope = {
 
 const decodeRpc = (text: string) =>
   JSON.parse(text.match(/\{[\s\S]*\}/)![0]) as {
+    readonly error?: { readonly code: number; readonly message: string };
     readonly result?: {
       readonly capabilities?: { readonly tools?: { readonly listChanged?: boolean } };
       readonly tools?: ReadonlyArray<{
@@ -353,6 +354,32 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
       expect(initial).toContain("device_screenshot");
       expect(initial).toContain("computer_status");
       expect(initial).toContain("computer_screenshot");
+      const conflicting = yield* call(providerA, opened.sessionId, 199, "prepare_api_key", {
+        name: "EXAMPLE_KEY",
+        names: ["OTHER_KEY"],
+      });
+      expect(conflicting.result?.isError).toBe(true);
+      expect(resultText(conflicting)).toBe(
+        "[invalid_request] Pass either name (one key) or names (several keys).",
+      );
+      for (const [name, args, message] of [
+        ["monitor_start", {}, "Send command and description."],
+        ["delegate_task", { task: "Review", mode: "later" }, 'Set mode to "async" or "wait".'],
+        ["list_api_keys", { limit: 5 }, "Call list_api_keys with an empty object ({})."],
+        [
+          "ask_user",
+          { questions: [{ question: "Which?", options: [{}] }] },
+          "Send questions[0].options[0].label.",
+        ],
+        [
+          "schedule_task",
+          { schedule: { type: "once", runAt: "2035-01-01T09:30" } },
+          "Send schedule.runAt as a UTC time such as 2027-01-15T14:30:00Z.",
+        ],
+      ] as const) {
+        const rejected = yield* call(providerA, opened.sessionId, 200, name, args);
+        expect(rejected.error, name).toEqual({ code: -32602, message });
+      }
       // A wrong argument is named, so that the agent can put it right.
       for (const [id, name, args, argument] of [
         [201, "computer_screenshot", {}, "leaseId"],
@@ -361,6 +388,7 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
         const refused = yield* call(providerA, opened.sessionId, id, name, args);
         expect(refused.result?.isError).toBe(true);
         expect(resultText(refused)).toContain(argument);
+        expect(resultText(refused)).not.toContain("Toolkit.");
       }
       expect(initial.some((name) => name.startsWith("preview_"))).toBe(false);
       expect(initial).not.toContain("t3_worktree_handoff");

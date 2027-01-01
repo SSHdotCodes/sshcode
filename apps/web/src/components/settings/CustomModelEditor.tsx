@@ -1,7 +1,7 @@
 "use client";
 
 import { PlusIcon, XIcon } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProviderDriverKind, ServerProviderModel } from "@t3tools/contracts";
 import type { CustomModelDefinition } from "@t3tools/shared/model";
 
@@ -15,12 +15,13 @@ import {
   type CustomModelDraft,
   type EditorChoice,
   type EditorDescriptor,
+  type KeptModelEdit,
   choiceFromPreset,
   descriptorFromPreset,
   descriptorsFromCapabilities,
-  draftFromDefinition,
   emptyEditorChoice,
   emptyEditorDescriptor,
+  openModelEditor,
   resolveCustomModelEdit,
   validateDraft,
 } from "./customModelEditor.logic";
@@ -32,6 +33,9 @@ interface CustomModelEditorProps {
   readonly instanceId: string;
   readonly driverKind: ProviderDriverKind | null;
   readonly entry: CustomModelDefinition;
+  /** Edits to `entry` whose save failed, to go on with. */
+  readonly kept?: KeptModelEdit | null;
+  readonly saveConfirmed?: boolean;
   /** Built-in models whose descriptors can be copied as a starting point. */
   readonly builtInModels: ReadonlyArray<ServerProviderModel>;
   readonly onSave: (next: CustomModelDefinition) => void;
@@ -47,12 +51,25 @@ export function CustomModelEditor({
   instanceId,
   driverKind,
   entry,
+  kept,
+  saveConfirmed,
   builtInModels,
   onSave,
   onCancel,
 }: CustomModelEditorProps) {
-  const [opened] = useState(() => ({ entry, draft: draftFromDefinition(entry) }));
-  const [draft, setDraft] = useState<CustomModelDraft>(opened.draft);
+  const [initial] = useState(() => openModelEditor(entry, kept));
+  const [draft, setDraft] = useState<CustomModelDraft>(initial.draft);
+  const base = useRef(initial.opened);
+  const submitted = useRef(draft);
+  useEffect(() => {
+    if (!saveConfirmed) return;
+    if (draft === submitted.current) {
+      onCancel();
+      return;
+    }
+    // The list confirmed our earlier save while we were editing again. Continue from it.
+    base.current = { entry, draft: submitted.current };
+  }, [draft, entry, onCancel, saveConfirmed]);
   const [error, setError] = useState<string | null>(null);
   const presets = useMemo(
     () => (driverKind ? (DESCRIPTOR_PRESETS_BY_KIND[driverKind] ?? []) : []),
@@ -143,11 +160,12 @@ export function CustomModelEditor({
       setError(problem);
       return;
     }
-    const next = resolveCustomModelEdit(draft, opened, entry);
+    const next = resolveCustomModelEdit(draft, base.current, entry);
     if (!next) {
       setError("This model changed in another window. Copy your edits, then cancel and reopen it.");
       return;
     }
+    submitted.current = draft;
     onSave(next);
   };
 

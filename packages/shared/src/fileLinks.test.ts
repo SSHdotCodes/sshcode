@@ -1,11 +1,33 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  buildFileLinkParentSuffixByPath,
   fileLinkLabel,
   parseFileUrlHref,
   resolvePathLinkTarget,
   splitFilePathPosition,
   storedAttachmentName,
 } from "./fileLinks.ts";
+
+it("expands only tied file labels, stopping at the root of shorter paths", () => {
+  const paths = [
+    "index.ts",
+    "src/index.ts",
+    "app/src/index.ts",
+    "repo/one/app/src/index.ts",
+    "repo/two/app/src/index.ts",
+    "repo/three/lib/src/index.ts",
+    "repo\\three\\lib\\src\\index.ts",
+    "repo/single.ts",
+    "repo/single.ts",
+  ];
+  expect([...buildFileLinkParentSuffixByPath(paths)]).toEqual([
+    ["src/index.ts", "src"],
+    ["app/src/index.ts", "app/src"],
+    ["repo/one/app/src/index.ts", "one/app/src"],
+    ["repo/two/app/src/index.ts", "two/app/src"],
+    ["repo/three/lib/src/index.ts", "lib/src"],
+  ]);
+});
 
 describe("parseFileUrlHref", () => {
   it.each([

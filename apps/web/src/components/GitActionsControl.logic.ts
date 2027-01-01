@@ -117,7 +117,13 @@ export function buildMenuItems(
  * takes one back, so this only keeps the menu from offering what cannot work.
  */
 export function mayUndoCommit(gitStatus: VcsStatusResult | null): boolean {
-  if (!gitStatus?.isRepo || gitStatus.unfinishedWork || gitStatus.headCommit === null) return false;
+  if (
+    !gitStatus?.isRepo ||
+    gitStatus.unfinishedWork ||
+    gitStatus.headCommit === null ||
+    gitStatus.headHasSingleParent === false
+  )
+    return false;
   return gitStatus.aheadCount > 0 || !(gitStatus.hasUpstream || gitStatus.hasPrimaryRemote);
 }
 

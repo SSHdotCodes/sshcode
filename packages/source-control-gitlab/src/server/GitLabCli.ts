@@ -26,6 +26,7 @@ import {
 } from "./gitLabMergeRequests.ts";
 import {
   parseSourceControlOwnerRef,
+  sourceBranch,
   type SourceControlRefSelector,
 } from "@t3tools/source-control-core/server/SourceControlProvider";
 
@@ -398,19 +399,6 @@ function stateArgs(state: "open" | "closed" | "merged" | "all"): ReadonlyArray<s
   }
 }
 
-function normalizeHeadSelector(headSelector: string): string {
-  const trimmed = headSelector.trim();
-  const ownerBranch = /^[^:]+:(.+)$/.exec(trimmed);
-  return ownerBranch?.[1]?.trim() || trimmed;
-}
-
-function sourceRefName(input: {
-  readonly headSelector: string;
-  readonly source?: SourceControlRefSelector;
-}): string {
-  return input.source?.refName ?? normalizeHeadSelector(input.headSelector);
-}
-
 function toSummaryWithOptionalUpdatedAt(
   record: NormalizedGitLabMergeRequestRecord,
 ): GitLabMergeRequestSummary {
@@ -567,7 +555,7 @@ export const make = Effect.gen(function* () {
           "mr",
           "list",
           "--source-branch",
-          sourceRefName(input),
+          sourceBranch(input),
           ...stateArgs(input.state),
           "--per-page",
           String(input.limit ?? 20),
@@ -746,7 +734,7 @@ export const make = Effect.gen(function* () {
           "POST",
           `projects/${project}/merge_requests`,
           "--raw-field",
-          `source_branch=${sourceRefName(input)}`,
+          `source_branch=${sourceBranch(input)}`,
           "--raw-field",
           `target_branch=${input.target?.refName ?? input.baseBranch}`,
           ...(targetProjectId === undefined

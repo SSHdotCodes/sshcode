@@ -1,3 +1,5 @@
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { act, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -125,6 +127,31 @@ it("keeps a new task typed after leaving the chat while the previous one starts"
     await act(async () => view.root.findByType("form").props.onSubmit({ preventDefault() {} }));
     act(() => view.root.findAllByType("button")[0]!.props.onClick());
     expect(field().value).toBe("");
+  } finally {
+    act(() => view.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the brief and warns when the subagent may already be working", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  start.mockReset().mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+  let view!: ReactTestRenderer;
+  act(() => {
+    view = create(control());
+  });
+  try {
+    act(() => view.root.findAllByType("button")[0]!.props.onClick());
+    act(() =>
+      view.root
+        .findByType("textarea")
+        .props.onChange({ currentTarget: { value: "Check the report" } }),
+    );
+    await act(async () => view.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    expect(view.root.findByType("textarea").props.value).toBe("Check the report");
+    expect(view.root.findByProps({ role: "alert" }).children.join("")).toContain(
+      "Check the subagent list",
+    );
   } finally {
     act(() => view.unmount());
     vi.unstubAllGlobals();

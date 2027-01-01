@@ -6,13 +6,14 @@ import {
 } from "@t3tools/contracts";
 import { readEnvironmentScope } from "../../state/session";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import {
   DEFAULT_SERVER_SETTINGS,
   type ProjectScopedServerSettingKey,
   type ServerSettings,
   type UnifiedSettings,
 } from "@t3tools/contracts";
+import { settingsShowPatch } from "@t3tools/shared/serverSettings";
 import { useCallback, useMemo } from "react";
 
 import { useSaveServerSettings } from "../../hooks/usePendingSettings";
@@ -22,6 +23,8 @@ import {
   useClientSettings,
   useMigrateModelPreferences,
 } from "../../hooks/useSettings";
+import { closeOnceSaved } from "../../lib/closeOnceSaved";
+import { serverEnvironment } from "../../state/server";
 import { settingSaveNotice } from "../../state/settingSaveNotice";
 import { toastManager } from "../ui/toast";
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
@@ -34,6 +37,7 @@ import {
   scopedSettingsAreMixed,
   type ProjectOverrideEntry,
   type ScopedSettingsUpdate,
+  type ScopedSettingsPatch,
 } from "./scopedSettings";
 
 /**
@@ -77,13 +81,20 @@ export function useScopedSettingsMixed(keys: readonly (keyof ServerSettings)[]):
 function useRunScopedPlan() {
   const persistServer = useSaveServerSettings();
   return useCallback(
-    (plan: ReturnType<typeof planScopedSettingsPatch>, hiddenReason?: string | null) => {
+    (
+      plan: ReturnType<typeof planScopedSettingsPatch>,
+      hiddenReason?: string | null,
+      typed?: string,
+    ) => {
       if (plan.unavailableReason) {
         toastManager.add({
-          type: "warning",
+          type: typed ? "error" : "warning",
           title: "Setting not saved",
-          description: plan.unavailableReason,
-          ...(hiddenReason ? { data: { whenNamesHidden: { description: hiddenReason } } } : {}),
+          description: typed ? `${plan.unavailableReason}\n\n${typed}` : plan.unavailableReason,
+          ...(typed ? { timeout: 0 } : {}),
+          ...(hiddenReason || typed
+            ? { data: { whenNamesHidden: { description: hiddenReason ?? plan.unavailableReason } } }
+            : {}),
         });
         return;
       }
@@ -106,15 +117,38 @@ function useRunScopedPlan() {
         },
         persistClientSettingsPatch,
       ).then(({ failedEnvironments, savedEnvironments }) => {
-        if (failedEnvironments.length > 0)
-          toastManager.add(settingSaveNotice(failedEnvironments, savedEnvironments));
+        if (!failedEnvironments.length) return;
+        const notice = settingSaveNotice(failedEnvironments, savedEnvironments);
+        // Copy includes what was typed. The hidden description still shows only the outcome.
+        const toastId = toastManager.add(
+          typed
+            ? { ...notice, description: `${notice.description}\n\n${typed}`, timeout: 0 }
+            : notice,
+        );
+        // A refusal stays. Lost replies are settled once every such computer shows the text.
+        if (!typed || failedEnvironments.some(({ message }) => message !== null)) return;
+        const unconfirmed = new Set(failedEnvironments.map((computer) => computer.environmentId));
+        const writes = plan.serverWrites.filter((write) => unconfirmed.has(write.environmentId));
+        closeOnceSaved(
+          toastId,
+          Atom.make((get) =>
+            writes.every(({ environmentId, patch }) => {
+              const saved = get(serverEnvironment.settingsValueAtom(environmentId));
+              return saved !== null && settingsShowPatch(saved, patch);
+            }),
+          ),
+          (saved) => saved,
+        );
       });
     },
     [persistServer],
   );
 }
 
-export function useUpdateScopedSettings() {
+/** Opt in only for plain text that disappears when a save rolls back. */
+export function useUpdateScopedSettings(
+  keepText?: (patch: ScopedSettingsPatch) => string | undefined,
+) {
   const { scope, environments } = useSettingsScope();
   const run = useRunScopedPlan();
   return useCallback(
@@ -129,9 +163,9 @@ export function useUpdateScopedSettings() {
               update,
             ).unavailableReason
           : null;
-      run(plan, hiddenReason);
+      run(plan, hiddenReason, typeof update === "function" ? undefined : keepText?.(update));
     },
-    [environments, run, scope],
+    [environments, run, scope, keepText],
   );
 }
 

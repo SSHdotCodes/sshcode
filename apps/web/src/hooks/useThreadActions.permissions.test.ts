@@ -51,6 +51,7 @@ const state = vi.hoisted(() => ({
         threadIds: ThreadId[];
         subagentParents: Record<string, ThreadId>;
         looseCommits?: number;
+        nestedRepositories?: { paths: string[]; more: boolean } | null;
         keptPath?: string;
       } | null)
     | undefined,
@@ -666,6 +667,42 @@ describe("thread action permissions", () => {
 });
 
 describe("deleting a thread's worktree", () => {
+  it.each([false, true])(
+    "warns about repositories and confirms the folders shown without forcing a clean checkout (privacy %s)",
+    async (isPrivate) => {
+      state.scopes
+        .get(secondary)!
+        .add(AuthOrchestrationOperateScope)
+        .add(AuthSourceControlWriteScope);
+      state.threads[0]!.worktreePath = "/worktrees/thread";
+      state.isPrivate = isPrivate;
+      state.uncommitted = 0;
+      const nestedRepositories = { paths: ["ignored/my-repo", "ignored/nested-wt"], more: true };
+      state.occupants = () => ({
+        threadIds: [target.threadId],
+        subagentParents: {},
+        nestedRepositories,
+      });
+      state.choose.mockResolvedValue("delete");
+      await useThreadActions().deleteThread(target);
+      const question = state.choose.mock.lastCall?.[0];
+      expect(question).toContain("Git repositories");
+      expect(question).toContain("and more");
+      if (isPrivate) {
+        expect(question).not.toContain("ignored/");
+        expect(question).toContain("Folder ");
+      } else {
+        expect(question).toContain('"ignored/my-repo", "ignored/nested-wt"');
+      }
+      expect(state.requests.find(({ action }) => action === "removeWorktree")?.input).toMatchObject(
+        {
+          force: false,
+          confirmedRepositories: nestedRepositories,
+        },
+      );
+    },
+  );
+
   it.each([0, null, 2])(
     "only discards changes the question warned about (reported files: %s)",
     async (count) => {
@@ -702,6 +739,23 @@ describe("deleting a thread's worktree", () => {
     state.choose.mockResolvedValue("delete");
     await useThreadActions().deleteThread(target);
     expect(state.choose.mock.lastCall?.[0]).toContain(".env");
+    expect(state.requests.some(({ action }) => action === "removeWorktree")).toBe(false);
+  });
+
+  it("keeps the worktree when the server could not inspect the repositories inside", async () => {
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/worktrees/thread";
+    state.occupants = () => ({
+      threadIds: [target.threadId],
+      subagentParents: {},
+      nestedRepositories: null,
+    });
+    state.choose.mockResolvedValue("delete");
+    await useThreadActions().deleteThread(target);
+    expect(state.choose.mock.lastCall?.[0]).toContain("could not check");
     expect(state.requests.some(({ action }) => action === "removeWorktree")).toBe(false);
   });
 

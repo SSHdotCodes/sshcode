@@ -96,12 +96,37 @@ const layerHandler = (
             Effect.sync(() => {
               recorded.directories.push(path);
             }),
+          readLink: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "readLink",
+              }),
+            ),
+          makeTempDirectory: (options) =>
+            Effect.succeed(`${options?.directory}/${options?.prefix}staging`),
+          rename: (from, to) =>
+            Effect.sync(() => {
+              const index = recorded.files.findIndex((file) => file.path === from);
+              assert.isAtLeast(index, 0);
+              recorded.files[index] = { path: to, content: recorded.files[index]!.content };
+            }),
+          remove: (directory) =>
+            Effect.sync(() => {
+              const index = recorded.files.findIndex((file) =>
+                file.path.startsWith(directory + "/"),
+              );
+              if (index >= 0) recorded.files.splice(index, 1);
+            }),
           writeFileString: (path, content) =>
-            input.writeError
-              ? Effect.fail(input.writeError)
-              : Effect.sync(() => {
-                  recorded.files.push({ path, content });
-                }),
+            Effect.gen(function* () {
+              recorded.files.push({
+                path,
+                content: input.writeError ? content.slice(0, 4) : content,
+              });
+              if (input.writeError) return yield* input.writeError;
+            }),
         }),
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
@@ -369,6 +394,7 @@ describe("DesktopLinuxUrlHandler", () => {
       );
       assert.equal(xdgMimeFailed.files.length, 1);
       assert.deepEqual(writeFailed.commands, []);
+      assert.deepEqual(writeFailed.files, []);
     });
   });
 

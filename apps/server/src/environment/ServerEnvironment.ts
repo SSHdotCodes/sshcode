@@ -236,6 +236,7 @@ export const make = Effect.gen(function* () {
       threadAutoSettlement: true,
       bots: true,
       checkedEdits: true,
+      checkedSettleUndo: true,
       storageCleanup: true,
       worktreeKeptPaths: true,
       mcpServerCheck: true,

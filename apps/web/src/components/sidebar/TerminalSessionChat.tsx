@@ -42,6 +42,7 @@ import { useKeptText } from "../../hooks/useKeptText";
 import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useUiMode } from "../../hooks/useTheme";
 import "../chat/discordChat.css";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { claudeRcEnvironment } from "../../state/claudeRc";
@@ -117,9 +118,10 @@ export function TerminalSessionChat(props: {
         setText((current) => composerTextAfterSend(current, draft, true));
       return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      setSendError(terminalCommandFailure(squashAtomCommandFailure(result), "Could not send."));
-    }
+    setSendError(
+      commandFailureMessage(result.cause, "Could not send.") ??
+        "Message not confirmed. Check the session before sending again.",
+    );
   };
 
   const interrupt = async () => {

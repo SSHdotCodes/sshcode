@@ -115,7 +115,7 @@ it.each<[string, () => void, boolean]>([
   },
 );
 
-it("moves only the first screen's own draft, at most once, and never to a resting computer", async () => {
+it("moves only the first screen's own draft, at most once, and never to a disconnected computer", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const mac = EnvironmentId.make("mac");
   const tower = EnvironmentId.make("tower");
@@ -130,7 +130,7 @@ it("moves only the first screen's own draft, at most once, and never to a restin
   try {
     expect(
       resolveRememberedNewChatComputer(tower, [
-        { environmentId: tower, connection: { phase: "connected", resting: true } },
+        { environmentId: tower, connection: { phase: "offline" } },
       ]),
     ).toBeNull();
 

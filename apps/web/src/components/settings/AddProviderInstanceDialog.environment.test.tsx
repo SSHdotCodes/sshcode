@@ -1,3 +1,5 @@
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { EnvironmentId, ProviderDriverKind, type AcpRegistrySearchAgent } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -31,11 +33,6 @@ vi.mock("react/compiler-runtime", async () => {
   const { reactHookHarness } = await import("../../test/reactHookHarness");
   return { c: reactHookHarness.useMemoCache };
 });
-
-vi.mock("@t3tools/client-runtime/state/runtime", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@t3tools/client-runtime/state/runtime")>()),
-  squashAtomCommandFailure: () => new Error("The settings update failed."),
-}));
 
 vi.mock("../../hooks/useSettings", () => ({
   useEnvironmentSettings: settingsHooks.read,
@@ -480,7 +477,9 @@ describe("AddProviderInstanceDialog environment routing", () => {
   });
 
   it("keeps the dialog open when the atomic upsert fails", async () => {
-    settingsHooks.mutate.mockResolvedValueOnce({ _tag: "Failure", cause: new Error("Conflict") });
+    settingsHooks.mutate.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("Conflict"))),
+    );
     const onOpenChange = vi.fn();
     await selectPreparedAcp();
 
@@ -492,6 +491,22 @@ describe("AddProviderInstanceDialog environment routing", () => {
     await Promise.resolve();
 
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps the submitted ID if the provider list updates after an unanswered add", async () => {
+    const dialog = prepareInstance();
+    settingsHooks.mutate.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    (button(dialog, "Add instance").props.onClick as () => void)();
+    await Promise.resolve();
+    settingsHooks.read.mockReturnValue({
+      providerInstances: { codex_work: { driver: "codex", displayName: "Work" } },
+    });
+    (button(renderDialog(), "Add instance").props.onClick as () => void)();
+    expect(settingsHooks.mutate).toHaveBeenCalledOnce();
+    expect(actions.toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "warning", description: expect.stringMatching(/check/i) }),
+    );
+    expect(actions.onOpenChange).not.toHaveBeenCalled();
   });
 
   it("adds an instance with the selected environment's provider grant alone", async () => {

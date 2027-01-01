@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { observeReads } from "../persistence/testkit/HotReads.ts";
 import { readClaudeKeepWarmRestore } from "./ClaudeKeepWarmRestore.ts";
 
 const MIN = 60_000;
@@ -107,6 +108,30 @@ const pingRow = (thread: string, minutesAgo: number) =>
 it.layer(Layer.mergeAll(SqlitePersistence.layerMemory, NodeServices.layer))(
   "keep-warm restore read",
   (it) => {
+    it.effect(
+      "filters runs by completion time in the index before opening provider histories",
+      () =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const usageLogFile = `${yield* fileSystem.makeTempDirectoryScoped()}/usage.jsonl`;
+          const reads = new Map<string, ReadonlyArray<unknown>>();
+          yield* observeReads(
+            readClaudeKeepWarmRestore({ sql, fileSystem, usageLogFile, now }),
+            (query, params) => reads.set(query, params),
+          );
+          const [read] = reads;
+          assert.isDefined(read);
+          const plan = yield* sql.unsafe<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${read[0]}`,
+            read[1],
+          );
+          assert.include(
+            plan[0]?.detail,
+            "SCAN r USING INDEX orchestration_v2_projection_runs_dispatch_idx",
+          );
+        }),
+    );
     it.effect("finds the chats whose last completed Claude turn is still warm", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

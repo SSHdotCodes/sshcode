@@ -277,4 +277,33 @@ describe("shared color controls in settings", () => {
     await act(async () => vi.advanceTimersByTime(250));
     expect(onCommit).toHaveBeenCalledTimes(2);
   });
+
+  it("reverts the swatch and picker when a provider accent commit fails, and syncs external changes", async () => {
+    const onCommit = vi.fn(async () => false);
+    const render = (value: string | undefined) => (
+      <ProviderAccentColorPicker displayName="Codex" value={value} onCommit={onCommit} />
+    );
+    await act(async () => {
+      renderer = create(render("#ff0000"));
+    });
+
+    const hexInput = () => renderer!.root.findByProps({ "aria-label": "Custom hex accent color" });
+    expect(hexInput().props.value).toBe("#ff0000");
+
+    // Failed commit must revert optimistic state instead of silently showing the unsaved color.
+    await act(async () => {
+      hexInput().props.onChange({ currentTarget: { value: "#00ff00" } });
+      hexInput().props.onBlur();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onCommit).toHaveBeenCalledWith("#00ff00");
+    expect(hexInput().props.value).toBe("#ff0000");
+
+    // External update (e.g. from another window) must move the open picker to the new color.
+    await act(async () => {
+      renderer!.update(render("#0000ff"));
+    });
+    expect(hexInput().props.value).toBe("#0000ff");
+  });
 });

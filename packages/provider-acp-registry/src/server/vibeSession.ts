@@ -1,3 +1,41 @@
+/** Answers the steering request of other agents from Vibe's own code. Also read by the Mac updater,
+ * which runs its steering test on a new release with it. */
+export const VIBE_STEERING = String.raw`# Vibe's own window can hand a message to a working turn, its ACP side can't. Answer the
+# steering request other agents take. A release without these APIs queues messages as before.
+def add_steering():
+    try:
+        from vibe.acp.agent import VibeAcpAgent as Agent
+        from vibe.app_server.protocol import AppServerResponseError
+        from vibe.app_server.session import AppServerSession
+        initialize, ext_method = Agent.initialize, Agent.ext_method
+        Agent._get_session, AppServerSession.inject_user_context
+    except (ImportError, AttributeError):
+        return
+
+    @functools.wraps(initialize)
+    async def initialize_steering(agent, *args, **kwargs):
+        reply = await initialize(agent, *args, **kwargs)
+        meta = reply.field_meta or {}
+        agent.sshcode_steers = "steering" not in meta
+        reply.field_meta = {"steering": {"supported": True}, **meta}
+        return reply
+
+    @functools.wraps(ext_method)
+    async def steer(agent, method, params):
+        if method != "session/steering" or not agent.sshcode_steers:
+            return await ext_method(agent, method, params)
+        text = "\n".join(block["text"] for block in params["prompt"])
+        session = agent._get_session(params["sessionId"]).app_server
+        try:
+            await session.inject_user_context(text, as_message=True, require_active_turn=True)
+        except AppServerResponseError:
+            return {"outcome": "promptRequired"}
+        return {"outcome": "injected"}
+
+    Agent.initialize = initialize_steering
+    Agent.ext_method = steer
+`;
+
 /** Vibe 3.2's ACP adapter omits session_only and even opening a session can
  * migrate the user's TOML. Install the policy in the child before entrypoint.main
  * constructs the first orchestrator. Leave its real home, fragments, credentials,
@@ -56,41 +94,7 @@ else:
     if "interrupt_left_turn" in getattr(resume, "model_fields", {}):
         session.SessionResumeParams = functools.partial(resume, interrupt_left_turn=True)
 
-# Vibe's own window can hand a message to a working turn, its ACP side can't. Answer the
-# steering request other agents take. A release without these APIs queues messages as before.
-def add_steering():
-    try:
-        from vibe.acp.agent import VibeAcpAgent as Agent
-        from vibe.app_server.protocol import AppServerResponseError
-        from vibe.app_server.session import AppServerSession
-        initialize, ext_method = Agent.initialize, Agent.ext_method
-        Agent._get_session, AppServerSession.inject_user_context
-    except (ImportError, AttributeError):
-        return
-
-    @functools.wraps(initialize)
-    async def initialize_steering(agent, *args, **kwargs):
-        reply = await initialize(agent, *args, **kwargs)
-        meta = reply.field_meta or {}
-        agent.sshcode_steers = "steering" not in meta
-        reply.field_meta = {"steering": {"supported": True}, **meta}
-        return reply
-
-    @functools.wraps(ext_method)
-    async def steer(agent, method, params):
-        if method != "session/steering" or not agent.sshcode_steers:
-            return await ext_method(agent, method, params)
-        text = "\n".join(block["text"] for block in params["prompt"])
-        session = agent._get_session(params["sessionId"]).app_server
-        try:
-            await session.inject_user_context(text, as_message=True, require_active_turn=True)
-        except AppServerResponseError:
-            return {"outcome": "promptRequired"}
-        return {"outcome": "injected"}
-
-    Agent.initialize = initialize_steering
-    Agent.ext_method = steer
-
+${VIBE_STEERING}
 add_steering()
 entrypoint.main()
 `;

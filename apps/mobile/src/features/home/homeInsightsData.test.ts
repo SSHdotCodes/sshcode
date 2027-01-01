@@ -91,4 +91,21 @@ describe("buildHomeInsights", () => {
     expect(insights.today).toBe(0);
     expect(insights.streak).toBe(2);
   });
+
+  it("keeps a streak when the first Sunday in January moves a week off the chart", () => {
+    const saturday = new Date(2027, 0, 2, 12);
+    const sunday = new Date(2027, 0, 3, 12);
+    const threads = Array.from({ length: 190 }, (_, i) =>
+      chat(String(i), new Date(2027, 0, 2 - i, 9), { environment: i % 2 ? "one" : "two" }),
+    );
+    expect(buildHomeInsights(threads, harnessOf as never, +saturday).streak).toBe(190);
+    const morning = buildHomeInsights(threads, harnessOf as never, +sunday);
+    expect(morning.streak).toBe(190);
+    expect(morning.today).toBe(0);
+    expect(morning.activeDays).toBe((HEATMAP_WEEKS - 1) * 7);
+    const later = buildHomeInsights([...threads, chat("new", sunday)], harnessOf as never, +sunday);
+    expect(later.streak).toBe(191);
+    expect(later.total).toBe(morning.activeDays + 1);
+    expect(later.month).toEqual({ chats: 3, previous: 3 });
+  });
 });

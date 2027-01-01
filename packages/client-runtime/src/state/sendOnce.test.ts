@@ -5,13 +5,23 @@ import { afterEach, expect, it, vi } from "vite-plus/test";
 
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { AtomCommandResult } from "./runtime.ts";
-import { makeSendOnce } from "./sendOnce.ts";
+import { EnvironmentNotRegisteredError } from "../connection/registry.ts";
+import { isUnconfirmed, makeSendOnce } from "./sendOnce.ts";
 
 const lost = AsyncResult.failure(
   Cause.fail(
     new EnvironmentRpcUnavailableError({
       environmentId: EnvironmentId.make("mac"),
       message: "The computer did not answer.",
+    }),
+  ),
+);
+const notSent = AsyncResult.failure(
+  Cause.fail(
+    new EnvironmentRpcUnavailableError({
+      environmentId: EnvironmentId.make("mac"),
+      message: "Mac was not connected.",
+      notSent: true,
     }),
   ),
 );
@@ -41,6 +51,16 @@ it("keeps the id until the server answers, whatever it says", async () => {
   expect(await send(["a"], lost, lost, sent, sent)).toEqual(["id-1", "id-1", "id-1", "id-2"]);
   expect(await send(["a"], refused, sent)).toEqual(["id-3", "id-4"]);
   expect(await send(["a"], AsyncResult.failure(Cause.interrupt()), sent)).toEqual(["id-5", "id-5"]);
+});
+
+it("tells a lost answer from a request that never left, without letting go of an earlier id", async () => {
+  expect([lost, AsyncResult.failure(Cause.interrupt())].map(isUnconfirmed)).toEqual([true, true]);
+  const removed = new EnvironmentNotRegisteredError({ environmentId: EnvironmentId.make("mac") });
+  expect(
+    [notSent, AsyncResult.failure(Cause.fail(removed)), refused, sent].map(isUnconfirmed),
+  ).toEqual([false, false, false, false]);
+  // The first try can have arrived, whatever became of the second.
+  expect(await outbox()(["a"], lost, notSent, sent)).toEqual(["id-1", "id-1", "id-1"]);
 });
 
 it("keeps other words apart", async () => {

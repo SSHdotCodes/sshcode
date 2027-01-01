@@ -45,6 +45,7 @@ import * as Statement from "effect/sql/Statement";
 
 import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { BackgroundChoresDelay } from "../serverActivation.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -2726,7 +2727,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       }).pipe(Effect.provide(layerIsolatedOutbox)),
   );
 
-  it.effect("prunes settled effects hourly from the layer-owned worker", () =>
+  it.effect("waits for the startup chores delay, then prunes settled effects hourly", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const commandId = CommandId.make("command:foundation-prune-worker");
@@ -2748,13 +2749,17 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       );
 
       yield* TestClock.adjust(
-        Duration.subtract(EffectOutbox.SETTLED_EFFECT_RETENTION, Duration.minutes(30)),
+        Duration.subtract(EffectOutbox.SETTLED_EFFECT_RETENTION, Duration.minutes(31)),
       );
       yield* Layer.build(
         EffectOutbox.layerPruneWorker.pipe(
           Layer.provide(Layer.succeed(EffectOutbox.EffectOutboxV2, observed)),
+          Layer.provide(Layer.succeed(BackgroundChoresDelay, Duration.minutes(1))),
         ),
       );
+      yield* TestClock.adjust("59 seconds");
+      assert.equal(yield* Queue.size(runs), 0);
+      yield* TestClock.adjust("1 second");
       assert.equal(yield* Queue.take(runs), 0);
       assert.deepEqual(yield* ids, ["effect:prune-worker:done", "effect:prune-worker:pending"]);
 

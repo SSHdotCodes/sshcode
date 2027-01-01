@@ -445,6 +445,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly driver?: ProviderDriverKind;
     /** True, or the error the adapter reports for the session right before. */
     readonly failEventStream?: boolean | string;
+    readonly endEventStream?: boolean;
     readonly capabilities?: OrchestrationV2ProviderCapabilities;
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
@@ -568,44 +569,46 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           driver: CODEX_DRIVER,
           providerSessionId: input.providerSessionId,
           providerSession: session,
-          events: options.failEventStream
-            ? Stream.fromIterable(
-                typeof options.failEventStream === "string"
-                  ? [
-                      {
-                        type: "provider_session.updated" as const,
-                        driver: CODEX_DRIVER,
-                        providerSession: {
-                          ...session,
-                          status: "error" as const,
-                          lastError: options.failEventStream,
+          events: options.endEventStream
+            ? Stream.empty
+            : options.failEventStream
+              ? Stream.fromIterable(
+                  typeof options.failEventStream === "string"
+                    ? [
+                        {
+                          type: "provider_session.updated" as const,
+                          driver: CODEX_DRIVER,
+                          providerSession: {
+                            ...session,
+                            status: "error" as const,
+                            lastError: options.failEventStream,
+                          },
                         },
-                      },
-                    ]
-                  : [],
-              ).pipe(
-                Stream.concat(
-                  Stream.fail(
-                    new ProviderAdapter.ProviderAdapterEventStreamError({
-                      driver: CODEX_DRIVER,
-                      providerSessionId: input.providerSessionId,
-                      cause: {
-                        _tag: "AcpProcessExitedError",
-                        code: 19,
-                        stderr: "PRIVATE_OUTPUT /private/fixture/path",
-                        cause: new Error("hidden process details"),
-                      },
-                    }),
+                      ]
+                    : [],
+                ).pipe(
+                  Stream.concat(
+                    Stream.fail(
+                      new ProviderAdapter.ProviderAdapterEventStreamError({
+                        driver: CODEX_DRIVER,
+                        providerSessionId: input.providerSessionId,
+                        cause: {
+                          _tag: "AcpProcessExitedError",
+                          code: 19,
+                          stderr: "PRIVATE_OUTPUT /private/fixture/path",
+                          cause: new Error("hidden process details"),
+                        },
+                      }),
+                    ),
+                  ),
+                )
+              : Stream.fromQueue(events).pipe(
+                  Stream.ensuring(
+                    options.eventStreamsEnded === undefined
+                      ? Effect.void
+                      : Queue.offer(options.eventStreamsEnded, input.providerSessionId),
                   ),
                 ),
-              )
-            : Stream.fromQueue(events).pipe(
-                Stream.ensuring(
-                  options.eventStreamsEnded === undefined
-                    ? Effect.void
-                    : Queue.offer(options.eventStreamsEnded, input.providerSessionId),
-                ),
-              ),
           ...(options.backgroundTasksEndWithProcess === false
             ? {}
             : { backgroundTasksEndWithProcess: true as const }),
@@ -687,6 +690,7 @@ function layerTest(input: {
   readonly hasExtraLiveProcesses?: (threadId: ThreadId) => Effect.Effect<boolean>;
   readonly maxIdlePinMs?: number;
   readonly failEventStream?: boolean | string;
+  readonly endEventStream?: boolean;
   readonly capabilities?: OrchestrationV2ProviderCapabilities;
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
@@ -772,6 +776,7 @@ function layerTest(input: {
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
       failEventStream: input.failEventStream ?? false,
+      endEventStream: input.endEventStream ?? false,
       ...(input.driver === undefined ? {} : { driver: input.driver }),
       ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
@@ -3682,6 +3687,61 @@ it.effect(
     }),
 );
 
+it.effect.each(["empty", "already loaded"] as const)(
+  "a late resume cannot change what the replacement runtime has loaded (%s)",
+  (replacementState) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const started = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      const calls: Array<string | null> = [];
+      const resumeThread: ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"] = ({
+        providerThread,
+      }) =>
+        Effect.gen(function* () {
+          calls.push(providerThread.nativeThreadRef!.nativeId);
+          if (calls.length === 1) {
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(finish);
+          }
+          return providerThread;
+        });
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-late-resume");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* sink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const thread = (nativeThreadId: string) =>
+          makeProviderThread({ idAllocator, threadId, providerSessionId, now, nativeThreadId });
+        const old = yield* open;
+        const pending = yield* old
+          .resumeThread({ providerThread: thread("first") })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* manager.close(providerSessionId);
+        const replacement = yield* open;
+        const nativeId = replacementState === "empty" ? "first" : "second";
+        const resume = replacement.resumeThread({ providerThread: thread(nativeId) });
+        if (replacementState === "already loaded") yield* resume;
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(pending);
+        yield* resume;
+        yield* resume;
+        assert.deepEqual(calls, ["first", nativeId]);
+        yield* manager.detach({ threadId, providerSessionId });
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [nativeId]);
+      }).pipe(Effect.provide(layerTest({ state, runtime: { resumeThread } })));
+    }),
+);
+
 it.effect(
   "ProviderSessionManagerV2 keeps a replacement session's attachment when a stale attach is interrupted",
   () =>
@@ -4827,6 +4887,8 @@ it.effect.each(["stalled", "interrupted"] as const)(
           toolCalls,
           nativeSubagentStatus,
         } = yield* openSessionWithBackgroundCommand("provider-session-manager-wedged-roster");
+        const eventSink = yield* EventSink.EventSinkV2;
+        const afterSequence = yield* eventSink.latestSequence({ threadId });
         yield* Ref.set(armed, true);
         const closing = yield* manager.close(providerSessionId).pipe(Effect.forkScoped);
         yield* Deferred.await(reading);
@@ -4843,8 +4905,29 @@ it.effect.each(["stalled", "interrupted"] as const)(
         yield* TestClock.adjust("15 seconds");
         assert.isDefined(replacement.pollUnsafe());
         yield* Fiber.join(replacement);
-        // A new session may report no tasks at all. Its first snapshot must not
-        // inherit the command or open items from the dead process.
+        // A replacement can open while the old session's recovery writes are in flight.
+        // Both must commit without releasing the stuck read or advancing time again.
+        const changes = eventSink.stream({ threadId, afterSequence });
+        yield* changes.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "provider-thread.updated" &&
+              event.payload.id === providerThreads[0]!.id &&
+              event.payload.pendingBackgroundTasks?.length === 0,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        yield* changes.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.payload.nativeTaskRef?.nativeId === "released" &&
+              event.payload.status === "interrupted",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
         assert.deepStrictEqual(yield* rosters, [[], ["dev-server"]]);
         assert.deepStrictEqual(yield* toolCalls, {
           cutOff: "interrupted",
@@ -6438,6 +6521,7 @@ it.effect("ProviderSessionManagerV2 uses the same release path for runtime failu
 it.effect.each([
   { told: "nothing", failEventStream: true },
   { told: "why", failEventStream: "Muse was killed by signal SIGKILL." },
+  { told: "nothing, between turns", failEventStream: false },
 ])(
   "releases a session whose event stream fails after its adapter told $told",
   ({ failEventStream }) =>
@@ -6494,6 +6578,11 @@ it.effect.each([
         if (typeof failEventStream === "string")
           // The turn ended with the same words, so the chat shows one failure.
           return assert.equal(released?.lastError, failEventStream);
+        // No turn ran, so the chat must not hear that one was cut.
+        if (!failEventStream) {
+          assert.include(released?.lastError ?? "", "connection to the agent ended");
+          return assert.notInclude(released?.lastError ?? "", "turn");
+        }
         assert.include(released?.lastError ?? "", "stopped unexpectedly with code 19");
         assert.include(released?.lastError ?? "", "Try again to go on");
         assert.notInclude(released?.lastError ?? "", "PRIVATE_OUTPUT");
@@ -6508,6 +6597,7 @@ it.effect.each([
             state,
             idleTimeoutMs: 1000,
             failEventStream,
+            endEventStream: !failEventStream,
           }),
         ),
       );
@@ -7779,6 +7869,9 @@ it.effect(
           Effect.flip,
         );
         assert.instanceOf(overflow, ProviderAdapter.ProviderAdapterEventStreamError);
+        const failure = makeProviderFailure({ cause: overflow });
+        assert.include(failure.summary ?? failure.message, "SSHCode's queue filled up");
+        assert.notEqual(failure.retryable, true);
         assert.deepEqual(retained, ordinals.slice(0, -1));
         assert.isTrue(yield* manager.isLive(providerSessionId));
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));

@@ -1209,6 +1209,8 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
   const checkpoints: VcsDriver.VcsCheckpointOps = {
     captureCheckpoint: Effect.fn("GitVcsDriver.checkpoints.captureCheckpoint")(function* (input) {
       const operation = VcsProcess.CHECKPOINT_CAPTURE_OPERATION;
+      // Git rounds commit dates to seconds. A merge can start and be captured in the same second.
+      const capturedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
       // core.splitIndex governs every index Git writes, so an unguarded write to the
       // scratch index can expire the sharedindex.* the real .git/index still uses.
       const indexConfig = [
@@ -1534,7 +1536,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             "-m",
             message,
             "-m",
-            `folder=${yield* checkpointFolder(input.cwd)}\nworktree=${checkpointWorktree(repository) ?? "?"}`,
+            `folder=${yield* checkpointFolder(input.cwd)}\nworktree=${checkpointWorktree(repository) ?? "?"}\ncapturedAtMs=${capturedAtMs}`,
           ],
           env: commitEnv,
         });
@@ -2059,9 +2061,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const taken = yield* execute({
           operation,
           cwd: input.cwd,
-          args: ["show", "--no-patch", "--format=%ct", commitOid],
+          args: ["show", "--no-patch", "--format=%ct%n%b", commitOid],
         });
-        if (Math.floor(mergeStarted.getTime() / 1000) >= Number(taken.stdout)) {
+        const precise = /^capturedAtMs=(\d+)$/m.exec(taken.stdout);
+        const newer = precise
+          ? mergeStarted.getTime() > Number(precise[1])
+          : Math.floor(mergeStarted.getTime() / 1000) >= Number(taken.stdout.split("\n", 1)[0]);
+        if (newer) {
           yield* execute({ operation, cwd: input.cwd, args: ["merge", "--quit"] });
         }
       }

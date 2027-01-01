@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   gitHubApiHostForRemote,
   parseGitHubRepositorySelector,
+  parsePullRequestReference,
   selectGitHubBaseRepository,
 } from "./gitHubRepositoryResolution.ts";
 
@@ -123,5 +124,12 @@ describe("parseGitHubRepositorySelector", () => {
       parseGitHubRepositorySelector("git@GHE.corp.example:acme/web.git", "ghe.corp.example"),
       { host: "ghe.corp.example", owner: "acme", name: "web" },
     );
+  });
+});
+
+it("keeps a number followed by a nonbreaking space as a branch reference", () => {
+  assert.deepStrictEqual(parsePullRequestReference(" 42\u00a0\n"), {
+    kind: "branch",
+    headSelector: "42\u00a0",
   });
 });

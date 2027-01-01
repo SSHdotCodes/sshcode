@@ -20,6 +20,7 @@ import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import { isKnownBotThread } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
+  attachedLinkTargets,
   LINK_PEER_WRITE_DENIED,
   LINK_SUBAGENT_DENIED,
   bindingLinksOf,
@@ -46,7 +47,6 @@ import {
 import { BOT_THREAD_ID_PREFIX } from "../orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationMcp from "./delegationModes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { chatsOwnerAttachedInRun } from "./ownerAttachedChats.ts";
 
 export const UNKNOWN_PROJECT_MESSAGE =
   "Unknown project. Omit projectId to start a chat with no project, or call t3_project_list.";
@@ -82,6 +82,65 @@ export const unavailable = () =>
   new OrchestratorMcpFailure({
     code: "orchestration_error",
     message: "SSHCode could not do this. Check whether it took effect, then try once more.",
+  });
+
+/** A message can commit before dispatch returns or the run can be read back. */
+export const sendFailure = (
+  threads: Pick<ThreadManagement.ThreadManagementServiceShape, "hasReceipt">,
+  commandId: CommandId,
+  error: OrchestratorV2Error | ThreadManagement.ThreadManagementError,
+  otherwise: OrchestratorMcpFailure,
+  options?:
+    | string
+    | {
+        readonly threadId?: ThreadId;
+        readonly retryWith?: string;
+        readonly alreadyAcceptedBefore?: boolean;
+      },
+) =>
+  Effect.gen(function* () {
+    if (
+      error._tag !== "ThreadManagementProjectionLoadError" &&
+      error._tag !== "ThreadManagementDurableRunProjectionError" &&
+      error._tag !== "ThreadManagementThreadNotFoundError" &&
+      error._tag !== "OrchestratorDispatchError"
+    )
+      return yield* otherwise;
+    const opts = typeof options === "string" ? { retryWith: options } : options;
+    if (opts?.alreadyAcceptedBefore === true) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message:
+          "This clientRequestId was already accepted earlier; could not verify your message. Check t3_thread_read before resending.",
+      });
+    }
+    const accepted =
+      error._tag === "ThreadManagementDurableRunProjectionError" ||
+      (yield* threads.hasReceipt(commandId, {
+        acceptedOnly: true,
+        ...(opts?.threadId === undefined ? {} : { threadId: opts.threadId }),
+      }));
+    if (accepted) {
+      return yield* new OrchestratorMcpFailure({
+        code: "orchestration_error",
+        message: "Send accepted. Check t3_thread_read for its status.",
+      });
+    }
+    if (
+      error._tag === "ThreadManagementThreadNotFoundError" ||
+      (error._tag === "OrchestratorDispatchError" &&
+        typeof error.cause === "string" &&
+        error.cause.length > 0)
+    )
+      return yield* otherwise;
+    const retryWith = opts?.retryWith;
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message:
+        retryWith === undefined
+          ? "Send unconfirmed. Check t3_thread_read before resending."
+          : `Send unconfirmed. Retry only with ${retryWith}.`,
+    });
   });
 
 /** Decider string rejections are public; wrapped storage and hydration causes are not. */
@@ -627,7 +686,7 @@ const ownerAttachedChat = Effect.fn("mcp.ownerAttachedChat")(function* (
     messageRoles: ["user"],
     messageRunIds: [run.id],
   });
-  const attached = chatsOwnerAttachedInRun(messages, run.id).filter(
+  const attached = attachedLinkTargets(messages, run.id).filter(
     (chat) =>
       chat.threadId === target.threadId &&
       (target.environmentId === undefined || chat.environmentId === target.environmentId),

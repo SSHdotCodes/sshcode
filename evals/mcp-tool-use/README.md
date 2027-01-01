@@ -1,6 +1,6 @@
 # MCP tool use
 
-Replays synthetic threads against this checkout's instructions and MCP definitions. Cases cover upstream tool-use failures and SSHCode's question cards, catalog paging, superseded models, independent review ids, removed workspaces, monitors, schedules, keys, devices and cloud sessions.
+Replays synthetic threads against this checkout's instructions and MCP definitions. Cases cover upstream tool-use failures and SSHCode's question cards, catalog paging, superseded models, independent review ids, removed workspaces, monitors, schedules, keys and devices.
 
 ## OpenAI-compatible API path
 

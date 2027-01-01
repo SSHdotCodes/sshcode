@@ -164,6 +164,14 @@ const many = Object.fromEntries(
   Array.from({ length: 10 }, (_, index) => [`Plan ${index}`, { usedPercent: index * 9 }]),
 );
 
+it("draws only the track at zero use, and adds an arc as soon as the plan is used", async () => {
+  plans({ Fresh: { usedPercent: 0 }, Started: { usedPercent: 1 } });
+  const { buttons, names } = await render();
+  const circles = (name: string) => buttons[names.indexOf(name)]!.findAllByType("circle");
+  expect(circles("Fresh")).toHaveLength(1);
+  expect(circles("Started")).toHaveLength(2);
+});
+
 it("draws rings and their count unless bars are chosen", async () => {
   plans(many);
   const { block, names } = await render();

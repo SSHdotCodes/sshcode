@@ -359,6 +359,24 @@ describe("update capsule", () => {
     ).toEqual({ tone: "failed", label: "2 failed", action: "dismiss" });
   });
 
+  it("names the agent whose update failed, not the computer it is on", () => {
+    const label = (...failed: ReadonlyArray<[string, ReadonlyArray<string>, boolean?]>) =>
+      describeUpdateCapsule(
+        run(),
+        failed.map(([name, failedProviders, server]) =>
+          view(name, "failed", { ...(server ? {} : { server: null }), failedProviders }),
+        ),
+        null,
+        0,
+      ).label;
+    expect(label(["alvin", ["Mistral Vibe"]])).toBe("Mistral Vibe failed");
+    expect(label(["alvin", ["Codex"]], ["box", ["Codex"]])).toBe("Codex failed");
+    expect(label(["alvin", ["Codex", "Mistral Vibe"]])).toBe("2 updates failed");
+    // The computer's own update failed too, and can be tried again.
+    expect(label(["alvin", ["Codex"], true])).toBe("alvin failed");
+    expect(label(["alvin", ["Codex"]], ["box", [], true])).toBe("2 failed");
+  });
+
   it("ends the run only when every machine is done and this app is not installing", () => {
     const done = runMachine({ result: "done" });
     expect(closeFinishedUpdateRun(run({ machines: [done] }))).toBeNull();

@@ -383,6 +383,15 @@ export function makeProjectCommands(input: {
       catch: asError,
     });
 
+  // The ledger can outlive the values after a reboot. Check before offering a command
+  // or telling a waiting chat that its key is ready.
+  const requireAvailable = (keys: readonly CommandKey[]) =>
+    Effect.gen(function* () {
+      for (const key of keys)
+        for (const id of [key.id, key.partnerId])
+          if (id && !(yield* vault.get(id))) return yield* new ApiKeyError({ reason: "storage" });
+    });
+
   /**
    * `itself` is for a command that reads the keys from its environment. A key with an address
    * comes as itself then, where the owner's yes in this chat or one of its leads said so; without
@@ -416,12 +425,7 @@ export function makeProjectCommands(input: {
         if (caller.peerGrants) return yield* new ApiKeyError({ reason: "owner_required" });
         return { access: { ...access, keys: missing } } as const;
       }
-      // The command itself only hears that its ticket was refused, whatever the reason.
-      // Check before returning `ready` too so `request_api_key` matches `prepare_api_key`
-      // when a reboot cleared the vault entry or the store is full/locked.
-      for (const { key } of grants)
-        for (const id of [key.id, key.partnerId])
-          if (id && !(yield* vault.get(id))) return yield* new ApiKeyError({ reason: "storage" });
+      yield* requireAvailable(access.keys);
       if (!prepare) return { ready: true } as const;
       yield* launchSecret;
       return {
@@ -457,6 +461,7 @@ export function makeProjectCommands(input: {
     coversChat,
     revoke,
     request,
+    requireAvailable,
     inherited,
   };
 }

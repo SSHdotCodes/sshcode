@@ -467,6 +467,10 @@
       "types": "./src/promptLinks.ts",
       "import": "./src/promptLinks.ts"
     },
+    "./markdownBlocks": {
+      "types": "./src/markdownBlocks.ts",
+      "import": "./src/markdownBlocks.ts"
+    },
     "./markdownProse": {
       "types": "./src/markdownProse.ts",
       "import": "./src/markdownProse.ts"

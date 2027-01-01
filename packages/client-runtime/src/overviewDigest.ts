@@ -24,7 +24,7 @@ import { displayThreadTitle } from "./privacy.ts";
 import { sessionBoxStepText } from "./state/sessionBoxes.ts";
 import { subagentPause } from "./state/subagentRuntime.ts";
 import { activeSubagentProgress } from "./state/threadExecution.ts";
-import { formatLocalClockTime } from "@t3tools/shared/liveProgress";
+import { formatLocalClockTime, formatLocalComingTime } from "@t3tools/shared/liveProgress";
 import { linksAsWords } from "@t3tools/shared/messagePreview";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 
@@ -109,7 +109,7 @@ export function compactOverviewDigest(
         state === "Working" &&
         shell.liveProgress?.etaAt !== undefined &&
         shell.liveProgress.etaAt > now
-          ? ` · ETA ${formatLocalClockTime(shell.liveProgress.etaAt)}`
+          ? ` · ETA ${formatLocalComingTime(shell.liveProgress.etaAt, now)}`
           : "";
       return [
         `- ${formatThreadLink(shell.id, title)} · ${state} · ${formatLocalClockTime(at)}${eta}${detail ? ` · ${clip(detail, 160)}` : ""}`,
@@ -423,15 +423,27 @@ export function overviewDigestByEnvironment(
   };
 }
 
+/** Keep the warning on a quiet job, but silence alone is not a request for a decision. */
+export function overviewListRows(digest: ReturnType<typeof overviewDigestByEnvironment>) {
+  const quiet = digest.stuck.filter((row) => row.kind === "no-progress");
+  if (!quiet.length) return digest;
+  return {
+    finished: digest.finished,
+    working: [...quiet, ...digest.working],
+    stuck: digest.stuck.filter((row) => row.kind !== "no-progress"),
+  };
+}
+
 /** These counts and jump targets must describe the rows currently on screen,
  * even if the last generated summary is still cached or unavailable. */
 export function overviewSections(
   digest: ReturnType<typeof overviewDigestByEnvironment>,
   needs: number,
 ) {
+  const { working, stuck } = overviewListRows(digest);
   return [
-    { key: "needs", label: "Needs you", count: needs + digest.stuck.length },
-    { key: "working", label: "Working", count: digest.working.length },
+    { key: "needs", label: "Needs you", count: needs + stuck.length },
+    { key: "working", label: "Working", count: working.length },
     { key: "finished", label: "Finished", count: digest.finished.length },
   ] as const;
 }

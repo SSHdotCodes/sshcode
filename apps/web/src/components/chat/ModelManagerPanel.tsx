@@ -4,10 +4,7 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import {
   canAddModelsTo,
   defaultModelManagerHarness,
@@ -111,17 +108,11 @@ export function ModelManagerPanel(props: {
       setOpen(false);
       return true;
     }
-    if (isAtomCommandInterrupted(result)) {
-      setPhase({ kind: "idle" });
-      return false;
-    }
-    const error = squashAtomCommandFailure(result);
     setPhase({
       kind: "error",
       message:
-        error instanceof Error
-          ? error.message
-          : "The request did not reach the computer. Try again.",
+        commandFailureMessage(result.cause, "The request did not reach the computer. Try again.") ??
+        "Change not confirmed. Check Models before trying again.",
     });
     return false;
   };

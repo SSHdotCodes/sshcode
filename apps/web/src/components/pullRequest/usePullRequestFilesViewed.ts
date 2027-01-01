@@ -135,8 +135,9 @@ export function usePullRequestFilesViewed(options: {
     if (batch.length === 0) return;
     queued.current = new Map();
     const sentFrom = scope.current;
+    const sent = sentBy.current;
     const request = ++requests.current;
-    for (const file of batch) sentBy.current.set(file.path, request);
+    for (const file of batch) sent.set(file.path, request);
     const expectedHeadSha = queuedHeadSha.current;
     void setFilesViewed({
       environmentId,
@@ -146,26 +147,31 @@ export function usePullRequestFilesViewed(options: {
         ...(expectedHeadSha === undefined ? {} : { expectedHeadSha }),
       },
     }).then((result) => {
-      const mine = batch
-        .map((file) => file.path)
-        .filter((path) => sentBy.current.get(path) === request);
-      for (const path of mine) sentBy.current.delete(path);
-      // The reader has moved on, and what is on screen now has nothing to do with this answer.
-      if (scope.current !== sentFrom) return;
+      // The saved map belongs to this page visit, even if the reader has since left
+      // and opened the same pull request again. Only touch the old query in that case.
+      const active = sentBy.current === sent;
+      const mine = batch.map((file) => file.path).filter((path) => sent.get(path) === request);
+      for (const path of mine) sent.delete(path);
       if (result._tag === "Failure") {
-        // The host never heard these, so the ticks go back to whatever it last said. Only the
-        // paths this request still answers for: one pressed again since is waiting on a request
-        // of its own, or on the next flush, and that press is the one on screen.
-        const owned = new Set(mine.filter((path) => !queued.current.has(path)));
-        setOverlay((current) => revertFileViewedOverlay(current, batch, owned));
-        onRevertedRef.current?.(batch.filter((file) => owned.has(file.path)));
-        // Silent when nothing was still this request's to answer for, so nothing on screen went
-        // back, and when the connection went away mid-flight, which the reader is already being
-        // told about and which the host never refused.
-        if (owned.size > 0) toastCommandFailure(result, "Could not update viewed files");
-        if (isPullRequestTextChanged(squashAtomCommandFailure(result))) onOutdatedRef.current?.();
+        // A newer press owns the box, even while waiting for the next flush.
+        const owned = new Set(mine.filter((path) => !active || !queued.current.has(path)));
+        if (active && isPullRequestTextChanged(squashAtomCommandFailure(result))) {
+          onOutdatedRef.current?.();
+        }
+        if (owned.size === 0) return;
+        toastCommandFailure(result, `Could not update viewed files in #${reference.number}`, {
+          unconfirmed: `Check which files are marked as viewed in #${reference.number}.`,
+        });
+        if (active) {
+          setOverlay((current) => revertFileViewedOverlay(current, batch, owned));
+          onRevertedRef.current?.(batch.filter((file) => owned.has(file.path)));
+        }
+        // The host may have received some or all of the marks before the error.
+        refresh();
         return;
       }
+      if (scope.current !== sentFrom) return;
+      if (!active) return refresh();
       // Answered for from the next read on, whatever it says. A push landing between the write
       // and that read comes back as `dismissed`, and the press must not stand over it.
       for (const path of mine) answeredFrom.current.set(path, statesRef.current);

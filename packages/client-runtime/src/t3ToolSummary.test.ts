@@ -329,6 +329,17 @@ it("summarizes X searches", () => {
   });
 });
 
+it("keeps failed X searches in the count when a later attempt succeeds", () => {
+  const input = { query: "blue sky" };
+  expect(
+    summarizeT3ToolCalls("x-search", [
+      { input, outcome: "failed", output: undefined },
+      completed(input, { isError: true }),
+      completed(input, { posts: "One result" }),
+    ]),
+  ).toEqual({ label: "Tried to search X 3 times (2 failed)", failedCount: 2 });
+});
+
 it("summarizes computer and workflow tools", () => {
   expect(summarizeT3ToolCalls("computer", [completed({})])).toEqual({
     label: "Used computer controls 1 time",

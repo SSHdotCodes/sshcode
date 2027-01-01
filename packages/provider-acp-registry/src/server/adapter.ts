@@ -47,18 +47,19 @@ import {
   registerKimiTurns,
   waitForKimiTurn,
 } from "./kimiAcp.ts";
-import {
-  discardLostHermesTurns,
-  hermesAcpPresentation,
-  hermesTurnFailureMessage,
-} from "./hermesAcp.ts";
+import { discardLostHermesTurns, hermesAcpPresentation, hermesTurnFailure } from "./hermesAcp.ts";
 import { makeQwenBackgroundWork, qwenSessionRoot } from "./qwenAcp.ts";
 import { holdPromptForQwenGoal } from "./qwenGoal.ts";
 import { registerVibeTurns, vibeOwnTurns } from "./vibeTurns.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { readCustomModelEntries } from "@t3tools/shared/model";
-import { AcpRegistrySettings, isHermesAcpInstance, isRegistryAcpInstance } from "../settings.ts";
+import {
+  AcpRegistrySettings,
+  isHermesAcpInstance,
+  isKimiRegistryAgent,
+  isRegistryAcpInstance,
+} from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type * as Context from "effect/Context";
@@ -421,32 +422,30 @@ export function acpRegistryPromptFailure(
     });
   }
   const native = request === undefined ? undefined : acpRequestErrorMessage(request);
-  const message =
-    native === undefined
-      ? undefined
-      : (hermesTurnFailureMessage(native, replyText) ??
-        miniMaxTurnFailureMessage(native) ??
-        native);
+  const message = native === undefined ? undefined : (miniMaxTurnFailureMessage(native) ?? native);
   // Devin also uses its rate-limit code when it asks to reconnect.
   const rateLimited =
     (agentId === "mistral-vibe" && request?.code === MISTRAL_VIBE_RATE_LIMITED) ||
     (agentId === "devin" &&
       request?.code === DEVIN_RATE_LIMITED &&
       !isProviderConnectionFailure(message ?? "", null));
-  const failure = makeProviderFailure({
-    cause,
-    message,
-    code: request === undefined ? undefined : String(request.code),
-    class:
-      request?.code === -32000
-        ? "authentication_error"
-        : rateLimited
-          ? "usage_limit"
-          : "provider_error",
-    ...(agentId === "mistral-vibe" && request !== undefined
-      ? mistralVibeUsageLimit(request, observedAtMs)
-      : {}),
-  });
+  const failure =
+    native === "admitted_turn_failed" && request
+      ? hermesTurnFailure(request, replyText, observedAtMs)
+      : makeProviderFailure({
+          cause,
+          message,
+          code: request === undefined ? undefined : String(request.code),
+          class:
+            request?.code === -32000
+              ? "authentication_error"
+              : rateLimited
+                ? "usage_limit"
+                : "provider_error",
+          ...(agentId === "mistral-vibe" && request !== undefined
+            ? mistralVibeUsageLimit(request, observedAtMs)
+            : {}),
+        });
   if (failure.class !== "usage_limit") return failure;
   // Some ACP agents give a countdown and a rounded time of day, without a dated timestamp.
   const seconds = Number(/\blimit will reset in (\d{1,8}) seconds?\b/iu.exec(failure.message)?.[1]);
@@ -575,7 +574,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const isDevin = agentId === "devin";
   // Kimi Code can defer ACP-injected servers when the profile opts in.
   const kimiDiscovery =
-    registryAgentId === "kimi" ||
+    isKimiRegistryAgent(registryAgentId) ||
     (options.settings.source === "local" &&
       /(?:^|[/\\])kimi(?:-steer)?(?:\.exe)?$/iu.test(options.settings.commandPath))
       ? {
@@ -753,6 +752,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(kimiDiscovery
       ? {
           ...kimiBackgroundWork,
+          // Kimi prepares the same ACP image blocks on _session/steering as on session/prompt.
+          supportsImageSteering: true,
           elicitationQuestionsInMessage: true,
           keepsShellCommands: true,
           normalizeSessionUpdate: kimiToolInput,

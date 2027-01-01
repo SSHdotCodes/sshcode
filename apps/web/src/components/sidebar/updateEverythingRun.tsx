@@ -53,7 +53,12 @@ export function settleUpdateRunMachine(
   {
     serverUpdated = false,
     providerFailure,
-  }: { readonly serverUpdated?: boolean; readonly providerFailure?: string | null } = {},
+    failedProviders,
+  }: {
+    readonly serverUpdated?: boolean;
+    readonly providerFailure?: string | null;
+    readonly failedProviders?: ReadonlyArray<string>;
+  } = {},
 ): void {
   updateRunMachines((machine) =>
     machine.environmentId === environmentId
@@ -63,6 +68,7 @@ export function settleUpdateRunMachine(
           failure,
           ...(serverUpdated ? { server: null } : {}),
           ...(providerFailure === undefined ? {} : { providerFailure }),
+          ...(failedProviders === undefined ? {} : { failedProviders }),
         }
       : machine,
   );

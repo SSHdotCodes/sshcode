@@ -84,6 +84,7 @@ export async function bridge(
         endpoint,
         authorization: "",
         input: stream,
+        shutdownOnEof: true,
         output: {
           write(line) {
             if (stream.destroyed) return false;

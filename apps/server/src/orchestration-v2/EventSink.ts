@@ -210,7 +210,7 @@ function sameProviderPayload(stored: string, expected: string) {
 /**
  * Tags a provider-thread payload that a writer copied to change its status. Every EventSink
  * write applies it inside its transaction: when the stored row belongs to the same native
- * session, the stored `nativeMetadata` and `contextUsage` are kept whole. Only the adapter's
+ * session, the stored `nativeMetadata`, `contextUsage` and `goal` are kept whole. Only the adapter's
  * own updates change them. A replaced native session, or a row not stored yet, writes the
  * payload as it is. Returns the payload; pass that same object in the event.
  */
@@ -1433,6 +1433,7 @@ const layerBase: Layer.Layer<
               ...event,
               payload: {
                 ...payload,
+                goal: stored.goal ?? null,
                 ...(background.pendingBackgroundTasks === undefined
                   ? {}
                   : { pendingBackgroundTasks: background.pendingBackgroundTasks }),

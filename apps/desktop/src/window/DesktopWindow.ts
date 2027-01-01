@@ -54,6 +54,7 @@ import {
   MIN_CHAT_WINDOW_SIZE,
   windowUsableOnDisplay,
 } from "./chatWindowPlacement.ts";
+import { keepAgentPagesInPlace } from "./agentPageFrames.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { type DesktopChatWindows, makeDesktopChatWindows } from "./DesktopChatWindows.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
@@ -612,6 +613,7 @@ export const make = Effect.gen(function* () {
       if (ElectronShell.isSafePageLink(url)) void runPromise(electronShell.openExternal(url));
       return { action: "deny" };
     });
+    keepAgentPagesInPlace(window.webContents);
     window.webContents.on("will-navigate", (event, url) => {
       if (
         isSameOriginRendererNavigation({

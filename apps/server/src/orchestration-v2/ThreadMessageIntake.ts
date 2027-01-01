@@ -3,8 +3,10 @@ import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments
 import {
   type ChatAttachment,
   type OrchestrationV2Command,
+  type OrchestrationV2DispatchCommandResult,
   OrchestrationV2DispatchCommandError,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { resolveAttachmentOriginalPathById, resolveAttachmentPath } from "../attachmentStore.ts";
@@ -48,6 +50,23 @@ const isThreadManagementError = Schema.is(ThreadManagement.ThreadManagementError
 export const commandWasNotAccepted = (error: unknown) =>
   isAttachmentClaimError(error) ||
   ((isOrchestratorError(error) || isThreadManagementError(error)) && dispatchWasNotAccepted(error));
+
+export function dispatchResult(
+  command: OrchestrationV2Command,
+  { sequence, storedEvents }: Orchestrator.OrchestratorV2DispatchResult,
+): OrchestrationV2DispatchCommandResult {
+  if (command.type === "thread.archive" || command.type === "thread.settle") {
+    // A replay can arrive after another window has done the same thing again.
+    for (const { event } of storedEvents) {
+      if (event.threadId !== command.threadId) continue;
+      if (event.type === "thread.archived" && event.payload.archivedAt)
+        return { sequence, archivedAt: DateTime.formatIso(event.payload.archivedAt) };
+      if (event.type === "thread.settled" && event.payload.settledAt)
+        return { sequence, settledAt: DateTime.formatIso(event.payload.settledAt) };
+    }
+  }
+  return { sequence };
+}
 
 export function dispatchError(command: OrchestrationV2Command, cause: unknown) {
   const message = plainDispatchFailure(

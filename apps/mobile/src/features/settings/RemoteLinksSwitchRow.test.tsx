@@ -138,7 +138,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("renders without guest sharing, makes the whole row tappable, and toggles remoteLinks", async () => {
+it("makes the whole row tappable, and toggles remoteLinks", async () => {
   act(() => root.render(<RemoteLinksSwitchRow environmentId={environmentId} connected />));
   expect(host.textContent).toContain("Link chats with other computers");
   expect(host.textContent).toContain(

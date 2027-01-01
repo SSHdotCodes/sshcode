@@ -13,6 +13,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { serializeEditorDoc } from "~/composer-rich-text-doc";
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
 
+const recording = vi.hoisted(() => ({ enabled: false }));
+vi.mock("~/hooks/usePrivacyMode", async () => {
+  const { privacyLabel } = await import("@t3tools/client-runtime/privacy");
+  return {
+    ...(await import("~/test/namesShown")),
+    usePrivacyLabel: () => privacyLabel.bind(null, recording.enabled),
+  };
+});
+
 const draft =
   "> **Assistant and reasoning text still save intermediate full snapshots**, using the existing 50 ms batching. Compaction still preserves their `turn-item.updated` events. [Code](/Users/yashsingh/p/projects/t3code/apps/server/src/orchestration-v2/ProjectionMaintenance.ts:235)";
 
@@ -27,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  recording.enabled = false;
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
@@ -37,12 +47,13 @@ async function mountEditor(
   richTextEnabled = true,
   onChange: ComponentProps<typeof ComposerPromptEditor>["onChange"] = () => {},
   historyKey?: string,
+  editorRef = createRef<ComposerPromptEditorHandle>(),
 ) {
   await act(async () =>
     root.render(
       <ComposerPromptEditor
         historyKey={historyKey}
-        editorRef={createRef<ComposerPromptEditorHandle>()}
+        editorRef={editorRef}
         value={value}
         cursor={0}
         richTextEnabled={richTextEnabled}
@@ -110,6 +121,19 @@ it("leaves vertical navigation between paragraphs to the browser", async () => {
   });
 });
 
+it("lets prompt history pass a recalled code block without adding blank lines", async () => {
+  const ref = createRef<ComposerPromptEditorHandle>();
+  const editor = await mountEditor("```js\nx\ny\n```", true, undefined, undefined, ref);
+  await act(async () => editor.view.focus());
+  expect(ref.current?.isCaretOnVisualEdge("start")).toBe(true);
+  expect(ref.current?.isCaretOnVisualEdge("end")).toBe(false);
+  await act(async () => {
+    editor.view.dispatch(editor.state.tr.setSelection(TextSelection.atEnd(editor.state.doc)));
+  });
+  expect(ref.current?.isCaretOnVisualEdge("start")).toBe(false);
+  expect(ref.current?.isCaretOnVisualEdge("end")).toBe(true);
+});
+
 it.each([
   { shiftKey: true },
   { altKey: true },
@@ -164,6 +188,18 @@ it("keeps a controlled composer caret stable while typing a GitHub URL, then chi
   await act(async () => editor.view.dispatch(editor.state.tr.insertText(" ")));
   expect(editor.state.doc.firstChild?.firstChild?.type.name).toBe("composer-github-link");
   expect(editor.state.selection.from).toBe(3);
+  expect(serializeEditorDoc(editor.state.doc).value).toBe(`${url} `);
+});
+
+it("keeps a file link intact behind the private composer chip and its accessible name", async () => {
+  recording.enabled = true;
+  const url = "https://github.com/owner/repo/blob/main/hidden.ts";
+  const editor = await mountEditor("");
+  await act(async () => editor.view.dispatch(editor.state.tr.insertText(url + " ")));
+  const chip = container.querySelector<HTMLAnchorElement>("a")!;
+  expect(chip.href).toBe(url);
+  expect(chip.textContent).toMatch(/^Site /);
+  expect(chip.getAttribute("aria-label")).toBe(`Open ${chip.textContent}`);
   expect(serializeEditorDoc(editor.state.doc).value).toBe(`${url} `);
 });
 

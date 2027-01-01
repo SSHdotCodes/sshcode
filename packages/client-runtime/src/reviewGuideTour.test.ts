@@ -6,6 +6,7 @@ import {
   excerptExpansionOldContents,
   excerptRows,
   fileDiffRows,
+  fileDiffExcerpt,
   letterStopNotes,
   rowsToPatch,
   stepTourPosition,
@@ -71,6 +72,51 @@ describe("fileDiffRows", () => {
       ["deletion", 41, null],
       ["context", 42, 42],
     ]);
+  });
+});
+
+describe("fileDiffExcerpt", () => {
+  it("counts the full change without reading text outside the excerpt's hunks", () => {
+    const file = parse(PATCH);
+    const excerpt = { side: "old", start: 40, end: 41 } as const;
+    const expected = excerptRows(rows, excerpt);
+    Object.defineProperty(file.additionLines, 0, {
+      get() {
+        throw new Error("loaded an unrelated hunk");
+      },
+    });
+    expect(fileDiffExcerpt(file, excerpt)).toEqual({ rows: expected, total: rows.length });
+  });
+
+  it("preserves a deletion between two hunks on the new side and ignores empty ranges", () => {
+    const file = parse(`diff --git a/a b/a
+--- a/a
++++ b/a
+@@ -1 +1 @@
+-old
++new
+@@ -4 +3,0 @@
+-deleted
+@@ -8 +7 @@
+-previous
++next
+`);
+    const all = fileDiffRows(file);
+    for (const side of ["new", "old"] as const) {
+      for (const [start, end] of [
+        [1, 7],
+        [2, 3],
+        [4, 4],
+        [7, 8],
+        [12, 25],
+      ] as const) {
+        const range = { side, start, end };
+        expect(fileDiffExcerpt(file, range)).toEqual({
+          rows: excerptRows(all, range),
+          total: all.length,
+        });
+      }
+    }
   });
 });
 

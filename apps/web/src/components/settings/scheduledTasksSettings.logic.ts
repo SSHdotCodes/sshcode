@@ -559,7 +559,8 @@ export function mergeTaskDraft(
   base: DraftState,
   local: DraftState,
   incoming: DraftState,
-): DraftState | null {
+  disputed: readonly string[] = [],
+) {
   const settings = (draft: DraftState) => {
     const {
       title: _title,
@@ -569,12 +570,14 @@ export function mergeTaskDraft(
     } = comparableTaskDraft(draft);
     return rest;
   };
-  const { field, conflicts } = scheduledTaskMerge(base, local, incoming);
+  const { field, conflicts } = scheduledTaskMerge(base, local, incoming, disputed);
   const title = field("Name", (draft) => draft.title);
   const prompt = field("Prompt", (draft) => draft.prompt);
   const run = field("Run settings", settings);
-  if (conflicts.length) return null;
-  return { ...run, title, prompt, enabled: incoming.enabled };
+  return {
+    conflicts,
+    draft: conflicts.length ? null : { ...run, title, prompt, enabled: incoming.enabled },
+  };
 }
 
 /** A named account survives catalog changes and edits to unrelated schedule fields. */

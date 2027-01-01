@@ -510,6 +510,155 @@ describe("RpcSessionFactory", () => {
     }),
   );
 
+  it.effect(
+    "a server push cannot answer a heartbeat, but a partial reply still shows progress",
+    () =>
+      Effect.gen(function* () {
+        const options = { usageLimitSources: true };
+        const { factory, sockets } = yield* makeFactory({ ...options, messageCompression: true });
+        const session = yield* factory.connect(PREPARED);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        yield* completeInitialConfig(socket, encodeServerConfig(SOURCE_SERVER_CONFIG), options);
+        yield* session.ready;
+        yield* TestClock.adjust(5000);
+        socket.serverMessage('{"_tag":"Pong"}');
+        yield* TestClock.adjust(0);
+        const confirmed = yield* Clock.monotonicTimeNanos;
+        yield* TestClock.adjust(6000);
+        yield* publishConfigEvents(socket, [SOURCE_EVENT]);
+        yield* TestClock.adjust(0);
+        expect(yield* session.receivedAt!).toBeGreaterThan(confirmed);
+        // Only the heartbeat sent five seconds after that answer is still open.
+        const unanswered = confirmed + 5_000_000_000n;
+        expect(yield* session.silenceSince!).toBe(unanswered);
+        yield* TestClock.adjust(6000);
+        yield* publishConfigEvents(socket, [SOURCE_EVENT]);
+        yield* TestClock.adjust(0);
+        expect(yield* session.silenceSince!).toBe(unanswered);
+
+        const bytes = new Uint8Array(13);
+        const header = new DataView(bytes.buffer);
+        header.setUint32(0, 0x54334331);
+        header.setUint32(4, 100);
+        socket.serverMessage(bytes);
+        yield* TestClock.adjust(0);
+        expect(yield* session.silenceSince!).toBe(yield* Clock.monotonicTimeNanos);
+      }),
+  );
+
+  it.effect("a line whose round trip grows to six seconds does not look silent", () =>
+    Effect.gen(function* () {
+      const options = { usageLimitSources: true };
+      const { factory, sockets } = yield* makeFactory(options);
+      const session = yield* factory.connect(PREPARED);
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* completeInitialConfig(socket, encodeServerConfig(SOURCE_SERVER_CONFIG), options);
+      yield* session.ready;
+      const quiet: number[] = [];
+      for (let second = 1; second <= 30; second++) {
+        yield* TestClock.adjust(1000);
+        // Heartbeats leave at 5, 10, 15... The first is answered at once, the others late.
+        if (second === 5 || (second > 15 && second % 5 === 1))
+          socket.serverMessage('{"_tag":"Pong"}');
+        yield* publishConfigEvents(socket, [SOURCE_EVENT]);
+        yield* TestClock.adjust(0);
+        quiet.push(
+          Number((yield* Clock.monotonicTimeNanos) - (yield* session.silenceSince!)) / 1e9,
+        );
+      }
+      expect(Math.max(...quiet)).toBeLessThan(8);
+      // Once nothing arrives any more, a later heartbeat does not hide how long that is.
+      for (let open = 0; open < 2; open++) socket.serverMessage('{"_tag":"Pong"}');
+      yield* publishConfigEvents(socket, [SOURCE_EVENT]);
+      yield* TestClock.adjust(0);
+      const last = yield* session.receivedAt!;
+      yield* TestClock.adjust(9000);
+      expect(yield* session.silenceSince!).toBe(last);
+    }),
+  );
+
+  it.effect(
+    "bulk complete chunks count as silence progress while a ping waits behind them on a slow line",
+    () =>
+      Effect.gen(function* () {
+        const options = { usageLimitSources: true };
+        const { factory, sockets } = yield* makeFactory(options);
+        const session = yield* factory.connect(PREPARED);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        yield* completeInitialConfig(socket, encodeServerConfig(SOURCE_SERVER_CONFIG), options);
+        yield* session.ready;
+        yield* TestClock.adjust(5000);
+        socket.serverMessage('{"_tag":"Pong"}');
+        yield* TestClock.adjust(0);
+        const confirmed = yield* Clock.monotonicTimeNanos;
+        yield* TestClock.adjust(6000);
+        // Large complete chunk (>= 8 KiB) advances silenceSince even while Ping is unanswered.
+        const largeEvent = {
+          ...SOURCE_EVENT,
+          payload: {
+            sources: [
+              {
+                ...SOURCE_EVENT.payload.sources[0]!,
+                label: "x".repeat(12 * 1024),
+              },
+            ],
+          },
+        };
+        yield* publishConfigEvents(socket, [largeEvent]);
+        yield* TestClock.adjust(0);
+        const afterLarge = yield* Clock.monotonicTimeNanos;
+        expect(afterLarge).toBeGreaterThan(confirmed);
+        expect(yield* session.silenceSince!).toBe(afterLarge);
+
+        // Many smaller complete chunks totaling >= 16 KiB within 5 s also advance silenceSince.
+        yield* TestClock.adjust(6000);
+        const mediumEvent = {
+          ...SOURCE_EVENT,
+          payload: {
+            sources: [
+              {
+                ...SOURCE_EVENT.payload.sources[0]!,
+                label: "y".repeat(3 * 1024),
+              },
+            ],
+          },
+        };
+        for (let i = 0; i < 6; i++) {
+          yield* TestClock.adjust(100);
+          yield* publishConfigEvents(socket, [mediumEvent]);
+          yield* TestClock.adjust(0);
+        }
+        expect(yield* session.silenceSince!).toBe(yield* Clock.monotonicTimeNanos);
+      }),
+  );
+
+  it.effect(
+    "measures overlapping heartbeat round trips accurately when RTT exceeds 5 seconds",
+    () =>
+      Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory();
+        const session = yield* factory.connect(PREPARED);
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        yield* completeInitialConfig(socket);
+        yield* session.ready;
+
+        // Ping #1 at 5 s, Ping #2 at 10 s, Pong #1 at 11 s (6 s RTT), Ping #3 at 15 s, Pong #2 at 16 s (6 s RTT).
+        yield* TestClock.adjust("11 seconds");
+        socket.serverMessage('{"_tag":"Pong"}');
+        yield* TestClock.adjust(0);
+        expect((yield* session.pingRoundTrip!)?.milliseconds).toBe(6000);
+
+        yield* TestClock.adjust("5 seconds");
+        socket.serverMessage('{"_tag":"Pong"}');
+        yield* TestClock.adjust(0);
+        expect((yield* session.pingRoundTrip!)?.milliseconds).toBe(6000);
+      }),
+  );
+
   it.effect("reports the heartbeat round trip once a pong answers", () =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory();

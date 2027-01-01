@@ -13,10 +13,11 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import { toastCommandFailure } from "../state/commandFailureToast";
 import { gitFailureDescription } from "@t3tools/client-runtime/state/vcs";
 import {
   type AtomCommandResult,
-  isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
@@ -108,7 +109,13 @@ interface BranchToolbarBranchSelectorProps {
 
 /** The server refuses to move a chat away from background work; say why. */
 function reportMoveFailure(result: AtomCommandResult<unknown, unknown>) {
-  if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+  if (result._tag === "Success") return;
+  if (isUnconfirmed(result)) {
+    toastCommandFailure(result, "Could not switch branch.", {
+      unconfirmed: "Check the chat’s branch and folder before continuing.",
+    });
+    return;
+  }
   toastManager.add(
     stackedThreadToast({
       type: "error",
@@ -522,19 +529,26 @@ export function BranchToolbarBranchSelector({
     const switchBranch = async () => {
       const previousBranch = resolvedActiveBranch;
       setOptimisticBranch(selectedBranchName);
-      const moveThread = async (branch: string | null, worktreePath: string | null) => {
+      let restored = true;
+      const moveThread = async (
+        branch: string | null,
+        worktreePath: string | null,
+        restoring = false,
+      ) => {
         if (!activeThreadId) return false;
         const result = await updateThreadMetadata({
           environmentId,
           input: { threadId: activeThreadId, branch, worktreePath },
         });
-        reportMoveFailure(result);
+        // The checkout notice also covers a failed move back.
+        if (restoring) restored = result._tag === "Success";
+        else reportMoveFailure(result);
         return result._tag === "Success";
       };
       const checkoutResult = await checkoutForThread({
         movesThread: hasServerThread && selectionTarget.nextWorktreePath !== activeWorktreePath,
         moveThread: () => moveThread(selectedBranchName, selectionTarget.nextWorktreePath),
-        moveBack: () => moveThread(activeThreadBranch, activeWorktreePath),
+        moveBack: () => moveThread(activeThreadBranch, activeWorktreePath, true),
         checkout: () =>
           switchRef({
             environmentId,
@@ -554,11 +568,17 @@ export function BranchToolbarBranchSelector({
         return;
       }
       setOptimisticBranch(previousBranch);
-      if (!isAtomCommandInterrupted(checkoutResult)) {
+      if (isUnconfirmed(checkoutResult)) {
+        toastCommandFailure(checkoutResult, "Could not switch branch.", {
+          unconfirmed: "Check the Git branch and the chat’s folder before continuing.",
+        });
+      } else {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Could not switch branch.",
+            title: restored
+              ? "Could not switch branch."
+              : "Could not switch branch. Check the chat’s folder too.",
             ...checkoutFailure(
               squashAtomCommandFailure(checkoutResult),
               environmentId,
@@ -604,7 +624,11 @@ export function BranchToolbarBranchSelector({
         return;
       }
       setOptimisticBranch(previousBranch);
-      if (!isAtomCommandInterrupted(createBranchResult)) {
+      if (isUnconfirmed(createBranchResult)) {
+        toastCommandFailure(createBranchResult, "Could not create and switch branch.", {
+          unconfirmed: "Check which branch is active before creating another.",
+        });
+      } else {
         toastManager.add(
           stackedThreadToast({
             type: "error",

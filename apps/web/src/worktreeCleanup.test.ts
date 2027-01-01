@@ -194,3 +194,13 @@ it("names ignored entries separately and says why a protected checkout will stay
   expect(invalid).not.toContain('contains "invalid rule"');
   expect(invalid).toContain("Settings → Storage");
 });
+
+it("warns that work saved only inside an ignored repository will be lost", () => {
+  const question = worktreeDeletionQuestion("/atlas", 0, 0, {
+    ignoredEntries: ["ignored/"],
+    nestedRepositories: { paths: ["ignored/my-repo"], more: false },
+  });
+  expect(question).toContain('"ignored/"');
+  expect(question).toContain('Git repository in "ignored/my-repo"');
+  expect(question).toContain("work saved only there");
+});

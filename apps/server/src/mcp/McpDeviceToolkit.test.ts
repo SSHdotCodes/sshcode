@@ -17,6 +17,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import { McpSchema, McpServer } from "effect/ai";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -92,12 +93,26 @@ const state = {
   hubBasePath: "/api/device-hub",
   revision: 1,
 };
-const png = new Uint8Array(24);
-new DataView(png.buffer).setUint32(0, 0x89504e47);
-new DataView(png.buffer).setUint32(4, 0x0d0a1a0a);
-new DataView(png.buffer).setUint32(12, 0x49484452);
-new DataView(png.buffer).setUint32(16, 1206);
-new DataView(png.buffer).setUint32(20, 2622);
+const makePng = (width: number, height: number) => {
+  const bytes = new Uint8Array(8 + 25 + 16 + 12);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, 0x89504e47);
+  view.setUint32(4, 0x0d0a1a0a);
+  // IHDR (13 bytes)
+  view.setUint32(8, 13);
+  view.setUint32(12, 0x49484452);
+  view.setUint32(16, width);
+  view.setUint32(20, height);
+  // IDAT (4 bytes payload)
+  view.setUint32(33, 4);
+  view.setUint32(37, 0x49444154);
+  // IEND (0 bytes, standard CRC 0xae426082)
+  view.setUint32(49, 0);
+  view.setUint32(53, 0x49454e44);
+  view.setUint32(57, 0xae426082);
+  return bytes;
+};
+const png = makePng(1206, 2622);
 
 const layerDeviceServiceMock = Layer.mock(DeviceService.DeviceService)({
   state: Effect.succeed(state),
@@ -430,6 +445,7 @@ it.effect("rejects unavailable agent access before booting or opening a device",
 it.effect("a slow device_open says what it waits for, and the next call joins it", () =>
   Effect.gen(function* () {
     const installed = yield* Deferred.make<void>();
+    const booting = yield* Deferred.make<void>();
     const booted = yield* Deferred.make<void>();
     const calls: Array<string> = [];
     let now: DeviceServiceState = {
@@ -450,6 +466,7 @@ it.effect("a slow device_open says what it waits for, and the next call joins it
         Effect.gen(function* () {
           calls.push("open");
           now = { ...state, bootingDevices: [{ ...device, threadId }] };
+          yield* Deferred.succeed(booting, undefined);
           yield* Deferred.await(booted);
           now = state;
           return {
@@ -480,11 +497,14 @@ it.effect("a slow device_open says what it waits for, and the next call joins it
       );
       const second = yield* open;
       yield* Deferred.succeed(installed, undefined);
+      yield* Deferred.await(booting);
       yield* TestClock.adjust("50 seconds");
       expect(text(yield* Fiber.join(second))).toBe(
         "iPhone 17 Pro is booting. It goes on; call device_open again to wait for it.",
       );
       const third = yield* open;
+      // Let the new call join the pending boot before the device answers.
+      yield* TestClock.adjust(0);
       yield* Deferred.succeed(booted, undefined);
       const opened = yield* Fiber.join(third);
       expect(opened.isError).toBe(false);
@@ -608,6 +628,9 @@ const busyHub = Effect.gen(function* () {
   let failure: string | undefined;
   let simctlList = () => ({ stdout: "", stderr: "", code: 1 });
   let boots = 0;
+  let missingCli = false;
+  let screenshot: string | Uint8Array<ArrayBuffer> = "";
+  const listRequests = yield* Queue.unbounded<void>();
   const ready = {
     nodePath: process.execPath,
     hub: { origin: "http://hub.test", token: Redacted.make("hub-token") },
@@ -628,6 +651,8 @@ const busyHub = Effect.gen(function* () {
   const http = HttpClient.make((request) =>
     Effect.suspend(() => {
       if (request.url.endsWith("/api/devices/boot")) boots++;
+      if (request.url.includes("/api/screenshot?"))
+        return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(screenshot)));
       const listing = request.url.endsWith("/api/devices");
       const answer = HttpClientResponse.fromWeb(
         request,
@@ -641,7 +666,10 @@ const busyHub = Effect.gen(function* () {
                   : { simulators: [], emulators: [], errors: [{ message: failure }] },
             ),
       );
-      return Effect.succeed(answer).pipe(Effect.delay(listing ? listTakes : 0));
+      return (listing ? Queue.offer(listRequests, undefined) : Effect.void).pipe(
+        Effect.andThen(Effect.sleep(listing ? listTakes : 0)),
+        Effect.as(answer),
+      );
     }),
   );
   const service = yield* DeviceService.makeWithHosts(new Map([["local", host]]), undefined, () =>
@@ -657,7 +685,19 @@ const busyHub = Effect.gen(function* () {
     Layer.provideMerge(McpServer.McpServer.layer),
     Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
     Layer.provide(
-      Layer.succeed(DeviceService.DeviceService, { ...service, agentCli: Effect.succeed("/cli") }),
+      Layer.succeed(DeviceService.DeviceService, {
+        ...service,
+        agentCli: Effect.suspend(() =>
+          missingCli
+            ? Effect.fail(
+                new DeviceHostUnavailableError({
+                  hostId: "local",
+                  reason: "Launcher unavailable.",
+                }),
+              )
+            : Effect.succeed("/cli"),
+        ),
+      }),
     ),
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-busy-" })),
     Layer.provide(NodeServices.layer),
@@ -688,9 +728,106 @@ const busyHub = Effect.gen(function* () {
     refuseLists: () => void (refuses = true),
     simctl: (list: typeof simctlList) => void (simctlList = list),
     boots: () => boots,
+    removeCli: () => void (missingCli = true),
+    screenshot: (body: typeof screenshot) => void (screenshot = body),
     failLists: (message: string) => void (failure = message),
+    nextListRequest: Queue.take(listRequests),
   };
 });
+
+it.effect("device_open leaves the device closed if the launcher cannot be prepared", () =>
+  Effect.gen(function* () {
+    const hub = yield* busyHub;
+    hub.removeCli();
+    const result = yield* hub.call("device_open", { deviceId: device.id });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining("Launcher unavailable."),
+    });
+    expect((yield* hub.service.state).sessions).toEqual([]);
+    expect(hub.boots()).toBe(0);
+  }).pipe(Effect.scoped),
+);
+
+const midCutPng = (() => {
+  // IDAT declares 500 bytes, truncated in the middle (even if tail bytes spell IEND).
+  const cut = new Uint8Array(png);
+  new DataView(cut.buffer).setUint32(33, 500);
+  return cut;
+})();
+const noIdatPng = (() => {
+  const bytes = new Uint8Array(8 + 25 + 12);
+  bytes.set(png.subarray(0, 33), 0);
+  bytes.set(png.subarray(49, 61), 33);
+  return bytes;
+})();
+
+it.effect.each(["", "gateway down", png.slice(0, -12), midCutPng, noIdatPng])(
+  "device_screenshot refuses an empty or invalid hub response %#",
+  (body) =>
+    Effect.gen(function* () {
+      const hub = yield* busyHub;
+      const opened = yield* hub.call("device_open", { deviceId: device.id });
+      expect(opened.isError).toBe(false);
+      hub.screenshot(body);
+      const shot = yield* hub.call("device_screenshot", { deviceId: device.id });
+      expect(shot.isError).toBe(true);
+      expect(shot.content).toEqual([{ type: "text", text: expect.stringContaining("PNG") }]);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("device_open closes the opened session if cancelled before finishing", () =>
+  Effect.gen(function* () {
+    const opened = yield* Deferred.make<void>();
+    const closed: Array<string> = [];
+    let didOpen = false;
+    const service = Layer.mock(DeviceService.DeviceService)({
+      listHost: () => Effect.succeed(state),
+      agentTarget: () => Effect.succeed(["--session", "s1"]),
+      agentCli: Effect.succeed("/cli"),
+      open: (input) =>
+        Effect.sync(() => {
+          didOpen = true;
+          return {
+            threadId: input.threadId,
+            hostId: input.hostId ?? "local",
+            deviceId: input.deviceId,
+            platform: input.platform,
+            openedAt: "2026-09-08T00:00:00.000Z",
+          };
+        }),
+      state: Effect.suspend(() =>
+        didOpen
+          ? Deferred.succeed(opened, undefined).pipe(Effect.andThen(Effect.never))
+          : Effect.succeed(state),
+      ),
+      close: (input) =>
+        Effect.sync(() => {
+          closed.push(input.deviceId ?? "all");
+        }),
+    });
+    const layer = McpHttpServer.layerDeviceToolkit.pipe(
+      Layer.provideMerge(McpServer.McpServer.layer),
+      Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+      Layer.provide(service),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-cancel-" })),
+      Layer.provide(NodeServices.layer),
+    );
+    yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const fiber = yield* server
+        .callTool({ name: "device_open", arguments: { deviceId: device.id } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(["device"])),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      yield* Deferred.await(opened);
+      yield* Fiber.interrupt(fiber);
+      expect(closed).toEqual([device.id]);
+    }).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.provide(layer));
+  }).pipe(Effect.scoped),
+);
 
 it.effect(
   "device_open finds a newly created simulator missing on the first read without repeating the boot",
@@ -753,7 +890,16 @@ it.effect("device_open waits for a busy simulator service instead of saying 'no 
     const hub = yield* busyHub;
     hub.listTakes("40 seconds");
     // Nothing was ever listed, and the id is right.
-    expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 45)).toBe(
+    const first = yield* hub
+      .call("device_open", { deviceId: "UDID-1" })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* hub.nextListRequest;
+    yield* later(40);
+    // Wait for launcher disk I/O to finish and devices.open's refresh to register on TestClock.
+    yield* hub.nextListRequest;
+    yield* later(5);
+    const firstResult = yield* Fiber.join(first);
+    expect((firstResult.content[0] as { readonly text: string }).text).toBe(
       "The device is still opening. It goes on; call device_open again to wait for it.",
     );
     expect(yield* hub.ask("device_open", { deviceId: "UDID-1" }, 44)).toMatchObject({

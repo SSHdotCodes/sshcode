@@ -66,7 +66,9 @@ const MODE_OPTIONS: Record<SourceControlWritingStyleMode, { label: string; descr
 
 export function SourceControlWritingSettingsSection() {
   const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const updateSettings = useUpdateScopedSettings(
+    (patch) => patch.reviewGuideInstructions ?? patch.sourceControlWritingStyle?.customInstructions,
+  );
   const mixedReviewGuidesEnabled = useScopedSettingsMixed(["reviewGuidesEnabled"]);
   const navigate = useNavigate();
   const { environment, connectedEnvironments, targets, target } = useSettingsScope();

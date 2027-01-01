@@ -294,6 +294,8 @@ type ThreadFeedEntryContent =
       readonly hasFailure: boolean;
       readonly live: boolean;
       readonly shimmer: boolean;
+      /** Set while `shimmer` names a tool that is still running. */
+      readonly toolStartedAt?: string;
     }
   | {
       /** Viewed files stay visible when the containing run's work is folded. */
@@ -305,6 +307,8 @@ type ThreadFeedEntryContent =
     }
   | {
       readonly type: "run-fold";
+      /** A resumed or imported subagent can fold under a different run than its own. */
+      readonly subagentItemIds?: readonly string[] | undefined;
       readonly id: string;
       readonly createdAt: string;
       readonly runId: RunId;
@@ -319,6 +323,7 @@ type ThreadFeedEntryContent =
       readonly runId: RunId | null;
       readonly label: string;
       readonly shimmer?: true;
+      readonly toolStartedAt?: string;
     };
 
 export interface ThreadFeedLatestRun {
@@ -1322,6 +1327,7 @@ interface ThreadFeedRunFold {
   readonly runId: RunId;
   readonly createdAt: string;
   readonly hiddenEntryIds: ReadonlySet<string>;
+  readonly subagentItemIds: readonly string[] | undefined;
   readonly label: string;
 }
 
@@ -1356,6 +1362,20 @@ export function failedFeedRunIds(
   return failed;
 }
 
+/** Like the Mac timeline, a wake starts a response. A steer only starts one if the
+ * agent was waiting. Null names a runless prompt, undefined is not a boundary. */
+export function responseBoundaryRunId(entry: ThreadFeedEntry) {
+  if (
+    entry.type === "activity-group" &&
+    entry.activities[0]?.projectedItem.item.type === "notification"
+  )
+    return entry.runId;
+  if (entry.type !== "message" || entry.message.role !== "user") return;
+  const { agentWasWaiting, inputIntent, runId } = entry.message;
+  if (agentWasWaiting || (inputIntent !== "steer" && inputIntent !== "promoted_queued_to_steer"))
+    return runId;
+}
+
 /**
  * A prompt without a run (a provider-native subagent, or a turn imported from
  * V1) folds its response like a run. `runlessWorkActive` keeps the latest
@@ -1364,27 +1384,31 @@ export function failedFeedRunIds(
 function deriveThreadFeedRunFolds(
   feed: ReadonlyArray<ThreadFeedEntry>,
   latestRun: ThreadFeedLatestRun | null,
+  isWorking: boolean,
   runlessWorkActive: boolean,
   feedFailedRunIds: ReadonlySet<RunId>,
   runs: ReadonlyArray<ThreadFeedRunTiming> | undefined,
   botChat: boolean,
 ): ReadonlyMap<string, ThreadFeedRunFold> {
   const terminalAssistantMessageIdByRun = new Map<RunId, string>();
-  const interruptedRunIds = new Set<RunId>();
-  const failedRunIds = new Set(feedFailedRunIds);
+  const unfoldedRunIds = new Set(feedFailedRunIds);
+  const activeRunId = unsettledRunId(latestRun);
+  let lastBoundary = -1;
+  let liveResponse = false;
   const promptIndexByRunId = new Map<RunId, number>();
   for (const [index, entry] of feed.entries()) {
-    // A steer joins a run that already started, maybe from a promptless wake.
-    if (
-      entry.type !== "message" ||
-      entry.message.role !== "user" ||
-      entry.message.inputIntent === "steer" ||
-      entry.message.inputIntent === "promoted_queued_to_steer"
+    const runId = responseBoundaryRunId(entry);
+    if (runId !== undefined) {
+      lastBoundary = index;
+      liveResponse = false;
+      if (runId !== null && !promptIndexByRunId.has(runId)) promptIndexByRunId.set(runId, index);
+    } else if (
+      isWorking &&
+      activeRunId !== null &&
+      (entry.type === "message" ? entry.message.runId : entry.runId) === activeRunId
     ) {
-      continue;
+      liveResponse = true;
     }
-    const runId = entry.message.runId;
-    if (runId != null && !promptIndexByRunId.has(runId)) promptIndexByRunId.set(runId, index);
   }
   const groupsByRunId = new Map<
     RunId,
@@ -1398,10 +1422,11 @@ function deriveThreadFeedRunFolds(
   let responseKey: RunId | null = null;
   let pendingUserBoundary: string | null = null;
   for (const [index, entry] of feed.entries()) {
-    if (entry.type === "message" && entry.message.role === "user") {
-      pendingUserBoundary = entry.message.createdAt;
-      runlessKey = entry.message.runId == null ? RunId.make(`runless:${entry.id}`) : null;
-      responseKey = entry.message.runId ?? runlessKey;
+    const boundaryRunId = responseBoundaryRunId(entry);
+    if (boundaryRunId !== undefined) {
+      pendingUserBoundary = entry.createdAt;
+      runlessKey = boundaryRunId === null ? RunId.make(`runless:${entry.id}`) : null;
+      responseKey = boundaryRunId ?? runlessKey;
       continue;
     }
     const ownRunId =
@@ -1416,6 +1441,11 @@ function deriveThreadFeedRunFolds(
     // A handoff stands between two turns and is the work of neither. In a forked chat, whose earlier
     // turns have no times of their own, it would count the wait until the next message.
     if (!ownRunId) continue;
+    // A provider can restart without a new prompt. Like the Mac, keep the whole
+    // response open while it works, even the steps from before the restart.
+    if (liveResponse && index > lastBoundary && ownRunId !== runlessKey) {
+      unfoldedRunIds.add(ownRunId);
+    }
     // Resuming a subagent moves its item to the resuming run, but the item
     // keeps its place in the turn that started it. It folds with that turn,
     // so the later run's fold still opens under its own prompt.
@@ -1436,7 +1466,7 @@ function deriveThreadFeedRunFolds(
     if (entry.type !== "activity-group") continue;
     for (const activity of entry.activities) {
       const item = activity.projectedItem.item;
-      if (item.type === "run_interrupt_result") interruptedRunIds.add(runId);
+      if (item.type === "run_interrupt_result") unfoldedRunIds.add(runId);
       if (isRestartNoticeItem(item)) restartInterruptedRunIds.add(item.runId);
       if (
         runId === runlessKey &&
@@ -1444,26 +1474,25 @@ function deriveThreadFeedRunFolds(
         item.status === "failed" &&
         item.parentItemId === null
       ) {
-        failedRunIds.add(runId);
+        unfoldedRunIds.add(runId);
       }
     }
   }
 
   const { runsById, stoppedLabel } = indexTimelineRuns(runs, restartInterruptedRunIds);
-  const activeRunId = unsettledRunId(latestRun);
   const foldsByAnchorId = new Map<string, ThreadFeedRunFold>();
   for (const [runId, group] of groupsByRunId) {
     if (
       runId === activeRunId ||
-      (runlessWorkActive && runId === runlessKey) ||
-      interruptedRunIds.has(runId) ||
-      failedRunIds.has(runId) ||
+      (isWorking && runlessWorkActive && runId === runlessKey) ||
+      unfoldedRunIds.has(runId) ||
       group.entries.some((entry) => entry.type === "message" && entry.message.streaming)
     ) {
       continue;
     }
     // Assistant prose always stays in sequence, outside collapsed work.
     const terminalAssistantId = terminalAssistantMessageIdByRun.get(runId);
+    let subagentItemIds: string[] | undefined;
     const hiddenEntryIds = new Set(
       group.entries
         .filter(
@@ -1486,11 +1515,21 @@ function deriveThreadFeedRunFolds(
               )
             ),
         )
-        .map((entry) => entry.id),
+        .map((entry) => {
+          if (
+            entry.type === "activity-group" &&
+            entry.runId !== runId &&
+            entry.activities[0]?.projectedItem.item.type === "subagent"
+          ) {
+            for (const activity of entry.activities) {
+              (subagentItemIds ??= []).push(activity.projectedItem.sourceItemId);
+            }
+          }
+          return entry.id;
+        }),
     );
     // A run-wide fold cannot span prose. Consecutive activity groups already
-    // provide compact tool rows on either side of each message. A bot turn is a
-    // conversation, so all of its work folds into the one quiet row anyway.
+    // provide compact tool rows on either side of each message.
     let hasProse = false;
     let crossesProse = false;
     for (const entry of group.entries) {
@@ -1500,7 +1539,7 @@ function deriveThreadFeedRunFolds(
         break;
       }
     }
-    if (crossesProse && !botChat) continue;
+    if (crossesProse) continue;
     const firstEntry = group.entries[0];
     const firstHiddenEntry = group.entries.find((entry) => hiddenEntryIds.has(entry.id));
     const lastEntry = group.entries.at(-1);
@@ -1556,6 +1595,7 @@ function deriveThreadFeedRunFolds(
       runId,
       createdAt: firstHiddenEntry.createdAt,
       hiddenEntryIds,
+      subagentItemIds,
       label: botLabel
         ? botLabel
         : interrupted
@@ -1577,7 +1617,7 @@ export function deriveThreadFeedPresentation(
   /** The live work is a provider-native subagent's runless root turn. */
   runlessWorkActive = false,
   runs?: ReadonlyArray<ThreadFeedRunTiming>,
-  /** A bot's home chat: each finished turn's tools fold into one plain line, cards stay out. */
+  /** A bot's home chat uses plain words for folded tools and keeps cards outside. */
   botChat = false,
   /** The rows of the entries before `from`, when all that changed is work of the active run. */
   earlier?: { readonly from: number; readonly rows: ReadonlyArray<ThreadFeedEntry> },
@@ -1639,7 +1679,8 @@ export function deriveThreadFeedPresentation(
     : deriveThreadFeedRunFolds(
         sourceFeed,
         latestRun,
-        isWorking && runlessWorkActive,
+        isWorking,
+        runlessWorkActive,
         failedRunIds,
         runs,
         botChat,
@@ -1672,6 +1713,8 @@ export function deriveThreadFeedPresentation(
         !row ||
         row.runId !== fold.runId ||
         row.createdAt !== fold.createdAt ||
+        row.subagentItemIds?.length !== fold.subagentItemIds?.length ||
+        row.subagentItemIds?.some((id, index) => id !== fold.subagentItemIds?.[index]) ||
         row.label !== fold.label ||
         row.expanded !== expanded
       ) {
@@ -1680,6 +1723,7 @@ export function deriveThreadFeedPresentation(
           id: `run-fold:${fold.runId}`,
           createdAt: fold.createdAt,
           runId: fold.runId,
+          subagentItemIds: fold.subagentItemIds,
           label: fold.label,
           expanded,
         };
@@ -1937,12 +1981,14 @@ function thinkingRow(
       ? "Writing"
       : "Thinking";
   const shimmer = runningTool === undefined ? undefined : true;
+  const toolStartedAt = runningTool?.createdAt;
   if (
     cachedThinkingRow?.createdAt !== createdAt ||
     cachedThinkingRow.runId !== runId ||
     cachedThinkingRow.label !== label ||
     !!cachedThinkingRow.hideElapsed !== hideElapsed ||
-    cachedThinkingRow.shimmer !== shimmer
+    cachedThinkingRow.shimmer !== shimmer ||
+    cachedThinkingRow.toolStartedAt !== toolStartedAt
   ) {
     cachedThinkingRow = {
       type: "thinking",
@@ -1952,6 +1998,7 @@ function thinkingRow(
       runId,
       label,
       ...(shimmer ? { shimmer } : {}),
+      ...(toolStartedAt ? { toolStartedAt } : {}),
     };
   }
   return cachedThinkingRow;
@@ -2195,6 +2242,9 @@ function appendToolGroupRows(
     })(),
     live,
     shimmer,
+    ...(shimmer && latestActivity.lifecycleStatus === "inProgress"
+      ? { toolStartedAt: latestActivity.createdAt }
+      : {}),
   });
   if (!expanded) return;
   result.push({

@@ -35,6 +35,13 @@ export function isRunLive(status: WorkflowRunStatus): boolean {
   return status === "starting" || status === "running" || status === "waiting";
 }
 
+/** A lead can finish its turn without starting every required agent. */
+export function isWorkflowIncomplete(run: Pick<WorkflowRun, "status" | "diagnostics">) {
+  return (
+    run.status === "completed" && run.diagnostics?.some((item) => item.kind === "missing") === true
+  );
+}
+
 /** "Run again": the same workflow, in the project the first run worked in. */
 export function workflowRunAgainRequest(
   run: Pick<WorkflowRun, "workflowId">,

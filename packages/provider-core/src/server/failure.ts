@@ -86,6 +86,12 @@ export const RUNTIME_MODE_CHANGED = "Runtime mode changed.";
 export const CLIENT_REQUESTED = "client-requested";
 /** Its chat goes on with another program, account or model. */
 export const SELECTION_CHANGED = "Provider or model selection changed.";
+/** A run fell behind the session's other readers and lost updates. */
+export const PROVIDER_EVENT_QUEUE_FULL =
+  "SSHCode's queue filled up before it could save all the agent's updates. Check what ran before trying again.";
+
+/** The agent's side ended the stream without a word, perhaps while no turn was running. */
+export const PROVIDER_EVENT_STREAM_ENDED = "Provider event stream ended unexpectedly.";
 
 /** Whether the program took a request at its start and never answered it. */
 export function isUnansweredStart(error: unknown): boolean {
@@ -439,8 +445,35 @@ function causeDetails(
               message: "The agent was stopped, and its turn with it. Send a message to go on.",
               code: TURN_STOPPED_CODE,
             };
-          message =
-            "The connection to the agent ended unexpectedly. Try again; if it keeps failing, check the agent in Settings › Providers.";
+          if (record.raisedByT3 === true && record.cause !== PROVIDER_EVENT_STREAM_ENDED) {
+            // Release details can include private data. Translate only fixed reasons.
+            switch (record.cause) {
+              case PROVIDER_EVENT_QUEUE_FULL:
+                return { message: PROVIDER_EVENT_QUEUE_FULL };
+              case SELECTION_CHANGED:
+              case "Selection change requires a provider session restart.":
+                return {
+                  message:
+                    "SSHCode closed this session because the chat's agent, account or model changed.",
+                };
+              case "Provider sign-in changed.":
+                return {
+                  message:
+                    "SSHCode closed this session because its account was signed out, changed or removed.",
+                };
+              case "Tools changed.":
+                return {
+                  message: "SSHCode closed this session because the agent's tools changed.",
+                };
+              case "Thread archived.":
+                return { message: "SSHCode closed this session when the chat was archived." };
+            }
+            message =
+              "SSHCode stopped receiving updates before the agent reported how this turn ended. Check what ran before trying again.";
+          } else {
+            message =
+              "The connection to the agent ended unexpectedly. Try again; if it keeps failing, check the agent in Settings › Providers.";
+          }
           break;
         case "ProviderAdapterOpenSessionError":
           opening = true;
@@ -628,6 +661,10 @@ const CONNECTION_FAILURE =
 export function isProviderConnectionFailure(message: string, code: string | null): boolean {
   const text = `${code ?? ""} ${message}`;
   return (
+    (code === "-32603" &&
+      /^(?:Timed out connecting to the model provider \(ConnectTimeout\)|The model request failed \((?:Read|Write)Error\))\.$/u.test(
+        message,
+      )) ||
     CONNECTION_FAILURE.test(text) ||
     NO_NETWORK.test(text) ||
     /\b(?:httpConnectionFailed|waiting for network|APIConnectionError|network[ _-]?(?:request failed|error|failure)|ERR_INTERNET_DISCONNECTED|UND_ERR_CONNECT_TIMEOUT|DNS lookup failed|dial tcp[^\n]{0,160}i\/o timeout|failed to connect to|unable to connect\. Check your internet connection)\b/iu.test(
@@ -647,9 +684,19 @@ export function isProviderConnectionFailure(message: string, code: string | null
 const ANSWER_CUT_OFF =
   /\bstream (?:closed|ended) (?:before|without)\b|\bidle timeout waiting for (?:SSE|websocket)\b|\bwebsocket closed by server before\b|\bstream idle timeout\b|\bUND_ERR_(?:BODY_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|^(?:API Error: )?Request timed out\b|(?:^|upstream error: )terminated\b|\brequest timed out: (?:no response from the provider|the provider stream was idle)\b|\bsocket connection was closed unexpectedly\b|\bserver disconnected without sending a response\b|\bpeer closed connection without\b|\bnetwork connection (?:was )?lost\b|\berror decoding response body\b|\btransport error: timeout\b/iu;
 
+// Vibe 3.2.10's stream guard fired after reaching the provider. Its ACP
+// internal error carries the sentence but no StreamStalledError discriminator.
+const VIBE_STREAM_STALL =
+  /^The model (?:produced no output within \d+(?:\.\d+)? seconds|(?:stopped producing output|provider sent no data) for \d+(?:\.\d+)? seconds and the call was stopped)$/u;
+
 /** A stream can end because either the provider or this computer went offline. */
 export const isProviderAnswerCutOff = (message: string, code: string | null) =>
   ANSWER_CUT_OFF.test(message) ||
+  (code === "-32603" &&
+    (VIBE_STREAM_STALL.test(message) ||
+      /^Model stream (?:from [^\r\n]{1,256} )?ended with the error finish reason\.$/u.test(
+        message,
+      ))) ||
   // Codex also uses this code for model capacity, limits and refused responses.
   (code === "responseStreamDisconnected" && /^Reconnecting\.{3}/u.test(message)) ||
   code === "STREAM_IDLE_TIMEOUT" ||
@@ -921,6 +968,7 @@ function providerFailureSummary(
   if (kind === "transport_error" && /\bcertificate hostname mismatch\b/iu.test(message)) {
     return "The certificate does not match the provider’s hostname. Check the provider URL and network connection.";
   }
+  if (code === "-32603" && VIBE_STREAM_STALL.test(message)) return message;
   if (
     CONNECTION_FAILURE.test(text) ||
     isProviderConnectionFailure(message, code) ||

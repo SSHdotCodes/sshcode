@@ -2,6 +2,8 @@ import type { EnvironmentId, UsageLimitsReport } from "@t3tools/contracts";
 import { limitsNotice } from "@t3tools/shared/usageLimits";
 import { GaugeIcon } from "lucide-react";
 
+import { useAccountName } from "../../hooks/useAccountName";
+import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { providerClients } from "../settings/providerDriverMeta";
@@ -24,10 +26,13 @@ function accountLabel(account: UsageLimitsReport["accounts"][number]): string {
 }
 
 function AccountSummary({ account }: { readonly account: UsageLimitsReport["accounts"][number] }) {
-  const label = accountLabel(account);
+  const hidden = usePrivacyMode();
+  const accountName = useAccountName();
+  const rawLabel = accountLabel(account);
+  const label = accountName(account.instanceId ?? account.id, rawLabel, account.driver);
   return (
     <>
-      {label.includes("@") ? (
+      {!hidden && label.includes("@") ? (
         <RedactedSensitiveText
           key={label}
           value={label}

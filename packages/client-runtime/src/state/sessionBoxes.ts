@@ -701,7 +701,30 @@ export function sessionBoxFacesFor(
     if (chats) chats.push(input);
     else byComputer.set(input.environmentId, [input]);
   }
-  const faces = new Map([...byComputer.values()].flatMap((chats) => [...sessionBoxFaces(chats)]));
+  const faces = new Map<string, SessionBoxIconId>();
+  for (const chats of byComputer.values()) {
+    // If a restored list changes creation times, rebuild its original assignment in order.
+    const restored =
+      previous &&
+      chats.some((chat) => {
+        const old = previous.byId.get(chat.id);
+        return old?.environmentId === chat.environmentId && old.createdAt !== chat.createdAt;
+      });
+    const picks =
+      !previous || restored
+        ? chats
+        : chats.map((chat) => {
+            const old = previous.byId.get(chat.id);
+            if (
+              old?.environmentId !== chat.environmentId ||
+              old.topic !== chat.topic ||
+              old.preferred !== chat.preferred
+            )
+              return chat;
+            return { ...chat, retained: previous.faces.get(chat.id) };
+          });
+    for (const [id, face] of sessionBoxFaces(picks)) faces.set(id, face);
+  }
   lastFaces = { inputs, byId, faces };
   // Prune after a miss. Clearing mid-list makes every reorder of a long
   // list rerun topic classification. Filtering alone can reuse the titles.

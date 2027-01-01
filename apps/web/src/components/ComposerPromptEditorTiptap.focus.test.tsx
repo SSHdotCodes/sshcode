@@ -9,6 +9,7 @@ import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./Compose
 
 let root: Root;
 let container: HTMLDivElement;
+const editorRef = createRef<ComposerPromptEditorHandle>();
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -33,7 +34,7 @@ async function show(historyKey: string | undefined, value: string, cursor: numbe
   await act(async () =>
     root.render(
       <ComposerPromptEditor
-        editorRef={createRef<ComposerPromptEditorHandle>()}
+        editorRef={editorRef}
         historyKey={historyKey}
         value={value}
         cursor={cursor}
@@ -67,6 +68,89 @@ it("does not take the focus from elsewhere", async () => {
   await show("chat", "", 0);
   await show(undefined, "", 0);
   expect(document.activeElement).toBe(document.body);
+});
+
+it("keeps the selection on refocus so typing replaces the selected words", async () => {
+  const message = await show("chat", "keep this sentence", 0);
+  await act(async () => {
+    message.editor.view.focus();
+    message.editor.commands.setTextSelection({ from: 6, to: 10 });
+    message.blur();
+  });
+  await act(async () => {
+    editorRef.current!.focus();
+    message.editor.commands.insertContent("the");
+  });
+  expect(message.editor.getText()).toBe("keep the sentence");
+});
+
+it("goes on at the end of a draft that another window changed meanwhile", async () => {
+  const key = "changed-elsewhere";
+  const message = await show(key, "Fix the bug", 11);
+  await act(async () => {
+    editorRef.current!.focus();
+    message.editor.commands.setTextSelection(5);
+  });
+  await show(key, "Fix the bug", 4);
+  await act(async () => message.blur());
+  // Another window wrote on; this one's own caret is still where it was.
+  await show(key, "Fix the login bug first", 4);
+  await act(async () => {
+    editorRef.current!.focus();
+    message.editor.commands.insertContent(", please");
+  });
+  expect(message.editor.getText()).toBe("Fix the login bug first, please");
+
+  // Only once: a caret moved since then stays where it is.
+  await show(key, "Fix the login bug first, please", 31);
+  await act(async () => message.editor.commands.setTextSelection(5));
+  await show(key, "Fix the login bug first, please", 4);
+  await act(async () => message.blur());
+  await act(async () => {
+    editorRef.current!.focus();
+    message.editor.commands.insertContent("only ");
+  });
+  expect(message.editor.getText()).toBe("Fix only the login bug first, please");
+
+  // And a caret the chat itself asks for, as after adding a file, wins.
+  await show(key, "Fix only the login bug first, please", 9);
+  await act(async () => message.blur());
+  await show(key, "Now fix only the login bug first, please", 4);
+  await act(async () => {
+    editorRef.current!.focus();
+    message.editor.commands.insertContent("please ");
+  });
+  expect(message.editor.getText()).toBe("Now please fix only the login bug first, please");
+});
+
+it("restores a saved selection when the draft is reopened after eviction", async () => {
+  const key = "reopen";
+  const value = "keep this sentence";
+  const first = await show(key, "", 0);
+  await act(async () => {
+    first.editor.commands.insertContent(value);
+    first.editor.commands.setTextSelection({ from: 6, to: 10 });
+  });
+  await act(async () => root.render(null));
+  const reopened = await show(key, value, value.length);
+  expect(editorRef.current!.readSelectionRange()).toEqual({ start: 5, end: 9 });
+  await act(async () => {
+    editorRef.current!.focus();
+    reopened.editor.commands.insertContent("the");
+  });
+  expect(reopened.editor.getText()).toBe("keep the sentence");
+});
+
+it("remembers a caret moved in an existing draft before the first edit", async () => {
+  const key = "resume-unedited";
+  const value = "draft already here";
+  const first = await show(key, value, value.length);
+  await act(async () => void first.editor.commands.setTextSelection(7));
+  await act(async () => root.render(null));
+  const reopened = await show(key, value, value.length);
+  expect(reopened.editor.can().undo()).toBe(false);
+  await act(async () => void reopened.editor.commands.insertContent("was "));
+  expect(reopened.editor.getText()).toBe("draft was already here");
 });
 
 it("opts the message box out of browser and password-manager autofill", async () => {

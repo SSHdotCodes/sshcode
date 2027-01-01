@@ -29,6 +29,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -160,6 +161,9 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
     });
     const routes = HttpApiBuilder.layer(TranscriptTestApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
+      // The web handler starts its own runtime. Keep the optional image lookup on
+      // the test clock so its budget is independent of how fast this disk is.
+      Layer.provide(Layer.succeed(Clock.Clock, yield* Clock.Clock)),
       Layer.provide(
         Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
           getEnvironmentId: Effect.succeed(environmentId),

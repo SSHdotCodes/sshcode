@@ -39,12 +39,28 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   host.remove();
 });
 const draw = (text: string) =>
   act(async () => {
     root.render(<XPostEmbeds text={text} environmentId={environmentId} />);
   });
+
+it("dates a post from last year without fetching it again at midnight", async () => {
+  vi.useFakeTimers({ now: new Date(2026, 11, 31, 23, 59, 50) });
+  state.read.mockResolvedValue(
+    success(card("9080", { createdAt: new Date(2026, 10, 9, 12).toISOString() })),
+  );
+  await draw("https://x.com/someone/status/9080");
+  expect(host.textContent).toContain("Nov 9");
+  expect(host.textContent).not.toContain("Nov 9, 2026");
+  await act(() => {
+    vi.advanceTimersByTime(20_000);
+  });
+  expect(host.textContent).toContain("Nov 9, 2026");
+  expect(state.read).toHaveBeenCalledTimes(1);
+});
 
 it("draws a small card per linked post and looks each post up once", async () => {
   state.read.mockImplementation(async ({ input }: { input: { url: string } }) =>

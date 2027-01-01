@@ -30,6 +30,9 @@ export class HarnessTimeoutError extends Error {
     this.name = "HarnessTimeoutError";
   }
 }
+/** Nothing could be started at all: too many programs are open, or too little memory is left. */
+export const outOfProcesses = (code: unknown) =>
+  code === "EAGAIN" || code === "EMFILE" || code === "ENFILE" || code === "ENOMEM";
 /** Long enough for a small folder. The server that is stopping must not wait for a large one. */
 const STOPPED_CLEANUP_MS = 1000;
 
@@ -48,8 +51,12 @@ export interface RecordOfUpdate {
   readonly retryFetch?: true;
   /** Not the first such failure of this release. */
   readonly again?: true;
+  /** A later failed attempt must not erase the owner's decision to skip this release. */
+  readonly undoneVersion?: string;
   /** An Undo that is still being checked. */
   readonly undo?: true;
+  /** Keep today's launcher until the one Undo selects has opened a chat. */
+  readonly undoFallback?: { id: string; backup: string; backupTarget?: string };
   readonly sourceChecks?: ReadonlyArray<ProviderSourceCheck>;
   readonly sourceRefused?: true;
   /** Why a failed, restored or blocked update stopped, short enough for a status row. */
@@ -72,15 +79,30 @@ export function sourceCheckLabel(record: RecordOfUpdate) {
 const REASON_MAX = 240;
 const TOO_SLOW = "it took too long and is tried again later";
 const FULL = "the disk is full. Free some space and try again";
+const PERMISSION = "SSHCode lacks permission to update this installation";
 function temporaryFailure(error: unknown, signal: AbortSignal) {
-  if (signal.aborted || error instanceof HarnessTimeoutError) return TOO_SLOW;
   const code = (error as NodeJS.ErrnoException)?.code;
+  if (signal.aborted || error instanceof HarnessTimeoutError || outOfProcesses(code))
+    return TOO_SLOW;
   if (code === "ENOSPC" || code === "EDQUOT") return FULL;
+  if (code === "EACCES" || code === "EPERM") return PERMISSION;
   return undefined;
 }
 const CUT = "it was cut off and is tried again later";
 /** For a version that is already switched on. Going back, or giving up on it, costs more than waiting. */
 const CHECK_MS = 7 * 60_000;
+/**
+ * The last line a failed program wrote, which says why. Only Node ends with a stack and its own
+ * version, so its error is further up.
+ */
+export function lastWords(output: string): string | undefined {
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  if (!/^Node\.js v\d/.test(lines.at(-1) ?? "")) return lines.at(-1);
+  return lines.findLast((line) => /^\w*Error(?: \[\w+\])?: /.test(line)) ?? lines.at(-2);
+}
 /** One printable line from a thrown error, for the record and the status row. */
 export function failureReason(error: unknown): string | undefined {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
@@ -163,6 +185,7 @@ export async function lastUpdate(inst: ProviderInstallation): Promise<RecordOfUp
         stat.size < 2048,
     );
     const rec = object(JSON.parse(await NodeFSP.readFile(file, "utf8")));
+    const fallback = object(rec.undoFallback);
     check(
       typeof rec.id === "string" &&
         idFormat.test(rec.id) &&
@@ -176,6 +199,18 @@ export async function lastUpdate(inst: ProviderInstallation): Promise<RecordOfUp
           (typeof rec.backup === "string" && /^[a-f0-9]{64}$/.test(rec.backup))) &&
         (rec.backupTarget === undefined ||
           (typeof rec.backupTarget === "string" && /^[a-f0-9]{64}$/.test(rec.backupTarget))) &&
+        (rec.undoneVersion === undefined ||
+          (typeof rec.undoneVersion === "string" && versionFormat.test(rec.undoneVersion))) &&
+        (rec.undoFallback === undefined ||
+          (rec.undo === true &&
+            rec.phase === "checking" &&
+            typeof fallback.id === "string" &&
+            idFormat.test(fallback.id) &&
+            typeof fallback.backup === "string" &&
+            /^[a-f0-9]{64}$/.test(fallback.backup) &&
+            (fallback.backupTarget === undefined ||
+              (typeof fallback.backupTarget === "string" &&
+                /^[a-f0-9]{64}$/.test(fallback.backupTarget))))) &&
         (rec.sourceChecks === undefined || validChecks(rec.sourceChecks)) &&
         (rec.sourceRefused === undefined ||
           (rec.phase === "failed" &&
@@ -226,6 +261,9 @@ async function save(inst: ProviderInstallation, rec: RecordOfUpdate) {
 const previous = (inst: ProviderInstallation, id: string) =>
   NodePath.join(inst.root, id + ".previous");
 
+const brokenLink = (error: NodeJS.ErrnoException) =>
+  notFound(error) || error.code === "ENOTDIR" || error.code === "ELOOP";
+
 async function hasBackup(inst: ProviderInstallation, rec: RecordOfUpdate) {
   const file = previous(inst, rec.id);
   if ((await selected(file)) !== (rec.backup ?? rec.before)) return false;
@@ -234,7 +272,7 @@ async function hasBackup(inst: ProviderInstallation, rec: RecordOfUpdate) {
   const target = await NodeFSP.readlink(file);
   const path = NodePath.isAbsolute(target) ? target : NodePath.dirname(inst.entry) + "/" + target;
   const stat = await NodeFSP.stat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-    if (notFound(error) || error.code === "ENOTDIR" || error.code === "ELOOP") return;
+    if (brokenLink(error)) return;
     throw error;
   });
   return (
@@ -266,7 +304,7 @@ const within = (ms: number, stop: AbortSignal | undefined) =>
   AbortSignal.any([AbortSignal.timeout(ms), ...(stop ? [stop] : [])]);
 async function restore(
   inst: ProviderInstallation,
-  { undo, ...rec }: RecordOfUpdate,
+  { undo, undoFallback, ...rec }: RecordOfUpdate,
   stop: AbortSignal | undefined,
   /** Retries this release later instead of refusing it: untouched or only timed out. */
   retry?: { readonly reason?: string; readonly again?: boolean },
@@ -281,9 +319,26 @@ async function restore(
     check(now === rec.after || (!inst.stage && rec.after === "" && rec.phase === "checking"));
     await NodeFSP.rename(prior, inst.entry);
   }
-  check((await stamp(inst.entry)) === (now === rec.before ? rec.before : backup));
-  await inst.check(inst.entry, rec.from, within(CHECK_MS, stop));
-  await inst.restorePreferences?.(within(15000, stop));
+  const restored = now === rec.before ? rec.before : backup;
+  check((await stamp(inst.entry)) === restored);
+  try {
+    await inst.check(inst.entry, rec.from, within(CHECK_MS, stop));
+    await inst.restorePreferences?.(within(15000, stop));
+  } catch (error) {
+    // The backed-up file can still be intact while a dependency it needs is gone.
+    // A stop leaves both choices for recovery. Never overwrite a manual replacement.
+    if (
+      undoFallback &&
+      !stop?.aborted &&
+      (await hasBackup(inst, { ...rec, ...undoFallback })) &&
+      (await selected(inst.entry)) === backup
+    ) {
+      await NodeFSP.rename(previous(inst, undoFallback.id), inst.entry);
+      await NodeFSP.unlink(filename(inst));
+    }
+    throw error;
+  }
+  check((await stamp(inst.entry)) === restored);
   const next: RecordOfUpdate = {
     ...rec,
     ...(retry
@@ -297,17 +352,32 @@ async function restore(
     at: new Date().toISOString(),
   };
   await save(inst, next);
+  if (undoFallback) await NodeFSP.unlink(previous(inst, undoFallback.id)).catch(() => {});
   return next;
 }
 export function skipRelease(record: RecordOfUpdate | undefined, next: string, now = Date.now()) {
   if (!record) return false;
   if (record.phase === "blocked" || record.phase === "checking") return true;
-  if (record.to !== next || record.phase === "updated") return false;
+  if (record.phase === "updated") return false;
+  if (record.undoneVersion === next) return true;
+  if (record.to !== next) return false;
   // Try a failed download, or one that took too long, again on a later pass: once soon, then once
   // a day. A failed startup or a deliberate Undo never causes an automatic reinstall.
   const wait = (record.again ? 24 * 60 : 30) * 60_000;
-  return !(record.retryFetch && now - Date.parse(record.at) >= wait);
+  // After a clock correction, a future receipt cannot date the last attempt.
+  const age = now - Date.parse(record.at);
+  return !record.retryFetch || (age >= 0 && age < wait);
 }
+/**
+ * The first download or check of a release that went wrong on the way. Automatic updates try it again
+ * within the hour, so there is nothing to tell yet. A full disk needs somebody.
+ */
+export const healsByItself = (record: RecordOfUpdate) =>
+  record.phase === "failed" &&
+  record.retryFetch === true &&
+  record.again === undefined &&
+  record.reason !== FULL &&
+  record.reason !== PERMISSION;
 /** Cut by `stop`, the switch stays recorded and `recoverUpdate` finishes its check. */
 export async function undoUpdate(inst: ProviderInstallation, receipt: string, stop?: AbortSignal) {
   await anchor(inst);
@@ -316,8 +386,27 @@ export async function undoUpdate(inst: ProviderInstallation, receipt: string, st
     rec && rec.phase === "updated" && receipt === rec.id && (await stamp(inst.entry)) === rec.after,
   );
   // Record intent before switching so a restart finishes verification.
-  const pending = { ...rec, phase: "checking" as const, undo: true as const };
-  await save(inst, pending);
+  const id = token();
+  const file = previous(inst, id);
+  const copy = await keepPrevious(inst.entry, file, rec.after).catch(
+    (error: NodeJS.ErrnoException) => {
+      // A broken link may be the very reason for Undo.
+      if (brokenLink(error)) return;
+      throw error;
+    },
+  );
+  const pending = {
+    ...rec,
+    phase: "checking" as const,
+    undo: true as const,
+    ...(copy ? { undoFallback: { id, ...copy } } : {}),
+  };
+  try {
+    await save(inst, pending);
+  } catch (error) {
+    await NodeFSP.unlink(file).catch(() => {});
+    throw error;
+  }
   return restore(inst, pending, stop);
 }
 /**
@@ -352,7 +441,7 @@ async function settle(
   rec: RecordOfUpdate,
   stop: AbortSignal | undefined,
 ) {
-  const retry = rec.reason === TOO_SLOW || rec.reason === FULL;
+  const retry = rec.reason === TOO_SLOW || rec.reason === FULL || rec.reason === PERMISSION;
   // The release had passed its checks when it was switched on. Going back would refuse it for good.
   if (!rec.undo && rec.after && (await selected(inst.entry)) === rec.after) {
     const signal = within(CHECK_MS, stop);
@@ -369,6 +458,7 @@ async function settle(
       }
       return restore(inst, rec, stop, retry ? {} : undefined);
     }
+    check((await stamp(inst.entry)) === rec.after);
     // A full disk leaves the check pending. It must not spend the backup on a working release.
     const done = { ...rec, phase: "updated" as const, at: new Date().toISOString() };
     await save(inst, done);
@@ -412,7 +502,9 @@ export async function installRelease(
   const old = previous(inst, id);
   const link = NodePath.join(inst.root, id + ".next");
   const before = await stamp(inst.entry);
+  const undoneVersion = last?.phase === "undone" ? last.to : last?.undoneVersion;
   let rec: RecordOfUpdate = {
+    ...(last?.from === from && undoneVersion ? { undoneVersion } : {}),
     id,
     from,
     to,

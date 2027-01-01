@@ -55,9 +55,9 @@ const GOOD_CONFIG = {
 } as unknown as ServerConfig;
 const HTTP_SNAPSHOT: OrchestrationV2ShellSnapshot = { ...v2ShellSnapshot, snapshotSequence: 77 };
 
-const makeCache = (saved: OrchestrationV2ShellSnapshot[]) =>
+const makeCache = (saved: OrchestrationV2ShellSnapshot[], disk?: OrchestrationV2ShellSnapshot) =>
   Persistence.EnvironmentCacheStore.of({
-    loadShell: () => Effect.succeedNone,
+    loadShell: () => Effect.succeed(Option.fromNullishOr(disk)),
     saveShell: (_id, snapshot) => Effect.sync(() => void saved.push(snapshot)),
     loadThread: () => Effect.succeedNone,
     saveThread: () => Effect.void,
@@ -78,6 +78,7 @@ const settle = Effect.gen(function* () {
 const makeHarness = Effect.fn(function* (options: {
   readonly resumeCachedSnapshot: boolean;
   readonly prepared: PreparedConnection;
+  readonly disk?: OrchestrationV2ShellSnapshot;
   readonly http?: Effect.Effect<Option.Option<OrchestrationV2ShellSnapshot>>;
 }) {
   const httpLoads: string[] = [];
@@ -122,7 +123,11 @@ const makeHarness = Effect.fn(function* (options: {
   const stateScope = yield* Scope.make();
   const shell = yield* makeEnvironmentShellState().pipe(
     Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-    Effect.provideService(Persistence.EnvironmentCacheStore, makeCache(saved)),
+    Effect.provideService(Persistence.EnvironmentCacheStore, makeCache(saved, options.disk)),
+    Effect.provideService(Persistence.BootSyncCursorStore, {
+      readSync: () => options.disk && { shellSequence: options.disk.snapshotSequence },
+      save: () => Effect.void,
+    }),
     Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, loader),
     Scope.provide(stateScope),
   );
@@ -152,6 +157,45 @@ const makeHarness = Effect.fn(function* (options: {
 });
 
 describe("cold HTTP shell prefetch safety and prewarm liveness", () => {
+  it.effect.each(["nothing", "title", "repository digest"] as const)(
+    "flushes only a changed list or cursor on close after resume changed %s",
+    (change) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          resumeCachedSnapshot: true,
+          prepared: preparedAt(TLS_URL),
+          disk: HTTP_SNAPSHOT,
+        });
+        const session = h.session(Effect.succeed(GOOD_CONFIG));
+        yield* SubscriptionRef.set(h.live, Option.some(session));
+        if (change === "title") {
+          yield* Queue.offer(h.events, {
+            kind: "thread.updated",
+            location: "active",
+            sequence: 78,
+            thread: { ...HTTP_SNAPSHOT.threads[0]!, title: "Renamed" },
+          });
+        }
+        yield* Queue.offer(h.events, {
+          kind: "snapshot",
+          snapshot: { ...HTTP_SNAPSHOT, threads: [] },
+          resolvedRepositoryIdentityRoots: [],
+          ...(change === "repository digest" ? { projectIdentities: "new" } : {}),
+        });
+        yield* Queue.offer(h.events, { kind: "synchronized" });
+        yield* SubscriptionRef.changes(h.shell).pipe(
+          Stream.filter((state) => state.status === "live"),
+          Stream.runHead,
+        );
+        yield* Scope.close(h.stateScope, Exit.void);
+        expect(h.saved.map((snapshot) => snapshot.threads[0]?.title)).toEqual(
+          change === "nothing"
+            ? []
+            : [change === "title" ? "Renamed" : HTTP_SNAPSHOT.threads[0]!.title],
+        );
+      }),
+  );
+
   it.effect.each(["success", "failed"])(
     "uses the %s prefetch when the socket is already live at subscription",
     (result) =>

@@ -28,14 +28,15 @@ import { envTrampoline, supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import { agentInstallCommand } from "@t3tools/shared/agentInstallCommands";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand, SpawnExecutableResolution } from "@t3tools/shared/shell";
-import {
+import type {
   query as claudeQuery,
-  type Options as ClaudeQueryOptions,
-  type SlashCommand as ClaudeSlashCommand,
-  type SDKUserMessage,
-  type SettingSource,
-  type SpawnOptions as ClaudeSpawnOptions,
+  Options as ClaudeQueryOptions,
+  SlashCommand as ClaudeSlashCommand,
+  SDKUserMessage,
+  SettingSource,
+  SpawnOptions as ClaudeSpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
+import { loadClaudeSdk } from "./claudeSdk.ts";
 
 import {
   buildServerProvider,
@@ -557,13 +558,14 @@ interface ClaudeProbeSession {
  */
 function startClaudeProbe(
   options: Omit<Parameters<typeof buildClaudeCapabilitiesProbeQueryOptions>[0], "abortController">,
+  querySdk: typeof claudeQuery,
 ): ClaudeProbeSession {
   const abort = new AbortController();
   let endInput!: () => void;
   const inputEnded = new Promise<void>((resolve) => {
     endInput = resolve;
   });
-  const query = claudeQuery({
+  const query = querySdk({
     // oxlint-disable-next-line require-yield -- no message is ever sent; ending it closes stdin.
     prompt: (async function* (): AsyncGenerator<SDKUserMessage> {
       await inputEnded;
@@ -614,8 +616,10 @@ const runClaudeProbe = (
 ) =>
   Effect.uninterruptibleMask((restore) =>
     Effect.gen(function* () {
+      // The background capability check usually loads the SDK before the first chat.
+      const { query } = yield* restore(Effect.tryPromise(loadClaudeSdk));
       yield* restore(lock.take(1));
-      const started = yield* Effect.exit(Effect.try(() => startClaudeProbe(options)));
+      const started = yield* Effect.exit(Effect.try(() => startClaudeProbe(options, query)));
       if (Exit.isFailure(started)) {
         yield* lock.release(1);
         return yield* Effect.failCause(started.cause);

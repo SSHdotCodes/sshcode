@@ -4,6 +4,7 @@ import {
   emptyPlaceholdersLabel,
   scheduledTaskRunResult,
   webhookDeliveryTone,
+  WEBHOOK_DELIVERY_OUTCOME_LABELS,
 } from "./scheduledTaskHistory.ts";
 
 describe("scheduledTaskRunResult", () => {
@@ -37,6 +38,12 @@ describe("scheduledTaskRunResult", () => {
 });
 
 describe("webhook deliveries", () => {
+  it("does not count a queued request as a run before dispatch", () => {
+    // The log already says accepted when the computer puts the request in its queue.
+    expect(WEBHOOK_DELIVERY_OUTCOME_LABELS.accepted).toBe("Accepted");
+    expect(WEBHOOK_DELIVERY_OUTCOME_LABELS.dispatch_failed).toBe("Could not send");
+  });
+
   it("separates requests the task refused by rule from ones that broke", () => {
     expect(webhookDeliveryTone("accepted")).toBe("success");
     expect(webhookDeliveryTone("expired")).toBe("warning");

@@ -1,12 +1,13 @@
 import * as ICloudFolders from "../workspace/ICloudFolders.ts";
 import { mayBeInGitWorkTree } from "../vcs/gitWorkTreeHint.ts";
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import { SourceControlProviderKind, trimAsciiWhitespace } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as ByteSize from "effect/ByteSize";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -590,7 +591,15 @@ function summarizeGitActionResult(
     return withDescription(title, truncateText(result.commit.subject));
   }
 
-  return { title: "Done" };
+  if (result.push.status === "skipped_up_to_date") {
+    return {
+      title:
+        result.commit.status === "skipped_no_changes"
+          ? "Nothing to commit or push"
+          : "Nothing to push",
+    };
+  }
+  return { title: "Nothing to commit" };
 }
 
 function sanitizeCommitMessage(generated: {
@@ -683,7 +692,7 @@ function headBranchProbe(
 }
 
 function appendUnique(values: string[], next: string | null | undefined): void {
-  const trimmed = next?.trim() ?? "";
+  const trimmed = trimAsciiWhitespace(next ?? "");
   if (trimmed.length === 0 || values.includes(trimmed)) {
     return;
   }
@@ -716,7 +725,9 @@ function toStatusPr(pr: PullRequestInfo): {
 }
 
 function normalizePullRequestReference(reference: string): string {
-  const trimmed = reference.trim();
+  const url = reference.trim();
+  if (/^https?:\/\//i.test(url)) return url;
+  const trimmed = trimAsciiWhitespace(reference);
   const hashNumber = /^#(\d+)$/.exec(trimmed);
   return hashNumber?.[1] ?? trimmed;
 }
@@ -1108,129 +1119,105 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       ),
     );
 
-  const materializePullRequestHeadBranchBase = Effect.fn("materializePullRequestHeadBranch")(
-    function* (
-      cwd: string,
-      pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
-      localBranch = pullRequest.headBranch,
-    ) {
-      // The branch of a closed one may hold other work by now, even the next pull request. The host
-      // keeps the commit it was closed with.
-      if (pullRequest.state !== "open") {
-        const fetched = yield* gitCore
-          .fetchPullRequestBranch({
-            cwd,
-            prNumber: pullRequest.number,
-            branch: localBranch,
-            remoteName: yield* findPullRequestRemote(cwd, pullRequest.url),
-          })
-          .pipe(
-            Effect.as(true),
-            Effect.orElseSucceed(() => false),
-          );
-        if (fetched) return;
-      }
+  const fetchRepositoryBranch = Effect.fn("fetchRepositoryBranch")(function* (
+    cwd: string,
+    pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
+    localBranch: string,
+    repositoryNameWithOwner: string,
+  ) {
+    const cloneUrls = yield* (yield* sourceControlProvider(cwd)).getRepositoryCloneUrls({
+      cwd,
+      repository: repositoryNameWithOwner,
+    });
+    const originRemoteUrl = yield* gitCore.readConfigValue(cwd, "remote.origin.url");
+    const remoteUrl = shouldPreferSshRemote(originRemoteUrl) ? cloneUrls.sshUrl : cloneUrls.url;
+    const preferredRemoteName =
+      pullRequest.headRepositoryOwnerLogin?.trim() ||
+      repositoryNameWithOwner.split("/")[0]?.trim() ||
+      "fork";
+    const remoteName = yield* gitCore.ensureRemote({
+      cwd,
+      preferredName: preferredRemoteName,
+      url: remoteUrl,
+    });
 
-      const repositoryNameWithOwner = resolveHeadRepositoryNameWithOwner(pullRequest) ?? "";
+    yield* gitCore.fetchRemoteBranch({
+      cwd,
+      remoteName,
+      remoteBranch: pullRequest.headBranch,
+      localBranch,
+    });
+    yield* gitCore.setBranchUpstream({
+      cwd,
+      branch: localBranch,
+      remoteName,
+      remoteBranch: pullRequest.headBranch,
+    });
+  });
 
-      if (repositoryNameWithOwner.length === 0) {
-        yield* gitCore
-          .fetchPullRequestBranch({
-            cwd,
-            prNumber: pullRequest.number,
-            branch: localBranch,
-            remoteName: yield* findPullRequestRemote(cwd, pullRequest.url),
-          })
-          .pipe(
-            // Azure DevOps, GitLab and Bitbucket publish no `refs/pull/<n>/head`. A head in the
-            // same repository is a branch there, so it is fetched by name instead, but only from a
-            // remote that is the pull request's own repository: Azure finds a pull request by
-            // number anywhere in the organization. Only while it is open, too: the branch of a
-            // closed one may have moved on past the head it was closed with.
-            Effect.catch((cause) =>
-              pullRequest.isCrossRepository === true || pullRequest.state !== "open"
-                ? Effect.fail(cause)
-                : Effect.gen(function* () {
-                    const remoteName = yield* findPullRequestRemote(cwd, pullRequest.url);
-                    if (remoteName === undefined) return yield* cause;
-                    yield* gitCore.fetchRemoteBranch({
-                      cwd,
-                      remoteName,
-                      remoteBranch: pullRequest.headBranch,
-                      localBranch,
-                    });
-                  }),
-            ),
-          );
-        return;
-      }
-
-      const cloneUrls = yield* (yield* sourceControlProvider(cwd)).getRepositoryCloneUrls({
-        cwd,
-        repository: repositoryNameWithOwner,
-      });
-      const originRemoteUrl = yield* gitCore.readConfigValue(cwd, "remote.origin.url");
-      const remoteUrl = shouldPreferSshRemote(originRemoteUrl) ? cloneUrls.sshUrl : cloneUrls.url;
-      const preferredRemoteName =
-        pullRequest.headRepositoryOwnerLogin?.trim() ||
-        repositoryNameWithOwner.split("/")[0]?.trim() ||
-        "fork";
-      const remoteName = yield* gitCore.ensureRemote({
-        cwd,
-        preferredName: preferredRemoteName,
-        url: remoteUrl,
-      });
-
-      yield* gitCore.fetchRemoteBranch({
-        cwd,
-        remoteName,
-        remoteBranch: pullRequest.headBranch,
-        localBranch,
-      });
-      yield* gitCore.setBranchUpstream({
-        cwd,
-        branch: localBranch,
-        remoteName,
-        remoteBranch: pullRequest.headBranch,
-      });
-    },
-  );
-
-  const materializePullRequestHeadBranch = (
+  const materializePullRequestHeadBranch = Effect.fn("materializePullRequestHeadBranch")(function* (
     cwd: string,
     pullRequest: ResolvedPullRequest & PullRequestHeadRemoteInfo,
     localBranch = pullRequest.headBranch,
-  ) =>
-    materializePullRequestHeadBranchBase(cwd, pullRequest, localBranch).pipe(
-      Effect.catch((primaryCause) =>
-        findPullRequestRemote(cwd, pullRequest.url).pipe(
-          Effect.flatMap((remoteName) =>
-            gitCore.fetchPullRequestBranch({
-              cwd,
-              prNumber: pullRequest.number,
-              branch: localBranch,
-              remoteName,
-            }),
-          ),
-          Effect.mapError(
-            (fallbackCause) =>
-              new GitPullRequestMaterializationError({
-                cwd,
-                pullRequestNumber: pullRequest.number,
-                headRepository: resolveHeadRepositoryNameWithOwner(pullRequest),
-                headBranch: pullRequest.headBranch,
-                localBranch,
-                detail: primaryCause.detail,
-                cause: new AggregateError(
-                  [primaryCause, fallbackCause],
-                  `Repository-head and pull-request-ref fetches both failed for pull request #${pullRequest.number}.`,
-                  { cause: primaryCause },
-                ),
-              }),
-          ),
-        ),
-      ),
-    );
+  ) {
+    const headRepository = resolveHeadRepositoryNameWithOwner(pullRequest);
+    const fetchPullRef = Effect.gen(function* () {
+      return yield* gitCore.fetchPullRequestBranch({
+        cwd,
+        prNumber: pullRequest.number,
+        branch: localBranch,
+        remoteName: yield* findPullRequestRemote(cwd, pullRequest.url),
+      });
+    });
+    // A closed pull request's branch may have moved on. Try the host's saved commit
+    // first in that case. Neither path should repeat a fetch the other already tried.
+    const byName =
+      headRepository === null
+        ? undefined
+        : fetchRepositoryBranch(cwd, pullRequest, localBranch, headRepository);
+    const preferBranch = byName !== undefined && pullRequest.state === "open";
+    const first = yield* Effect.result(preferBranch ? byName : fetchPullRef);
+    if (Result.isSuccess(first)) return;
+
+    let fallback = preferBranch ? fetchPullRef : byName;
+    // Azure, GitLab and Bitbucket may have no pull ref. Only use a bare branch name
+    // for an open request from this very repository. Azure numbers span repositories.
+    if (
+      headRepository === null &&
+      pullRequest.isCrossRepository !== true &&
+      pullRequest.state === "open"
+    ) {
+      const remoteName = yield* findPullRequestRemote(cwd, pullRequest.url);
+      if (remoteName !== undefined) {
+        fallback = gitCore.fetchRemoteBranch({
+          cwd,
+          remoteName,
+          remoteBranch: pullRequest.headBranch,
+          localBranch,
+        });
+      }
+    }
+    const primaryCause = first.failure;
+    let cause: unknown = primaryCause;
+    if (fallback !== undefined) {
+      const second = yield* Effect.result(fallback);
+      if (Result.isSuccess(second)) return;
+      cause = new AggregateError(
+        [primaryCause, second.failure],
+        `Repository-head and pull-request-ref fetches both failed for pull request #${pullRequest.number}.`,
+        { cause: primaryCause },
+      );
+    }
+    return yield* new GitPullRequestMaterializationError({
+      cwd,
+      pullRequestNumber: pullRequest.number,
+      headRepository,
+      headBranch: pullRequest.headBranch,
+      localBranch,
+      detail: primaryCause.detail,
+      cause,
+    });
+  });
   const tempDir = process.env.TMPDIR ?? process.env.TEMP ?? process.env.TMP ?? "/tmp";
   const canonicalizeExistingPath = (value: string) =>
     fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => value));
@@ -1248,15 +1235,45 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
     behindCount: 0,
     aheadOfDefaultCount: 0,
   };
+  // Check the exact tip seen by status once across working tree edits. A shallow
+  // checkout can gain history without moving the tip, so refresh when it does.
+  class Tip extends Data.Class<{ cwd: string; commit: string }> {}
+  const singleParent = yield* Cache.makeWith(
+    ({ cwd, commit }: Tip) =>
+      gitCore
+        .execute({
+          operation: "GitManager.singleParent",
+          cwd,
+          args: ["rev-list", "--parents", "-1", commit, "--"],
+        })
+        .pipe(Effect.map(({ stdout }) => stdout.trim().split(" ").length === 2)),
+    {
+      capacity: STATUS_RESULT_CACHE_CAPACITY,
+      timeToLive: Exit.match({
+        onSuccess: (single) => (single ? Duration.infinity : Duration.minutes(1)),
+        onFailure: () => Duration.zero,
+      }),
+    },
+  );
   const readLocalStatus = Effect.fn("readLocalStatus")(function* (cwd: string) {
     const details = yield* gitCore
       .statusDetailsLocal(cwd, { includeDivergence: false, includeBranchChanges: true })
       .pipe(
         Effect.catchIf(isNotGitRepositoryError, () => Effect.succeed(nonRepositoryStatusDetails)),
       );
-    const hostingProvider = details.isRepo
-      ? yield* resolveHostingProvider(cwd, details.branch, details.primaryRemoteName)
-      : null;
+    const [hostingProvider, headHasSingleParent] = yield* Effect.all(
+      [
+        details.isRepo
+          ? resolveHostingProvider(cwd, details.branch, details.primaryRemoteName)
+          : Effect.succeed(null),
+        details.headCommit
+          ? Cache.get(singleParent, new Tip({ cwd, commit: details.headCommit })).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : Effect.succeed(undefined),
+      ],
+      { concurrency: "unbounded" },
+    );
 
     return {
       ...(Option.isSome(iCloudFolders) && (yield* iCloudFolders.value.contains(cwd))
@@ -1268,6 +1285,7 @@ export const make = Effect.fnUntraced(function* (prCacheSize = PR_LOOKUP_CACHE_C
       isDefaultRef: details.isDefaultBranch,
       refName: details.branch,
       ...(details.isRepo ? { headCommit: details.headCommit ?? null } : {}),
+      ...(headHasSingleParent !== undefined ? { headHasSingleParent } : {}),
       hasWorkingTreeChanges: details.hasWorkingTreeChanges,
       ...(details.unfinishedWork ? { unfinishedWork: details.unfinishedWork } : {}),
       workingTree: details.workingTree,

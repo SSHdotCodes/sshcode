@@ -542,6 +542,7 @@ export function McpAppFrame(props: {
             ref={frameRef}
             src={frame.src}
             title={`${app.server} app`}
+            name={frame.name}
             // Never allow-same-origin: the opaque origin keeps the app out of the session.
             sandbox={frame.sandbox}
             allow={mcpAppAllowAttribute(app.permissions)}

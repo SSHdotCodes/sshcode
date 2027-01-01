@@ -31,12 +31,19 @@ export const useThreadUndoNotice = create<{ notice: UndoNotice | null }>(() => (
 // same kind share one notice and can be restored together.
 let liveUndos: UndoOptions[] = [];
 let expiry: ReturnType<typeof setTimeout> | undefined;
+const RECONNECT_TO_UNDO = "reconnect-to-undo";
+let retryFor: UndoOptions | undefined;
 
 function refreshNotice() {
   const stale = liveUndos.filter(({ claim }) => !claim.isCurrent());
   liveUndos = liveUndos.filter((entry) => !stale.includes(entry));
   for (const entry of stale) entry.commit?.();
   const latest = liveUndos.at(-1);
+  // An earlier action can take the same shortcut as soon as this retry succeeds or expires.
+  if (retryFor && retryFor !== latest) {
+    toastManager.close(RECONNECT_TO_UNDO);
+    retryFor = undefined;
+  }
   if (!latest) {
     clearTimeout(expiry);
     useThreadUndoNotice.setState({ notice: null });
@@ -61,21 +68,23 @@ function refreshNotice() {
           offline.add(computer);
           return false;
         });
-        if (offline.size) {
-          restartExpiry();
-          toastManager.add(
-            stackedThreadToast({
-              type: "warning",
-              title: "Undo needs a connection",
-              description: `Reconnect ${[...offline].join(", ")} and try Undo again.`,
-            }),
-          );
-        }
         liveUndos = liveUndos.filter((entry) => !current.includes(entry));
         // Consume each attempted claim before awaiting, so repeated clicks or shortcuts
         // cannot restore the same group twice.
         for (const entry of current) entry.claim.finish();
         refreshNotice();
+        if (offline.size) {
+          restartExpiry();
+          retryFor = liveUndos.at(-1);
+          toastManager.add({
+            id: RECONNECT_TO_UNDO,
+            ...stackedThreadToast({
+              type: "warning",
+              title: "Undo needs a connection",
+              description: `Reconnect ${[...offline].join(", ")} and try Undo again.`,
+            }),
+          });
+        }
         await Promise.all(
           current.map(async ({ undo, failureTitle }) => {
             const reportFailure = (error: unknown) => {

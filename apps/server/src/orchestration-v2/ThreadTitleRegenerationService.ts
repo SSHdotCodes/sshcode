@@ -152,6 +152,7 @@ const make = Effect.gen(function* () {
         type: "thread.metadata.update",
         commandId: CommandId.make(`${TITLE_AGAIN_PREFIX}${run.id}`),
         threadId: run.threadId,
+        expectedTitle: unclear.title,
         regenerateTitle: true,
       });
     }).pipe(
@@ -360,6 +361,7 @@ const make = Effect.gen(function* () {
         type: "thread.metadata.update",
         commandId: CommandId.make(`${AUTO_TITLE_COMMAND_PREFIX}${candidate.requestId}`),
         threadId: projection.thread.id,
+        expectedTitle: candidate.title,
         title,
       });
       return true;

@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - The test makes a directory junction on Windows.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { assert, it } from "@effect/vitest";
 import { CommandId, MessageId, NodeId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -45,6 +48,24 @@ const crashWhere = Effect.fnUntraced(function* (name: string, where: string) {
   assert.equal(crashed, 1, "the scenario never reached this moment");
   assert.deepEqual(found, []);
 });
+
+// Day 41200 shrank to a single send. Without the SQLite tap, no commit
+// wakes the clients, and a day can even pass without injecting its faults.
+it.effect("a message wakes the fault harness through a symlinked temp directory", () =>
+  Effect.gen(function* () {
+    const folder = NodePath.join(yield* makeFaultFolder, "alias");
+    const target = yield* makeFaultFolder;
+    NodeFS.symlinkSync(target, folder, "junction");
+    let commits = 0;
+    const server = yield* bootServer({ folder, jobs: { one: [] }, onCommit: () => commits++ });
+    yield* createProject(server);
+    const chat = ThreadId.make("thread:chat");
+    yield* server.dispatch(createThread(chat));
+    const before = commits;
+    yield* server.dispatch(userMessage(chat, ask("one"), "queue"));
+    assert.isAbove(commits, before);
+  }).pipe(Effect.scoped),
+);
 
 it.effect("sends a message whose turn was cut before the provider answered", () =>
   crashWhere(

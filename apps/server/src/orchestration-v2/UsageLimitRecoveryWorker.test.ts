@@ -160,19 +160,84 @@ describe("usage-limit recovery", () => {
     },
   );
 
-  it("leaves automatic continuations stopped when the setting turns off before reset", () => {
+  it("what the setting armed follows the setting until the reset, and a person's choice does not", () => {
     const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + HOUR));
     const thread = stopped(resetAt);
-    const arm = limitRecoveryCommand(thread, true, now)!;
     const runId = thread.latestRunId!;
-    for (const requestId of [arm.commandId, CommandId.make(`delegated-reset:${runId}`)]) {
-      const armed = { ...thread, limitRecovery: { runId, resetAt, autoResume: true, requestId } };
-      expect(limitRecoveryCommand(armed, false, now + HOUR)).toBeNull();
-      expect(limitRecoveryCommand(armed, true, now + HOUR)?.type).toBe("message.dispatch");
+    const first = limitRecoveryCommand(thread, true, now)!;
+    for (const armed of [first.commandId, CommandId.make(`delegated-reset:${runId}`)]) {
+      const ids = new Set<string>([armed]);
+      let recovery = { runId, resetAt, autoResume: true, requestId: armed };
+      for (const on of [false, true, false, true]) {
+        const change = limitRecoveryCommand({ ...thread, limitRecovery: recovery }, on, now)!;
+        expect(change).toMatchObject({
+          type: "thread.metadata.update",
+          limitRecovery: { runId, resetAt, autoResume: on, snooze: false },
+        });
+        // A command id used twice would only repeat its first answer.
+        expect(ids).not.toContain(change.commandId);
+        ids.add(change.commandId);
+        recovery = { runId, resetAt, autoResume: on, requestId: change.commandId };
+        expect(
+          limitRecoveryCommand({ ...thread, limitRecovery: recovery }, on, now),
+          "nothing more to change",
+        ).toBeNull();
+      }
+      const waiting = { ...thread, limitRecovery: recovery };
+      expect(limitRecoveryCommand(waiting, true, now + HOUR)?.type).toBe("message.dispatch");
+      // Off at the reset: it is called off for good, also when the setting comes back later.
+      const off = limitRecoveryCommand(waiting, false, now + HOUR)!;
+      expect(off).toMatchObject({ limitRecovery: { autoResume: false } });
+      const calledOff = { ...recovery, autoResume: false, requestId: off.commandId };
+      expect(
+        limitRecoveryCommand({ ...thread, limitRecovery: calledOff }, true, now + 99 * HOUR),
+      ).toBeNull();
     }
     const owner = { runId, resetAt, autoResume: true, requestId: CommandId.make("owner") };
-    expect(limitRecoveryCommand({ ...thread, limitRecovery: owner }, false, now + HOUR)?.type).toBe(
-      "message.dispatch",
+    const chosen = { ...thread, limitRecovery: owner };
+    expect(limitRecoveryCommand(chosen, false, now)).toBeNull();
+    expect(limitRecoveryCommand(chosen, false, now + HOUR)?.type).toBe("message.dispatch");
+    const cancelled = { ...thread, limitRecovery: { ...owner, autoResume: false } };
+    expect(limitRecoveryCommand(cancelled, true, now)).toBeNull();
+  });
+
+  it("calls a stop off when the setting went off before the server could note the resume", () => {
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + HOUR));
+    const thread = { ...stopped(resetAt), autoResumeAtLimit: true as const };
+    for (const at of [now, now + 9 * HOUR]) {
+      const off = limitRecoveryCommand(thread, false, at)!;
+      expect(off).toMatchObject({ limitRecovery: { autoResume: false, snooze: false } });
+      const limitRecovery = {
+        runId: thread.latestRunId!,
+        resetAt,
+        autoResume: false,
+        requestId: off.commandId,
+      };
+      // Turned on again days later.
+      expect(limitRecoveryCommand({ ...thread, limitRecovery }, true, now + 99 * HOUR)).toBeNull();
+    }
+  });
+
+  it("turning auto-resume on also reaches a chat that was only snoozed, and wakes none again", () => {
+    const resetMs = now + HOUR;
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(resetMs));
+    const thread = stopped(resetAt);
+    const arm = limitRecoveryCommand(thread, false, now, true)!;
+    expect(arm).toMatchObject({ limitRecovery: { autoResume: false, snooze: true } });
+    const limitRecovery = {
+      runId: thread.latestRunId!,
+      resetAt,
+      autoResume: false,
+      snooze: true,
+      requestId: arm.commandId,
+    };
+    const snoozed = { ...thread, limitRecovery, snoozedUntil: DateTime.makeUnsafe(resetMs) };
+    expect(limitRecoveryCommand(snoozed, true, now, true)).toMatchObject({
+      limitRecovery: { autoResume: true, snooze: true },
+    });
+    // Its owner woke it in the chat list meanwhile.
+    expect(limitRecoveryCommand({ ...snoozed, snoozedUntil: null }, true, now, true)).toMatchObject(
+      { limitRecovery: { autoResume: true, snooze: false } },
     );
   });
 

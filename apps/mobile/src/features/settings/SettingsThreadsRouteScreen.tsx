@@ -191,7 +191,7 @@ function AutoSettleSettingsRows() {
           <SettingsSwitchRow
             icon="clock"
             label="Continue stopped chats"
-            subtitle="Resume chats after a usage reset, or once a signed-out account works again."
+            subtitle="Resume chats after a usage reset, or if a signed-out account works again within a day."
             value={uniformMobileSetting(displayTargets, "autoResumeLimitedThreads")}
             disabled={disabled}
             onValueChange={(value) => write({ autoResumeLimitedThreads: value })}

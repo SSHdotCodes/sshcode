@@ -5,6 +5,7 @@ import { Spinner } from "~/components/ui/spinner";
 import { Toast } from "@base-ui/react/toast";
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import {
   shouldRenderThreadScopedToast,
 } from "./toast.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./tooltip";
+import { toastManager } from "./toastHelpers";
 
 export type ThreadToastData = {
   threadRef?: ScopedThreadRef | null;
@@ -77,7 +79,6 @@ export type ThreadToastData = {
     | "secondary";
 };
 
-const toastManager = Toast.createToastManager<ThreadToastData>();
 const anchoredToastManager = Toast.createToastManager<ThreadToastData>();
 type ToastId = ReturnType<typeof toastManager.add>;
 const threadToastVisibleTimeoutRemainingMs = new Map<ToastId, number>();
@@ -622,6 +623,21 @@ function Toasts({ position, hidden }: { position: ToastPosition; hidden: boolean
       }
     }
   }, [toasts]);
+
+  // Base UI counts errors from other chats. Its next target can be unmounted, leaving
+  // the keyboard on the closing notice until it disappears.
+  useLayoutEffect(() => {
+    const focused = viewportRef.current?.ownerDocument.activeElement;
+    if (!focused?.matches(":focus-visible")) return;
+    const closing = visibleToasts.findIndex(
+      (toast) => toast.transitionStatus === "ending" && toast.ref?.current?.contains(focused),
+    );
+    if (closing < 0) return;
+    const open = (toast: (typeof visibleToasts)[number]) => toast.transitionStatus !== "ending";
+    const next =
+      visibleToasts.slice(closing + 1).find(open) ?? visibleToasts.slice(0, closing).findLast(open);
+    next?.ref?.current?.focus();
+  }, [visibleToasts, viewportRef]);
 
   return (
     <Toast.Portal data-slot="toast-portal">

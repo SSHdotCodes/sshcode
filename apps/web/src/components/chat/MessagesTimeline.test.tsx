@@ -56,6 +56,7 @@ import type { LegendListRef } from "@legendapp/list/react";
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import { environmentThreadDetails } from "../../state/threads";
+import { environmentSummaries } from "../../state/presentation";
 
 const activityTestState = vi.hoisted(() => ({
   expanded: false,
@@ -1383,7 +1384,7 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("can continue reading after a jump all the way to the beginning", async () => {
+  it.each(["visible", "undone"])("fills a gap with the last turn %s", async (last) => {
     vi.unstubAllGlobals();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("requestAnimationFrame", () => 0);
@@ -1405,7 +1406,7 @@ describe("MessagesTimeline", () => {
       return (
         <MessagesTimeline
           {...buildProps()}
-          timelineEntries={(next ? [1, 2, 3] : [1, 3]).map(entry)}
+          timelineEntries={[1, ...(next ? [2] : []), ...(last === "visible" ? [3] : [])].map(entry)}
           historyControls={
             next
               ? undefined
@@ -1432,7 +1433,12 @@ describe("MessagesTimeline", () => {
       const more = host.querySelector<HTMLButtonElement>('button[aria-label="Load more turns"]');
       expect(more).not.toBeNull();
       await act(() => more!.click());
-      expect(host.textContent).toMatch(/Question 1.*Question 2.*Question 3/s);
+      if (last === "visible")
+        expect(host.textContent).toMatch(/Question 1.*Question 2.*Question 3/s);
+      else {
+        expect(host.textContent).toMatch(/Question 1.*Question 2/s);
+        expect(host.textContent).not.toContain("Question 3");
+      }
       expect(host.textContent).not.toContain("Load more turns");
     } finally {
       await act(() => root.unmount());
@@ -2159,7 +2165,11 @@ describe("MessagesTimeline", () => {
       expect(host.textContent).toContain("Checking the result");
       expect(host.textContent).toContain("Thinking· 3s");
 
-      await render({ ...tool, toolLifecycleStatus: "inProgress" });
+      await render({
+        ...tool,
+        createdAt: new Date().toISOString(),
+        toolLifecycleStatus: "inProgress",
+      });
       await advance(5_000);
       const slot = timeline.slot();
       expect(slot.textContent).toContain("Running echo…");
@@ -5344,7 +5354,14 @@ describe("MessagesTimeline", () => {
     },
   );
 
-  it.each(["paged", "inherited", "retry", "later question", "mixed tasks"] as const)(
+  it.each([
+    "paged",
+    "inherited",
+    "retry",
+    "remote retry",
+    "later question",
+    "mixed tasks",
+  ] as const)(
     "shows the saved team and its results when a child has newer work (%s)",
     async (scenario) => {
       activityTestState.expandedRuns = true;
@@ -5355,7 +5372,9 @@ describe("MessagesTimeline", () => {
       vi.stubGlobal("requestAnimationFrame", () => 0);
       vi.stubGlobal("cancelAnimationFrame", () => {});
       const inherited = scenario === "inherited";
-      const retry = scenario === "retry";
+      const remote = scenario === "remote retry";
+      const retry = scenario === "retry" || remote;
+      const computer = EnvironmentId.make("other");
       const titles =
         scenario === "mixed tasks" ? ["Review totals", "Test payments", "Check receipts"] : null;
       if (scenario === "later question") {
@@ -5402,6 +5421,7 @@ describe("MessagesTimeline", () => {
             subagents: [
               {
                 id: inherited ? "node-0" : "follow-up",
+                ...(remote ? { remote: { environmentId: computer } } : {}),
                 origin: "app_owned",
                 childThreadId: "child-0",
                 status: "running",
@@ -5418,6 +5438,11 @@ describe("MessagesTimeline", () => {
       );
       const open = vi.fn();
       let renderer: ReactTestRenderer | undefined;
+      const phases = environmentSummaries.shownPhasesAtom;
+      if (remote)
+        environmentSummaries.shownPhasesAtom = Atom.make(
+          new Map([[computer, "reconnecting" as const]]),
+        );
       try {
         await act(() => {
           renderer = create(
@@ -5431,8 +5456,9 @@ describe("MessagesTimeline", () => {
         const group = renderer!.root.find(
           (node) => node.type === "button" && node.props["aria-label"]?.startsWith("3 subagents:"),
         );
+        const summary = remote ? "1 unreachable · 2 done" : retry ? "1 working · 2 done" : "3 done";
         expect(group.props["aria-label"]).toBe(
-          `3 subagents: ${titles?.join(", ") ?? "Package audit"}, ${retry ? "1 working · 2 done" : "3 done"}`,
+          `3 subagents: ${titles?.join(", ") ?? "Package audit"}, ${summary}`,
         );
         expect(group.props["aria-expanded"]).toBe(false);
         await act(() => group.props.onClick({ nativeEvent: new Event("click") }));
@@ -5480,6 +5506,7 @@ describe("MessagesTimeline", () => {
         }
       } finally {
         await act(() => renderer?.unmount());
+        environmentSummaries.shownPhasesAtom = phases;
         roster.mockRestore();
       }
     },

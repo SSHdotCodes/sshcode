@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import { RegistryProvider } from "@effect/atom-react";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import {
   DEFAULT_SERVER_SETTINGS,
   ProjectId,
@@ -475,6 +477,59 @@ const preview = (staleQueuedRunCount: number) =>
   }) as unknown as StorageCleanupReport;
 const buttonNames = () =>
   [...container.querySelectorAll("button")].map((button) => button.textContent);
+
+it.each(["Delete now", "Review storage", "Reclaim space"])(
+  "does not leave the previous report as the only answer when %s is interrupted",
+  async (label) => {
+    state.settings = {
+      ...state.settings,
+      storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 2 },
+    };
+    state.report = preview(0);
+    state.run.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+    vi.mocked(toastManager.add).mockClear();
+    await render();
+    const button = [...container.querySelectorAll("button")].find((b) => b.textContent === label)!;
+    await act(async () => button.click());
+    expect(state.run).toHaveBeenCalledOnce();
+    expect(vi.mocked(toastManager.add)).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "error",
+        title:
+          label === "Review storage" ? "Storage review not confirmed" : "Cleanup not confirmed",
+        description: expect.stringContaining("Machine"),
+      }),
+    );
+    expect(button.disabled).toBe(false);
+  },
+);
+
+it("keeps the computer and the folder of a failed cleanup out of a recording", async () => {
+  state.settings = {
+    ...state.settings,
+    storageCleanup: { ...state.settings.storageCleanup, logsAfterDays: 2 },
+  };
+  state.report = preview(0);
+  state.run.mockResolvedValue(
+    AsyncResult.success({ entries: [{ outcome: "failed", reason: "/work/secret is in use." }] }),
+  );
+  vi.mocked(toastManager.add).mockClear();
+  await render();
+  const button = [...container.querySelectorAll("button")].find(
+    (candidate) => candidate.textContent === "Delete now",
+  )!;
+  await act(async () => button.click());
+  const notice = vi.mocked(toastManager.add).mock.calls[0]![0] as {
+    title: string;
+    data?: { whenNamesHidden: object };
+  };
+  expect(notice.title).toBe("Cleanup failed on Machine");
+  const { title, description } = { ...notice, ...notice.data?.whenNamesHidden } as {
+    title: string;
+    description: string;
+  };
+  expect(title + description).not.toMatch(/Machine|secret/);
+});
 
 it("says it is working only on the button that was pressed", async () => {
   state.computers = ["Mac", "Tower"];

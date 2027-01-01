@@ -47,7 +47,7 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { PanelLoading } from "../ui/panel-loading";
 import { Spinner } from "../ui/spinner";
-import { toastManager } from "../ui/toast";
+import { reportWorkflowFailure } from "./workflowFailure";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   CanvasContext,
@@ -380,13 +380,7 @@ function WorkflowRunView({
     setCancelling(true);
     const result = await commands.mutate({ type: "cancelRun", runId: run.id });
     setCancelling(false);
-    if (!result.ok && !result.interrupted) {
-      toastManager.add({
-        type: "error",
-        title: "Couldn't cancel the run",
-        description: result.message,
-      });
-    }
+    if (!result.ok) reportWorkflowFailure(result, "Couldn't cancel the run");
   };
 
   return (

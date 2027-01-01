@@ -397,7 +397,7 @@ export function showContextMenuFallback<T extends string>(
       if (activeContextMenuDismiss === dismiss) {
         activeContextMenuDismiss = null;
       }
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("contextmenu", onContextMenu, true);
       window.removeEventListener?.("resize", onResize);
@@ -414,6 +414,7 @@ export function showContextMenuFallback<T extends string>(
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         cleanup(null);
         return;
       }
@@ -426,8 +427,12 @@ export function showContextMenuFallback<T extends string>(
       if (level < 0) return;
       const buttons = [...menuStack[level]!.querySelectorAll("button")].filter((b) => !b.disabled);
       const index = buttons.findIndex((b) => b === focused);
-      if (index < 0) return;
+      if (buttons.length === 0 || (index < 0 && focused !== menuStack[level])) return;
       switch (event.key) {
+        case "Enter":
+          // Opening a submenu moves focus to its first action while Enter may still be down.
+          if (event.repeat) event.preventDefault();
+          return;
         case "Home":
         case "End":
           buttons[event.key === "Home" ? 0 : buttons.length - 1]!.focus();
@@ -436,12 +441,13 @@ export function showContextMenuFallback<T extends string>(
         case "ArrowDown":
         case "ArrowUp": {
           const step = event.key === "ArrowDown" ? 1 : -1;
-          buttons[(index + step + buttons.length) % buttons.length]!.focus();
+          const from = index < 0 && step < 0 ? 0 : index;
+          buttons[(from + step + buttons.length) % buttons.length]!.focus();
           closeMenusFromLevel(level + 1);
           break;
         }
         case "ArrowRight":
-          if (buttons[index]!.hasAttribute("aria-haspopup")) buttons[index]!.click();
+          if (buttons[index]?.hasAttribute("aria-haspopup")) buttons[index]!.click();
           break;
         case "ArrowLeft": {
           const parent = submenuTriggerStack[level];
@@ -497,6 +503,7 @@ export function showContextMenuFallback<T extends string>(
       menu.style.top = `${preferredTop}px`;
       menu.dataset.level = String(level);
       menu.setAttribute("role", "menu");
+      menu.tabIndex = -1;
       if (parentTrigger?.textContent) menu.setAttribute("aria-label", parentTrigger.textContent);
 
       const inner = document.createElement("div");
@@ -674,6 +681,21 @@ export function showContextMenuFallback<T extends string>(
         inner.appendChild(button);
       }
 
+      // Scrolling can hide the focused action or the parent of an open submenu. Leave
+      // keyboard focus in the menu without letting Enter choose an invisible action.
+      inner.addEventListener("scroll", () => {
+        if (isDisposed || menuStack[level] !== menu) return;
+        const focused = document.activeElement;
+        const row = isNodeWithinMenuStack(focused, [inner])
+          ? focused
+          : submenuTriggerStack[level + 1];
+        if (!row) return;
+        const bounds = inner.getBoundingClientRect();
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > bounds.top && rect.top < bounds.bottom) return;
+        closeMenusFromLevel(level + 1);
+        menu.focus({ preventScroll: true });
+      });
       menu.appendChild(inner);
 
       menu.addEventListener("mouseenter", () => {
@@ -692,7 +714,8 @@ export function showContextMenuFallback<T extends string>(
       });
     };
 
-    document.addEventListener("keydown", onKeyDown);
+    // Before a sheet or dialog the menu opened from, which would close on the same Escape.
+    document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     window.addEventListener?.("resize", onResize);

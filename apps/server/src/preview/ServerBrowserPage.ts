@@ -1626,6 +1626,7 @@ const captureSnapshot = async (
       data: screenshotData,
       width: Math.round(view.width * view.pixelRatio * scale),
       height: Math.round(view.height * view.pixelRatio * scale),
+      pageWidth: view.width,
     },
   };
 };

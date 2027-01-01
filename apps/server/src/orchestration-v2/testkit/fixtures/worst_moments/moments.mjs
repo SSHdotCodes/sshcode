@@ -6,6 +6,7 @@
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
 /** Goes into every id a program makes up: two chats never share one. */
@@ -104,15 +105,10 @@ export async function playTurn(text, agent, home = process.env.HOME) {
 
 /** Keep the native summary in flight until the test has submitted the next prompts. */
 export function waitForSummary(gate = "summary") {
-  const done = NodePath.join(process.env.HOME, "finish-" + gate);
-  if (gate === "summary") NodeFS.writeFileSync(NodePath.join(process.env.HOME, "compacting"), "");
-  return new Promise((resolve) => {
-    const check = () => {
-      if (!NodeFS.existsSync(done)) return;
-      watcher.close();
-      resolve();
-    };
-    const watcher = NodeFS.watch(process.env.HOME, check);
-    check();
+  const port = NodeFS.readFileSync(NodePath.join(process.env.HOME, "gate-" + gate), "utf8");
+  return new Promise((resolve, reject) => {
+    const socket = NodeNet.connect(Number(port), "127.0.0.1");
+    socket.once("end", resolve);
+    socket.once("error", reject);
   });
 }

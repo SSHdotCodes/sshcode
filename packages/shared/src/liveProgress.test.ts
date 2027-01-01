@@ -203,6 +203,8 @@ describe("formatting", () => {
   it("writes finish times on the local 12-hour clock", () => {
     expect(formatFinishClock(T0 + 45 * MINUTE + 20_000, T0)).toBe("6:45 PM");
     expect(formatFinishClock(T0 + 7 * MINUTE, T0)).toBe("6:07 PM");
+    // A job that runs over a day would read as done in an hour.
+    expect(formatFinishClock(T0 + 25 * 60 * MINUTE, T0)).toMatch(/^[A-Z][a-z]{2} 7:00 PM$/);
   });
 });
 

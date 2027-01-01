@@ -13,6 +13,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
+import { SplitChatDock, SplitChatPaneContext } from "./chat/SplitChatPaneContext";
 import { ModelComparisonView } from "./ModelComparisonView";
 
 const server = vi.hoisted(() => ({
@@ -21,7 +22,14 @@ const server = vi.hoisted(() => ({
   off: "" as string,
 }));
 
-vi.mock("./ChatView", () => ({ default: () => null }));
+// Only the part of a column that holds its side panel.
+vi.mock("./ChatView", () => ({
+  default: ({ threadId }: { threadId: string }) => (
+    <SplitChatDock>
+      <aside data-panel-of={threadId} />
+    </SplitChatDock>
+  ),
+}));
 vi.mock("../state/entities", async (load) => ({
   ...(await load<typeof import("../state/entities")>()),
   useThreadShells: () => server.threads,
@@ -100,4 +108,27 @@ it("sends a follow-up again only to the chat without it, after a look at another
   await second.send();
   expect(server.got).toEqual(["opus", "sol", "sol"]);
   await second.leave();
+});
+
+it("keeps each compared chat's side panel in its own column", async () => {
+  server.threads = ids.map((id) => makeThreadFixture({ id }));
+  const { environmentId } = makeThreadFixture();
+  const host = document.createElement("div");
+  const dock = document.createElement("div");
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <RouterContextProvider router={router}>
+        <SplitChatPaneContext value={{ focused: true, splitShown: false, dock, controls: null }}>
+          <ModelComparisonView environmentId={environmentId} comparison={comparison} />
+        </SplitChatPaneContext>
+      </RouterContextProvider>,
+    ),
+  );
+  expect(dock.childElementCount).toBe(0);
+  for (const id of ids)
+    expect(
+      host.querySelector(`[data-comparison-member="${id}"] [data-panel-of="${id}"]`),
+    ).not.toBeNull();
+  await act(async () => root.unmount());
 });

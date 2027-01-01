@@ -3,10 +3,7 @@ import { copyHiddenField } from "../../lib/copyHiddenField";
 import { useScopedSettingsWriteAllowed } from "./useScopedSettings";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
 import { EnvironmentId, type T3ProjectFileScript } from "@t3tools/contracts";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
@@ -82,6 +79,7 @@ export function ProjectActionsSettings() {
       return [
         {
           environmentId: candidate.environmentId,
+          label: environment.label,
           // Writes read the raw environment settings so an override entry is
           // extended, not derived from already-resolved values.
           settings: environment.serverConfig.settings,
@@ -124,14 +122,12 @@ export function ProjectActionsSettings() {
         previewUrl: fileScript.previewUrl ?? null,
         autoOpenPreview: fileScript.previewUrl ? (fileScript.autoOpenPreview ?? false) : false,
       };
-      const result = await submit(null, payload);
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const draft: ProjectScriptEditorRequest = { scriptId: null, initial: payload };
+      const result = await submit(null, payload, draft);
+      if (result._tag === "Failure") {
         const error = squashAtomCommandFailure(result);
-        setRequest({
-          scriptId: null,
-          initial: payload,
-          error: error instanceof Error ? error.message : "Could not import action.",
-        });
+        draft.error = error instanceof Error ? error.message : "Could not import action.";
+        setRequest(draft);
       }
     },
     [submit],
@@ -235,7 +231,7 @@ export function ProjectActionsSettings() {
           editScope={AuthSettingsWriteScope}
           request={request}
           scripts={scripts}
-          onSubmit={submit}
+          onSubmit={(id, input) => submit(id, input, request)}
           onDelete={(id) =>
             void persist((current) => current.filter((script) => script.id !== id), id, null)
           }

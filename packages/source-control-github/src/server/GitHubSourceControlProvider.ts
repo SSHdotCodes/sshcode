@@ -11,6 +11,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
   SourceControlProviderError,
+  trimAsciiWhitespace,
   TrimmedNonEmptyString,
   type ChangeRequest,
   type SourceControlProviderDiscoveryItem,
@@ -726,21 +727,21 @@ export const make = Effect.gen(function* () {
     const limit = Math.min(Math.max(Math.trunc(input.limit), 1), 100);
     // `owner:branch` names a fork's branch. GitHub filters on the branch name only, so the
     // owner is matched on the rows it returns.
-    const ownerMatch = /^([^:/\s]+):(.+)$/u.exec(input.headSelector.trim());
-    const headRefName = ownerMatch?.[2] ?? input.headSelector.trim();
+    const source = SourceControlProvider.parseSourceControlOwnerRef(input.headSelector);
+    const headRefName = source?.refName ?? trimAsciiWhitespace(input.headSelector);
     const answered = yield* Effect.request(
       new PullRequestsByHeadRead({
         ...locator,
         headRefName,
         state: input.state,
-        limit: ownerMatch ? OWNER_HEAD_SCAN_LIMIT : limit,
+        limit: source?.owner ? OWNER_HEAD_SCAN_LIMIT : limit,
         allowReserve: input.allowReserve,
       }),
       input.allowReserve ? interactiveHeadResolver : backgroundHeadResolver,
     );
     const rows = answered.map(namedAsAsked(locator));
-    if (!ownerMatch) return rows;
-    const headOwner = ownerMatch[1]!.toLowerCase();
+    if (!source?.owner) return rows;
+    const headOwner = source.owner.toLowerCase();
     return rows
       .filter((row) => row.headRepositoryOwnerLogin?.toLowerCase() === headOwner)
       .slice(0, limit);

@@ -16,6 +16,8 @@ import type {
   OrchestrationV2LiveProgressStage,
 } from "@t3tools/contracts";
 
+import { formatComingTime } from "./dayTime.ts";
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
@@ -277,13 +279,18 @@ export function formatLocalClockTime(at: number): string {
   return localClock.format(at).replace(/\s/gu, " ");
 }
 
+/** The same with its day when that isn't today: "Sat 6:45 PM". */
+export function formatLocalComingTime(at: number, nowMs: number): string {
+  return formatComingTime(at, nowMs, formatLocalClockTime, undefined, "en-US");
+}
+
 /**
- * A finish time on the viewer's local 12-hour clock, "6:45 PM". Far-off finishes round to five
- * minutes, since they are estimates.
+ * A finish time on the viewer's local clock, "6:45 PM", or "Sat 6:45 PM" on another day. Far-off
+ * finishes round to five minutes, since they are estimates.
  */
 export function formatFinishClock(finishAt: number, nowMs: number): string {
   const step = finishAt - nowMs > 15 * MINUTE ? 5 * MINUTE : MINUTE;
-  return formatLocalClockTime(Math.round(finishAt / step) * step);
+  return formatLocalComingTime(Math.round(finishAt / step) * step, nowMs);
 }
 
 export interface LiveProgressCardStage {

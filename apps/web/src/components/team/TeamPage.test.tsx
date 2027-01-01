@@ -35,6 +35,9 @@ vi.mock("../../hooks/usePrivacyMode", () => ({
   usePrivacyLabel: () => (_kind: string, _id: string, title: string) =>
     state.hidden ? "Hidden chat" : title,
 }));
+vi.mock("../../hooks/useClockTimeFormatter", () => ({
+  useClockTimeFormatter: () => (ms: number) => new Date(ms).toISOString().slice(11, 16),
+}));
 vi.mock("../../state/entities", () => ({
   useThreadShell: () => ({ title: "Lead" }),
   readThreadShell: (ref: { threadId: string; environmentId: string }) =>
@@ -201,6 +204,7 @@ it("places each subagent by what its chat does now, as the panel beside the lead
     Finished: ["done"],
   });
   expect(JSON.stringify(renderer.toJSON())).toContain("2 running · 1 paused · 1 finished");
+  expect(renderedText(renderer.toJSON())).toContain("Paused · Claude limit · resumes 15:00");
 });
 
 it("says which computer went away instead of what its subagents did last", async () => {
@@ -230,6 +234,8 @@ it("says which computer went away instead of what its subagents did last", async
   expect(row("far")).toContain("Reconnecting");
   expect(row("far")).not.toContain("Writes a test");
   expect(row("far and done")).toContain("The first answer");
+  expect(groups()).toEqual({ Running: ["near"], Unreachable: ["far"], Finished: ["far and done"] });
+  expect(renderedText(renderer.toJSON())).toContain("1 running · 1 unreachable · 1 finished");
 });
 
 it("says what each subagent cost, and has no such column where nothing has a price", async () => {
@@ -482,7 +488,7 @@ it("shows a chat's subagents though its loaded turns started none", async () => 
   expect(groups()).toEqual({ Finished: ["long ago"] });
 });
 
-it("restores the Team filter on Back without putting it in history or revealing it in privacy mode", async () => {
+it("restores the Team filter and open report on Back without revealing them in privacy mode", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container);
@@ -497,16 +503,19 @@ it("restores the Team filter on Back without putting it in history or revealing 
     );
     return container.querySelector<HTMLInputElement>('input[type="search"]')!;
   };
-  try {
-    const input = await visit("list");
-    await act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
-        input,
-        "billing",
-      );
+  const change = (value: string) =>
+    act(() => {
+      const input = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
+  try {
+    await visit("list");
+    await change("billing");
     const list = () => container.querySelector<HTMLElement>("[data-team-list]")!.parentElement!;
+    const report = () => list().querySelector("details");
+    await act(() => report()!.querySelector("summary")!.click());
+    expect(report()!.open).toBe(true);
     list().scrollTop = 720;
     await act(() =>
       container.querySelector<HTMLButtonElement>('[aria-label="Open Review billing"]')!.click(),
@@ -515,13 +524,21 @@ it("restores the Team filter on Back without putting it in history or revealing 
     await act(() => root.render(null));
     expect((await visit("list")).value).toBe("billing");
     expect(list().scrollTop).toBe(720);
+    expect(report()!.open).toBe(true);
+    expect(report()!.textContent).toContain("The first answer");
+    await act(() => report()!.querySelector("summary")!.click());
+    await change("Other");
+    await change("billing");
+    expect(report()!.open).toBe(false);
     await act(() => root.render(null));
     state.hidden = true;
     expect((await visit("list")).value).toBe("");
+    expect(report()).toBeNull();
     await act(() => root.render(null));
     state.hidden = false;
     expect((await visit("new")).value).toBe("");
     expect(list().scrollTop).toBe(0);
+    expect(report()!.open).toBe(false);
   } finally {
     await act(() => root.unmount());
     container.remove();

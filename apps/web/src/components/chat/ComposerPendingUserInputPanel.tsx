@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useAssetUrls } from "../../assets/assetUrls";
+import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { type PendingUserInput } from "../../session-logic";
 import { environmentThreadDetails } from "../../state/threads";
@@ -330,7 +331,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
       }
       const digit = Number.parseInt(event.key, 10);
       if (Number.isNaN(digit) || digit < 1 || digit > 9) return;
-      if (numberIsForOtherColumn(toggleRef.current, target)) return;
+      if (isCommandPaletteOpen() || numberIsForOtherColumn(toggleRef.current, target)) return;
       const optionIndex = digit - 1;
       if (optionIndex >= activeQuestion.options.length) return;
       const option = activeQuestion.options[optionIndex];

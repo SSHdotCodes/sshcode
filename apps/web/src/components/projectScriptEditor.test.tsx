@@ -1,6 +1,6 @@
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { __setClientSettingsForTests, persistClientSettingsPatch } from "../hooks/useSettings";
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type ProjectScript } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, StrictMode, type ReactNode } from "react";
@@ -62,13 +62,13 @@ function request(name: string, error?: string): ProjectScriptEditorRequest {
   };
 }
 
-function editor(nextRequest: ProjectScriptEditorRequest) {
+function editor(nextRequest: ProjectScriptEditorRequest, scripts: ProjectScript[] = []) {
   return (
     <StrictMode>
       <ProjectScriptEditorDialog
         environmentId={EnvironmentId.make("test")}
         request={nextRequest}
-        scripts={[]}
+        scripts={scripts}
         onSubmit={onSubmit}
         onClose={onClose}
         onDelete={onDelete}
@@ -303,4 +303,71 @@ it("keeps hidden action names, command paths and preview URLs out of edits and s
       previewUrl: "http://marble.invalid",
     }),
   );
+});
+
+it.each([false, true])(
+  "keeps an unanswered Add from duplicating an action or replacing another edit (changed: %s)",
+  async (changed) => {
+    const adding = { ...request("build"), scriptId: null };
+    const scripts: ProjectScript[] = [];
+    onSubmit.mockImplementation(async (id, input) => {
+      if (id === null) {
+        scripts.push({
+          id: scripts.length ? "build-2" : "build",
+          name: input.name,
+          command: input.command,
+          icon: input.icon,
+          runOnWorktreeCreate: false,
+        });
+        return AsyncResult.failure(Cause.interrupt());
+      }
+      return AsyncResult.success(undefined);
+    });
+    open(adding);
+    await act(submit);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(renderer!.root.findByProps({ id: "script-command" }).props.value).toBe("run-build");
+    if (changed) scripts[0] = { ...scripts[0]!, command: "different" };
+    await act(() => renderer!.update(editor(adding, scripts)));
+    await act(submit);
+    expect(scripts.map((script) => script.command)).toEqual([changed ? "different" : "run-build"]);
+    expect(onSubmit.mock.calls.map(([id]) => id)).toEqual(changed ? [null] : [null, "build"]);
+    expect(onClose).toHaveBeenCalledTimes(changed ? 0 : 1);
+  },
+);
+
+it("tells the open action editor when its save was not confirmed", async () => {
+  onSubmit.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  open(request("build"));
+  await act(submit);
+  expect(renderer!.root.findByProps({ role: "alert" }).children.join("")).toMatch(/check.*action/i);
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+it("can retry an edit after Add landed but the next save was refused", async () => {
+  const adding = { ...request("test"), scriptId: null };
+  const saved: ProjectScript = {
+    id: "test",
+    command: "run-test",
+    name: "test",
+    icon: "play",
+    runOnWorktreeCreate: false,
+  };
+  onSubmit
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Busy"))))
+    .mockResolvedValueOnce(AsyncResult.success(undefined));
+  open(adding);
+  await act(submit);
+  await act(() => renderer!.update(editor(adding, [saved])));
+  await act(() =>
+    renderer!.root
+      .findByProps({ id: "script-command" })
+      .props.onChange({ target: { value: "run-test --all" } }),
+  );
+  await act(submit);
+  expect(onClose).not.toHaveBeenCalled();
+  await act(submit);
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(onSubmit.mock.calls.map(([id]) => id)).toEqual([null, "test", "test"]);
 });

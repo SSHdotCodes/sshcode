@@ -8,7 +8,7 @@ import {
 // `:12`, `:12:3`, and the ranges `:12-20` and `:12:3-20:5`.
 const POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?:[-–](\d+)|:(\d+)(?:[-–](?:(\d+):)?\d+)?)?$/;
 
-const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i;
+const POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?(?:[-–]L?(\d+)(?:C\d+)?)?$/i;
 
 /**
  * Turns a `file:` URL into a host path, still percent-encoded so callers that
@@ -164,63 +164,40 @@ export function resolvePathLinkTarget(rawPath: string, cwd: string): string {
   return formatFilePathPosition({ ...position, path: resolvedPath });
 }
 
-function pathParentSegments(path: string): string[] {
-  const normalized = path.replaceAll("\\", "/");
-  const segments = normalized.split("/").filter((segment) => segment.length > 0);
-  return segments.slice(0, -1);
-}
-
 export function buildFileLinkParentSuffixByPath(
   filePaths: ReadonlyArray<string>,
 ): Map<string, string> {
-  const groups = new Map<string, Set<string>>();
-  for (const filePath of filePaths) {
-    const normalizedPath = filePath.replaceAll("\\", "/");
-    const pathSegments = normalizedPath.split("/").filter((segment) => segment.length > 0);
-    const basename = pathSegments[pathSegments.length - 1];
-    if (!basename) continue;
-    const group = groups.get(basename) ?? new Set<string>();
-    group.add(normalizedPath);
-    groups.set(basename, group);
+  const groups = new Map<string, Map<string, string[]>>();
+  for (const path of filePaths) {
+    const key = path.replaceAll("\\", "/");
+    const folders = key.split("/").filter(Boolean);
+    const name = folders.pop();
+    if (!name) continue;
+    let group = groups.get(name);
+    if (!group) {
+      group = new Map();
+      groups.set(name, group);
+    }
+    group.set(key, folders);
   }
 
   const suffixByPath = new Map<string, string>();
   for (const group of groups.values()) {
-    const uniquePaths = [...group];
-    if (uniquePaths.length < 2) continue;
-
-    const parentSegmentsByPath = new Map(
-      uniquePaths.map((filePath) => [filePath, pathParentSegments(filePath)]),
-    );
-    const minUniqueDepthByPath = new Map<string, number>();
-
-    for (const filePath of uniquePaths) {
-      const segments = parentSegmentsByPath.get(filePath) ?? [];
-      let resolvedDepth = segments.length;
-      for (let depth = 1; depth <= segments.length; depth += 1) {
-        const candidate = segments.slice(-depth).join("/");
-        const collision = uniquePaths.some((otherPath) => {
-          if (otherPath === filePath) return false;
-          const otherSegments = parentSegmentsByPath.get(otherPath) ?? [];
-          return otherSegments.slice(-depth).join("/") === candidate;
-        });
-        if (!collision) {
-          resolvedDepth = depth;
-          break;
-        }
+    if (group.size < 2) continue;
+    // Labels start with two folders when available. Only ties need another folder.
+    let pending = [...group].filter(([, folders]) => folders.length > 0);
+    for (let depth = 2; pending.length; depth++) {
+      const counts = new Map<string, number>();
+      for (const [key, folders] of pending) {
+        const suffix = folders.slice(-depth).join("/");
+        suffixByPath.set(key, suffix);
+        counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
       }
-      minUniqueDepthByPath.set(filePath, resolvedDepth);
-    }
-
-    for (const filePath of uniquePaths) {
-      const segments = parentSegmentsByPath.get(filePath) ?? [];
-      if (segments.length === 0) continue;
-      const minUniqueDepth = minUniqueDepthByPath.get(filePath) ?? 1;
-      const suffixDepth = Math.min(segments.length, Math.max(minUniqueDepth, 2));
-      suffixByPath.set(filePath, segments.slice(-suffixDepth).join("/"));
+      pending = pending.filter(
+        ([key, folders]) => folders.length > depth && counts.get(suffixByPath.get(key)!) !== 1,
+      );
     }
   }
-
   return suffixByPath;
 }
 

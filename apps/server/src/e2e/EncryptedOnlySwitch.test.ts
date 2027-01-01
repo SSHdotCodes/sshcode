@@ -234,11 +234,9 @@ const startTestServer = Effect.fn("EncryptedOnlySwitch.startTestServer")(functio
                 !(s.subject === "cloud-connect" && OwnerKeys.ownerKeyForSession(s.sessionId)),
             ).length,
             pairingLinks: 0,
-            guestLinks: 0,
             remoteLinks: 0,
             unsignedWebhooks: 0,
             outsideAgents: false,
-            cloudSessions: 0,
           };
         }),
       },

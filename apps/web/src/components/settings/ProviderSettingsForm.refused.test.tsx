@@ -8,6 +8,7 @@ import { beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { providerClients } from "./providerDriverMeta";
 import { ProviderSettingsForm } from "./ProviderSettingsForm";
+import { RefusedSettings } from "./refusedSettings";
 
 beforeEach(() => {
   __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
@@ -167,6 +168,108 @@ it("never submits a stand-in for a saved account folder", async () => {
       folder.blur();
     });
     expect(onChange).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps an unconfirmed folder until seen saved and ignores an older failed save", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const field = () => container.querySelector<HTMLInputElement>("#codex-homePath")!;
+  const onChange = vi.fn().mockResolvedValue(false);
+  const show = (homePath: string) =>
+    act(async () =>
+      root.render(
+        <RefusedSettings>
+          <ProviderSettingsForm
+            definition={providerClients.get(ProviderDriverKind.make("codex"))!}
+            value={{ homePath }}
+            idPrefix="codex"
+            variant="settings"
+            onChange={onChange}
+          />
+        </RefusedSettings>,
+      ),
+    );
+  const edit = (path: string) =>
+    act(async () => {
+      field().focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field(),
+        path,
+      );
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+      field().blur();
+    });
+  try {
+    await show("/old");
+    await edit("/new");
+    expect(field().value).toBe("/new");
+    expect(field().getAttribute("aria-invalid")).toBe("true");
+    expect(container.textContent).not.toContain("Enter a full path");
+    await show("/new");
+    expect(field().hasAttribute("aria-invalid")).toBe(false);
+    await show("/remote");
+    expect(field().value).toBe("/remote");
+    let finish!: (saved: boolean) => void;
+    const first = new Promise<boolean>((resolve) => {
+      finish = resolve;
+    });
+    onChange.mockReturnValueOnce(first);
+    await edit("/first");
+    await act(async () => root.render(<RefusedSettings>{null}</RefusedSettings>));
+    await show("/remote");
+    await edit("/last");
+    await act(async () => finish(false));
+    expect(field().value).toBe("/last");
+    expect(onChange).toHaveBeenCalledTimes(3);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("says that a kept text is not saved and can save it again unchanged", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const onChange = vi.fn().mockResolvedValue(false);
+  const field = () => container.querySelector<HTMLInputElement>("#codex-homePath")!;
+  try {
+    await act(async () =>
+      root.render(
+        <ProviderSettingsForm
+          definition={providerClients.get(ProviderDriverKind.make("codex"))!}
+          value={{ homePath: "/old" }}
+          idPrefix="codex"
+          variant="settings"
+          onChange={onChange}
+        />,
+      ),
+    );
+    await act(async () => {
+      field().focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        field(),
+        "/new",
+      );
+      field().dispatchEvent(new Event("input", { bubbles: true }));
+      field().blur();
+    });
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("Not confirmed");
+    const again = () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "Save again");
+    await act(async () => again()!.click());
+    expect(onChange.mock.calls).toEqual([[{ homePath: "/new" }], [{ homePath: "/new" }]]);
+    expect(field().value).toBe("/new");
+    onChange.mockResolvedValue(true);
+    await act(async () => again()!.click());
+    expect(container.querySelector("[role=alert]")).toBeNull();
   } finally {
     await act(async () => root.unmount());
     container.remove();

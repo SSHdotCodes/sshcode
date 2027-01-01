@@ -514,11 +514,42 @@ export interface ProviderSessionKeepWarm {
   }) => Effect.Effect<ProviderSessionKeepWarmHandle, never, Scope.Scope>;
 }
 
+/** A prompt a program sends itself later. It holds this in its process only. */
+export interface ProviderSessionTimer {
+  readonly id: string;
+  /** When it goes off, in epoch milliseconds. */
+  readonly at: number;
+  readonly prompt: string;
+  /** The cron fields of one that repeats. */
+  readonly repeats?: string;
+  /** The program forgets this one when it ends, also if the conversation is resumed. */
+  readonly wakeup?: true;
+}
+
+/** Timers of a program's process, kept so that they still go off after the process ended. */
+export interface ProviderSessionTimers {
+  /** A process starts. `resumes`: it takes the conversation up again, and its timers with it. */
+  readonly open: (input: {
+    readonly threadId: ThreadId;
+    readonly resumes: boolean;
+    readonly nowMs: number;
+  }) => {
+    /** All timers the process has now. */
+    readonly report: (timers: ReadonlyArray<ProviderSessionTimer>) => void;
+    /** The agent called its wake-up off, which the process may not know of any more. */
+    readonly stopWakeup: () => void;
+    readonly closed: () => void;
+  };
+  /** Stop, or the conversation went back to before them. */
+  readonly forget: (threadId: ThreadId) => void;
+}
+
 export interface ProviderAdapterV2OpenSessionInput {
   /** Read when loading a thread and before preparing a background summary. */
   readonly backgroundCompaction?: Effect.Effect<boolean>;
   readonly isSubagent?: boolean;
   readonly keepWarm?: ProviderSessionKeepWarm;
+  readonly timers?: ProviderSessionTimers;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;
@@ -859,8 +890,9 @@ export interface ProviderAdapterV2SessionRuntime {
    */
   readonly releaseOnNetworkChange?: Effect.Effect<boolean>;
   /**
-   * Whether the program this process runs was deleted or replaced from outside. Set it only for a
-   * program that loads helpers from its own folder while it runs, and can resume a conversation.
+   * Whether a new start would run another program than this process: its file was deleted or
+   * replaced, or an update or Undo points the command elsewhere. An idle session then ends before
+   * the next turn. Set it only for a program that can resume a conversation.
    */
   readonly programReplaced?: Effect.Effect<boolean>;
   /** Confirm a tracked job's own process or CLI-owned schedule. Host liveness alone is insufficient. */
@@ -1023,6 +1055,8 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly hasRestartPrompt?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly turn: OrchestrationV2ProviderTurn;
+    /** Cursor of the completed turn immediately before this one, when known. */
+    readonly previousNativeTurnId?: string | undefined;
     readonly text: string;
   }) => Effect.Effect<boolean | undefined, ProviderAdapterV2Error>;
   readonly readThreadSnapshot: (

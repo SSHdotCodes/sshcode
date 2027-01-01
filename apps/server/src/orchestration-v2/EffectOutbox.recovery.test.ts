@@ -118,3 +118,39 @@ it.effect("a steer this build cannot read does not keep a lost one from being of
     Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
   ),
 );
+
+it.effect("work that failed for good does not count as unfinished", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:deleted");
+    const unfinished = EffectOutbox.hasUnfinishedEffects(sql, threadId);
+    assert.equal(yield* unfinished, false);
+    yield* outbox.enqueue([
+      {
+        id: "steer",
+        threadId,
+        commandId: CommandId.make("command:steer"),
+        request: {
+          type: "provider-turn.steer" as const,
+          providerSessionId: ProviderSessionId.make("session"),
+          providerThreadId: ProviderThreadId.make("provider-thread"),
+          providerTurnId: ProviderTurnId.make("turn"),
+          messageId: MessageId.make("message"),
+        },
+      },
+    ]);
+    for (const [status, expected] of [
+      ["pending", true],
+      ["running", true],
+      ["failed", false],
+      ["cancelled", false],
+      ["succeeded", false],
+    ] as const) {
+      yield* sql`UPDATE orchestration_v2_effect_outbox SET status = ${status}`;
+      assert.equal(yield* unfinished, expected, status);
+    }
+  }).pipe(
+    Effect.provide(EffectOutbox.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
+);

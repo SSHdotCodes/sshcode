@@ -9,7 +9,7 @@ import { forgetComputer as forgetUnsavedFilesOfComputer } from "../components/fi
 import { useDiffCommentDrafts } from "../components/diffs/diffCommentDrafts";
 import { forgetPendingIdeas } from "../components/notes/pendingIdeas";
 import { usePullRequestReviewStore } from "../components/pullRequest/pullRequestReviewStore";
-import { forgetMissingWorkflowProposals } from "../components/workflows/workflowProposals";
+import { forgetMissingWorkflowProposals } from "../components/workflows/pendingWorkflows";
 import { forgetDiffFolders } from "./diffFolders";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { forgetKeptState } from "../hooks/useKeptState";

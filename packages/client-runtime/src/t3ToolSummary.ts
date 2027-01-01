@@ -485,7 +485,10 @@ export function summarizeT3ToolCalls(
       label = phrase("Read", "read", quantity(selected.length, "X post"));
       break;
     case "x-search":
-      label = phrase("Searched", "search", `X ${times}`);
+      label =
+        failedCount > 0
+          ? `Tried to search X ${quantity(results.length, "time")} (${failedCount} failed)`
+          : phrase("Searched", "search", `X ${times}`);
       break;
     case "read-pr-guide":
       label = phrase("Read", "read", quantity(selected.length, "review guide"));

@@ -173,7 +173,8 @@ export function deriveThreadRelationshipGraph(input: {
     if (
       input.around !== undefined &&
       thread.id !== input.around &&
-      parentThreadId !== input.around
+      // A parent on another computer can have the same id as the local chat.
+      (parentThreadId !== input.around || thread.lineage.parentEnvironmentId !== undefined)
     ) {
       continue;
     }

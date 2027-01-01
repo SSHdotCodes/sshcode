@@ -13,6 +13,7 @@ const {
   setDesktopNameMock,
   mkdirSyncMock,
   writeFileSyncMock,
+  renameSyncMock,
   copyFileSyncMock,
   execFileSyncMock,
 } = vi.hoisted(() => ({
@@ -23,6 +24,7 @@ const {
   setDesktopNameMock: vi.fn(),
   mkdirSyncMock: vi.fn(),
   writeFileSyncMock: vi.fn(),
+  renameSyncMock: vi.fn(),
   copyFileSyncMock: vi.fn(),
   execFileSyncMock: vi.fn(),
 }));
@@ -49,6 +51,12 @@ vi.mock("node:fs", () => ({
   readFileSync: () => "{}",
   mkdirSync: mkdirSyncMock,
   writeFileSync: writeFileSyncMock,
+  readlinkSync: () => {
+    throw Object.assign(new Error("not a link"), { code: "EINVAL" });
+  },
+  mkdtempSync: (prefix: string) => prefix + "staging",
+  renameSync: renameSyncMock,
+  rmSync: vi.fn(),
   copyFileSync: copyFileSyncMock,
 }));
 
@@ -67,6 +75,7 @@ describe("DesktopPreReadyPlatform", () => {
     setDesktopNameMock.mockReset();
     mkdirSyncMock.mockReset();
     writeFileSyncMock.mockReset();
+    renameSyncMock.mockReset();
     copyFileSyncMock.mockReset();
     execFileSyncMock.mockReset();
   });
@@ -158,7 +167,8 @@ describe("DesktopPreReadyPlatform", () => {
     vi.stubEnv("APPIMAGE", "/Applications/current.AppImage");
     getSwitchValueMock.mockReturnValue("");
     let desktopName = "t3code.desktop";
-    let desktopEntry = previousEntry;
+    const entryPath = "/xdg/applications/com.t3tools.T3Code.desktop";
+    const files = new Map([[entryPath, previousEntry]]);
     let iconInstalled = false;
     copyFileSyncMock.mockImplementation((_source: string, destination: string) => {
       iconInstalled = destination === "/xdg/icons/com.t3tools.T3Code.desktop.png";
@@ -167,14 +177,18 @@ describe("DesktopPreReadyPlatform", () => {
       desktopName = name;
     });
     writeFileSyncMock.mockImplementation((path: string, contents: string) => {
-      if (path === "/xdg/applications/com.t3tools.T3Code.desktop") desktopEntry = contents;
+      files.set(path, contents);
+    });
+    renameSyncMock.mockImplementation((from: string, to: string) => {
+      files.set(to, files.get(from));
+      files.delete(from);
     });
 
     return Effect.scoped(
       Effect.gen(function* () {
         const portalIdentity = Promise.resolve().then(() => ({
           desktopName,
-          desktopEntry,
+          desktopEntry: files.get(entryPath),
           iconInstalled,
         }));
         yield* Layer.build(
@@ -213,6 +227,26 @@ describe("DesktopPreReadyPlatform", () => {
       );
     },
   );
+
+  it.effect("keeps the previous portal entry intact if the replacement write fails midway", () => {
+    vi.stubEnv("VITE_DEV_SERVER_URL", "");
+    vi.stubEnv("XDG_DATA_HOME", "/xdg");
+    getSwitchValueMock.mockReturnValue("");
+    const entryPath = "/xdg/applications/com.t3tools.T3Code.desktop";
+    const files = new Map([[entryPath, "previous"]]);
+    writeFileSyncMock.mockImplementation((path: string, contents: string) => {
+      files.set(path, contents.slice(0, 4));
+      throw new Error("disk full");
+    });
+    return Effect.gen(function* () {
+      yield* DesktopPreReadyPlatform.make;
+      assert.equal(writeFileSyncMock.mock.calls.length, 1);
+      assert.equal(files.get(entryPath), "previous");
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+    );
+  });
 
   it.effect("keeps startup available when the early desktop entry cannot be written", () => {
     getSwitchValueMock.mockReturnValue("");
@@ -305,9 +339,9 @@ describe("DesktopPreReadyPlatform", () => {
             Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
           ),
         );
-        const entryPath = writeFileSyncMock.mock.calls.find(([path]) =>
+        const entryPath = renameSyncMock.mock.calls.find(([, path]) =>
           path.endsWith(".desktop"),
-        )?.[0];
+        )?.[1];
         assert.isDefined(entryPath);
         assert.isTrue(entryPath.startsWith("/"));
         assert.isTrue(entryPath.endsWith("/.local/share/applications/com.t3tools.T3Code.desktop"));

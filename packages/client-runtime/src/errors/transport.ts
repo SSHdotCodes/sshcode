@@ -11,7 +11,7 @@ const TRANSPORT_ERROR_PATTERNS = [
   // The RPC session appends the network hint for relay connections. Any other
   // trailing text means a different error that the user should still see.
   new RegExp(
-    `\\b(?:is not connected|disconnected|stopped responding|did not open)\\.(?: ${escapeRegExp(NETWORK_BLOCKING_HINT)})?$`,
+    `\\b(?:(?:is|was) not connected|disconnected|stopped responding|did not open)\\.(?: ${escapeRegExp(NETWORK_BLOCKING_HINT)})?$`,
     "i",
   ),
   /\bClientProtocolError\b/i,

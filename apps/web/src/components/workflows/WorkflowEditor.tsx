@@ -106,7 +106,8 @@ import {
 import { WorkflowInspector } from "./WorkflowInspector";
 import { WorkflowStartDialog } from "./WorkflowStartDialog";
 import { useWorkflowCommands, useWorkflowsState } from "./useWorkflows";
-import { unsavedDrawings, WorkflowDrawing } from "./workflowProposals";
+import { unsavedDrawings } from "./pendingWorkflows";
+import { WorkflowDrawing } from "./workflowProposals";
 import {
   agentTitle,
   diffWorkflows,
@@ -962,13 +963,16 @@ function WorkflowEditor({
       if (!stillCompiling()) return;
       setCompiling(null);
       if (!result.ok) {
-        if (!result.interrupted) {
-          toastManager.add({
-            type: "error",
-            title: "Couldn't make it",
-            description: result.message,
-          });
-        }
+        toastManager.add({
+          type: "error",
+          title: "Couldn't make it",
+          description: result.interrupted
+            ? "The answer did not arrive. Try again."
+            : result.message,
+          ...(result.interrupted
+            ? {}
+            : { data: { whenNamesHidden: { description: "Error details hidden." } } }),
+        });
         return;
       }
       setProposal({ base, ...result.value, prompt: kind === "prompt" ? prompt : null });

@@ -6,6 +6,7 @@ import {
   type ThreadPicture,
 } from "./threadAppearance.ts";
 import { OverviewActionOffer } from "./overview.ts";
+import { WorktreeRepositories } from "./vcs.ts";
 import { ThreadToolOverrides } from "./mcpServers.ts";
 import { MovedChatImportState, ThreadMovedFrom, ThreadMovedTo } from "./threadMoveRecord.ts";
 import { ProviderCredentialRecovery } from "./providerCredential.ts";
@@ -610,6 +611,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   titleRegenerationFailure: Schema.optional(TitleRegenerationFailure),
+  /** A generated title may change while a person edits the name. A hand-written one may not. */
+  titleGenerated: Schema.optional(Schema.Literal(true)),
   /** In-flight title regeneration marker; cleared when a new title lands. */
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -1287,6 +1290,8 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       kind: Schema.Literal("subagent"),
       /** The subagent's own thread, when it has one. */
       childThreadId: Schema.optional(ThreadId),
+      /** The computer to check before showing a remote child's last status as live. */
+      remoteEnvironmentId: Schema.optional(EnvironmentId),
       startedAt: Schema.optional(IsoDateTime),
       usageLimitPause: Schema.optional(OrchestrationV2UsageLimitPause),
       /** Successfully completed siblings from this launch, counted on one waiting member only. */
@@ -2737,6 +2742,17 @@ export function preservesThreadActivityTime(event: OrchestrationV2DomainEvent): 
 }
 
 export const OrchestrationV2ThreadProjection = Schema.Struct({
+  /**
+   * Lets a client drop undone turns from the older pages it keeps in front of a bounded
+   * snapshot. `runIds` names them all, and is left out when there are very many.
+   */
+  rolledBackRuns: Schema.optionalKey(
+    Schema.Struct({
+      count: PositiveInt,
+      lastId: RunId,
+      runIds: Schema.optionalKey(Schema.Array(RunId)),
+    }),
+  ),
   /** Header sizes for local pictures on the opening screen. Never a URL or file contents. */
   openingImages: Schema.optionalKey(
     Schema.Array(
@@ -3097,6 +3113,8 @@ export type OrchestrationV2ShellSnapshot = typeof OrchestrationV2ShellSnapshot.T
 export const OrchestrationV2ShellStreamItem = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("synchronized"),
+    /** Wall time on this computer when the list was ready, for elapsed times on remote clients. */
+    serverTimeMs: Schema.optionalKey(NonNegativeInt),
     decorationCursor: Schema.optionalKey(ShellDecorationCursor),
     /** The global event cursor covered by the preceding shell replay. */
     throughSequence: Schema.optionalKey(NonNegativeInt),
@@ -3898,6 +3916,8 @@ export const ModelPickerChoice = Schema.Struct({
 });
 export type ModelPickerChoice = typeof ModelPickerChoice.Type;
 
+export const CHAT_TITLE_CHANGED = "This chat was renamed elsewhere.";
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.create"),
@@ -3977,6 +3997,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.Literal("user"),
+    /** Only undo the settlement the user made. */
+    expectedSettledAt: Schema.optional(Schema.DateTimeUtc),
     /** Undo of a settle: the value from before it, so the chat keeps its place and time. */
     unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   }),
@@ -4061,6 +4083,8 @@ export const OrchestrationV2Command = Schema.Union([
     /** Mutes or unmutes the chat's notifications. */
     notificationsMuted: Schema.optionalKey(Schema.Boolean),
     title: Schema.optional(TrimmedNonEmptyString),
+    /** The title the user started editing, also on a retry. */
+    expectedTitle: Schema.optional(TrimmedNonEmptyString),
     /** Kick off (true) or abandon (false) an async title regeneration. */
     regenerateTitle: Schema.optional(Schema.Boolean),
     branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -4838,6 +4862,10 @@ export type OrchestrationV2StartSubagentResult = typeof OrchestrationV2StartSuba
 
 export const OrchestrationV2DispatchCommandResult = Schema.Struct({
   sequence: NonNegativeInt,
+  /** The archive this command made, for Undo even after a lost reply. */
+  archivedAt: Schema.optional(IsoDateTime),
+  /** The settlement to which Undo applies. */
+  settledAt: Schema.optional(IsoDateTime),
 });
 export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2DispatchCommandResult.Type;
 
@@ -4956,6 +4984,8 @@ export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
   looseCommits: Schema.optionalKey(NonNegativeInt),
   ignoredEntries: Schema.optionalKey(Schema.Array(Schema.String)),
   moreIgnored: Schema.optionalKey(Schema.Boolean),
+  /** Relative paths that would be lost. Null when the server could not check. */
+  nestedRepositories: Schema.optionalKey(Schema.NullOr(WorktreeRepositories)),
   keptPath: Schema.optionalKey(Schema.String),
 });
 export type OrchestrationV2WorktreeThreadIds = typeof OrchestrationV2WorktreeThreadIds.Type;
@@ -5491,6 +5521,8 @@ export const OrchestrationV2SearchThreadInput = Schema.Struct({
    * card's item, which a client that does not ask for them could not place.
    */
   subagents: Schema.optionalKey(Schema.Boolean),
+  /** Subagent cards showing the full report in place of the preview. */
+  openReports: Schema.optionalKey(Schema.Array(NodeId)),
 });
 export type OrchestrationV2SearchThreadInput = typeof OrchestrationV2SearchThreadInput.Type;
 
@@ -5498,6 +5530,8 @@ export const OrchestrationV2ThreadFindMatch = Schema.Struct({
   entryId: TrimmedNonEmptyString,
   runId: Schema.NullOr(RunId),
   occurrence: NonNegativeInt,
+  /** Later sections of an open report draw separately. Matches before this section include the title. */
+  report: Schema.optionalKey(Schema.Struct({ index: NonNegativeInt, before: NonNegativeInt })),
 });
 export const OrchestrationV2SearchThreadResult = Schema.Struct({
   // Omitted by older servers. An early match has no final ordinal or total yet.

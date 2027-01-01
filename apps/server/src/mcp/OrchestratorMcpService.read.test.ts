@@ -45,6 +45,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -249,6 +250,7 @@ const makeHarness = Effect.fn("makeReadHarness")(function* (
     ),
   );
   return {
+    layer,
     pages,
     read: (input: Omit<OrchestratorMcpThreadReadInput, "threadId"> = {}) =>
       Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (service) =>
@@ -258,6 +260,52 @@ const makeHarness = Effect.fn("makeReadHarness")(function* (
 });
 
 const layerSqlite = ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
+
+it.effect("conflicting cursors never spend an Overview page", () =>
+  Effect.gen(function* () {
+    const { layer, pages } = yield* makeHarness(smallItems);
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const id = ThreadId.make("overview-read");
+    yield* store.apply({
+      id: EventId.make("overview-created"),
+      type: "thread.created",
+      threadId: id,
+      occurredAt: now,
+      payload: { ...projection.thread, id },
+    });
+    const overview = {
+      ...scope,
+      thread: { threadId: id, providerSessionId: "overview", providerInstanceId },
+    };
+    const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+      Effect.provide(
+        layer.pipe(
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              activeRunForProviderSession: () => Effect.succeed(RunId.make("overview-run")),
+            }),
+          ),
+        ),
+      ),
+    );
+    const conflict = yield* service
+      .readThread(overview, {
+        threadId,
+        afterPosition: 2,
+        beforePosition: 4,
+      })
+      .pipe(Effect.flip);
+    for (let page = 0; page < 3; page++) {
+      yield* service.readThread(overview, { threadId, limit: 1, beforePosition: 6 - page });
+    }
+    expect(pages).toHaveLength(3);
+    expect(conflict.message).toBe(
+      "Send afterPosition to read forward or beforePosition to read back.",
+    );
+    const fourth = yield* service.readThread(overview, { threadId }).pipe(Effect.flip);
+    expect(fourth.message).toContain("three pages");
+  }).pipe(Effect.provide(layerSqlite)),
+);
 
 const stores = [
   { name: "sqlite", layerStore: layerSqlite },

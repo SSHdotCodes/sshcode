@@ -251,6 +251,8 @@ export interface UpdateRunMachine {
   readonly failure: string | null;
   /** This machine's provider failure, kept apart so a server retry does not clear it. */
   readonly providerFailure: string | null;
+  /** The agents behind `providerFailure`, such as "Codex". */
+  readonly failedProviders?: ReadonlyArray<string>;
 }
 
 /**
@@ -330,6 +332,15 @@ export interface UpdateCapsuleView {
   readonly action: "later" | "retry" | "dismiss" | null;
 }
 
+/** What a failed run's button says. An agent's failed update names the agent: the computer is fine. */
+function describeUpdateFailures(failed: ReadonlyArray<UpdateRunMachineView>): string {
+  if (failed.every(({ machine }) => machine.server === null && machine.failedProviders?.length)) {
+    const names = [...new Set(failed.flatMap(({ machine }) => machine.failedProviders ?? []))];
+    return names.length === 1 ? `${names[0]!} failed` : `${names.length} updates failed`;
+  }
+  return failed.length === 1 ? `${failed[0]!.machine.label} failed` : `${failed.length} failed`;
+}
+
 const isActive = (status: UpdateRunMachineStatus) => status !== "done" && status !== "failed";
 
 /**
@@ -378,7 +389,7 @@ export function describeUpdateCapsule(
   if (failed.length > 0) {
     return {
       tone: "failed",
-      label: failed.length === 1 ? `${failed[0]!.machine.label} failed` : `${failed.length} failed`,
+      label: describeUpdateFailures(failed),
       action: failed.some(({ machine }) => machine.server !== null) ? "retry" : "dismiss",
     };
   }

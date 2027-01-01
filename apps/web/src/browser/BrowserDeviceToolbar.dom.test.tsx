@@ -5,6 +5,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 import { BrowserDeviceToolbar } from "./BrowserDeviceToolbar";
+import { BrowserViewportResizeHandles } from "./BrowserViewportResizeHandles";
+import { subscribeBrowserViewportChange } from "./browserViewportActions";
+import { useBrowserViewportResize } from "./useBrowserViewportResize";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -57,4 +60,50 @@ it("sets the size that was typed when the box is left", async () => {
   });
   await act(async () => widthBox().blur());
   expect(onChange).toHaveBeenCalledExactlyOnceWith({ _tag: "freeform", width: 900, height: 768 });
+});
+
+it("resizes the browser only with a primary drag", async () => {
+  function Handles() {
+    const resize = useBrowserViewportResize({
+      tabId: "resize",
+      viewport: { _tag: "freeform", width: 400, height: 300 },
+      zoomFactor: 1,
+      containerSize: { width: 800, height: 600 },
+      deviceToolbarVisible: true,
+      aspectRatio: null,
+    });
+    return (
+      <BrowserViewportResizeHandles
+        layout={resize.layout}
+        activeDirection={resize.activeDrag?.direction ?? null}
+        onPointerDown={resize.handleResizePointerDown}
+        onKeyDown={resize.handleResizeKeyDown}
+      />
+    );
+  }
+  const unsubscribe = subscribeBrowserViewportChange("resize", onChange);
+  try {
+    await act(async () => root.render(<Handles />));
+    const edge = container.querySelector('button[aria-label*="right edge"]')!;
+    const drag = (button: number) =>
+      act(async () => {
+        for (const [type, clientX] of [
+          ["pointerdown", 600],
+          ["pointermove", 640],
+          ["pointerup", 640],
+        ] as const) {
+          edge.dispatchEvent(
+            new PointerEvent(type, { pointerId: 3, bubbles: true, button, clientX }),
+          );
+        }
+      });
+    await drag(2);
+    await drag(1);
+    expect(onChange).not.toHaveBeenCalled();
+    await drag(0);
+    expect(onChange).toHaveBeenCalledOnce();
+    expect(onChange.mock.calls[0]?.[0]).toMatchObject({ width: 480, height: 300 });
+  } finally {
+    unsubscribe();
+  }
 });

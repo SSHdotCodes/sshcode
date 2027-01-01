@@ -34,6 +34,8 @@ import { casualVoiceActive } from "@t3tools/shared/casualVoice";
 import { useDiscordProfile } from "../discord/DiscordProfile";
 import { discordAvatarIdentity } from "@t3tools/shared/discordProfile";
 import { serverEnvironment } from "../../state/server";
+import { environmentShell } from "../../state/shell";
+import { environmentSummaries } from "../../state/presentation";
 import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { remarkKeepWindowsPaths } from "@t3tools/shared/markdownPipeline";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -56,6 +58,7 @@ import { WorkingTimer } from "./WorkingTimer";
 import {
   ActivityShimmerOverlay,
   LiveStatusRow,
+  ToolElapsed,
   LiveToolLabel,
   useLiveStatusClock,
 } from "./LiveActivity";
@@ -141,6 +144,7 @@ import {
   subagentGroupKeepsShown,
   subagentGroupName,
   subagentGroupState,
+  subagentAwayLabel,
   summarizeSubagentGroup,
   type SubagentGroupState,
 } from "@t3tools/client-runtime/state/subagent-display";
@@ -310,6 +314,7 @@ import { MessageCopyButton } from "./MessageCopyButton";
 import { ContinueOnModelButton } from "./ContinueOnModelButton";
 import { useStore } from "zustand";
 import { shouldAnimateTimelineRowArrival, useTimelineArrivals } from "./timelineArrivals";
+import { useKeepLineThroughFontChange } from "./useKeepLineThroughFontChange";
 import { useKeptChatPaneHidden } from "./KeptChatPane";
 import { ReplaceProviderCredentialButton } from "./ReplaceProviderCredentialButton";
 import { expiredPlanNotice } from "./expiredPlanNotice";
@@ -606,6 +611,7 @@ interface TimelineRowSharedState {
 interface TimelineRowActivityState {
   mascotState: HarnessMascotState;
   liveStatusElapsedMs: ReturnType<typeof useLiveStatusClock>;
+  serverClockOffsetMs: number;
   isWorking: boolean;
   /** The message that starts this turn has not reached the computer yet, so nothing works on it. */
   isSending: boolean;
@@ -2038,13 +2044,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
     }),
     [disclosureSettling, shouldRestoreVisibleContentPosition],
   );
+  const trailingGap = gaps.find((gap) => gap.rowId === null);
+  const trailingControls = trailingGap ? historyControls : undefined;
   const timelineListFooter = useMemo(
     () => (
       <TimelineListFooter composerInset={anchoredEndSpace ? 0 : contentInsetEndAdjustment}>
+        {trailingGap && trailingControls ? (
+          <TimelineHistoryControl {...trailingControls} gap={trailingGap} />
+        ) : null}
         {footer}
       </TimelineListFooter>
     ),
-    [anchoredEndSpace, contentInsetEndAdjustment, footer],
+    [anchoredEndSpace, contentInsetEndAdjustment, footer, trailingGap, trailingControls],
   );
 
   const keepsEnd = !(
@@ -2083,6 +2094,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     following: keepsEnd && !isWorking,
   });
   useKeepEndWhenWorkEnds({ listRef, following: keepsEnd, working: isWorking });
+  const restoringReadingLine = useKeepLineThroughFontChange({
+    listRef,
+    following: liveFollowEnabled,
+    fontSize: useClientSettings((settings) => settings.fontSizeInterface),
+  });
 
   const measureContentOverflow = useCallback(
     () =>
@@ -2154,7 +2170,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
         return;
       const request = nearbyHistoryGap(
         gaps,
-        (index) => state.positionAtIndex(index),
+        (index) =>
+          index === state.data?.length ? state.contentLength : state.positionAtIndex(index),
         state.scroll,
         state.scrollLength,
         direction,
@@ -2270,6 +2287,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
     const isAtEnd = resolveTimelineIsAtEnd(state);
+    // The list can still be comparing the new offset to the previous height.
+    if (isAtEnd && restoringReadingLine.current) return;
     const userScroll = performance.now() < historyGestureUntil.current && canReadEarlier;
     if (
       state &&
@@ -2361,6 +2380,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     anchoredEndSpace,
     paintOnly,
     restoringThreadPosition,
+    restoringReadingLine,
     listRef,
     minimapItems,
     selectedPromptIndex,
@@ -2577,11 +2597,19 @@ const ConversationTimeline = memo(function ConversationTimeline({
       activeTurnStartedAt,
     ],
   );
-  const liveStatusElapsedMs = useLiveStatusClock(phase?.key ?? null, phase?.since);
+  const serverClockOffsetMs = useAtomValue(
+    environmentShell.stateValueAtom(activeThreadEnvironmentId),
+    (shell) => shell.serverClockOffsetMs ?? 0,
+  );
+  const liveStatusElapsedMs = useLiveStatusClock(
+    phase?.key ?? null,
+    phase?.since === undefined ? undefined : phase.since - serverClockOffsetMs,
+  );
   const activityState = useMemo<TimelineRowActivityState>(
     () => ({
       mascotState,
       liveStatusElapsedMs,
+      serverClockOffsetMs,
       isWorking,
       isSending,
       sendingAttachments,
@@ -2597,6 +2625,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     [
       mascotState,
       liveStatusElapsedMs,
+      serverClockOffsetMs,
       awaitingUser,
       compactionAwaitingRow,
       backgroundWorktreeSetup,
@@ -5862,6 +5891,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
     ? null
     : scopeThreadRef(ctx.activeThreadEnvironmentId, row.projectedItem.item.threadId);
   const liveAgents = useThreadProjectionPart(parentRef, teamRoster) ?? undefined;
+  const phases = useAtomValue(environmentSummaries.shownPhasesAtom);
   const needingYou = subagentChatsNeedingYou(useChildThreadInputs(parentRef));
   const agents = members.map((item) => {
     // A retry continues the row that failed. A follow-up to one that finished has its own row
@@ -5900,6 +5930,12 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
       item: shownItem,
       childThreadId: shownItem.childThreadId,
       remote: live?.remote,
+      away:
+        state === "working" &&
+        subagentAwayLabel(
+          status,
+          phases.get(live?.remote?.environmentId ?? ctx.activeThreadEnvironmentId),
+        ) !== null,
       status,
       state,
       model: live?.model ?? live?.modelSelection?.model,
@@ -5974,14 +6010,14 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
           )}
         >
           <SubagentTeamRing
-            members={agents.map(({ item, state, model }) => ({
+            members={agents.map(({ item, state, model, away }) => ({
               model,
               key: item.id,
               driver: item.driver,
               provider: ctx.providerStatuses.find(
                 (provider) => provider.instanceId === item.providerInstanceId,
               ),
-              settled: state !== "working" && state !== "needs-you",
+              settled: away || (state !== "working" && state !== "needs-you"),
             }))}
             working={working}
             needsYou={needsYou}
@@ -6004,7 +6040,9 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
                 !name && "@min-[26rem]/summary:order-last",
               )}
             >
-              <SubagentElapsed agent={subagentGroupTiming(agents)} />
+              {summary.tally.unreachable === 0 ? (
+                <SubagentElapsed agent={subagentGroupTiming(agents)} />
+              ) : null}
             </span>
             <span
               className={cn(
@@ -6657,7 +6695,7 @@ function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "think
           true,
         )}
         active
-        shimmer
+        runningTool={row.runningTool}
       />
     ) : (
       <LiveStatusRow label={row.writing ? "Writing" : "Thinking"} elapsedMs={liveStatusElapsedMs} />
@@ -6682,34 +6720,51 @@ function LiveActivityRow({
   toolIcon,
   failed = false,
   active = false,
-  shimmer = false,
+  runningTool,
 }: {
   label: ReactNode;
   iconName?: WorkEntryIconName;
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
   active?: boolean;
-  shimmer?: boolean;
+  runningTool?: WorkLogEntry | undefined;
 }) {
+  const shimmer = runningTool !== undefined;
   const animated = active && !failed;
   const showShimmer = animated && shimmer;
+  const startedAt = runningTool?.projectedItem?.item.startedAt;
   return (
-    <div
-      ref={showShimmer ? observeVisibleAnimation : undefined}
-      className="live-tool-shine relative min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
-    >
-      <LiveActivityContent
-        label={label}
-        iconName={iconName}
-        toolIcon={toolIcon}
-        failed={failed}
-        announceFailure={failed}
-        active={animated && !shimmer}
-      />
-      {showShimmer ? (
-        <ActivityShimmerOverlay>
-          <LiveActivityContent label={label} iconName={iconName} toolIcon={toolIcon} highlighted />
-        </ActivityShimmerOverlay>
+    <div className="flex min-w-0 max-w-full items-baseline gap-1.5 text-sm leading-relaxed">
+      <div
+        ref={showShimmer ? observeVisibleAnimation : undefined}
+        className="live-tool-shine relative min-h-6 w-fit max-w-full min-w-0 overflow-hidden rounded-md text-sm leading-relaxed"
+      >
+        <LiveActivityContent
+          label={label}
+          iconName={iconName}
+          toolIcon={toolIcon}
+          failed={failed}
+          announceFailure={failed}
+          active={animated && !shimmer}
+        />
+        {showShimmer ? (
+          <ActivityShimmerOverlay>
+            <LiveActivityContent
+              label={label}
+              iconName={iconName}
+              toolIcon={toolIcon}
+              highlighted
+            />
+          </ActivityShimmerOverlay>
+        ) : null}
+      </div>
+      {runningTool && !failed && active ? (
+        <ToolElapsed
+          serverClockOffsetMs={use(TimelineRowActivityCtx).serverClockOffsetMs}
+          startedAtMs={
+            startedAt ? DateTime.toEpochMillis(startedAt) : Date.parse(runningTool.createdAt)
+          }
+        />
       ) : null}
     </div>
   );
@@ -6982,7 +7037,7 @@ function LiveWorkEntryTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "
             toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon}
             failed={failed}
             active={row.active}
-            shimmer={row.shimmer === true}
+            runningTool={row.shimmer ? row.entry : undefined}
           />
         )}
       </button>

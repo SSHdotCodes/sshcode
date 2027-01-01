@@ -4,8 +4,13 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
-import { VcsRepositoryDetectionError } from "@t3tools/contracts";
+import {
+  OrchestrationV2WorktreeThreadIds,
+  VcsRemoveWorktreeInput,
+  VcsRepositoryDetectionError,
+} from "@t3tools/contracts";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +22,9 @@ import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+
+const decodeWorktreePreview = Schema.decodeUnknownEffect(OrchestrationV2WorktreeThreadIds);
+const decodeRemoval = Schema.decodeUnknownEffect(VcsRemoveWorktreeInput);
 
 function layer(input: {
   readonly detect: VcsDriverRegistry.VcsDriverRegistry["Service"]["detect"];
@@ -262,11 +270,7 @@ it.layer(base)("GitWorkflowService", (it) => {
 
   const realWorkflow = GitWorkflowService.layer.pipe(
     Layer.provide(ServerSettings.layerTest({ storageCleanup: { keptPaths: ".env" } })),
-    Layer.provide(
-      Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
-        resolve: () => Effect.succeed({ kind: "git" } as VcsDriverRegistry.VcsDriverHandle),
-      }),
-    ),
+    Layer.provide(VcsDriverRegistry.layer),
     Layer.provide(Layer.mock(GitManager.GitManager)({})),
     Layer.provideMerge(GitVcsDriver.layer),
     Layer.provideMerge(VcsProcess.layer),
@@ -276,6 +280,133 @@ it.layer(base)("GitWorkflowService", (it) => {
       ),
     ),
     Layer.provideMerge(NodeServices.layer),
+  );
+
+  const checkout = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const workflow = yield* GitWorkflowService.GitWorkflowService;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const target = `${cwd}/checkout`;
+    const git = (folder: string, ...args: string[]) =>
+      driver.execute({
+        operation: "test.checkout",
+        cwd: folder,
+        args: ["-c", "user.email=t@t", "-c", "user.name=t", ...args],
+      });
+    yield* git(cwd, "init", "-b", "main");
+    yield* fs.writeFileString(`${cwd}/.gitignore`, "ignored/\nnode_modules/\n");
+    yield* git(cwd, "add", ".gitignore");
+    yield* git(cwd, "commit", "-m", "init");
+    yield* git(cwd, "worktree", "add", "--detach", target);
+    return { fs, cwd, workflow, target, git };
+  });
+
+  it.effect.each([false, true])(
+    "keeps a repository inside an ignored folder when an older window deletes the worktree (force %s)",
+    (force) =>
+      Effect.gen(function* () {
+        const { fs, cwd, workflow, target, git } = yield* checkout;
+        const repo = `${target}/ignored/my-repo`;
+        yield* git(cwd, "clone", "--no-local", cwd, repo);
+        yield* git(repo, "commit", "--allow-empty", "-m", "only here");
+        const before = (yield* git(repo, "rev-parse", "HEAD")).stdout;
+        expect((yield* git(target, "status", "--porcelain")).stdout).toBe("");
+        const removed = yield* Effect.result(workflow.removeWorktree({ cwd, path: target, force }));
+        expect(yield* fs.exists(repo)).toBe(true);
+        expect(removed).toMatchObject({
+          failure: { detail: expect.stringContaining("ignored/my-repo") },
+        });
+        expect((yield* git(repo, "rev-parse", "HEAD")).stdout).toBe(before);
+      }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
+  it.effect("only deletes the repositories and linked worktrees in the question", () =>
+    Effect.gen(function* () {
+      const { fs, cwd, workflow, target, git } = yield* checkout;
+      const inner = `${target}/ignored/nested-wt`;
+      yield* git(cwd, "worktree", "add", "--detach", inner);
+      yield* git(inner, "commit", "--allow-empty", "-m", "no branch");
+      const preview = Effect.gen(function* () {
+        const losses = yield* workflow.worktreeLosses({ cwd: target });
+        const reply = yield* decodeWorktreePreview({
+          threadIds: [],
+          ...losses,
+        });
+        return reply.nestedRepositories;
+      });
+      const first = yield* preview;
+      expect(first).toEqual({ paths: ["ignored/nested-wt"], more: false });
+      yield* git(target, "init", "ignored/later");
+      const request = { cwd, path: target, force: false };
+      const kept = yield* workflow
+        .removeWorktree({ ...request, confirmedRepositories: first ?? undefined })
+        .pipe(Effect.flip);
+      expect(kept.detail).toContain("ignored/later");
+      expect(yield* fs.exists(inner)).toBe(true);
+      const both = yield* preview;
+      expect(both?.paths.toSorted()).toEqual(["ignored/later", "ignored/nested-wt"]);
+      const confirmed = yield* decodeRemoval({
+        ...request,
+        confirmedRepositories: both,
+      });
+      yield* workflow.removeWorktree(confirmed);
+      expect(yield* fs.exists(target)).toBe(false);
+      yield* workflow.removeWorktree(confirmed);
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
+  it.effect("keeps a linked checkout with an edit, even when a lock prevents a second check", () =>
+    Effect.gen(function* () {
+      const { fs, cwd, workflow, target, git } = yield* checkout;
+      const inner = `${target}/ignored/nested-wt`;
+      yield* git(cwd, "worktree", "add", "--detach", inner);
+      yield* fs.writeFileString(`${inner}/notes`, "only here");
+      const { nestedRepositories } = yield* workflow.worktreeLosses({ cwd: target });
+      expect(nestedRepositories?.paths).toEqual(["ignored/nested-wt"]);
+      const request = { cwd, path: target, force: false };
+      const refused = yield* workflow.removeWorktree(request).pipe(Effect.flip);
+      expect(refused.detail).toContain("ignored/nested-wt");
+      const dir = (yield* git(inner, "rev-parse", "--absolute-git-dir")).stdout.trim();
+      yield* fs.writeFileString(`${dir}/index.lock`, "");
+      expect((yield* workflow.worktreeLosses({ cwd: target })).nestedRepositories).toBeNull();
+      const unknown = yield* workflow
+        .removeWorktree({ ...request, confirmedRepositories: nestedRepositories ?? undefined })
+        .pipe(Effect.flip);
+      expect(unknown.detail).toContain("could not check");
+      expect(yield* fs.readFileString(`${inner}/notes`)).toBe("only here");
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
+  it.effect("allows fetched copies, installed packages and a clean linked checkout", () =>
+    Effect.gen(function* () {
+      const { fs, cwd, workflow, target, git } = yield* checkout;
+      yield* git(cwd, "clone", "--no-local", cwd, `${target}/ignored/copy`);
+      yield* git(target, "init", "node_modules/package");
+      yield* git(cwd, "worktree", "add", "--detach", `${target}/ignored/clean`);
+      expect((yield* workflow.worktreeLosses({ cwd: target })).nestedRepositories).toBeUndefined();
+      yield* workflow.removeWorktree({ cwd, path: target, force: false });
+      expect(yield* fs.exists(target)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
+  );
+
+  it.effect("limits the list of separate repositories and still accepts confirmation", () =>
+    Effect.gen(function* () {
+      const { fs, cwd, workflow, target, git } = yield* checkout;
+      for (let index = 0; index < 6; index++)
+        yield* git(target, "init", "--bare", `ignored/repo-${index}`);
+      const { nestedRepositories } = yield* workflow.worktreeLosses({ cwd: target });
+      expect(nestedRepositories).toEqual({
+        paths: ["ignored/repo-0", "ignored/repo-1", "ignored/repo-2", "ignored/repo-3"],
+        more: true,
+      });
+      yield* workflow.removeWorktree({
+        cwd,
+        path: target,
+        confirmedRepositories: nestedRepositories ?? undefined,
+      });
+      expect(yield* fs.exists(target)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(realWorkflow)),
   );
 
   it.effect("names ignored entries and refuses even a forced removal with a kept file", () =>

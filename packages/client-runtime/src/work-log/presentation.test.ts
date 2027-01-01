@@ -58,6 +58,8 @@ describe("workEntryIndicatesToolFailure", () => {
 
   it.each([
     [{ outputIndicatesFailure: true }, true],
+    [{ output: "docs/log.md:ENOENT", outputIndicatesFailure: false }, false],
+    [{ exitCode: 2, outputIndicatesFailure: false }, true],
     [{ exitCode: 2 }, true],
     [{ output: "sh: missing-command: command not found" }, true],
     [{ output: "Found 3 matches" }, false],
@@ -1308,6 +1310,36 @@ it("shows what an X search looked for in its tool row", () => {
       toolData: { server: "t3-code", tool: "search_x", arguments: { query: "from:xai grok" } },
     }),
   ).toEqual({ displayName: "Searched X: from:xai grok", icon: "x-logo" });
+});
+
+it("keeps Grok's native X searches separate from web searches when the query arrives", () => {
+  const search = (title: string, query?: string): WorkLogPresentationEntry => ({
+    id: title,
+    createdAt: "2026-11-10T00:00:00Z",
+    label: title,
+    tone: "tool",
+    itemType: "web_search",
+    toolLifecycleStatus: query ? "completed" : "inProgress",
+    structuredPayload: {
+      ...commandItem(),
+      type: "web_search",
+      title,
+      status: query ? "completed" : "running",
+      ...(query ? { patterns: [query] } : {}),
+    },
+  });
+  const pending = search("X search");
+  const done = search("X search: conversation_id:42", "conversation_id:42");
+  const web = search("Web search: X search", "X search");
+  expect(liveToolActivityLabel(pending, true)).toBe("Searching X");
+  expect(resolveWorkEntryToolPresentation(done)).toEqual({
+    displayName: "Searched X: conversation_id:42",
+    icon: "x-logo",
+  });
+  expect(toolGroupSummaryKind([pending, done])).toBe("x");
+  expect(summarizeToolGroup([done, web]).summary).toBe(
+    "Searched X 1 time and searched the web 1 time",
+  );
 });
 
 it("groups X rows under the X mark, not the browser", () => {

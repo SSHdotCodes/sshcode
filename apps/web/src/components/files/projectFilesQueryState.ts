@@ -1,4 +1,5 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { failureMessage } from "@t3tools/client-runtime/errors";
 import type { OptimisticProjectFile } from "@t3tools/client-runtime/state/projects";
 import {
   type EnvironmentId,
@@ -500,8 +501,7 @@ function failureCause<A>(result: AsyncResult.AsyncResult<A, unknown>): unknown {
 }
 
 function errorMessage(cause: unknown): string | null {
-  if (cause === null) return null;
-  return cause instanceof Error ? cause.message : "Workspace query failed.";
+  return cause === null ? null : failureMessage(cause, "Workspace query failed.");
 }
 
 export function useProjectEntriesQuery(

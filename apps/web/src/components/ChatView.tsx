@@ -47,7 +47,10 @@ import {
   REWIND_STARTS_NEW_SESSION_NOTICE,
 } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { describeThreadHelpers } from "@t3tools/client-runtime/stop-helpers";
-import { scheduledMessageUnavailableReason } from "@t3tools/client-runtime/scheduled-message";
+import {
+  scheduleSignInHint,
+  scheduledMessageUnavailableReason,
+} from "@t3tools/client-runtime/scheduled-message";
 import { useBranchMismatchBanner } from "./chat/useBranchMismatchBanner";
 import { useThreadSearchJump } from "./chat/useThreadSearchJump";
 import {
@@ -85,7 +88,7 @@ import type { TimelinePromptNavigation } from "./chat/useTimelinePromptNavigatio
 import { PendingAccountMoveNotice } from "./chat/PendingAccountMoveNotice";
 import { usageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import { environmentRecoveryBannerItem } from "./chat/EnvironmentRecovery";
-import { useConnectionIssue } from "../state/presentation";
+import { useBackgroundComputerPhases, useConnectionIssue } from "../state/presentation";
 import {
   reconcileHeldWorktreeSetup,
   resolveBackgroundDraftWorkspaceOptions,
@@ -562,7 +565,7 @@ import {
   useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { useDeadlineClock } from "../hooks/useDeadlineClock";
-import { useNowMinuteMs } from "../hooks/useNowMinute";
+import { useNowMinuteMs, useTodayStartMs } from "../hooks/useNowMinute";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { readHarnessDefaults, useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useRemoveClonedProject } from "../hooks/useRemoveClonedProject";
@@ -847,6 +850,7 @@ import {
   backgroundLineStopsTurn,
   resolveBackgroundWorkBannerStops,
   backgroundWorkDetails,
+  backgroundWorkTitle,
   mergeBackgroundTasks,
   deriveComposerSendState,
   dismissBranchMismatchForSession,
@@ -920,7 +924,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { fileAttachmentCapabilityBlockReason } from "./chat/composerAttachmentFiles";
 import { assetEnvironment } from "../state/assets";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
-import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { isUnanswered, isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { scheduleMessageOnce, sendOnce, sentMessageIds } from "../state/sendOnce";
 import { useAtomCommand } from "../state/use-atom-command";
 import { usePickChatRuntimeMode } from "../hooks/usePickChatRuntimeMode";
@@ -3500,6 +3504,9 @@ export default function ChatView(props: ChatViewProps) {
   const connectionIssue = useConnectionIssue(
     activeEnvironmentUnavailableState?.environmentId ?? null,
   );
+  const scheduleSignIn =
+    activeEnvironmentConnectionPhase === "error" ? scheduleSignInHint(connectionIssue) : null;
+  const connectionDay = useTodayStartMs(!!connectionIssue);
   const unavailableLocal =
     isElectron && activeEnvironment?.entry.target._tag === "PrimaryConnectionTarget";
   const handleReconnectActiveEnvironment = async ({
@@ -3966,6 +3973,7 @@ export default function ChatView(props: ChatViewProps) {
         serverUpdateRequired: activeEnvironmentUnavailableState.serverUpdateRequired,
         connection: unavailableConnection,
         issue: connectionIssue,
+        today: connectionDay,
         local: unavailableLocal,
         hideDetails: privacyMode,
         draftOnly: routeKind === "draft",
@@ -4065,6 +4073,7 @@ export default function ChatView(props: ChatViewProps) {
     autoBalanceUpdateBanner,
     activeEnvironmentUnavailableState,
     connectionIssue,
+    connectionDay,
     unavailableLocal,
     privacyMode,
     isConnecting,
@@ -5975,8 +5984,7 @@ export default function ChatView(props: ChatViewProps) {
   const onAutoEnvironmentChangeStable = useStableCallback((nextEnvironmentId: EnvironmentId) =>
     onEnvironmentChange(nextEnvironmentId, { automatic: true }),
   );
-  // Only once it is connected, has a scratch folder, and can be operated: never wake a resting
-  // computer or move into one that is signed out.
+  // Wait for a connection, a scratch folder and permission to start a chat.
   const answeredNewChatComputer = resolveRememberedNewChatComputer(
     preferredNewChatEnvironmentId,
     environments,
@@ -6023,11 +6031,13 @@ export default function ChatView(props: ChatViewProps) {
     [draftId, routeThreadKey, routeThreadRef, serverThread?.id, serverThread?.environmentId],
   );
 
-  const focusComposer = () => {
+  const focusComposer = (position: "selection" | "end") => {
     if (!paneFocused || document.fullscreenElement) return;
-    composerRef.current?.focusAtEnd();
+    if (position === "end") composerRef.current?.focusAtEnd();
+    else composerRef.current?.focus();
   };
-  const focusComposerStable = useStableCallback(focusComposer);
+  // A kept chat still has its selection when it returns to the screen.
+  const focusComposerStable = useStableCallback(() => focusComposer("selection"));
   const canInterruptRunningThread =
     canOperateThread &&
     (deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime) ||
@@ -6065,7 +6075,7 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => subscribeSnapShotComposerFocus(focusComposerStable), [focusComposerStable]);
   const scheduleComposerFocus = () => {
     window.requestAnimationFrame(() => {
-      focusComposer();
+      focusComposer("end");
     });
   };
   const scheduleComposerFocusStable = useStableCallback(scheduleComposerFocus);
@@ -6473,7 +6483,7 @@ export default function ChatView(props: ChatViewProps) {
     setThreadError(editingQueuedRun.threadId, null);
     useRecoveredQueuedEdits.getState().remove(target);
     setOpenQueuedEditId(null);
-    scheduleComposerFocus();
+    window.requestAnimationFrame(focusComposerStable);
   };
   const cancelEditingQueuedRunStable = useStableCallback(cancelEditingQueuedRun);
   const removeEditingQueuedAttachment = (attachmentId: string) => {
@@ -6851,7 +6861,10 @@ export default function ChatView(props: ChatViewProps) {
 
     const openResult = await openTerminal({ environmentId, input: openTerminalInput });
     if (openResult._tag === "Failure") {
-      if (!isAtomCommandInterrupted(openResult)) {
+      if (isUnanswered(openResult)) {
+        // Only opening the terminal was attempted. It can appear after reconnecting.
+        toastManager.add({ type: "error", title: "The command was not sent" });
+      } else {
         const error = squashAtomCommandFailure(openResult);
         setThreadError(
           activeThreadId,
@@ -6872,7 +6885,11 @@ export default function ChatView(props: ChatViewProps) {
       },
     });
     if (writeResult._tag === "Failure") {
-      if (!isAtomCommandInterrupted(writeResult)) {
+      if (isUnconfirmed(writeResult)) {
+        toastCommandFailure(writeResult, "Could not run the command", {
+          unconfirmed: "Check the terminal before running the command again.",
+        });
+      } else {
         const error = squashAtomCommandFailure(writeResult);
         setThreadError(
           activeThreadId,
@@ -7126,15 +7143,11 @@ export default function ChatView(props: ChatViewProps) {
         type: "success",
         title: `Deleted action "${deletedName ?? "Unknown"}"`,
       });
-    } else if (!isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: "Could not delete action",
-          description: error instanceof Error ? error.message : "An unexpected error occurred.",
-        }),
-      );
+    } else {
+      // Removing a shortcut is a separate write after deleting the action.
+      toastCommandFailure(result, "Could not delete action", {
+        unconfirmed: "Check project actions and keyboard shortcuts before trying again.",
+      });
     }
     return result;
   };
@@ -9357,6 +9370,7 @@ export default function ChatView(props: ChatViewProps) {
     threadMonitors,
     threadStatus,
   ]);
+  const backgroundPhases = useBackgroundComputerPhases(activeBackgroundTasks);
   const composerStopsTurn =
     canInterruptRunningThread &&
     !backgroundLineStopsTurn({
@@ -9419,7 +9433,7 @@ export default function ChatView(props: ChatViewProps) {
     }
     const result = await interruptThreadTurn({
       environmentId,
-      input: { threadId: activeThread.id },
+      input: { threadId: activeThread.id, backgroundOnly: true },
     });
     // Acceptance does not confirm termination. Allow retry while the provider
     // finishes stopping the tasks or reports a failure.
@@ -9759,6 +9773,7 @@ export default function ChatView(props: ChatViewProps) {
       : activeBackgroundTasks;
     const presentation = presentPendingBackgroundWork(displayedTasks, {
       leadWorking: isWorking,
+      formatClockTime: clockTimeCallback(timestampFormat),
     });
     if (presentation === null) {
       return warning === null
@@ -9788,6 +9803,7 @@ export default function ChatView(props: ChatViewProps) {
             activeBackgroundTasks,
             progressMinute,
             clockTimeCallback(timestampFormat),
+            backgroundPhases,
           );
     const watched = progress?.taskId
       ? threadMonitors?.find(
@@ -9804,23 +9820,7 @@ export default function ChatView(props: ChatViewProps) {
             progress?.taskId ?? null,
             canStopThreadMonitors,
           );
-    // A lone subagent's name is the link that opens it, so the title leaves it out
-    // instead of reading "Waiting on subagent Review Review". Words after the
-    // name ("Subagent Review running") follow the link.
-    const [soleItem] = presentation.items;
-    const linkedName =
-      presentation.items.length === 1 &&
-      soleItem?.childThreadId !== undefined &&
-      soleItem.held === undefined
-        ? ` ${soleItem.label}`
-        : null;
-    const linkedNameAt = linkedName === null ? -1 : presentation.title.lastIndexOf(linkedName);
-    const title =
-      linkedNameAt === -1 ? presentation.title : presentation.title.slice(0, linkedNameAt);
-    const titleTail =
-      linkedName === null || linkedNameAt === -1
-        ? null
-        : presentation.title.slice(linkedNameAt + linkedName.length) || null;
+    const { title, titleTail } = backgroundWorkTitle(presentation);
     return {
       id: `background-work:${activeThreadId}`,
       variant: "default",
@@ -9962,6 +9962,7 @@ export default function ChatView(props: ChatViewProps) {
     };
   }, [
     activeBackgroundTasks,
+    backgroundPhases,
     activeConnectionWorkStatus,
     activeThreadId,
     environmentId,
@@ -11345,9 +11346,11 @@ export default function ChatView(props: ChatViewProps) {
           };
   const onScheduleMessage = async (runAt: string, commandId: CommandId) => {
     const context = composerRef.current?.getSendContext();
-    const unavailable = scheduledMessageUnavailableReason(
-      appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId),
-    );
+    const unavailable =
+      scheduleSignIn ??
+      scheduledMessageUnavailableReason(
+        appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId),
+      );
     if (unavailable) throw new Error(unavailable);
     if (
       !canScheduleMessage ||
@@ -11459,7 +11462,7 @@ export default function ChatView(props: ChatViewProps) {
         environmentId,
         activeEnvironment?.label ?? "this computer",
       );
-      if (isUnanswered(scheduled)) {
+      if (isUnconfirmed(scheduled)) {
         throw new Error(
           `Could not confirm the schedule on ${computer}. Try again with the same message to check.`,
         );
@@ -12082,7 +12085,7 @@ export default function ChatView(props: ChatViewProps) {
             setOpenQueuedEditId((current) =>
               current === editingQueuedRun.draftId ? null : current,
             ),
-          focusComposer: scheduleComposerFocus,
+          focusComposer: () => window.requestAnimationFrame(focusComposerStable),
         });
       } catch (error) {
         setThreadError(
@@ -14138,19 +14141,12 @@ export default function ChatView(props: ChatViewProps) {
               }
             });
           }
-          if (!isAtomCommandInterrupted(failure)) {
-            const error = squashAtomCommandFailure(failure);
-            toastManager.add(
-              stackedThreadToast({
-                type: "error",
-                title: "Could not start implementation chat",
-                description:
-                  error instanceof Error
-                    ? error.message
-                    : "An error occurred while creating the new chat.",
-              }),
-            );
-          }
+          toastCommandFailure(failure, "Could not start implementation chat", {
+            unconfirmed:
+              createResult._tag === "Failure"
+                ? "A new chat may exist. The plan was not sent."
+                : "Check the new chat before starting the plan again.",
+          });
         }
         return failure ?? AsyncResult.success(undefined);
       } finally {
@@ -15161,10 +15157,11 @@ export default function ChatView(props: ChatViewProps) {
           ) : null}
         </WizardPopup>
       </Dialog>
-      {paneFocused && rightPanelControlsAtRoot && !props.comparisonColumn
-        ? panelLayoutControls
-        : null}
-      <ChatColumn maximized={rightPanelMaximized} panelRef={rightPanelFocusRef}>
+      <ChatColumn
+        maximized={rightPanelOpen && rightPanelState.maximized === true}
+        sheet={shouldUsePlanSidebarSheet}
+        panelRef={rightPanelFocusRef}
+      >
         {/* Top bar */}
         <header
           data-chat-header
@@ -15950,9 +15947,11 @@ export default function ChatView(props: ChatViewProps) {
                               onRepeatMessage={onRepeatMessageStable}
                               onManageScheduledMessages={onManageScheduledMessagesStable}
                               canScheduleMessage={canScheduleMessage}
-                              scheduleUnavailableReason={scheduledMessageUnavailableReason(
-                                serverConfig,
-                              )}
+                              scheduleUnavailableReason={
+                                activeEnvironmentUnavailable
+                                  ? scheduleSignIn
+                                  : scheduledMessageUnavailableReason(serverConfig)
+                              }
                               onResume={onComposerResumeStable}
                               onInterrupt={onInterruptStable}
                               onStopReply={onStopReplyStable}
@@ -16230,57 +16229,13 @@ export default function ChatView(props: ChatViewProps) {
         />
       ) : null}
       <SplitChatDock>
-        {rightPanelPresent && !shouldUsePlanSidebarSheet && activeThreadRef ? (
-          <RightPanelTabs
-            ref={rightPanelFocusRef}
-            mode="inline"
-            open={rightPanelOpen}
-            sideChatControlShown={sideChatKind !== null || sideChat.session !== null}
-            keybindings={keybindings}
-            getShortcutContext={getShortcutContextStable}
-            maximized={rightPanelMaximized}
-            inlineSize={previewPanelInlineSize}
-            surfaces={renderedRightPanelSurfaces}
-            environmentId={activeThreadRef.environmentId}
-            activeSurfaceId={renderedRightPanelSurface?.id ?? null}
-            pendingSurfaceIds={pendingFileSurfaceIds}
-            previewSessions={activePreviewState.sessions}
-            desktopByTabId={activePreviewState.desktopByTabId}
-            previewRuntimeTabId={resolvePreviewRuntimeTabId}
-            terminalLabelsById={activeTerminalLabelsById}
-            onActivate={activateRightPanelSurfaceStable}
-            onCloseSurface={closeRightPanelSurfaceStable}
-            onRenameDevice={(surfaceId, title) => {
-              if (activeThreadRef)
-                useRightPanelStore.getState().renameDevice(activeThreadRef, surfaceId, title);
-            }}
-            onCloseOtherSurfaces={closeOtherRightPanelSurfacesStable}
-            onCloseSurfacesToRight={closeRightPanelSurfacesToRightStable}
-            onCloseAllSurfaces={closeAllRightPanelSurfacesStable}
-            onMoveSurface={moveRightPanelSurfaceStable}
-            onCopyFilePath={copyRightPanelFilePathStable}
-            onCopyFile={copyRightPanelFileStable}
-            onAddBrowser={() => createBrowserSurface()}
-            onAddBrowserInProfile={createBrowserSurfaceStable}
-            onAddTerminal={addTerminalSurfaceStable}
-            onAddDiff={addDiffSurfaceStable}
-            onAddFiles={addFilesSurfaceStable}
-            onAddPullRequest={addPullRequestSurfaceStable}
-            onAddPullRequests={addPullRequestsSurfaceStable}
-            onAddDevice={addDeviceSurfaceStable}
-            browserAvailable={canOperatePreview && browserAvailable}
-            terminalAvailable={activeProject !== null && canOperateTerminal}
-            diffAvailable={isServerThread && isGitRepo}
-            filesAvailable={activeProject !== null}
-            pullRequestAvailable={pullRequestSurfaceAvailable}
-            pullRequestsAvailable={pullRequestsSurfaceAvailable}
-            deviceAvailable={activeThreadRef !== null}
-          >
-            {rightPanelContent}
-          </RightPanelTabs>
-        ) : null}
-        {rightPanelPresent && shouldUsePlanSidebarSheet && activeThreadRef ? (
+        {/* Maximizing hides the grid of chats. The restore button belongs with the panel. */}
+        {paneFocused && rightPanelControlsAtRoot && !props.comparisonColumn
+          ? panelLayoutControls
+          : null}
+        {rightPanelPresent && activeThreadRef ? (
           <RightPanelSheet
+            sheet={shouldUsePlanSidebarSheet}
             animationDurationMs={
               panelAnimationsActive
                 ? rightPanelOpen
@@ -16292,7 +16247,10 @@ export default function ChatView(props: ChatViewProps) {
             onClose={closePreviewPanelStable}
           >
             <RightPanelTabs
-              mode="sheet"
+              ref={rightPanelFocusRef}
+              mode={shouldUsePlanSidebarSheet ? "sheet" : "inline"}
+              sideChatControlShown={sideChatKind !== null || sideChat.session !== null}
+              maximized={rightPanelMaximized}
               open={rightPanelOpen}
               keybindings={keybindings}
               getShortcutContext={getShortcutContextStable}
@@ -16302,7 +16260,7 @@ export default function ChatView(props: ChatViewProps) {
               // right inset plus mr-px), so the cluster does not creep when
               // the sheet opens.
               layoutControls={
-                rightPanelOpen ? (
+                rightPanelControlsInPanel ? (
                   <div className="mr-px flex items-center">{panelToggleControls}</div>
                 ) : null
               }

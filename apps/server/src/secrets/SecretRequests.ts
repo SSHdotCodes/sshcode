@@ -26,18 +26,21 @@ import {
   TurnItemId,
   type NodeId,
   type ProjectId,
+  type KeyRepo,
+  type OrchestrationV2AppThread,
   type RunId,
   type SecretRequestAnswerInput,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no createHmac.
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's FileSystem has no lstat.
 import * as NodeFS from "node:fs";
 
-import { privateToolChat } from "../bots/botsRuntime.ts";
+import { localLeads, privateToolChat } from "../bots/botsRuntime.ts";
 import * as ProjectService from "../project/ProjectService.ts";
-import { keyChat } from "./ProjectAccess.ts";
+import { approvalFor, chatKeys, describeCommand, keyChat, savedForChat } from "./ProjectAccess.ts";
+import { projectChoice } from "./ProjectKeys.ts";
 import { repositoryAt } from "./ProjectWorkspace.ts";
 import * as ApiKeyStore from "./ApiKeyStore.ts";
 import { allowedReceipt, connectedLaunch, type ConnectRequests } from "./ConnectRequest.ts";
@@ -206,6 +209,17 @@ const make = Effect.gen(function* () {
     yield* store.getOrCreateRandom("secret-request-salt", 32).pipe(Effect.orDie),
   ).toString("hex");
 
+  /** The repository a chat works in now, as `prepare_api_key` finds it. */
+  const repoOf = (thread: OrchestrationV2AppThread) =>
+    Effect.gen(function* () {
+      if (!projects || thread.worktreePending) return undefined;
+      const project = yield* projects.getById(thread.projectId);
+      if (Option.isNone(project)) return undefined;
+      return yield* Effect.promise(() =>
+        repositoryAt(thread.worktreePath ?? project.value.workspaceRoot),
+      );
+    }).pipe(Effect.orElseSucceed((): KeyRepo | undefined => undefined));
+
   const answer: SecretRequests["Service"]["answer"] = (input, privateKeyAccess = false) =>
     Effect.gen(function* () {
       yield* Effect.annotateCurrentSpan({
@@ -250,8 +264,6 @@ const make = Effect.gen(function* () {
           records.thread.title,
           input.answer.itself === true,
         );
-        // Another chat may have asked for the very same program.
-        yield* settleCards;
         return;
       }
       if (input.answer.type === "approve-project") {
@@ -270,15 +282,8 @@ const make = Effect.gen(function* () {
           return yield* new SecretRequestError({ reason: "already_answered" });
         const repo = input.answer.scope === "repo" ? access.repo : undefined;
         if (input.answer.scope === "repo") {
-          if (!projects || !repo || records.thread.worktreePending) return yield* changed();
-          const current = yield* projects
-            .getById(records.thread.projectId)
-            .pipe(Effect.mapError(changed));
-          if (Option.isNone(current)) return yield* changed();
-          const live = yield* Effect.promise(() =>
-            repositoryAt(records.thread.worktreePath ?? current.value.workspaceRoot),
-          );
-          if (!live || live.root !== repo.root || live.name !== repo.name) return yield* changed();
+          const live = yield* repoOf(records.thread);
+          if (!repo || live?.root !== repo.root || live.name !== repo.name) return yield* changed();
         }
         const commands = apiKeys.projectCommands;
         const summary =
@@ -304,6 +309,17 @@ const make = Effect.gen(function* () {
             summary,
             next: "Call prepare_api_key with the requested names together and run the returned command.",
           }),
+        ).pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              if (
+                error.reason !== "project_changed" ||
+                !shadowedAccess(item, yield* apiKeys.list().pipe(Effect.mapError(changed)))
+              )
+                return yield* error;
+              if (!(yield* endCard(item, changedNotice(item)))) return yield* error;
+            }),
+          ),
         );
       }
       // The card said that commands of this chat get the key itself too, and so does the app
@@ -514,7 +530,11 @@ const make = Effect.gen(function* () {
           if (apiKeyRequestId !== undefined) yield* finishKey(apiKeyRequestId);
         }),
       );
-    }).pipe(answerLock.withPermits(1), Effect.withSpan("SecretRequests.answer"));
+    }).pipe(
+      Effect.tap(() => (input.answer.type === "decline" ? Effect.void : settleCards)),
+      answerLock.withPermits(1),
+      Effect.withSpan("SecretRequests.answer"),
+    );
 
   const declinedNotice = (item: SecretCard) =>
     item.apiKey?.connect
@@ -533,17 +553,18 @@ const make = Effect.gen(function* () {
       Effect.map(({ next }) => ({ summary: allowedReceipt(item.label), next })),
     );
 
-  const openConnectCards = projections.getOpenSecretRequests.pipe(
+  const openKeyCards = projections.getOpenSecretRequests.pipe(
+    Effect.map((items) =>
+      items.filter(
+        (card): card is AnswerableCard =>
+          card.apiKey !== undefined && card.runId !== null && card.nodeId !== null,
+      ),
+    ),
+  );
+  const openConnectCards = openKeyCards.pipe(
     Effect.map((items) =>
       items.flatMap((card): ConnectCard[] =>
-        card.apiKey?.connect && card.runId !== null && card.nodeId !== null
-          ? [
-              {
-                card: { ...card, runId: card.runId, nodeId: card.nodeId },
-                request: card.apiKey.connect,
-              },
-            ]
-          : [],
+        card.apiKey?.connect ? [{ card, request: card.apiKey.connect }] : [],
       ),
     ),
   );
@@ -634,22 +655,89 @@ const make = Effect.gen(function* () {
       }
     });
 
-  /**
-   * Closes every open request something else decided: its program has the key by now (allowed in
-   * another chat, or just before the server ended), its key is gone, or its day is over. An
-   * address is allowed per chat, so the same one asked for elsewhere stays open. Callers hold
-   * `answerLock`.
-   */
+  const ids = (keys: ReadonlyArray<{ readonly id: string }>) => keys.map((key) => key.id);
+
+  // A chat key takes precedence in prepare_api_key. Retire the obsolete card without
+  // granting access to either key, even when the owner taps Allow on a stale copy.
+  const shadowedAccess = (card: AnswerableCard, keys: readonly ApiKeyMetadata[]) => {
+    const access = card.apiKey?.access;
+    if (
+      !access ||
+      access.chat.id !== card.threadId ||
+      access.chat.device !== apiKeys.projectCommands?.machine ||
+      !privateToolChat(card.threadId)
+    )
+      return false;
+    const rows = chatKeys(keys, card.threadId, localLeads(card.threadId));
+    return access.keys.some(({ name, id }) => {
+      const current = projectChoice(rows, name);
+      return current?.scope === "chat" && current.id !== id;
+    });
+  };
+
+  /** An earlier request can now be covered by an approval in this chat, its lead or its repo.
+   * Match the saved keys again, without connecting another program or issuing a ticket. */
+  const covered = (card: AnswerableCard, keys: readonly ApiKeyMetadata[]) =>
+    Effect.gen(function* () {
+      const { threadId } = card;
+      const { access, connect, name, provider, savedId } = card.apiKey!;
+      const commands = apiKeys.projectCommands;
+      if (!commands || !privateToolChat(threadId)) return false;
+      const device = commands.machine;
+      if (connect) {
+        const { connection } = connect;
+        if (connection.device !== device) return false;
+        if (connection.kind === "api") {
+          // The address is shared, but only a chat with an existing approval may use it.
+          const saved = keys.find((key) => key.id === connect.keyId);
+          if (!saved?.connections?.some((c) => Equal.equals(c, connection))) return false;
+        } else if (!connect.forChat || connection.kind !== "command") return false;
+      }
+      if (access && (access.chat.id !== threadId || access.chat.device !== device)) return false;
+      const ancestors = localLeads(threadId).map((id) => ThreadId.make(id));
+      const { thread } = yield* threadManagement.getThreadRecords(threadId, []);
+      const scope = {
+        chat: access?.chat ?? keyChat(device, threadId, "Chat"),
+        ancestors,
+        repo: yield* repoOf(thread),
+      };
+      const rows = chatKeys(keys, threadId, ancestors);
+      const names = access?.keys.map((key) => key.name) ?? [name];
+      const current = yield* Effect.try(() => describeCommand(rows, scope, names));
+      // The very keys asked for. Their address may have changed since: the approval below names it.
+      if (access && !Equal.equals(ids(current.keys), ids(access.keys))) return false;
+      if (connect && current.keys[0]?.id !== connect.keyId) return false;
+      if (!access && !connect) {
+        // A paste card may predate the key. A different provider or named key still needs an answer.
+        const key = current.keys[0];
+        if (!key || (savedId && key.id !== savedId) || (provider && key.variable !== provider))
+          return false;
+      }
+      for (const key of current.keys) {
+        const own = savedForChat(rows, key);
+        if (!access && !connect && own) continue;
+        // A chat's own key reaches its address unasked, so its access card asks for the key itself.
+        const itself = access
+          ? own && key.endpoint !== null && !key.partnerId
+          : connect?.connection.kind === "command";
+        if (!approvalFor(rows, scope, key, itself)) return false;
+      }
+      yield* commands.requireAvailable(current.keys);
+      return privateToolChat(threadId);
+    }).pipe(Effect.orElseSucceed(() => false));
+
+  /** Settle pending cards after a decision, on sync and on restart. Callers hold `answerLock`. */
   const settleCards = Effect.gen(function* () {
-    const open = yield* openConnectCards;
+    const open = yield* openKeyCards;
     if (!open.length) return;
     const keys = yield* apiKeys.list();
     const now = yield* Clock.currentTimeMillis;
     const gone: ConnectCard[] = [];
-    for (const asked of open) {
-      const { card, request } = asked;
-      const key = keys.find((row) => row.id === request.keyId);
+    for (const card of open) {
+      const request = card.apiKey?.connect;
+      const key = request && keys.find((row) => row.id === request.keyId);
       if (
+        request &&
         request.connection.kind !== "api" &&
         key?.connections?.some((c) => Equal.equals(c, request.connection))
       ) {
@@ -660,8 +748,17 @@ const make = Effect.gen(function* () {
           answerNotice: `${summary} ${privateToolChat(card.threadId) ? next : "Call prepare_api_key again for the command."}`,
           answerNoticeSummary: summary,
         });
-      } else if (!key) gone.push(asked);
-      else if (request.until <= now) yield* endCard(card);
+      } else if (request && !key) gone.push({ card, request });
+      else if (request && request.until <= now) yield* endCard(card);
+      else if (shadowedAccess(card, keys)) yield* endCard(card, changedNotice(card));
+      else if (yield* covered(card, keys)) {
+        const summary = `${card.label} · Already allowed in this chat.`;
+        yield* recordAnswer(card, {
+          secretStatus: "saved",
+          answerNotice: `${summary} Call prepare_api_key again for the command.`,
+          answerNoticeSummary: summary,
+        });
+      }
     }
     yield* endChanged(gone);
   }).pipe(
@@ -1155,6 +1252,9 @@ const make = Effect.gen(function* () {
   yield* sweep;
   const settle = settleCards.pipe(answerLock.withPermits(1));
   yield* settle.pipe(Effect.forkScoped);
+  if (apiKeys.awaitSyncChange) {
+    yield* apiKeys.awaitSyncChange.pipe(Effect.andThen(settle), Effect.forever, Effect.forkScoped);
+  }
   yield* sweep.pipe(
     Effect.andThen(settle),
     Effect.repeat(Schedule.spaced("1 hour")),

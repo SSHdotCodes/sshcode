@@ -84,14 +84,24 @@ function dedupeProvidersByInstanceId<T extends ServerProvider>(providers: Readon
   return [...latestProviderByInstanceId.values()];
 }
 
+/** An Undo finishes as a success too, but leaves nothing to undo. */
+function isUndoneUpdate({ updateState }: Pick<ServerProvider, "updateState">): boolean {
+  return (
+    updateState?.status === "succeeded" &&
+    updateState.previousVersion !== undefined &&
+    updateState.undoId === undefined
+  );
+}
+
 function getProviderUpdatedTitle(
   provider: Pick<ServerProvider, "driver" | "version" | "displayName">,
+  done: "updated" | "restored",
 ): string {
   const providerName =
     provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
   return provider.version
-    ? `${providerName} updated: ${formatVersion(provider.version)}`
-    : `${providerName} updated`;
+    ? `${providerName} ${done}: ${formatVersion(provider.version)}`
+    : `${providerName} ${done}`;
 }
 
 function getProviderUpdatedDescription(providerCount: number): string {
@@ -100,11 +110,17 @@ function getProviderUpdatedDescription(providerCount: number): string {
     : "New sessions will use the updated providers.";
 }
 
+/** An agent added from the registry only has its own name on the provider, not on its driver. */
+export function getProviderUpdateName(
+  provider: Pick<ServerProvider, "driver" | "displayName">,
+): string {
+  return provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
+}
+
 function getProviderFailedUpdateTitle(
   provider: Pick<ServerProvider, "driver" | "versionAdvisory" | "displayName">,
 ): string {
-  const providerName =
-    provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver;
+  const providerName = getProviderUpdateName(provider);
   const attemptedVersion = provider.versionAdvisory?.latestVersion;
   return attemptedVersion
     ? `${providerName} ${formatVersion(attemptedVersion)} update failed`
@@ -300,6 +316,7 @@ export function getProviderUpdateProgressToastView(input: {
 export interface ProviderUpdateRun {
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string;
+  readonly providerName: string;
   readonly driver: ProviderDriverKind;
   readonly instanceId: ProviderInstanceId;
   readonly result: AtomCommandResult<
@@ -318,7 +335,7 @@ export function getProviderUpdateRunOutcome(
   | { readonly status: "interrupted" | "updated" }
   | { readonly status: "failed"; readonly line: string } {
   if (isAtomCommandInterrupted(run.result)) return { status: "interrupted" };
-  const label = `${run.machineLabel} · ${PROVIDER_DISPLAY_NAMES[run.driver] ?? run.driver}`;
+  const label = `${run.machineLabel} · ${run.providerName}`;
   if (run.result._tag === "Failure") {
     const error = squashAtomCommandFailure(run.result);
     return {
@@ -524,6 +541,7 @@ export function getProviderUpdateSidebarPillView(
   );
   if (succeededProviders.length > 0) {
     const succeededProvider = succeededProviders[0]!;
+    const done = succeededProviders.every(isUndoneUpdate) ? "restored" : "updated";
     terminalCandidates.push({
       key: `succeeded:${succeededProviders
         .map(
@@ -535,9 +553,12 @@ export function getProviderUpdateSidebarPillView(
       tone: "success",
       title:
         succeededProviders.length === 1
-          ? getProviderUpdatedTitle(succeededProvider)
-          : `${succeededProviders.length} providers updated`,
-      description: getProviderUpdatedDescription(succeededProviders.length),
+          ? getProviderUpdatedTitle(succeededProvider, done)
+          : `${succeededProviders.length} providers ${done}`,
+      description:
+        done === "restored"
+          ? "New sessions will use the restored version."
+          : getProviderUpdatedDescription(succeededProviders.length),
       dismissAfterVisibleMs: PROVIDER_UPDATE_SUCCESS_VISIBLE_MS,
     });
   }

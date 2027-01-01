@@ -478,26 +478,22 @@ export function mergeShellSnapshotProjects(
         threads = nextThreads;
       }
     }
-    const result: OrchestrationV2ShellSnapshot = {
-      ...previous,
-      threads,
-      projects: previous.projects.map((project) => {
-        const candidate = nextById.get(project.id);
-        if (candidate === undefined || candidate.workspaceRoot !== project.workspaceRoot) {
-          return project;
-        }
-        if (resolvedRootSet?.has(project.workspaceRoot) === true) {
-          return keepUnchangedProject(project, {
-            ...project,
-            repositoryIdentity: candidate.repositoryIdentity,
-          });
-        }
-        if (project.repositoryIdentity == null && candidate.repositoryIdentity != null) {
-          return { ...project, repositoryIdentity: candidate.repositoryIdentity };
-        }
+    const projects = previous.projects.map((project) => {
+      const candidate = nextById.get(project.id);
+      if (candidate === undefined || candidate.workspaceRoot !== project.workspaceRoot) {
         return project;
-      }),
-    };
+      }
+      if (resolvedRootSet?.has(project.workspaceRoot) === true) {
+        return keepUnchangedProject(project, {
+          ...project,
+          repositoryIdentity: candidate.repositoryIdentity,
+        });
+      }
+      if (project.repositoryIdentity == null && candidate.repositoryIdentity != null) {
+        return { ...project, repositoryIdentity: candidate.repositoryIdentity };
+      }
+      return project;
+    });
     const priorOmitted = omittedShellDecorationsBySnapshot.get(previous);
     let nextEntries: Map<ThreadId, OmittedShellDecorationEntry> | undefined;
     let nextSequence = priorOmitted?.sequence ?? 0;
@@ -509,6 +505,11 @@ export function mergeShellSnapshotProjects(
       nextSequence += 1;
       nextEntries.set(threadId, { thread: named, sequence: nextSequence });
     }
+    // A repository check on reconnect often repeats what the phone already has.
+    // A new projects array would rebuild every chat, even for a check with no changes.
+    const sameProjects = projects.every((project, index) => project === previous.projects[index]);
+    if (sameProjects && threads === previous.threads && nextEntries === undefined) return previous;
+    const result = { ...previous, threads, projects: sameProjects ? previous.projects : projects };
     if (nextEntries !== undefined) {
       omittedShellDecorationsBySnapshot.set(result, {
         sequence: nextSequence,

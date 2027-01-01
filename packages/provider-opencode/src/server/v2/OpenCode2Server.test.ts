@@ -267,6 +267,26 @@ describe("OpenCode2Server spawned server", () => {
       assert.strictEqual(first.version, "2.0.18");
       assert.strictEqual(first.external, false);
       assert.strictEqual(second.client, first.client);
+      if (!isWindows) {
+        // An update keeps the old version and points the command at the new one.
+        const moved = (connection: OpenCode2Server.OpenCode2Connection) => connection.programMoved!;
+        assert.isFalse(yield* moved(second));
+        const updated = path.join(directory, "opencode-2");
+        yield* fs.copyFile(binaryPath, updated);
+        yield* fs.rename(binaryPath, binaryPath + ".previous");
+        yield* fs.symlink(updated, binaryPath);
+        assert.isTrue(yield* moved(second));
+        const borrow = server.withConnection((connection) => Effect.succeed(connection));
+        const [shared, other] = yield* Effect.all([borrow, borrow], { concurrency: 2 });
+        assert.strictEqual(shared.url, other.url);
+        assert.isFalse(yield* moved(shared));
+        // Undo restores the original file.
+        yield* fs.rename(binaryPath + ".previous", binaryPath);
+        assert.isTrue(yield* moved(shared));
+        const restored = yield* borrow;
+        assert.isFalse(yield* moved(restored));
+        assert.strictEqual(yield* OpenCode2Server.verifyServer(restored.client), first.version);
+      }
       if (first.processExit === undefined)
         return yield* Effect.die("Missing owned process lifetime");
       return first.processExit;

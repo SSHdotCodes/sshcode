@@ -62,6 +62,100 @@ describe("parseElicitationForm", () => {
     );
   });
 
+  it("pairs Kimi 2.12 questions even when every choice has an optional text answer", () => {
+    const other = { type: "string", title: "Other" };
+    const schema = {
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Tests",
+          description: "They take an hour.",
+          oneOf: [
+            { const: "Yes", title: "Yes" },
+            { const: "No", title: "No" },
+          ],
+        },
+        q0_other: other,
+        q1: {
+          type: "array",
+          title: "Targets",
+          items: {
+            anyOf: [
+              { const: "Web", title: "Web" },
+              { const: "Phone", title: "Phone" },
+            ],
+          },
+        },
+        q1_other: other,
+      },
+    };
+    const first = "The build is ready.\nRun all tests?";
+    const second = "Which targets?";
+    const form = parseElicitationForm(schema, first + "\n" + second, {
+      questionsInMessage: true,
+      toolInput: { questions: [{ question: first }, { question: second }] },
+    })!;
+    assert.deepStrictEqual(
+      form.questions.map((q) => [q.id, q.header, q.question, q.allowCustomAnswer]),
+      [
+        ["q0", "Tests", first + "\nThey take an hour.", undefined],
+        ["q1", "Targets", second, undefined],
+      ],
+    );
+    assert.deepStrictEqual(form.content({ q0: "Just unit tests", q1: ["Web", "Also desktop"] }), {
+      q0_other: "Just unit tests",
+      q1: ["Web"],
+      q1_other: "Also desktop",
+    });
+    assert.deepStrictEqual(form.content({ q0: "No", q1: "Desktop" }), {
+      q0: "No",
+      q1_other: "Desktop",
+    });
+    assert.deepStrictEqual(form.content({ q0: "Yes", q1: ["Phone", "Web"] }), {
+      q0: "Yes",
+      q1: ["Phone", "Web"],
+    });
+  });
+
+  it("lets Vibe 3.2.10 take text alone or with selected options only when it offers Other", () => {
+    const multi = {
+      type: "array",
+      title: "Export",
+      description: "Which files?",
+      items: { anyOf: [{ const: "JSON", title: "JSON (Recommended)" }] },
+    };
+    const form = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          q0: multi,
+          q0_other: { type: "string", title: "Other" },
+          q1: { ...multi, title: "Archive", description: "Which to archive?" },
+        },
+        required: ["q1"],
+      },
+      "Choose files",
+    )!;
+    assert.deepStrictEqual(
+      form.questions.map((q) => [q.id, q.question, q.allowCustomAnswer]),
+      [
+        ["q0", "Which files?", undefined],
+        ["q1", "Which to archive?", false],
+      ],
+    );
+    assert.deepStrictEqual(form.content({ q0: ["JSON", "CSV"], q1: ["JSON"] }), {
+      q0: ["JSON"],
+      q0_other: "CSV",
+      q1: ["JSON"],
+    });
+    assert.deepStrictEqual(form.content({ q0: "CSV", q1: ["JSON"] }), {
+      q0_other: "CSV",
+      q1: ["JSON"],
+    });
+    assert.isUndefined(form.content({ q0: "CSV", q1: ["CSV"] }));
+  });
+
   it("shows a multiline Kimi question once when its title repeats it", () => {
     const question = "The work is ready.\nRun all tests?";
     const form = parseElicitationForm(

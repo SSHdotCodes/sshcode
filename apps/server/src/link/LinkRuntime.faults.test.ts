@@ -32,6 +32,7 @@ const makeDialer = Effect.fnUntraced(function* (input: {
   readonly openSocket: LinkDialerTransport["openSocket"];
   readonly secrets: ServerSecretStore.ServerSecretStore["Service"];
   readonly waitBeforeReconnect?: LinkRuntimeOptions["waitBeforeReconnect"];
+  readonly onOutboxDropped?: NonNullable<LinkRuntimeOptions["messageSeam"]["onOutboxDropped"]>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const runtime = yield* makeLinkRuntime({
@@ -41,7 +42,10 @@ const makeDialer = Effect.fnUntraced(function* (input: {
       redeemInvite: () => Effect.succeed({ accessToken: "token", matchCode: "4321" }),
       openSocket: input.openSocket,
     },
-    messageSeam: { onMessage: () => Effect.succeed("delivered" as const) },
+    messageSeam: {
+      onMessage: () => Effect.succeed("delivered" as const),
+      ...(input.onOutboxDropped ? { onOutboxDropped: input.onOutboxDropped } : {}),
+    },
     ...(input.waitBeforeReconnect ? { waitBeforeReconnect: input.waitBeforeReconnect } : {}),
   }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, input.secrets));
   yield* runtime.acceptInvite({
@@ -293,6 +297,89 @@ describe("LinkRuntime when something goes wrong", () => {
       );
       expect(sent).toMatchObject({ reason: "link-ended" });
       expect(yield* runtime.getLink("link-1")).toMatchObject({ state: "ended", outbox: [] });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("a link that ends tells of the messages that never went out", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const told: unknown[] = [];
+      const runtime = yield* makeLinkRuntime({
+        stateDir: yield* fs.makeTempDirectoryScoped({ prefix: "link-faults-" }),
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: {
+          onMessage: () => Effect.succeed("delivered" as const),
+          onOutboxDropped: (_, count, reason) => Effect.sync(() => void told.push([count, reason])),
+          onLinkEnded: (_, reason) => Effect.sync(() => void told.push(reason)),
+        },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+      );
+      yield* runtime.notifyHostApproved("link-1");
+      expect((yield* runtime.sendMessage("link-1", "hello", "m-1")).delivery).toBe("queued");
+      yield* runtime.unlink("link-1");
+      expect(told).toEqual([[1, "ended"], "local-unlinked"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("ending an offline dialer's link reports its discarded queue once", () =>
+    Effect.gen(function* () {
+      const dropped: number[] = [];
+      const runtime = yield* makeDialer({
+        openSocket: () => Effect.fail(new LinkDialError({ reason: "network", message: "Asleep" })),
+        secrets: makeMemorySecretStore().service,
+        onOutboxDropped: (_, count) => Effect.sync(() => void dropped.push(count)),
+      });
+      yield* runtime.notifyHostApproved("link-1");
+      yield* runtime.sendMessage("link-1", "hello", "m-1");
+      yield* runtime.unlink("link-1");
+      expect(dropped).toEqual([1]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("a delivery confirmed while unlinking is not reported as dropped", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const pair = makeInMemoryWirePair();
+      const flushed = yield* Deferred.make<void>();
+      const ack = yield* Deferred.make<void>();
+      const dropped: number[] = [];
+      const runtime = yield* makeLinkRuntime({
+        stateDir: yield* fs.makeTempDirectoryScoped({ prefix: "link-faults-" }),
+        transport: makeLiveLinkDialerTransport({ addressChecker: async () => undefined }),
+        messageSeam: {
+          onMessage: () => Effect.succeed("delivered" as const),
+          onFacts: () => Deferred.succeed(flushed, undefined).pipe(Effect.asVoid),
+          onMessageAck: () => Deferred.succeed(ack, undefined).pipe(Effect.asVoid),
+          onOutboxDropped: (_, count) => Effect.sync(() => void dropped.push(count)),
+        },
+      }).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, makeMemorySecretStore().service),
+      );
+      yield* runtime.notifyHostApproved("link-1");
+      yield* runtime.sendMessage("link-1", "hello", "m-1");
+      yield* runtime.attachHostSocket({
+        linkId: "link-1",
+        initialState: "active",
+        socket: pair.a.socket,
+        onEnded: () =>
+          pair.b.socket
+            .send(JSON.stringify({ t: "ack", id: "m-1", status: "delivered" }))
+            .pipe(Effect.orDie, Effect.andThen(Deferred.await(ack))),
+      });
+      yield* pair.b.socket.send(
+        JSON.stringify({
+          t: "hello",
+          proto: "sshcode-link",
+          versions: [1],
+          caps: [],
+          build: "test",
+        }),
+      );
+      yield* pair.b.socket.send(JSON.stringify(LOCAL_FACTS));
+      yield* Deferred.await(flushed);
+      yield* runtime.unlink("link-1");
+      expect(dropped).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

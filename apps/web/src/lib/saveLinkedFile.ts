@@ -80,7 +80,9 @@ export const signFile = (file: LinkedFile) =>
   });
 
 const pickerOf = (): SaveFilePicker | undefined =>
-  "showSaveFilePicker" in window && typeof window.showSaveFilePicker === "function"
+  typeof window !== "undefined" &&
+  "showSaveFilePicker" in window &&
+  typeof window.showSaveFilePicker === "function"
     ? (window.showSaveFilePicker.bind(window) as SaveFilePicker)
     : undefined;
 
@@ -194,16 +196,16 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
   const suggestedName = savedName(file.absolutePath);
   const alias = privacyLabel(true, "File", file.absolutePath, suggestedName);
   const failed = `Could not save ${suggestedName}`;
+  const pick = pickerOf();
   const hidden = {
     running: `Saving ${alias}…`,
-    done: `Saved ${alias}`,
+    done: pick ? `Saved ${alias}` : "Download started",
     failed: `Could not save ${alias}`,
   };
   let destination: Destination | null;
   try {
     // Asked before the dialog: a file that can't be saved needs no place to go.
     await answered(signFile(file));
-    const pick = pickerOf();
     destination = pick
       ? await pickDestination(pick, suggestedName)
       : memoryDestination(suggestedName);
@@ -214,7 +216,8 @@ export async function saveLinkedFile(file: LinkedFile): Promise<void> {
   const { name } = destination;
   await transferLinkedFile(file, destination, {
     running: `Saving ${name}…`,
-    done: `Saved ${name}`,
+    // A browser download has no receipt. Only a writable file confirms the save.
+    done: pick ? `Saved ${name}` : `Download started: ${name}`,
     failed,
     hidden,
   });

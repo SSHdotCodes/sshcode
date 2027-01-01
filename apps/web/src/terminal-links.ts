@@ -4,6 +4,7 @@ import {
   splitFilePathPosition,
 } from "@t3tools/shared/fileLinks";
 import { bareUrlLength } from "@t3tools/shared/markdownLinks";
+import { stripSlashPrefixedWindowsDrive } from "@t3tools/shared/path";
 
 import { isMacPlatform } from "./lib/utils";
 
@@ -229,7 +230,7 @@ export function terminalFileUrlPath(uri: string): string | null {
   if (file === null) return null;
   let path = file.path;
   try {
-    path = decodeURIComponent(path);
+    path = stripSlashPrefixedWindowsDrive(decodeURIComponent(path));
   } catch {
     // A name with a bare percent sign is meant as it stands.
   }

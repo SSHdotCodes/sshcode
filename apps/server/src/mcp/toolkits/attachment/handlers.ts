@@ -6,13 +6,15 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as ServerConfig from "../../../config.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { isLinkedMember, LINK_PEER_TEXT_ONLY } from "../../../orchestration-v2/ThreadLinks.ts";
-import { newCommandId, readThread, unavailable } from "../../threadAccess.ts";
+import { newCommandId, readThread, sendFailure, unavailable } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
 
 export function resolveAttachmentReferences(
@@ -74,6 +76,30 @@ export const layer = McpToolAccess.toLayer(
             });
           }
           yield* Upload.deletePendingAttachment(input.attachmentId);
+          // The shared cleanup is best effort. Keep the caller's retry if any file survived.
+          const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+          const fs = yield* FileSystem.FileSystem;
+          const unconfirmed = () =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Could not confirm removal. Retry with the same attachmentId.",
+            });
+          const files = yield* fs.readDirectory(attachmentsDir).pipe(
+            Effect.catch(() =>
+              fs.exists(attachmentsDir).pipe(
+                Effect.mapError(unconfirmed),
+                Effect.flatMap((exists) =>
+                  exists ? Effect.fail(unconfirmed()) : Effect.succeed([]),
+                ),
+              ),
+            ),
+          );
+          if (
+            files.some(
+              (file) => file === input.attachmentId || file.startsWith(`${input.attachmentId}.`),
+            )
+          )
+            return yield* unconfirmed();
           uploadOwners.delete(input.attachmentId);
           return {};
         }),
@@ -82,7 +108,7 @@ export const layer = McpToolAccess.toLayer(
         (input) => [input.threadId],
         (input) =>
           Effect.gen(function* () {
-            const { caller, projection } = yield* readThread(input.threadId, ["messages"]);
+            const { caller, projection, threads } = yield* readThread(input.threadId, ["messages"]);
             if (projection.thread.archivedAt !== null)
               return yield* new OrchestratorMcpFailure({
                 code: "invalid_request",
@@ -116,13 +142,17 @@ export const layer = McpToolAccess.toLayer(
               creationSource: "mcp",
               mcpAttachmentSend: true,
             }).pipe(
-              Effect.mapError((error) =>
+              Effect.catch((error) =>
                 error._tag === "AttachmentClaimError"
-                  ? new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: error.message,
-                    })
-                  : unavailable(),
+                  ? Effect.fail(
+                      new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: error.message,
+                      }),
+                    )
+                  : sendFailure(threads, commandId, error, unavailable(), {
+                      threadId: projection.thread.id,
+                    }),
               ),
             );
             return {

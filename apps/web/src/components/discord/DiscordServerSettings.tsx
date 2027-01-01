@@ -59,7 +59,7 @@ export function DiscordServerSettings({
   tab: ChatTabView | null;
   initialName?: string | undefined;
   onClose: () => void;
-  onSave: (name: string, icon: ChatTabIconInput | null | undefined) => Promise<boolean>;
+  onSave: (name: string, icon: ChatTabIconInput | null | undefined) => Promise<boolean | string>;
 }) {
   const [name, setName] = useState(tab?.name ?? initialName ?? "");
   const [emoji, setEmoji] = useState(tab?.icon?.kind === "emoji" ? tab.icon.emoji : "");
@@ -93,17 +93,32 @@ export function DiscordServerSettings({
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (busy) return;
               const clean = cleanChatTabName(name);
               if (!clean) {
                 setError("Choose a name for this server.");
                 return;
               }
+              if (emoji !== "" && !isChatTabEmoji(emoji)) {
+                setError("Choose a single emoji.");
+                return;
+              }
+              setError(null);
               setBusy(true);
-              void onSave(clean, icon).then((saved) => {
-                setBusy(false);
-                if (saved) onClose();
-                else setError("Couldn’t save this server. Try again.");
-              });
+              void Promise.resolve(onSave(clean, icon))
+                .then((result) => {
+                  if (result === true) onClose();
+                  else
+                    setError(
+                      typeof result === "string" ? result : "Couldn’t save this server. Try again.",
+                    );
+                })
+                .catch(() => {
+                  setError("Couldn’t save this server. Try again.");
+                })
+                .finally(() => {
+                  setBusy(false);
+                });
             }}
           />
         }
@@ -140,6 +155,7 @@ export function DiscordServerSettings({
                   setIcon(null);
                   setEmoji("");
                   setPreview(null);
+                  setError(null);
                 }}
               >
                 Use default
@@ -189,7 +205,10 @@ export function DiscordServerSettings({
               value={name}
               maxLength={32}
               disabled={busy}
-              onChange={(event) => setName(event.target.value)}
+              onChange={(event) => {
+                setName(event.target.value);
+                if (error && (emoji === "" || isChatTabEmoji(emoji))) setError(null);
+              }}
             />
           </label>
           <label className="mb-4 grid gap-2 text-sm">

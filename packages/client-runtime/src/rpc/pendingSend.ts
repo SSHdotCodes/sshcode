@@ -6,23 +6,13 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
-import { EnvironmentRpcUnavailableError, isRpcClientError } from "./client.ts";
+import { EnvironmentRpcUnavailableError, isRpcClientError, rpcUnavailable } from "./client.ts";
 import type { RpcSession } from "./session.ts";
 
 const isUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 
-const unavailable = (message: string) =>
-  Effect.flatMap(EnvironmentSupervisor, ({ target }) =>
-    Effect.fail(
-      new EnvironmentRpcUnavailableError({
-        environmentId: target.environmentId,
-        message: `${target.label} ${message}`,
-      }),
-    ),
-  );
-
 const SEND_ACK_DEADLINE = "60 seconds";
-const sendTimedOut = () => unavailable("did not confirm the message within 60 seconds.");
+const sendTimedOut = () => rpcUnavailable("did not confirm the message within 60 seconds.");
 
 export const withSendTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
@@ -40,7 +30,8 @@ export const awaitSendSession = Effect.fn("EnvironmentRpc.awaitSendSession")(fun
   const session = yield* SubscriptionRef.get(supervisor.session);
   if (Option.isSome(session) && session.value !== previous) return session.value;
   const state = yield* SubscriptionRef.get(supervisor.state);
-  if (!state.desired || state.phase === "blocked") return yield* unavailable("is not connected.");
+  if (!state.desired || state.phase === "blocked")
+    return yield* rpcUnavailable("was not connected.");
   if ((state.phase === "backoff" || state.phase === "offline") && !previous)
     yield* supervisor.retryNow;
   const next = yield* Effect.raceFirst(
@@ -60,10 +51,10 @@ export const awaitSendSession = Effect.fn("EnvironmentRpc.awaitSendSession")(fun
   ).pipe(
     Effect.timeoutOrElse({
       duration: "5 minutes",
-      orElse: () => unavailable("did not reconnect within 5 minutes."),
+      orElse: () => rpcUnavailable("did not reconnect within 5 minutes."),
     }),
   );
-  return Option.isSome(next) ? next.value : yield* unavailable("is not connected.");
+  return Option.isSome(next) ? next.value : yield* rpcUnavailable("was not connected.");
 });
 
 /** Use only for a repeatable read or an exact payload bearing a replayable command or message ID. */
@@ -80,7 +71,7 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
     if (Exit.isSuccess(exit)) {
       if (Option.isSome(exit.value)) return exit.value.value;
       if (replayedMissingReceipt) {
-        return yield* unavailable("did not confirm the message after retrying.");
+        return yield* rpcUnavailable("did not confirm the message after retrying.");
       }
       if (resends >= 2) return yield* sendTimedOut();
       // Heartbeats and other RPCs may still work when only this reply went missing.
@@ -158,6 +149,6 @@ export const sendConnectedCommand = Effect.fn("EnvironmentRpc.sendConnectedComma
 >(operation: Effect.Effect<A, E, R>) {
   const { session } = yield* EnvironmentSupervisor;
   if (Option.isNone(yield* SubscriptionRef.get(session)))
-    return yield* unavailable("is not connected.");
+    return yield* rpcUnavailable("was not connected.");
   return yield* sendWithSocketRecovery(operation);
 });

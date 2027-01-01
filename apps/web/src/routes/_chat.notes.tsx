@@ -19,10 +19,9 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
+import { isUnanswered, isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import {
   type AtomCommandResult,
-  isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { NoteId, type EnvironmentId, type Note, type NoteOperation } from "@t3tools/contracts";
@@ -78,11 +77,27 @@ async function confirmDelete(message: string) {
   return (await readLocalApi()?.dialogs.confirm(message, { variant: "destructive" })) ?? false;
 }
 
-type IdeaDraft = { item: Note; base: string; text: string; pending: string | undefined };
+function noteFailure(result: Extract<AtomCommandResult<unknown, unknown>, { _tag: "Failure" }>) {
+  if (isUnconfirmed(result))
+    return "Could not confirm the change. Check Notes before trying again.";
+  const cause = squashAtomCommandFailure(result);
+  return cause instanceof Error && cause.message ? cause.message : "Could not save this idea.";
+}
 
-function hasIdeaEdit(draft: IdeaDraft | null) {
+type IdeaDraft = {
+  item: Note;
+  base: string;
+  text: string;
+  pending: string | undefined;
+  failure?: string;
+};
+
+function hasIdeaEdit(draft: IdeaDraft | null, savedText = draft?.item.text) {
   const text = draft?.text.trim();
-  return !!text && text !== draft?.item.text && text !== draft?.base;
+  if (!text) return false;
+  // Putting the original words back must also undo a save still on its way.
+  if (text === draft?.base) return !!draft.pending && text !== draft.pending;
+  return text !== savedText;
 }
 
 // Moving an idea to the other list replaces its checkbox. If Done is
@@ -119,7 +134,7 @@ function NoteRow({
   /** Only the id remains when this computer dropped an idea while it was being edited. */
   readonly entry: Note | NoteId;
   readonly canEdit: boolean;
-  readonly mutate: (operation: NoteOperation) => Promise<boolean>;
+  readonly mutate: (operation: NoteOperation) => Promise<AtomCommandResult<unknown, unknown>>;
   readonly remove: (item: Note) => void;
   readonly startChat: (text: string) => void;
 }) {
@@ -138,7 +153,7 @@ function NoteRow({
   // The first save may arrive while the same person is already typing the next change.
   const savedText = item?.text ?? "";
   const base = savedText === draft?.pending ? savedText : (draft?.base ?? savedText);
-  const changed = !!trimmed && trimmed !== savedText && trimmed !== base;
+  const changed = hasIdeaEdit(draft, savedText);
   const conflict = deleted || (changed && base !== savedText);
   // After a restart the list may be the only confirmation that this edit was saved.
   const confirmed = !deleted && savedText === trimmed && savedText !== draft?.item.text;
@@ -146,14 +161,14 @@ function NoteRow({
     if (confirmed || (deleted && !changed)) setDraft(null);
   }, [changed, confirmed, deleted, setDraft]);
   const cancelBlur = useRef(false);
-  const saving = useRef<{ draft: IdeaDraft; result: Promise<boolean> } | null>(null);
+  const saving = useRef<{ draft: IdeaDraft; result: ReturnType<typeof mutate> } | null>(null);
   const save = async () => {
     if (!draft) return;
     if (saving.current?.draft === draft) {
       await saving.current.result;
       return;
     }
-    if (!changed) {
+    if (!changed || !trimmed) {
       setDraft(null);
       return;
     }
@@ -169,7 +184,18 @@ function NoteRow({
     saving.current = { draft, result };
     const saved = await result;
     if (saving.current?.draft === draft) saving.current = null;
-    if (saved && stillCurrent()) setDraft(null);
+    if (!stillCurrent()) return;
+    if (saved._tag === "Success") {
+      setDraft(null);
+      return;
+    }
+    // Another idea can save successfully while this edit still needs a retry. Without an answer
+    // these words can be saved all the same, so the list showing them is no one else's change.
+    setDraft({
+      ...draft,
+      ...(isUnanswered(saved) ? { pending: trimmed } : {}),
+      failure: noteFailure(saved),
+    });
   };
   // A shortcut can take the field away without a blur. Keep unsaved edits across that trip.
   const saveOnLeaving = useEffectEvent(save);
@@ -201,7 +227,7 @@ function NoteRow({
       className={cn(
         "group flex items-start gap-2 py-0.5 hover:bg-accent/40 focus-within:bg-accent/40 sm:gap-2.5",
         isDragging && "relative z-10 rounded-md bg-background shadow-md",
-        conflict && "flex-wrap",
+        (conflict || draft?.failure) && "flex-wrap",
       )}
     >
       {/* Controls sit in first-line-high boxes so they stay level with the
@@ -299,11 +325,13 @@ function NoteRow({
           <Trash2Icon className="size-4" />
         </Button>
       </div>
-      {conflict ? (
+      {conflict || draft?.failure ? (
         <p role="alert" className="w-full text-sm text-destructive">
           {deleted
             ? "This idea was deleted. Copy your edit, then press Esc to dismiss it."
-            : "This idea changed elsewhere. Copy your edit, then press Esc to see the saved idea."}
+            : conflict
+              ? "This idea changed elsewhere. Copy your edit, then press Esc to see the saved idea."
+              : draft?.failure}
         </p>
       ) : null}
     </li>
@@ -385,20 +413,18 @@ function EnvironmentNotes({
   const heard = (result: AtomCommandResult<unknown, unknown>, operation: NoteOperation) => {
     if (result._tag === "Success") {
       setError(null);
-      return true;
+      return;
     }
-    if (!isAtomCommandInterrupted(result)) {
-      const cause = squashAtomCommandFailure(result);
-      setError({
-        message: cause instanceof Error ? cause.message : "Could not save this idea.",
-        ...(isUnanswered(result) && (operation.type === "add" || operation.type === "updateText")
-          ? { unconfirmed: operation }
-          : {}),
-      });
-    }
-    return false;
+    setError({
+      message: noteFailure(result),
+      ...(isUnanswered(result) && operation.type === "add" ? { unconfirmed: operation } : {}),
+    });
   };
-  const mutate = async (operation: NoteOperation) => heard(await send(operation), operation);
+  const mutate = async (operation: NoteOperation) => {
+    const result = await send(operation);
+    if (operation.type !== "updateText") heard(result, operation);
+    return result;
+  };
   // A second window can edit an idea or mark more done while the question is open.
   const removeConfirmed = useStableCallback((shown: Note | readonly Note[]) => {
     if (!canEdit) return;

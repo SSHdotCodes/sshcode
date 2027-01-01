@@ -24,6 +24,7 @@ import {
   feedRowShowsRunningTool,
   filterDiscordThreadFeed,
   isWorkLogFeedRow,
+  responseBoundaryRunId,
   threadFeedPresentationMeta,
   threadFeedRunIsUnsettled,
   toFeedActivity,
@@ -489,6 +490,9 @@ function runTimingsEqual(
   return true;
 }
 
+const messageRunId = (entry: ThreadFeedEntry | undefined) =>
+  entry?.type === "message" ? entry.message.runId : undefined;
+
 /** Reuse folds and tool groups while only an already-visible streaming message changes. */
 export function createThreadFeedPresentationProjector() {
   let previous:
@@ -560,10 +564,15 @@ export function createThreadFeedPresentationProjector() {
       startedAt &&
       threadFeedRunIsUnsettled(run) &&
       run.status !== "preparing" &&
-      [...previous.input.slice(from), ...feed.slice(from)].every((entry) =>
-        entry.type === "message"
-          ? entry.message.runId === run.runId
-          : entry.type === "activity-group" && entry.runId === run.runId,
+      // The first work after a restart without a prompt opens the turn above it again.
+      (previous.input.length > from === feed.length > from ||
+        messageRunId(feed[from - 1]) === run.runId) &&
+      [...previous.input.slice(from), ...feed.slice(from)].every(
+        (entry) =>
+          responseBoundaryRunId(entry) === undefined &&
+          (entry.type === "message"
+            ? entry.message.runId === run.runId
+            : entry.type === "activity-group" && entry.runId === run.runId),
       )
     ) {
       const boundary = previous.messageIndices.get(feed[from - 1]!.id);
@@ -973,6 +982,7 @@ function sameFeedEntry(a: StabilizableThreadFeedEntry, b: StabilizableThreadFeed
         a.hasFailure === right.hasFailure &&
         a.live === right.live &&
         a.shimmer === right.shimmer &&
+        a.toolStartedAt === right.toolStartedAt &&
         sameFeedActivities(a.activities, right.activities)
       );
     }
@@ -982,11 +992,21 @@ function sameFeedEntry(a: StabilizableThreadFeedEntry, b: StabilizableThreadFeed
     }
     case "run-fold": {
       const right = b as Extract<ThreadFeedEntry, { readonly type: "run-fold" }>;
-      return a.runId === right.runId && a.label === right.label && a.expanded === right.expanded;
+      return (
+        a.runId === right.runId &&
+        a.label === right.label &&
+        a.expanded === right.expanded &&
+        a.subagentItemIds === right.subagentItemIds
+      );
     }
     case "thinking": {
       const right = b as Extract<ThreadFeedEntry, { readonly type: "thinking" }>;
-      return a.runId === right.runId && a.label === right.label && a.shimmer === right.shimmer;
+      return (
+        a.runId === right.runId &&
+        a.label === right.label &&
+        a.shimmer === right.shimmer &&
+        a.toolStartedAt === right.toolStartedAt
+      );
     }
     case "agent-card": {
       const right = b as Extract<ThreadFeedEntry, { readonly type: "agent-card" }>;

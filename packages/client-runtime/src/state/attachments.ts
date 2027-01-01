@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off globalTimers:off - Upload callbacks run outside an Effect runtime.
 import {
   AttachmentUploadStatus,
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
@@ -13,8 +14,9 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, type Atom, type AtomRegistry } from "effect/reactivity";
 
+import { ConnectionTransientError } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentFetchError, type EnvironmentFetch } from "../e2e/fetch.ts";
 import { requestGuarded } from "../rpc/client.ts";
@@ -154,14 +156,19 @@ export type AttachmentUploadCycleResult =
     };
 
 /**
+ * Bytes that moved this recently still go through, whatever address new requests use. Each new
+ * start waits twice as long: on a slow line the system holds a whole photo that is still on its
+ * way, and a connection that keeps changing would otherwise start it over forever.
+ */
+const STALLED_UPLOAD_MS = 5_000;
+
+/**
  * The platform-neutral upload cycle: mint a signed upload URL, resolve it
  * against the environment's HTTP base, and hand the bytes to a
  * platform-specific transport (XHR on web, `expo-file-system` on mobile).
  *
- * The cycle never deletes the minted pending upload on failure: callers keep
- * the returned `attachmentId` and decide between retry and release. The one
- * exception is `onMinted` returning `"cancel"`, where the caller already
- * abandoned the upload and the fresh mint is deleted before returning.
+ * On failure the caller owns the returned pending id. Clean up ids
+ * abandoned before returning, including an upload replaced on a new route.
  */
 export async function runAttachmentUploadCycle<E, RE>(input: {
   readonly registry: AtomRegistry.AtomRegistry;
@@ -170,10 +177,14 @@ export async function runAttachmentUploadCycle<E, RE>(input: {
   readonly environmentId: EnvironmentId;
   readonly upload: AttachmentCreateUploadUrlInput;
   readonly resolveUploadUrl: (relativeUrl: string) => string | null;
-  readonly transport: (url: string) => AttachmentByteUpload;
+  /** Calls `moved` whenever bytes got through. */
+  readonly transport: (url: string, moved: () => void) => AttachmentByteUpload;
+  /** A replacement socket can use a different address while the old POST hangs. */
+  readonly connection?: Atom.Atom<AsyncResult.AsyncResult<{ readonly phase: string }, unknown>>;
   /** Observe the minted id (for cancellation bookkeeping) before bytes move. */
   readonly onMinted?: (attachmentId: string) => "continue" | "cancel";
   readonly onTransferStart?: (abort: () => void) => void;
+  readonly stalledMs?: number;
 }): Promise<AttachmentUploadCycleResult> {
   const minted = await runAtomCommand(
     input.registry,
@@ -190,13 +201,15 @@ export async function runAttachmentUploadCycle<E, RE>(input: {
     };
   }
   const attachmentId = minted.value.attachmentId;
-  if (input.onMinted?.(attachmentId) === "cancel") {
+  const release = () =>
     deletePendingAttachmentUpload({
       registry: input.registry,
       remove: input.remove,
       environmentId: input.environmentId,
       attachmentId,
     });
+  if (input.onMinted?.(attachmentId) === "cancel") {
+    release();
     return { status: "cancelled", attachmentId };
   }
 
@@ -210,12 +223,49 @@ export async function runAttachmentUploadCycle<E, RE>(input: {
     };
   }
 
-  const transfer = input.transport(url);
-  input.onTransferStart?.(transfer.abort);
+  const stalledMs = input.stalledMs ?? STALLED_UPLOAD_MS;
+  let movedAt = Date.now();
+  const transfer = input.transport(url, () => {
+    movedAt = Date.now();
+  });
+  let rerouted = false;
+  let cancelled = false;
+  input.onTransferStart?.(() => {
+    cancelled = true;
+    transfer.abort();
+  });
+  let recheck: ReturnType<typeof setTimeout> | undefined;
+  // The old address can still work. Only bytes that stopped moving start over on the new one.
+  const reroute = () => {
+    clearTimeout(recheck);
+    const next = cancelled || rerouted ? null : input.resolveUploadUrl(minted.value.relativeUrl);
+    if (!next || next === url) return;
+    const quietMs = Date.now() - movedAt;
+    if (quietMs < stalledMs) {
+      recheck = setTimeout(reroute, stalledMs - quietMs);
+      return;
+    }
+    rerouted = true;
+    transfer.abort();
+  };
+  const stop =
+    input.connection &&
+    input.registry.subscribe(input.connection, (state) => {
+      if (Option.exists(AsyncResult.value(state), (s) => s.phase === "connected")) reroute();
+    });
   try {
     await transfer.done;
   } catch (error) {
+    if (rerouted && !cancelled) {
+      // An original shares the id of the photo already uploaded. Keep it.
+      if (input.upload.type !== "original") release();
+      // Mint on the new connection. Never forward a signed URL to another address.
+      return runAttachmentUploadCycle({ ...input, stalledMs: stalledMs * 2 });
+    }
     return { status: "failed", step: "transfer", attachmentId, error };
+  } finally {
+    stop?.();
+    clearTimeout(recheck);
   }
   return { status: "uploaded", attachmentId };
 }
@@ -267,6 +317,8 @@ export interface AttachmentTransfer {
 
 /** Tries in a row that bring no new bytes before an upload gives up: about two minutes. */
 const MAX_STALLED_TRIES = 10;
+/** Above this a transfer that can't resume asks before it spends more of a phone's data. */
+const RESEND_UNASKED_BYTES = 10 * 1024 * 1024;
 const stalledDelay = (tries: number) => Duration.seconds(Math.min(15, 2 ** (tries - 1)));
 
 /**
@@ -320,9 +372,11 @@ export const sendAttachmentBytes = Effect.fn("AttachmentUpload.send")(function* 
     }
     stalledTries += 1;
     if (stalledTries > MAX_STALLED_TRIES) {
-      return yield* new AttachmentTransferError({
-        message: "The connection was lost during the upload. Try again.",
-      });
+      const message = "The connection was lost during the upload. Try again.";
+      const startsOver = Option.isSome(held) && held.value === null;
+      if (startsOver && transfer.sizeBytes > RESEND_UNASKED_BYTES)
+        return yield* new AttachmentTransferError({ message });
+      return yield* new ConnectionTransientError({ reason: "transport", detail: message });
     }
     yield* Effect.sleep(stalledDelay(stalledTries));
   }

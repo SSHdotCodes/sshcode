@@ -430,7 +430,6 @@ export interface ThreadManagementServiceShape {
     readonly projectId: ProjectId;
     readonly threadId: ThreadId;
   }) => Effect.Effect<OrchestrationV2ThreadProjection, ThreadManagementError>;
-  readonly getPhoneAlertBaseline: Orchestrator.OrchestratorV2["Service"]["getPhoneAlertBaseline"];
   readonly getShellSnapshot: Orchestrator.OrchestratorV2["Service"]["getShellSnapshot"];
   readonly readShellSnapshot: (
     options?: ShellSnapshotOptions,
@@ -479,7 +478,7 @@ export interface ThreadManagementServiceShape {
    */
   readonly hasReceipt: (
     commandId: CommandId,
-    options?: { readonly acceptedOnly: boolean },
+    options?: { readonly acceptedOnly?: boolean; readonly threadId?: ThreadId },
   ) => Effect.Effect<boolean>;
   /** Serializes intake retries, including their attachment claims, for this command ID. */
   readonly withIntakeReceipt: <A, E, R>(
@@ -746,7 +745,8 @@ const make = Effect.gen(function* () {
       Effect.map(
         (receipt) =>
           Option.isSome(receipt) &&
-          (options?.acceptedOnly !== true || receipt.value.status === "accepted"),
+          (options?.acceptedOnly !== true || receipt.value.status === "accepted") &&
+          (options?.threadId === undefined || receipt.value.threadId === options.threadId),
       ),
     );
 
@@ -2069,7 +2069,6 @@ const make = Effect.gen(function* () {
     getThreadSnapshotWindow,
     getProjectThreadRecords,
     getProjectThread,
-    getPhoneAlertBaseline: orchestrator.getPhoneAlertBaseline,
     getShellSnapshot: orchestrator.getShellSnapshot,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,

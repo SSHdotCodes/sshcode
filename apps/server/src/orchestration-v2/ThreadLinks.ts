@@ -1,3 +1,4 @@
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { unwrapToolCall } from "@t3tools/shared/cards";
 import {
   resolveT3McpDispatch,
@@ -10,6 +11,10 @@ import * as Schema from "effect/Schema";
 import type * as ProjectionStore from "./ProjectionStore.ts";
 import {
   EventId,
+  type EnvironmentId,
+  type MessageId,
+  type OrchestrationV2ConversationMessage,
+  type RunId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadShell,
@@ -49,6 +54,71 @@ export const LINK_ATTACHED_SEND_NOTICE = "Sent. Its reply won’t come here.";
 export const LINK_FILES_TOOL = "t3_link_files";
 export const LINK_REMOTE_SEND_ONLY =
   "That chat is on another computer: only t3_thread_send reaches it. Its replies arrive as messages.";
+
+function writtenByOwner(message: OrchestrationV2ConversationMessage): boolean {
+  return (
+    message.role === "user" &&
+    message.createdBy === "user" &&
+    (message.creationSource === "web" || message.creationSource === "mobile") &&
+    !message.id.startsWith("guest-message-") &&
+    message.linkedPeer === undefined &&
+    message.senderThreadId === undefined &&
+    message.remoteSenderThreadId === undefined &&
+    message.senderLabel === undefined &&
+    message.awaySender === undefined &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined
+  );
+}
+
+/**
+ * The chats the owner attached in `runId`: the thread records of the messages they wrote in that
+ * run, its first or one steered into it. Ids come from the records alone. The text only rules a
+ * record out: editing a queued message can take its chip away and leave the record behind.
+ * `peerWroteSince` when a linked chat's message has joined the run after that one.
+ */
+export function attachedLinkTargets(
+  messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
+  runId: RunId,
+): ReadonlyArray<{
+  readonly messageId: MessageId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly peerWroteSince: boolean;
+}> {
+  return messages.flatMap((message) => {
+    if (message.runId !== runId || message.context === undefined || !writtenByOwner(message))
+      return [];
+    // A message is dated when it joins the run, also one that waited in the queue first.
+    const peerWroteSince = messages.some(
+      (other) =>
+        other.runId === runId &&
+        other.linkedPeer !== undefined &&
+        DateTime.isGreaterThanOrEqualTo(other.createdAt, message.createdAt),
+    );
+    const shown = new Set<string>(
+      collectComposerContextReferences(message.text).map((reference) => reference.contextId),
+    );
+    // Deduplicate per owner message so repeating a chip in one message still grants one send.
+    const seenTargets = new Set<string>();
+    return message.context.records.flatMap((record) => {
+      if (record.kind !== "thread" || !("threadId" in record) || !shown.has(record.contextId))
+        return [];
+      const key = `${record.environmentId}\0${record.threadId}`;
+      if (seenTargets.has(key)) return [];
+      seenTargets.add(key);
+      return [
+        {
+          messageId: message.id,
+          environmentId: record.environmentId,
+          threadId: record.threadId,
+          peerWroteSince,
+        },
+      ];
+    });
+  });
+}
 
 type LinkHolder<L> = {
   readonly threadLink?: L | undefined;

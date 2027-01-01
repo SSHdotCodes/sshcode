@@ -10,9 +10,9 @@ import type { ProjectChangeEntryFailure } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { diskFiles as NodeFSP } from "./diskFiles.ts";
 import { renameExclusive } from "./renameExclusive.ts";
 
 export class EntryChangeRefused extends Error {

@@ -7,6 +7,7 @@ import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { guardedNode } from "../testUtils/guardedNode.ts";
 import {
   installScriptCliLauncher,
   resolveCliCommand,
@@ -42,6 +43,7 @@ it.layer(NodeServices.layer)("script CLI launcher", (it) => {
         const env: NodeJS.ProcessEnv = { PATH: "" };
         const stateDir = path.join(home, "userdata");
         yield* installScriptCliLauncher({ baseDir: home, stateDir }).pipe(
+          Effect.provideService(HostProcess.ExecutablePath, yield* guardedNode(home)),
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(HostProcess.Arguments, ["node", entry]),
           Effect.provideService(HostProcess.IsExecutable, false),

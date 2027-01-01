@@ -80,6 +80,15 @@ describe("resolveSnoozePresets", () => {
 describe("snoozeWakeDescription", () => {
   const now = localDate(2026, 4, 8, 10);
 
+  it("distinguishes a custom snooze into next year from the same date this year", () => {
+    expect(snoozeWakeDescription(localDate(2026, 12, 31, 9).toISOString(), now, "24-hour")).toBe(
+      "Dec 31, 09:00",
+    );
+    expect(snoozeWakeDescription(localDate(2027, 12, 31, 9).toISOString(), now, "24-hour")).toBe(
+      "Dec 31, 2027, 09:00",
+    );
+  });
+
   it("uses bare time today, 'tomorrow' next day, weekday within the week", () => {
     expect(
       snoozeWakeDescription(localDate(2026, 4, 8, 18).toISOString(), now, "locale"),

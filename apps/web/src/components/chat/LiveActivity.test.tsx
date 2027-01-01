@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
-import { LiveStatusRow, useLiveStatusClock } from "./LiveActivity";
+import { LiveStatusRow, ToolElapsed, useLiveStatusClock } from "./LiveActivity";
 
 function Timeline({ mounted }: { mounted: boolean }) {
   const elapsedMs = useLiveStatusClock("one phase");
@@ -85,6 +85,52 @@ it("pauses out of view and catches up at the original second boundaries even wit
   } finally {
     await act(() => root.unmount());
     visibility.mockRestore();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([-300_000, 180_000])("times a tool on a computer %i ms off this clock", async (offset) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    const startedAtMs = Date.now() + offset - 8_000;
+    await act(() =>
+      root.render(<ToolElapsed startedAtMs={startedAtMs} serverClockOffsetMs={offset} />),
+    );
+    expect(host.textContent).toBe("");
+    vi.advanceTimersByTime(4_000);
+    expect(host.textContent).toMatch(/^· 1[12]s$/);
+    vi.advanceTimersByTime(60_000);
+    expect(host.textContent).toMatch(/^· 1m 1[12]s$/);
+  } finally {
+    await act(() => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("says how long a tool has been running once it takes ten seconds", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    const startedAtMs = Date.now();
+    vi.advanceTimersByTime(4_000);
+    await act(() => root.render(<ToolElapsed startedAtMs={startedAtMs} />));
+    expect(host.textContent).toBe("");
+    vi.advanceTimersByTime(5_000);
+    expect(host.textContent).toBe("");
+    vi.advanceTimersByTime(2_000);
+    expect(host.textContent).toMatch(/^· 1[01]s$/);
+    vi.advanceTimersByTime(60_000);
+    expect(host.textContent).toMatch(/^· 1m 1[01]s$/);
+  } finally {
+    await act(() => root.unmount());
+    expect(vi.getTimerCount()).toBe(0);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }

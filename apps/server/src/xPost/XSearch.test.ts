@@ -671,10 +671,12 @@ it.effect("asks the next account when one is stuck, and starts with the one that
 const codex = (
   id: string,
   findLinks: (input: { readonly prompt: string }) => Effect.Effect<unknown, unknown>,
+  auth = "authenticated",
 ) =>
   ({
     instanceId: ProviderInstanceId.make(id),
     enabled: true,
+    snapshot: { getSnapshot: Effect.succeed({ auth: { status: auth } }) },
     textGeneration: { findLinks },
   }) as unknown as ProviderInstance;
 const down = {
@@ -708,7 +710,12 @@ it.effect("finds posts on the web when neither Grok nor the X API answers", () =
     const found = yield* search(
       'from:xai "grok 5" since:2026-11-01 -is:retweet',
       key("k"),
-      accounts(down, codex("codex", limited), luna),
+      accounts(
+        down,
+        codex("signed-out", () => Effect.die("It has no account."), "unauthenticated"),
+        codex("codex", limited),
+        luna,
+      ),
       fetch,
       false,
       unreadable,
@@ -891,3 +898,63 @@ it.effect("drops Grok hits outside since and until even inside the last week", (
     expect(result).not.toContain(links[2]);
   }),
 );
+
+it("cuts an essay among the results at a word and says where the rest is", () => {
+  const post = (text: string): Post => ({
+    url: "https://x.com/a/status/1",
+    author: { name: "a", handle: "a" },
+    source: "syndication",
+    text,
+  });
+  const essay = "word ".repeat(1_000).trim();
+  const [heading, text, quoted] = XSearch.renderSearchPost({
+    ...post(essay),
+    quoted: post(essay),
+  }).split("\n");
+  expect(heading).toBe("@a");
+  expect(text).toMatch(/word… \(3\d{3} more characters in read_x_post\)$/u);
+  expect(text!.length).toBeLessThan(1_300);
+  expect(quoted!.length).toBeLessThan(1_320);
+  const whole = "word ".repeat(300).trim();
+  expect(XSearch.renderSearchPost(post(whole))).toContain(whole);
+});
+
+it.effect("interrupts the web look when a second Grok account answers in time", () =>
+  Effect.gen(function* () {
+    let webInterrupted = false;
+    const second = {
+      instanceId: ProviderInstanceId.make("grok_second"),
+      enabled: true,
+      xSearch: () => Effect.sleep("5 seconds").pipe(Effect.as("@a · second Grok")),
+    } as unknown as ProviderInstance;
+    const slowWeb = codex("codex", () =>
+      Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => (webInterrupted = true)))),
+    );
+    const running = yield* Effect.forkChild(
+      search(
+        "grok",
+        key(undefined),
+        accounts(down, second, slowWeb),
+        undefined,
+        false,
+        unreadable,
+        true,
+      ),
+    );
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(running)).toContain("@a · second Grok");
+    expect(webInterrupted).toBe(true);
+  }),
+);
+
+it("keeps dates in quoted text out of the search bounds", () => {
+  const now = DateTime.makeUnsafe("2026-11-26T00:00:00Z");
+  const words = '"posts since:2020-01-01 here"';
+  expect(XSearch.isXHistorySearch(words, now)).toBe(false);
+  expect(XSearch.grokXSearchQueries(words + " UNTIL:2026-11-25", now)[1]).toBe(
+    words + " until:2026-11-20",
+  );
+  const url = new URL(XSearch.xApiSearchUrl(words, now));
+  expect(url.searchParams.has("start_time")).toBe(false);
+  expect(url.searchParams.get("query")).toBe(words + " -is:retweet");
+});

@@ -1,6 +1,8 @@
 import { useEffect, useRef } from "react";
 
 import { type SlowRpcAckRequest, useSlowRpcAckRequests } from "../rpc/requestLatencyState";
+import { useClientSettings } from "../hooks/useSettings";
+import { formatClockTime } from "../timestampFormat";
 import { toastManager } from "./ui/toast";
 
 /** "orchestration.getFullThreadDiff · <computer>" as "Get full thread diff". */
@@ -21,6 +23,7 @@ function describeSlowRequests(requests: ReadonlyArray<SlowRpcAckRequest>): strin
 }
 
 function SlowRequestDetails({ requests }: { requests: ReadonlyArray<SlowRpcAckRequest> }) {
+  const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   return (
     <ul className="space-y-2.5 text-xs text-muted-foreground">
       {requests.map((request) => (
@@ -32,7 +35,7 @@ function SlowRequestDetails({ requests }: { requests: ReadonlyArray<SlowRpcAckRe
             {requestName(request.tag)}
           </div>
           <div className="mt-0.5 text-3xs opacity-75">
-            Started {new Date(request.startedAt).toLocaleTimeString()}
+            Started {formatClockTime(request.startedAtMs, timestampFormat)}
           </div>
         </li>
       ))}

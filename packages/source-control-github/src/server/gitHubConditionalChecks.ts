@@ -109,7 +109,7 @@ export const makeChecksRevalidator = Effect.gen(function* () {
                       }),
                     GitHubApiResponseError: (error) =>
                       Effect.sync(() => {
-                        entry.supported = !UNSUPPORTED_STATUSES.has(error.status);
+                        if (UNSUPPORTED_STATUSES.has(error.status)) entry.supported = false;
                         return null;
                       }),
                   }),
@@ -152,15 +152,26 @@ export const makeChecksRevalidator = Effect.gen(function* () {
             ...(runsEndpoint === null ? [] : [runsEndpoint]),
           ];
           const runPages: Array<string> = [];
-          for (const endpoint of endpoints) {
-            for (let page = 1; ; page++) {
-              if (page > 100) return yield* fail(200);
-              const paged = `${endpoint}${endpoint.includes("?") ? "&" : "?"}per_page=100&page=${page}`;
-              const next = yield* get(paged);
-              if (next === null) return yield* read;
-              if (endpoint === runsEndpoint) runPages.push(paged);
-              if (!next) break;
-            }
+          // All three describe the same head. As soon as one needs the full read,
+          // stop its siblings, including a stalled page of an otherwise healthy probe.
+          const verified = yield* Effect.forEach(
+            endpoints,
+            (endpoint) =>
+              Effect.gen(function* () {
+                for (let page = 1; ; page++) {
+                  if (page > 100) return yield* fail(200);
+                  const paged = `${endpoint}${endpoint.includes("?") ? "&" : "?"}per_page=100&page=${page}`;
+                  const next = yield* get(paged);
+                  if (next === null) return yield* Effect.fail("full-read" as const);
+                  if (endpoint === runsEndpoint) runPages.push(paged);
+                  if (!next) return;
+                }
+              }),
+            { concurrency: "unbounded", discard: true },
+          ).pipe(Effect.result);
+          if (verified._tag === "Failure") {
+            if (verified.failure === "full-read") return yield* read;
+            return yield* verified.failure;
           }
           const now = yield* Clock.currentTimeMillis;
           if (entry.value !== null && now - entry.readAt < 5 * 60_000) return entry.value;

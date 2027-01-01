@@ -695,6 +695,15 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     );
   });
 
+  it("tells a wide page's own width beside its smaller picture", async () => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.setContent("<button>Save</button>");
+    const { screenshot } = await takeSnapshot();
+    expect(screenshot.pageWidth).toBe(1600);
+    expect(screenshot.width).toBe(1280);
+    expect(Buffer.from(screenshot.data, "base64").readUInt32BE(16)).toBe(1280);
+  });
+
   it("can observe a page without capturing an image", async () => {
     await page.setContent('<h1>Account</h1><input aria-label="Name"><button>Save</button>');
     const result = await ServerBrowserPage.snapshot({
@@ -1995,9 +2004,13 @@ describe.skipIf(!chromiumExecutable)(`server browser element refs${chromiumSkipR
     await expect(run("document.querySelector('#missing').click()")).rejects.toThrow(
       /^.*null.*click.*preview_wait_for.*$/,
     );
-    await expect(run("location.href='/done'; new Promise(() => {})")).rejects.toThrow(
-      /^.*navigated.*preview_snapshot.*$/i,
-    );
+    // CDP can lose the execution context before Playwright receives the new URL.
+    await Promise.all([
+      page.waitForURL("https://store.test/done", { waitUntil: "commit" }),
+      expect(run("location.href='/done'; new Promise(() => {})")).rejects.toThrow(
+        /^.*navigated.*preview_snapshot.*$/i,
+      ),
+    ]);
     expect(page.url()).toBe("https://store.test/done");
   });
 

@@ -50,7 +50,20 @@ vi.mock("~/state/environments", () => ({
   usePrimaryEnvironment: () =>
     state.environments.find((environment) => environment.environmentId === primaryId) ?? null,
 }));
+vi.mock("~/localApi", () => ({
+  ensureLocalApi: () => ({ persistence: { setClientSettings: async () => {} } }),
+}));
 vi.mock("~/state/server", () => ({
+  get environmentServerConfigsAtom() {
+    return Atom.make(
+      new Map(
+        state.environments.map(({ environmentId, label }) => [
+          environmentId,
+          { environment: { label, capabilities: { autoModelSwitch: true } } },
+        ]),
+      ),
+    );
+  },
   serverEnvironment: {
     updateSettings: Symbol("updateSettings"),
     settingsValueAtom: () => state.settings,
@@ -67,6 +80,7 @@ import {
   __resetClientSettingsPersistenceForTests,
   __setClientSettingsForTests,
   useUpdatePrimarySettings,
+  useSetAutoModelEnabled,
 } from "./useSettings";
 
 const primaryId = EnvironmentId.make("primary");
@@ -368,4 +382,36 @@ describe("shared settings writes", () => {
       }
     },
   );
+});
+
+it("names both computers once if Auto was saved here but not confirmed there", async () => {
+  function AutoEditor() {
+    const save = useSetAutoModelEnabled();
+    return <button onClick={() => save(false)}>Turn off</button>;
+  }
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  state.sessions.set(
+    remoteId,
+    Atom.make<SessionResult>(AsyncResult.success(session([AuthSettingsWriteScope]))),
+  );
+  state.persist.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+  try {
+    await act(() => {
+      renderer = create(
+        <RegistryContext.Provider value={state.registry!}>
+          <AutoEditor />
+        </RegistryContext.Provider>,
+      );
+    });
+    await act(async () => saveSharedSettings());
+    expect(state.persist).toHaveBeenCalledTimes(2);
+    expect(state.toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        title: "Save not confirmed",
+        description: "Check the setting on primary before trying again.\nSaved on remote.",
+      }),
+    );
+  } finally {
+    __resetClientSettingsPersistenceForTests();
+  }
 });

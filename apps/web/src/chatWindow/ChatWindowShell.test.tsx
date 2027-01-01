@@ -51,7 +51,6 @@ vi.mock("../components/ReopenClosedViewShortcut", () => ({ ReopenClosedViewShort
 vi.mock("../components/ui/sidebar", () => ({ SidebarProvider: childrenOnly }));
 vi.mock("./KeepOnTopToggle", () => ({ KeepOnTopToggle: nothing }));
 vi.mock("./popupPresence", () => ({ tellPopupPresence: () => () => {} }));
-vi.mock("./sharedMachines", () => ({ followMachines: () => () => {} }));
 vi.mock("../hooks/useEnvironmentTheme", () => ({ useEnvironmentThemeSync: nothing }));
 
 import { showThreadUndoNotice } from "../hooks/showThreadUndoNotice";

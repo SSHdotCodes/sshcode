@@ -158,7 +158,7 @@ it("renames to the title an earlier, abandoned rename started from", () => {
   expect(updateMetadata).toHaveBeenCalledTimes(1);
   expect(updateMetadata).toHaveBeenCalledWith({
     environmentId,
-    input: { threadId, title: "Old" },
+    input: { threadId, title: "Old", expectedTitle: "Generated" },
   });
 });
 
@@ -195,9 +195,36 @@ it("keeps the typed title when another button takes focus, not when a breadcrumb
   expect(document.activeElement).toBe(elsewhere);
   expect(updateMetadata).toHaveBeenCalledWith({
     environmentId,
-    input: { threadId, title: "Typed" },
+    input: { threadId, title: "Typed", expectedTitle: "Old" },
   });
   elsewhere.remove();
+});
+
+it("keeps a conflicting title for copying instead of offering a stale retry", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  try {
+    updateMetadata.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("This chat was renamed elsewhere."))),
+    );
+    render("Original");
+    startRename();
+    titleField()!.value = "My edit";
+    render("Newer title");
+    await act(async () => press("Enter"));
+    expect(updateMetadata).toHaveBeenCalledWith({
+      environmentId,
+      input: { threadId, title: "My edit", expectedTitle: "Original" },
+    });
+    const notice = add.mock.calls[0]![0];
+    expect(notice).toMatchObject({
+      title: "This chat was renamed elsewhere.",
+      description: "My edit",
+      data: { whenNamesHidden: { description: "Chat title hidden." } },
+    });
+    expect(notice.actionProps).toBeUndefined();
+  } finally {
+    add.mockRestore();
+  }
 });
 
 it("offers a typed title once more when the rename did not reach the computer", async () => {
@@ -219,7 +246,7 @@ it("offers a typed title once more when the rename did not reach the computer", 
   expect(updateMetadata).toHaveBeenCalledTimes(2);
   expect(updateMetadata).toHaveBeenLastCalledWith({
     environmentId,
-    input: { threadId, title: "A long new title" },
+    input: { threadId, title: "A long new title", expectedTitle: "Old" },
   });
   expect(add).toHaveBeenCalledTimes(1);
   vi.restoreAllMocks();
@@ -261,3 +288,25 @@ it.each(["default", "discord"])(
     expect(menusOpenedFor).toEqual([parent]);
   },
 );
+
+it("keeps the title for copying when the rename reply is interrupted", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  try {
+    updateMetadata.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    render("Original");
+    startRename();
+    titleField()!.value = "Keep this title";
+    await act(async () => press("Enter"));
+    expect(titleField()).toBeNull();
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0]![0]).toMatchObject({
+      type: "error",
+      title: "Check the chat title before trying again",
+      description: "Keep this title",
+      data: { whenNamesHidden: { description: "Chat title hidden." } },
+      timeout: 0,
+    });
+  } finally {
+    add.mockRestore();
+  }
+});

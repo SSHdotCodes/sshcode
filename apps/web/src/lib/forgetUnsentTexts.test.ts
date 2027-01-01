@@ -12,6 +12,7 @@ import {
   ProjectId,
   RunId,
   ThreadId,
+  type WorkflowsState,
 } from "@t3tools/contracts";
 import { beforeEach, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -34,6 +35,7 @@ import { layerEnvironmentOwnedDataCleanup } from "../connection/platform";
 import { keptTextTarget } from "../hooks/useKeptText";
 import { usePendingUserInputDraftStore } from "../pendingUserInputDraftStore";
 import { questionAttachmentDraftId } from "../questionAttachments";
+import { forgetMissingWorkflowTexts } from "../components/workflows/pendingWorkflows";
 import { forgetUnsentTextsOfChat, forgetUnsentTextsOfProject } from "./forgetUnsentTexts";
 
 const mac = EnvironmentId.make("mac");
@@ -111,6 +113,19 @@ beforeEach(() => {
   usePullRequestReviewStore.setState({ drafts: {}, summaries: {} });
   useRecoveredQueuedEdits.setState({ entries: {} });
   localStorage.clear();
+});
+
+it("forgets Run again when either the run or its workflow is deleted", () => {
+  const task = (id: string) => keptTextTarget(`workflow-rerun:${mac}:${id}`);
+  for (const id of ["current", "gone", "orphan"]) write(task(id));
+  forgetMissingWorkflowTexts(mac, {
+    workflows: [{ id: "first" }],
+    runs: [
+      { id: "current", workflowId: "first" },
+      { id: "orphan", workflowId: "second" },
+    ],
+  } as unknown as WorkflowsState);
+  expect(kept()).toEqual([task("current")]);
 });
 
 it("drops the texts of the deleted chat only", () => {

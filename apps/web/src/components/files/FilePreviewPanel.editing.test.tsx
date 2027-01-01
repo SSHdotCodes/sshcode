@@ -640,6 +640,19 @@ it("reads a file that could not be read once more, without closing its panel", a
   expect(reread).toHaveBeenCalledWith(failing);
 });
 
+it("distinguishes a read interrupted by a disconnect from a bad file link", async () => {
+  mocks.optimisticFile = Atom.make(null);
+  mocks.readFile = Atom.make(AsyncResult.failure(Cause.interrupt()));
+  await showAgain("notes.ts");
+  const alert = container.querySelector('[role="alert"]')?.textContent;
+  expect(alert).toContain("This was cut off before an answer came.");
+  expect(alert).not.toContain("Check the link's path");
+  expect(alert).toContain("Try again");
+  await changeOnDisk("notes.ts", "fresh");
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(file().file.contents).toBe("fresh");
+});
+
 it("finds the file that was missing when a link opened, on return to the window", async () => {
   const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
   let exists = false;

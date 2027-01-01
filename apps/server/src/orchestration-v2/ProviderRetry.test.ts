@@ -2311,6 +2311,40 @@ it.effect.each([
     }),
 );
 
+// Vibe 3.2.10 sends these as JSON-RPC internal errors, without the exception type.
+it.effect.each([
+  ["The model stopped producing output for 300 seconds and the call was stopped", "short"],
+  ["The model produced no output within 720 seconds", "short"],
+  ["The model provider sent no data for 300 seconds and the call was stopped", "short"],
+  ["Model stream ended with the error finish reason.", "short"],
+  ["Model stream from custom (nano) ended with the error finish reason.", "short"],
+  ["Timed out connecting to the model provider (ConnectTimeout).", "network"],
+  ["The model request failed (ReadError).", "network"],
+  ["Model stream ended with the content filter finish reason.", "none"],
+  ["The command produced no output within 300 seconds", "none"],
+  ["Invalid input: The model produced no output within 720 seconds", "none"],
+] as const)("handles Vibe's model failure %s with %s retries", ([errorMessage, retry]) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const failure = acpRegistryPromptFailure(
+      "mistral-vibe",
+      new AcpErrors.AcpRequestError({ code: -32603, errorMessage }),
+    );
+    const first = nextAutomaticProviderRetry(failure, undefined, now);
+    if (retry === "none") return assert.isUndefined(first);
+    assert.equal(first?.status, "scheduled");
+    if (retry === "network") {
+      assert.isDefined(first?.networkDeadline);
+    } else {
+      assert.isUndefined(first?.networkDeadline);
+      assert.equal(
+        nextAutomaticProviderRetry(failure, { ...first!, attempt: 5 }, now)?.status,
+        "exhausted",
+      );
+    }
+  }),
+);
+
 it.effect("schedules a network retry when Devin asks to reconnect", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;

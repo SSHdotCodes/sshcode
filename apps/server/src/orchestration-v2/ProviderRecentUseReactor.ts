@@ -34,7 +34,11 @@ export const layer = Layer.effectDiscard(
           requested_at AS "requestedAt",
           completed_at AS "completedAt"
         FROM orchestration_v2_projection_runs
-        WHERE requested_at >= ${since}
+          INDEXED BY orchestration_v2_projection_runs_dispatch_idx
+        -- The index knows the end time. Reject old runs there before reading
+        -- their rows for the account and the exact request cutoff.
+        WHERE (completed_at IS NULL OR completed_at >= ${since})
+          AND requested_at >= ${since}
       `.pipe(NodeSqliteClient.readOnly);
       yield* providers.setProviderRecentUse(recentUseByInstance(runs, now));
     }).pipe(

@@ -110,7 +110,10 @@ export function worktreeDeletionQuestion(
   worktreePath: string,
   uncommitted: number | null,
   looseCommits = 0,
-  files?: Pick<OrchestrationV2WorktreeThreadIds, "ignoredEntries" | "moreIgnored" | "keptPath">,
+  files?: Pick<
+    OrchestrationV2WorktreeThreadIds,
+    "ignoredEntries" | "moreIgnored" | "keptPath" | "nestedRepositories"
+  >,
 ): string {
   const folder = formatWorktreePathForDisplay(worktreePath);
   if (files?.keptPath) {
@@ -123,13 +126,26 @@ export function worktreeDeletionQuestion(
       "Delete this chat?",
     ].join("\n");
   }
+  const repositories = files?.nestedRepositories;
+  if (repositories === null) {
+    return [
+      "The worktree stays because SSHCode could not check it for other Git repositories.",
+      folder,
+      "",
+      "Delete this chat?",
+    ].join("\n");
+  }
   const ignored = files?.ignoredEntries?.map((entry) => JSON.stringify(entry)).join(", ");
+  const names = repositories?.paths.map((entry) => JSON.stringify(entry)).join(", ");
   const losses = [
     uncommitted === null
       ? "SSHCode could not check it for uncommitted changes."
       : uncommitted === 0
         ? null
         : `${uncommitted} ${uncommitted === 1 ? "file with uncommitted changes is" : "files with uncommitted changes are"} deleted with it.`,
+    repositories && names
+      ? `This deletes the Git ${repositories.paths.length === 1 && !repositories.more ? "repository" : "repositories"} in ${names}${repositories.more ? " and more" : ""}. Any work saved only there will be lost.`
+      : null,
     ignored
       ? `This also deletes ${ignored}${files?.moreIgnored ? " and more" : ""} (ignored by Git).`
       : files?.moreIgnored || (files && !files.ignoredEntries)

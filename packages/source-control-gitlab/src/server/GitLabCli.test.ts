@@ -124,8 +124,8 @@ layer("GitLabCli.layer", (it) => {
                 iid: 43,
                 title: "  Valid MR  ",
                 web_url: " https://gitlab.com/pingdotgg/t3code/-/merge_requests/43 ",
-                target_branch: " main ",
-                source_branch: " feature/mr-list ",
+                target_branch: " main\u00a0 ",
+                source_branch: " feature/mr-list\u00a0 ",
                 state: "merged",
                 merged_at: "2026-08-23T11:00:00Z",
               },
@@ -138,7 +138,7 @@ layer("GitLabCli.layer", (it) => {
         const glab = yield* GitLabCli.GitLabCli;
         return yield* glab.listMergeRequests({
           cwd: "/repo",
-          headSelector: "feature/mr-list",
+          headSelector: "fork:feature/mr-list\u00a0",
           state: "all",
         });
       });
@@ -148,8 +148,8 @@ layer("GitLabCli.layer", (it) => {
           number: 43,
           title: "Valid MR",
           url: "https://gitlab.com/pingdotgg/t3code/-/merge_requests/43",
-          baseRefName: "main",
-          headRefName: "feature/mr-list",
+          baseRefName: "main\u00a0",
+          headRefName: "feature/mr-list\u00a0",
           state: "merged",
           closedAt: null,
           mergedAt: "2026-08-23T11:00:00Z",
@@ -163,7 +163,7 @@ layer("GitLabCli.layer", (it) => {
             "mr",
             "list",
             "--source-branch",
-            "feature/mr-list",
+            "feature/mr-list\u00a0",
             "--all",
             "--per-page",
             "20",

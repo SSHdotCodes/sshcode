@@ -874,6 +874,25 @@ describe("OpenCodeAdapterV2", () => {
           metadata: {},
           time: { start: 1, end: 2 },
         });
+        const stopped =
+          "(no output)\n\n<shell_metadata>\nUser aborted the command\n</shell_metadata>";
+        for (const [id, output, exit] of [
+          [
+            "timed-out",
+            "log\n\n<bash_metadata>\nbash tool terminated command after exceeding timeout 500 ms\n</bash_metadata>",
+            null,
+          ],
+          ["stopped", stopped, null],
+          ["quoted", stopped, 0],
+        ] as const) {
+          yield* tool(id, {
+            status: "completed",
+            output,
+            title: id,
+            metadata: { exit },
+            time: { start: 1, end: 2 },
+          });
+        }
         yield* tool("open", { status: "running", time: { start: 1 } });
         yield* push({
           type: "session.error",
@@ -896,6 +915,9 @@ describe("OpenCodeAdapterV2", () => {
           [...last],
           [
             ["done", "completed"],
+            ["timed-out", "failed"],
+            ["stopped", "interrupted"],
+            ["quoted", "completed"],
             ["open", "interrupted"],
           ],
         );
@@ -1241,6 +1263,14 @@ describe("OpenCodeAdapterV2", () => {
           );
           yield* Effect.promise(() => nativeEvents.push(step("one")));
           yield* Effect.promise(() => nativeEvents.push(step("two")));
+          const noRequest = step("no-request");
+          noRequest.properties.part.tokens = {
+            input: 0,
+            output: 0,
+            reasoning: 0,
+            cache: { read: 0, write: 0 },
+          };
+          yield* Effect.promise(() => nativeEvents.push(noRequest));
           yield* Effect.promise(() =>
             nativeEvents.push({
               type: "message.part.removed",
@@ -2098,12 +2128,15 @@ describe("OpenCodeAdapterV2", () => {
         Stream.runCollect,
         Effect.forkScoped,
       );
+      const longResult = "🌲".repeat(4_001);
       for (const [tool, input, output] of [
         ["read", { filePath: "src/env.ts" }, "---\nfile body"],
         ["grep", { pattern: "TODO", path: "apps/web" }, "---\nfile body"],
         ["websearch", { query: "OpenCode documentation" }, "---\nfile body"],
         ["glob", { pattern: "missing", path: "apps/web" }, ""],
         ["codesearch", {}, " \n\t"],
+        ["webfetch", { url: "https://example.org/notes" }, longResult],
+        ["lsp", { query: "symbols" }, longResult],
       ] as const) {
         yield* Effect.promise(() =>
           nativeEvents.push({
@@ -2164,6 +2197,15 @@ describe("OpenCodeAdapterV2", () => {
       );
       assert.ok(emptyWebSearch?.type === "web_search");
       assert.equal(emptyWebSearch.results, undefined);
+      const page = items.find((item) => item.type === "web_search" && item.title === "webfetch");
+      const symbols = items.find(
+        (item) => item.type === "file_search" && item.pattern === "symbols",
+      );
+      assert.ok(page?.type === "web_search" && symbols?.type === "file_search");
+      for (const text of [page.results?.[0]?.snippet, symbols.results?.[0]?.preview]) {
+        assert.ok(text && text.length <= 8_000);
+        assert.match(text, /^🌲+\n\[Output shortened\]$/u);
+      }
     }).pipe(
       Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
       Effect.scoped,
@@ -3552,6 +3594,230 @@ describe("OpenCodeAdapterV2", () => {
         Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
         Effect.scoped,
       ),
+  );
+
+  it.effect.each(["event", "response", "history", "failure", "refusal"] as const)(
+    "reconnecting before /compact starts waits for the actual %s",
+    (ending) =>
+      Effect.gen(function* () {
+        const events = asyncEventStream();
+        const started = promiseGate<void>();
+        const reply = promiseGate<{ data: boolean }>();
+        let history = compactedCopy("older", 0);
+        const harness = yield* makeOpenCodeRuntimeHarness("compact-reconnect", "root", {
+          event: { subscribe: async () => ({ stream: events.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            summarize: async () => {
+              started.resolve();
+              return reply.promise;
+            },
+            status: async () => ({ data: {} }),
+            messages: async () => ({ data: history }),
+            children: async () => ({ data: [] }),
+          },
+          permission: { list: async () => ({ data: [] }) },
+          question: { list: async () => ({ data: [] }) },
+        });
+        const received = yield* harness.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        const push = (type: string, fields: object = {}) =>
+          Effect.promise(() => events.push({ type, properties: { sessionID: "root", ...fields } }));
+        yield* harness.startTurn("/compact");
+        yield* Effect.promise(() => started.promise);
+        // The event stream reconnects before OpenCode marks this session busy.
+        yield* push("server.connected");
+        yield* push("session.idle");
+        if (ending === "history") {
+          yield* push("message.part.updated", {
+            part: {
+              type: "compaction",
+              sessionID: "root",
+              id: "part",
+              messageID: "new-compaction",
+              auto: false,
+            },
+          });
+          history = [
+            compactedCopy("new", 0)[0]!,
+            nativeAssistant("summary", [{ type: "text", text: "Finished" }], {
+              summary: true,
+              finish: "stop",
+              parentID: "new-compaction",
+            }),
+          ];
+          yield* push("server.connected");
+        } else if (ending === "event") {
+          yield* push("session.compacted");
+          yield* push("session.status", { status: { type: "idle" } });
+        } else if (ending === "failure") {
+          yield* push("session.error", {
+            error: { name: "UnknownError", data: { message: "Summary failed" } },
+          });
+        } else reply.resolve({ data: ending !== "refusal" });
+        const seen = yield* Fiber.join(received);
+        const failed = ending === "failure" || ending === "refusal";
+        reply.resolve({ data: true });
+        assert.deepInclude(seen.at(-1), {
+          type: "turn.terminal",
+          status: failed ? "failed" : "completed",
+        });
+        assert.deepEqual(
+          seen.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+              ? [event.turnItem.status]
+              : [],
+          ),
+          failed ? [] : ["completed"],
+        );
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect.each([
+    { lost: "finished while disconnected", saved: "summary", idle: "reconnect", ends: "completed" },
+    { lost: "failed while disconnected", saved: "error", idle: "reconnect", ends: "failed" },
+    { lost: "went idle without an event", saved: "summary", idle: "live", ends: "completed" },
+    { lost: "stopped with nothing saved", saved: "nothing", idle: "live", ends: "failed" },
+    { lost: "cannot read how it ended", saved: "unreadable", idle: "live", ends: "failed" },
+    { lost: "was idle before the timeout", saved: "summary", idle: "before", ends: "completed" },
+  ] as const)("ends /compact without OpenCode's answer: $lost", ({ saved, idle, ends }) =>
+    Effect.gen(function* () {
+      const events = asyncEventStream();
+      const started = promiseGate<void>();
+      const answer = promiseGate<void>();
+      const asked = promiseGate<void>();
+      let busy = true;
+      let history: ReadonlyArray<unknown> = [];
+      const harness = yield* makeOpenCodeRuntimeHarness("compact-lost-answer", "root", {
+        event: { subscribe: async () => ({ stream: events.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          summarize: async () => {
+            started.resolve();
+            await answer.promise;
+            throw new TypeError("fetch failed", {
+              cause: Object.assign(new Error("Headers Timeout Error"), {
+                code: "UND_ERR_HEADERS_TIMEOUT",
+              }),
+            });
+          },
+          status: async () => {
+            asked.resolve();
+            return { data: busy ? { root: { type: "busy" } } : {} };
+          },
+          messages: async () => {
+            if (saved === "unreadable") throw new Error("disk error");
+            return { data: history };
+          },
+          children: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      });
+      const received = yield* harness.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const push = (type: string, fields: object = {}) =>
+        Effect.promise(() => events.push({ type, properties: { sessionID: "root", ...fields } }));
+      yield* harness.startTurn("/compact");
+      yield* Effect.promise(() => started.promise);
+      const end = () => {
+        busy = false;
+        const [request] = compactedCopy("new", 0);
+        history =
+          saved === "nothing"
+            ? [request]
+            : [
+                request,
+                nativeAssistant(
+                  "summary",
+                  saved === "error" ? [] : [{ type: "text", text: "Finished" }],
+                  {
+                    summary: true,
+                    parentID: "new-compaction",
+                    ...(saved === "error"
+                      ? { error: { name: "APIError", data: { message: "Model refused" } } }
+                      : { finish: "stop" }),
+                  },
+                ),
+              ];
+      };
+      if (idle === "before") {
+        end();
+        yield* push("server.connected");
+        answer.resolve();
+      } else {
+        answer.resolve();
+        // It is still summarizing when the request times out.
+        yield* Effect.promise(() => asked.promise);
+        end();
+        if (idle === "reconnect") yield* push("server.connected");
+        else yield* push("session.status", { status: { type: "idle" } });
+      }
+      const seen = yield* Fiber.join(received);
+      assert.deepInclude(seen.at(-1), { type: "turn.terminal", status: ends });
+      assert.deepEqual(
+        seen.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem.status]
+            : [],
+        ),
+        ends === "completed" ? ["completed"] : [],
+      );
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
+  it.effect("reports a failed summary even though OpenCode answers that it compacted", () =>
+    Effect.gen(function* () {
+      const events = asyncEventStream();
+      const harness = yield* makeOpenCodeRuntimeHarness("compact-failed-summary", "root", {
+        event: { subscribe: async () => ({ stream: events.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          // OpenCode 1.19.6 answers `true` here too, just before it sends session.error.
+          summarize: async () => ({ data: true }),
+          messages: async () => ({
+            data: [
+              compactedCopy("new", 0)[0],
+              nativeAssistant("summary", [], {
+                summary: true,
+                parentID: "new-compaction",
+                error: { name: "APIError", data: { message: "Model refused" } },
+              }),
+            ],
+          }),
+          children: async () => ({ data: [] }),
+        },
+      });
+      const received = yield* harness.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* harness.startTurn("/compact");
+      const seen = yield* Fiber.join(received);
+      assert.deepInclude(seen.at(-1), { type: "turn.terminal", status: "failed" });
+      assert.include(JSON.stringify(seen.at(-1)), "Model refused");
+      assert.isFalse(
+        seen.some(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        ),
+      );
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
   );
 
   it.effect("keeps a compaction running when its HTTP request times out", () =>
@@ -5144,7 +5410,167 @@ describe("OpenCodeAdapterV2", () => {
     ),
   );
 
-  it.effect.each(["completed", "failed", "restarted"] as const)(
+  it.effect.each([
+    { server: "its own", external: false },
+    { server: "another computer's", external: true },
+  ])("checks if $server OpenCode saved a silent turn before the restart", ({ external }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1);
+      let busy = false;
+      let tail: ReadonlyArray<unknown> = [];
+      const open = () =>
+        makeOpenCodeRuntimeHarness(
+          "silent",
+          "root",
+          {
+            event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
+            session: {
+              create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+              get: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+              promptAsync: async () => ({ data: true }),
+              status: async () => ({ data: busy ? { root: { type: "busy" } } : {} }),
+              messages: async () => ({ data: tail }),
+              abort: async () => ({ data: true }),
+              children: async () => ({ data: [] }),
+            },
+          },
+          undefined,
+          external ? {} : { exitCode: Effect.never },
+        );
+      const cut = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* open();
+          yield* harness.startTurn("Again");
+          return {
+            turn: yield* harness.awaitTurn("running"),
+            providerThread: harness.providerThread,
+          };
+        }),
+      );
+      const { runtime } = yield* open();
+      const resumed = yield* runtime.resumeThread({ providerThread: cut.providerThread });
+      const check = (head: string | null) =>
+        runtime.hasRestartPrompt!({
+          turn: cut.turn,
+          text: "Again",
+          providerThread: {
+            ...resumed,
+            nativeConversationHeadRef:
+              head === null ? null : { driver: runtime.driver, strength: "weak", nativeId: head },
+          },
+        });
+      assert.isFalse(yield* check(null));
+      tail = [nativeAssistant("reply", [], { parentID: "previous" })];
+      assert.isFalse(yield* check("previous"));
+      busy = true;
+      assert.isUndefined(yield* check("previous"));
+      busy = false;
+      tail = [nativeUser("new", "Again")];
+      assert.isTrue(yield* check("previous"));
+      tail = [nativeAssistant("reply", [], { parentID: "new" })];
+      assert.isTrue(yield* check("previous"));
+      // After a steer or a compaction the last message answers something else than the head.
+      const before = { time: { created: DateTime.toEpochMillis(cut.turn.startedAt!) - 1 } };
+      tail = [nativeAssistant("reply", [], { parentID: "steer", ...before })];
+      assert.equal(yield* check("previous"), external);
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
+  it.effect.each(["part", "message"] as const)(
+    "does not append queued deltas to a %s already finished in OpenCode's reconnect history",
+    (finished) =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        const push = (type: string, properties: object) =>
+          Effect.promise(() =>
+            nativeEvents.push({ type, properties: { sessionID: "root", ...properties } }),
+          );
+        let promptId = "";
+        const text = { id: "text", sessionID: "root", messageID: "answer", type: "text" };
+        const harness = yield* makeOpenCodeRuntimeHarness("replay-delta", "root", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            promptAsync: async (input: { messageID: string }) => {
+              promptId = input.messageID;
+              return { data: true };
+            },
+            status: async () => ({ data: { root: { type: "busy" } } }),
+            messages: async () => ({
+              data: [
+                nativeUser(promptId, "hello"),
+                {
+                  info: {
+                    id: "answer",
+                    sessionID: "root",
+                    role: "assistant",
+                    parentID: promptId,
+                    time: finished === "message" ? { created: 2, completed: 4 } : { created: 2 },
+                  },
+                  parts: [
+                    {
+                      ...text,
+                      text: "One two",
+                      time: finished === "part" ? { start: 2, end: 3 } : { start: 2 },
+                    },
+                  ],
+                },
+              ],
+            }),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+          },
+          permission: { list: async () => ({ data: [] }) },
+          question: { list: async () => ({ data: [] }) },
+        });
+        const received = yield* harness.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* harness.startTurn();
+        yield* push("server.connected", {});
+        if (finished === "message")
+          yield* push("message.part.updated", { part: { ...text, text: "One" } });
+        yield* push("message.part.delta", {
+          messageID: "answer",
+          partID: "text",
+          field: "text",
+          delta: " two",
+        });
+        yield* push("message.part.updated", {
+          part: { ...text, id: "more", messageID: "next", text: "Three" },
+        });
+        yield* push("message.part.delta", {
+          messageID: "next",
+          partID: "more",
+          field: "text",
+          delta: " four",
+        });
+        yield* push("session.idle", {});
+        const replies = new Map<string, string>();
+        for (const event of yield* Fiber.join(received)) {
+          if (event.type === "message.updated") replies.set(event.message.id, event.message.text);
+        }
+        assert.deepEqual([...replies.values()], ["One two", "Three four"]);
+      }).pipe(
+        Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+        Effect.scoped,
+      ),
+  );
+
+  it.effect.each([
+    "completed",
+    "failed",
+    "restarted",
+    "idle",
+    "missing",
+    "retried",
+    "unreadable",
+  ] as const)(
     "ends a turn whose end OpenCode sent while the event stream reconnected (%s)",
     (ending) =>
       Effect.gen(function* () {
@@ -5152,6 +5578,8 @@ describe("OpenCodeAdapterV2", () => {
         const push = (event: unknown) => Effect.promise(() => nativeEvents.push(event));
         let promptId = "";
         let messages: ReadonlyArray<unknown> = [];
+        const completed = ending === "completed" || ending === "retried";
+        let reads = 0;
         const harness = yield* makeOpenCodeRuntimeHarness(`reconnect-${ending}`, "root", {
           event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
           session: {
@@ -5160,8 +5588,13 @@ describe("OpenCodeAdapterV2", () => {
               promptId = input.messageID;
               return { data: true };
             },
-            messages: async () => ({ data: messages }),
-            status: async () => ({ data: {} }),
+            messages: async () => {
+              reads++;
+              if (ending === "unreadable" || (ending === "retried" && reads === 1))
+                throw new Error("fetch failed");
+              return { data: ending === "missing" ? messages.slice(0, 1) : messages };
+            },
+            status: async () => ({ data: ending === "idle" ? { root: { type: "idle" } } : {} }),
             abort: async () => ({ data: true }),
             children: async () => ({ data: [] }),
           },
@@ -5212,46 +5645,203 @@ describe("OpenCodeAdapterV2", () => {
           {
             info: {
               ...assistant,
-              time: ending === "restarted" ? { created: 1 } : { created: 1, completed: 3 },
+              time:
+                ending === "restarted" || ending === "idle"
+                  ? { created: 1 }
+                  : { created: 1, completed: 3 },
               ...(ending === "failed"
                 ? { error: { name: "UnknownError", data: { message: "No more quota" } } }
                 : {}),
             },
             parts: [
-              ending === "completed"
+              completed
                 ? { ...text, text: "The first half and the rest", time: { start: 1, end: 2 } }
                 : text,
             ],
           },
         ];
         yield* push({ type: "server.connected", properties: {} });
+        // The server was idle. Recovery must settle this turn before the stream closes.
+        if (ending === "retried" || ending === "unreadable") nativeEvents.close();
 
         const events = yield* Fiber.join(received);
         const terminal = events.at(-1);
         assert.equal(terminal?.type, "turn.terminal");
         if (terminal?.type !== "turn.terminal") return;
-        assert.equal(terminal.status, ending === "completed" ? "completed" : "failed");
+        assert.equal(terminal.status, completed ? "completed" : "failed");
         assert.equal(terminal.threadDisposition, "reusable");
         assert.equal(
           terminal.failure?.message,
-          ending === "completed"
+          completed
             ? undefined
-            : ending === "failed"
-              ? "No more quota"
-              : "OpenCode stopped before it finished the answer.",
+            : ending === "unreadable"
+              ? "SSHCode reconnected to OpenCode but could not read the end of this turn. Check what ran before trying again."
+              : ending === "failed"
+                ? "No more quota"
+                : ending === "missing"
+                  ? "OpenCode's saved chat no longer contains this turn. Check what ran before trying again."
+                  : "OpenCode stopped before it finished the answer.",
         );
         const answers = events.flatMap((event) =>
           event.type === "message.updated" ? [event.message] : [],
         );
         assert.equal(
           answers.at(-1)?.text,
-          ending === "completed" ? "The first half and the rest" : "The first half",
+          completed ? "The first half and the rest" : "The first half",
         );
         assert.equal(answers.at(-1)?.streaming, false);
       }).pipe(
         Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
         Effect.scoped,
       ),
+  );
+
+  it.effect("an idle check on reconnect cannot end a prompt sent while it was in flight", () =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream();
+      const checking = promiseGate<void>();
+      const release = promiseGate<void>();
+      let id = "";
+      const harness = yield* makeOpenCodeRuntimeHarness("reconnect-before-start", "root", {
+        event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          status: async () => {
+            checking.resolve();
+            await release.promise;
+            return { data: {} };
+          },
+          promptAsync: async (input: { messageID: string }) => {
+            id = input.messageID;
+            return { data: true };
+          },
+          messages: async () => ({ data: [nativeUser(id, "hello")] }),
+          abort: async () => ({ data: true }),
+          children: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      });
+      const received = yield* harness.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const reconnect = nativeEvents.push({ type: "server.connected", properties: {} });
+      yield* Effect.promise(() => checking.promise);
+      yield* harness.startTurn();
+      release.resolve();
+      yield* Effect.promise(() => reconnect);
+      const push = (type: string, fields: object) =>
+        Effect.promise(() =>
+          nativeEvents.push({ type, properties: { sessionID: "root", ...fields } }),
+        );
+      yield* push("message.updated", { info: nativeUser(id, "hello").info });
+      yield* push("message.part.updated", {
+        part: {
+          type: "text",
+          id: "text",
+          sessionID: "root",
+          messageID: "answer",
+          text: "New reply",
+        },
+      });
+      yield* push("session.idle", {});
+      const events = yield* Fiber.join(received);
+      assert.deepInclude(events.at(-1), { type: "turn.terminal", status: "completed" });
+      assert.equal(
+        events.findLast((event) => event.type === "message.updated")?.message.text,
+        "New reply",
+      );
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
+  );
+
+  it.effect("an idle check on reconnect cannot end a turn steered while it was in flight", () =>
+    Effect.gen(function* () {
+      const nativeEvents = asyncEventStream();
+      const reading = promiseGate<void>();
+      const release = promiseGate<void>();
+      const ids: Array<string> = [];
+      let reads = 0;
+      const answer = (id: string, parentID: string) =>
+        nativeAssistant(id, [], { sessionID: "root", parentID });
+      const harness = yield* makeOpenCodeRuntimeHarness("reconnect-steer", "root", {
+        event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+        session: {
+          create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          // The first answer is over when SSHCode asks. The steer arrives after that.
+          status: async () => ({ data: {} }),
+          promptAsync: async (input: { messageID: string }) => {
+            ids.push(input.messageID);
+            return { data: true };
+          },
+          messages: async () => {
+            if (reads++ === 0) {
+              reading.resolve();
+              await release.promise;
+            }
+            return {
+              data: [
+                nativeUser(ids[0]!, "hello"),
+                answer("one", ids[0]!),
+                nativeUser(ids[1]!, "more"),
+              ],
+            };
+          },
+          abort: async () => ({ data: true }),
+          children: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      });
+      const push = (type: string, fields: object) =>
+        nativeEvents.push({ type, properties: { sessionID: "root", ...fields } });
+      const received = yield* harness.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* harness.startTurn();
+      yield* Effect.promise(() =>
+        push("message.updated", { info: nativeUser(ids[0]!, "hello").info }),
+      );
+      const running = yield* harness.awaitTurn("running");
+      const reconnect = push("server.connected", {});
+      yield* Effect.promise(() => reading.promise);
+      yield* harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: harness.runId,
+        providerThread: harness.providerThread,
+        providerTurnId: running.id,
+        message: {
+          messageId: MessageId.make("message-reconnect-steer"),
+          text: "more",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      release.resolve();
+      yield* Effect.promise(() => reconnect);
+      yield* Effect.promise(() =>
+        push("message.part.updated", {
+          part: { type: "text", id: "text", sessionID: "root", messageID: "two", text: "Did more" },
+        }),
+      );
+      yield* Effect.promise(() => push("session.idle", {}));
+      const events = yield* Fiber.join(received);
+      assert.deepInclude(events.at(-1), { type: "turn.terminal", status: "completed" });
+      assert.equal(
+        events.findLast((event) => event.type === "message.updated")?.message.text,
+        "Did more",
+      );
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
   );
 
   it.effect("catches up on questions after the event stream reconnected", () =>

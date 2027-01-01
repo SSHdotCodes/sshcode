@@ -1,5 +1,5 @@
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
-import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { AuthProvidersManageScope } from "@t3tools/contracts";
 import { useEnvironmentScope, useOwnerActionsRefusal } from "../../state/session";
 import {
@@ -1155,7 +1155,12 @@ export function CodexManagedRuntimeFields({
       input: { instanceId },
     }),
   );
-  const executablePath = installation.data?.executablePath ?? "";
+  const label = usePrivacyLabel();
+  const displayPath = (kind: "File" | "Folder", path: string | null | undefined) =>
+    path ? label(kind, path, path) : "";
+  const executablePath = displayPath("File", installation.data?.executablePath);
+  const home = displayPath("Folder", provider?.runtimePaths?.homePath);
+  const shadow = displayPath("Folder", provider?.runtimePaths?.shadowHomePath);
   return (
     <>
       <SettingsRow
@@ -1180,8 +1185,8 @@ export function CodexManagedRuntimeFields({
           <div className="w-full sm:w-80">
             <Input
               aria-label="Codex home path"
-              value={provider?.runtimePaths?.homePath ?? ""}
-              title={provider?.runtimePaths?.homePath}
+              value={home}
+              title={home || undefined}
               placeholder="Unavailable"
               disabled
             />
@@ -1199,8 +1204,8 @@ export function CodexManagedRuntimeFields({
           <div className="w-full sm:w-80">
             <Input
               aria-label="Codex shadow home path"
-              value={provider?.runtimePaths?.shadowHomePath ?? ""}
-              title={provider?.runtimePaths?.shadowHomePath ?? undefined}
+              value={shadow}
+              title={shadow || undefined}
               placeholder={provider?.runtimePaths ? "Not used" : "Unavailable"}
               disabled
             />

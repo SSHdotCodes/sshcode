@@ -18,7 +18,7 @@ const page = vi.hoisted(() => ({
   others: [] as unknown[],
   workflows: [] as unknown[],
   runs: [] as unknown[],
-  failure: null as unknown,
+  reply: null as unknown,
   hideNames: false,
   toast: vi.fn(),
   confirm: vi.fn(),
@@ -65,7 +65,7 @@ vi.mock("./useWorkflows", () => ({
   useWorkflowCommands: () => ({
     mutate: async (operation: unknown) => {
       page.mutate(operation);
-      if (page.failure) return page.failure;
+      if (page.reply) return page.reply;
       state.saves += 1;
       return state.saveWorks
         ? { ok: true }
@@ -78,7 +78,8 @@ vi.mock("./workflowModels", () => ({
 }));
 
 import { exampleWorkflow } from "./workflowExamples";
-import { unsavedDrawings, WorkflowDrawing } from "./workflowProposals";
+import { unsavedDrawings } from "./pendingWorkflows";
+import { WorkflowDrawing } from "./workflowProposals";
 import { WorkflowsPage } from "./WorkflowsPage";
 import { STATUS_DOT } from "./WorkflowStatus";
 
@@ -91,7 +92,7 @@ afterEach(() => {
   page.others = [];
   page.workflows = [];
   page.runs = [];
-  page.failure = null;
+  page.reply = null;
   page.hideNames = false;
   page.toast.mockReset();
   page.confirm.mockReset();
@@ -260,7 +261,7 @@ it("distinguishes a question from waiting on other agents and forgets a replaced
 
 it("says so when a run could not be cancelled", async () => {
   page.runs = [run({ status: "running", completedAt: null })];
-  page.failure = { ok: false, interrupted: false, issues: [], message: "The computer is away." };
+  page.reply = { ok: false, interrupted: false, issues: [], message: "The computer is away." };
   await withPage(async () => {
     const open = document.querySelector<HTMLElement>("[aria-label='Run actions']")!;
     await act(async () => open.click());
@@ -272,6 +273,9 @@ it("says so when a run could not be cancelled", async () => {
       type: "error",
       title: "Couldn't cancel the run",
       description: "The computer is away.",
+      data: {
+        whenNamesHidden: { title: "Couldn't cancel the run", description: "Error details hidden." },
+      },
     });
   });
 });
@@ -341,6 +345,20 @@ it("makes one workflow for a double click, and tries again after a save that fai
   } finally {
     await act(async () => root.unmount());
   }
+});
+
+it("does not leave the next page when a new workflow finishes saving", async () => {
+  const reply = deferred<{ ok: true }>();
+  page.reply = reply.promise;
+  await withPage(async () => {
+    const create = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "New workflow",
+    )!;
+    await act(async () => create.click());
+    expect(page.mutate).toHaveBeenCalledOnce();
+  });
+  await act(async () => reply.resolve({ ok: true }));
+  expect(openedRun).not.toHaveBeenCalled();
 });
 
 it("names the picture that opens a workflow", async () => {
@@ -554,7 +572,7 @@ it.each(["before", "after"])(
       changed: true,
     };
     const reply = deferred<typeof refusal>();
-    page.failure = reply.promise;
+    page.reply = reply.promise;
     await withPage(async (redraw) => {
       await chooseAction("Rename");
       await typeWorkflowName("My title");
@@ -663,3 +681,36 @@ it("marks an unsaved drawing on its computer until the save succeeds, keeping th
     drawing.forget();
   }
 });
+
+it.each(["New workflow", "Delete", "Cancel run"])(
+  "asks to check Workflows after an unanswered %s",
+  async (name) => {
+    page.workflows = [snapshot];
+    page.runs = [run({ status: "running", completedAt: null })];
+    page.reply = { ok: false, interrupted: true, issues: [], message: "No answer" };
+    page.confirm.mockResolvedValueOnce(true);
+    await withPage(async () => {
+      if (name === "Delete") await chooseAction(name);
+      else if (name === "New workflow") {
+        const button = [...document.querySelectorAll("button")].find(
+          (el) => el.textContent === name,
+        )!;
+        await act(async () => button.click());
+      } else {
+        const open = document.querySelector<HTMLElement>("[aria-label='Run actions']")!;
+        await act(async () => open.click());
+        const cancel = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((el) =>
+          el.textContent?.includes(name),
+        )!;
+        await act(async () => cancel.click());
+      }
+      expect(page.mutate).toHaveBeenCalledOnce();
+      expect(page.toast).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "warning",
+          description: expect.stringContaining("before trying again"),
+        }),
+      );
+    });
+  },
+);

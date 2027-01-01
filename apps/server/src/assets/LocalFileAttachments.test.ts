@@ -446,7 +446,7 @@ it.layer(layer)("LocalFileAttachments", (it) => {
         expect(copied.attachments).toHaveLength(7);
         yield* copied.discard;
 
-        // 2. Guest-shared / linked caller: own workspace and own attachment succeed, while loose and subfolder files in attachmentsDir are refused.
+        // 2. Linked caller: own workspace and own attachment succeed, while loose and subfolder files in attachmentsDir are refused.
         const sharedAllowed = yield* local.copyToThread({
           paths: [workspaceFile, childFile],
           workspaceRoot,

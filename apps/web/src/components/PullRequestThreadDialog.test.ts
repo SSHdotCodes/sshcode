@@ -264,6 +264,16 @@ describe("pull request worktree permissions", () => {
     expect(state.openChanges).toEqual([false]);
   });
 
+  it("warns if preparing a worktree may already have run setup", async () => {
+    state.interrupted = true;
+    state.canOperate = true;
+    await prepareAction("Worktree")();
+    expect(state.setupScripts).toBe(1);
+    expect(state.prepared).toEqual([]);
+    expect(state.openChanges).toEqual([]);
+    expect(visibleText(renderDialog())).toMatch(/check the worktree.*setup/i);
+  });
+
   it("keeps interrupted preparations quiet and preserves error reset behavior", async () => {
     state.interrupted = true;
     const before = visibleText(renderDialog());

@@ -171,6 +171,77 @@ for (const failure of ["handshake", "version", "preferences"]) {
     },
   );
 }
+/** Answers the hello with `answer`, or ends with `printed` on its error output. */
+const refusing = (answer: string | null, printed = "") =>
+  `#!/bin/sh\n${answer === null ? "" : `read -r msg;echo '${answer}';cat >/dev/null;`}cat >&2 <<'END'\n${printed}\nEND\nexit 1\n`;
+it.runIf(NodePath.sep === "/").each([
+  {
+    release: "speaks a newer protocol",
+    kind: "devin",
+    script: refusing('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}'),
+    reason: "It speaks another version of the protocol than SSHCode.",
+  },
+  {
+    release: "refuses the hello",
+    kind: "@openai/codex",
+    script: refusing('{"id":1,"error":{"code":-32600,"message":"clientInfo is too old"}}'),
+    reason: "It refused to start: clientInfo is too old",
+  },
+  {
+    release: "refuses the hello over Claude's protocol",
+    kind: "@anthropic-ai/claude-code",
+    script: refusing(
+      '{"type":"control_response","response":{"request_id":"check","subtype":"error","error":"Unknown request"}}',
+    ),
+    reason: "It refused to start: Unknown request",
+  },
+  {
+    release: "refuses the hello over Pi's protocol",
+    kind: "@earendil-works/pi-coding-agent",
+    script: refusing('{"type":"response","id":"check","command":"get_state","success":false}'),
+    reason: "It speaks another version of the protocol than SSHCode.",
+  },
+  {
+    release: "needs a newer Node",
+    kind: "devin",
+    script: refusing(
+      null,
+      `file:///x/cli.js:3\n\nError: This release needs Node.js 26.\n    at file:///x/cli.js:3:7\n\nNode.js v24.16.0`,
+    ),
+    reason: "It stopped while starting: Error: This release needs Node.js 26.",
+  },
+  {
+    release: "ends without a word",
+    kind: "devin",
+    script: refusing(null),
+    reason: "It stopped while starting.",
+  },
+] as const)(
+  "a release that $release is refused at once, for good and in plain words",
+  async ({ kind, script, reason }) => {
+    await installed(async (inst) => {
+      const receipt = await installRelease(
+        {
+          ...inst,
+          stage: async (folder) => {
+            const file = NodePath.join(folder, "tool");
+            await NodeFSP.writeFile(file, script, { mode: 0o700 });
+            return file;
+          },
+          check: async (file, _version, abort) => verifyStartup(kind, file, abort),
+        },
+        versionOne,
+        versionTwo,
+        unexpected,
+        signal(),
+      );
+      expect(receipt).toMatchObject({ phase: "failed", reason });
+      // Waiting can't help: it is not downloaded again each day.
+      expect(receipt.retryFetch).toBeUndefined();
+      await inst.check(inst.entry, versionOne, signal());
+    });
+  },
+);
 it.runIf(NodePath.sep === "/")(
   "recovers an interrupted activation and refuses to replace an external edit",
   async () => {
@@ -241,6 +312,84 @@ it
       const next = await installRelease(inst, versionTwo, "2.0.2", unexpected, signal());
       expect(next.phase).toBe("updated");
       expect((await undoUpdate(inst, next.id)).phase).toBe("undone");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")("Undo can replace a launcher whose new target is gone", async () => {
+  await installed(async (inst) => {
+    const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+    await NodeFSP.unlink(await NodeFSP.readlink(inst.entry));
+    expect((await undoUpdate(inst, done.id)).phase).toBe("undone");
+    await inst.check(inst.entry, versionOne, signal());
+  });
+});
+
+it.runIf(NodePath.sep === "/").each([false, true])(
+  "keeps a working launcher when Undo finds a missing dependency (restart: %s)",
+  async (restart) => {
+    await installed(async (inst) => {
+      const old = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const next = await installRelease(inst, versionTwo, "2.0.2", unexpected, signal());
+      const selected = await NodeFSP.readlink(inst.entry);
+      // The old launcher is intact, but a file it needs has gone.
+      const broken: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          if (version === versionTwo) throw new Error("Missing dependency");
+          await inst.check(file, version, abort);
+        },
+      };
+      expect((await lastUpdate(inst))?.id).toBe(next.id);
+      expect(selected).not.toContain(old.id);
+      if (restart) {
+        const stop = new AbortController();
+        const cut = {
+          ...inst,
+          check: async () => {
+            stop.abort();
+            throw new Error("stopped");
+          },
+        };
+        await expect(undoUpdate(cut, next.id, stop.signal)).rejects.toThrow("stopped");
+        await expect(recoverUpdate(broken)).rejects.toThrow("Missing dependency");
+      } else {
+        await expect(undoUpdate(broken, next.id)).rejects.toThrow("Missing dependency");
+      }
+      expect(await NodeFSP.readlink(inst.entry)).toBe(selected);
+      await inst.check(inst.entry, "2.0.2", signal());
+      expect(await lastUpdate(inst)).toBeUndefined();
+      const later = await installRelease(inst, "2.0.2", "2.0.3", unexpected, signal());
+      expect(later.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/").each(["Undo", "recovery"])(
+  "%s never announces a launcher replaced during verification",
+  async (action) => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      const replacement = NodePath.join(NodePath.dirname(inst.entry), "external");
+      await NodeFSP.writeFile(replacement, mockHarness("2.0.3"), { mode: 0o700 });
+      const changed: ProviderInstallation = {
+        ...inst,
+        check: async (file, version, abort) => {
+          await inst.check(file, version, abort);
+          await NodeFSP.rename(replacement, inst.entry);
+        },
+      };
+      if (action === "Undo") {
+        await expect(undoUpdate(changed, done.id)).rejects.toThrow();
+      } else {
+        await NodeFSP.writeFile(
+          NodePath.join(inst.root, "demo.json"),
+          JSON.stringify({ ...done, phase: "checking" }),
+        );
+        await expect(recoverUpdate(changed)).rejects.toThrow();
+      }
+      await inst.check(inst.entry, "2.0.3", signal());
+      expect(await recoverUpdate(inst)).toBeUndefined();
     });
   },
 );
@@ -621,6 +770,32 @@ it.runIf(NodePath.sep === "/")("keeps a regular launcher's inode intact for undo
 });
 
 it.runIf(NodePath.sep === "/")(
+  "does not reinstall an undone version when a later download fails and is withdrawn",
+  async () => {
+    await installed(async (inst) => {
+      const done = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      await undoUpdate(inst, done.id);
+      for (const version of ["2.0.2", "2.0.3"]) {
+        const offline = {
+          ...inst,
+          stage: async () => {
+            throw new Error("offline");
+          },
+        };
+        const failed = await installRelease(offline, versionOne, version, unexpected, signal());
+        const later = DateTime.makeUnsafe(failed.at).epochMilliseconds + 2 * 86_400_000;
+        const record = await lastUpdate(inst);
+        expect(skipRelease(record, versionTwo, later)).toBe(true);
+        expect(skipRelease(record, version, later)).toBe(false);
+        expect(skipRelease(record, "2.0.4", later)).toBe(false);
+      }
+      const manual = await installRelease(inst, versionOne, versionTwo, unexpected, signal());
+      expect(manual.phase).toBe("updated");
+    });
+  },
+);
+
+it.runIf(NodePath.sep === "/")(
   "retries a failed download after half an hour, then once a day, never in the same pass",
   async () => {
     await installed(async (inst) => {
@@ -635,6 +810,8 @@ it.runIf(NodePath.sep === "/")(
       const at = DateTime.makeUnsafe(first.at).epochMilliseconds;
       expect(skipRelease(first, versionTwo, at)).toBe(true);
       expect(skipRelease(first, versionTwo, at + 30 * 60_000)).toBe(false);
+      // A clock correction must not turn a brief retry into days without an update.
+      expect(skipRelease(first, versionTwo, at - 2 * 86_400_000)).toBe(false);
       const second = await installRelease(download, versionOne, versionTwo, unexpected, signal());
       expect(skipRelease(second, versionTwo, at + 60 * 60_000)).toBe(true);
       expect(skipRelease(second, versionTwo, at + 25 * 60 * 60_000)).toBe(false);
@@ -726,6 +903,8 @@ it.runIf(NodePath.sep === "/")(
 );
 
 it.runIf(NodePath.sep === "/").each([
+  ["devin", { error: { code: -32603, message: "Cannot find module ./auth.js" } }],
+  ["@openai/codex", { error: { code: -32000, message: "Failed to open credentials database" } }],
   ["devin", { result: { sessionId: "" } }],
   ["@openai/codex", { result: { thread: {} } }],
   ["@openai/codex", { error: { code: -32000, message: "Could not load database" } }],
@@ -757,6 +936,8 @@ it.runIf(NodePath.sep === "/")(
       for (const answer of [
         { result: { thread: { id: "new" } } },
         { error: { code: -32000, message: "Please sign in" } },
+        { error: { code: -32000, message: "Authentication required" } },
+        { error: { code: -32000, message: "Missing API key" } },
       ]) {
         await NodeFSP.writeFile(
           file,
@@ -812,7 +993,7 @@ it.runIf(NodePath.sep === "/")(
   async () => {
     await installed(async (inst) => {
       const cause =
-        "Steering patch 0001-steer.patch no longer applies (git exited with code 1: error: vibe/acp/agent.py: patch does not apply).";
+        "SSHCode's steering patch doesn't fit this release yet (packages/acp-server/src/session.ts changed).";
       const refused: ProviderInstallation = {
         ...inst,
         sourceChecks: () => [],

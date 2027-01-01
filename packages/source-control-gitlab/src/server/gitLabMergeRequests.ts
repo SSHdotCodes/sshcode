@@ -4,7 +4,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { PositiveInt, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { GitRefName, PositiveInt, TrimmedNonEmptyString } from "@t3tools/contracts";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 
 export interface NormalizedGitLabMergeRequestRecord {
@@ -43,8 +43,8 @@ const GitLabMergeRequestSchema = Schema.Struct({
   iid: PositiveInt,
   title: TrimmedNonEmptyString,
   web_url: TrimmedNonEmptyString,
-  source_branch: TrimmedNonEmptyString,
-  target_branch: TrimmedNonEmptyString,
+  source_branch: GitRefName,
+  target_branch: GitRefName,
   state: Schema.optional(Schema.NullOr(Schema.String)),
   draft: Schema.optional(Schema.Boolean),
   work_in_progress: Schema.optional(Schema.Boolean),

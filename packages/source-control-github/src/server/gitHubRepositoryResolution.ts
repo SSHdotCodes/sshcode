@@ -1,3 +1,4 @@
+import { trimAsciiWhitespace } from "@t3tools/contracts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 import {
   detectSourceControlProviderFromRemoteUrl,
@@ -165,9 +166,10 @@ export function parsePullRequestReference(
   | { readonly kind: "number"; readonly number: number }
   | { readonly kind: "url"; readonly locator: GitHubRepositoryLocator; readonly number: number }
   | { readonly kind: "branch"; readonly headSelector: string } {
-  const trimmed = reference.trim();
-  const numbered = /^#?([1-9]\d*)$/.exec(trimmed);
+  const headSelector = trimAsciiWhitespace(reference);
+  const numbered = /^#?([1-9]\d*)$/.exec(headSelector);
   if (numbered) return { kind: "number", number: Number(numbered[1]) };
+  const trimmed = reference.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const url = new URL(trimmed);
@@ -183,7 +185,7 @@ export function parsePullRequestReference(
       // Not a URL after all; read it as a branch.
     }
   }
-  return { kind: "branch", headSelector: trimmed };
+  return { kind: "branch", headSelector };
 }
 
 /**

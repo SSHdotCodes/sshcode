@@ -31,7 +31,13 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 
 const DEFAULT_ICON = "folder-code";
+const DEFAULT_EMOJI = "💻";
+const PRESET_EMOJIS = new Set(PROJECT_EMOJIS.map((option) => option.emoji));
 const isMonogramText = Schema.is(ProjectMonogramText);
+
+function customEmojiFor(current: ProjectIconOverride | null): string {
+  return current?.kind === "emoji" && !PRESET_EMOJIS.has(current.emoji) ? current.emoji : "";
+}
 
 function PickerIcon({ name }: { name: string }) {
   const icon = lucideIconByName(name);
@@ -69,9 +75,9 @@ export function ProjectIconPickerDialog({
   const [letters, setLetters] = useState(
     current?.kind === "monogram" ? current.text : automatic.monogram,
   );
-  const [emoji, setEmoji] = useState(current?.kind === "emoji" ? current.emoji : "💻");
+  const [emoji, setEmoji] = useState(current?.kind === "emoji" ? current.emoji : DEFAULT_EMOJI);
   const [query, setQuery] = useState("");
-  const [customEmoji, setCustomEmoji] = useState("");
+  const [customEmoji, setCustomEmoji] = useState(() => customEmojiFor(current));
   const previousOpenRef = useRef(false);
 
   useEffect(() => {
@@ -80,9 +86,9 @@ export function ProjectIconPickerDialog({
       setIconName(current?.kind === "lucide" ? current.name : DEFAULT_ICON);
       setColor(current && current.kind !== "emoji" ? current.color : automatic.color);
       setLetters(current?.kind === "monogram" ? current.text : automatic.monogram);
-      setEmoji(current?.kind === "emoji" ? current.emoji : "💻");
+      setEmoji(current?.kind === "emoji" ? current.emoji : DEFAULT_EMOJI);
       setQuery("");
-      setCustomEmoji("");
+      setCustomEmoji(customEmojiFor(current));
     }
     previousOpenRef.current = open;
   }, [current, open, automatic.color, automatic.monogram]);
@@ -91,8 +97,11 @@ export function ProjectIconPickerDialog({
   const selectedColorClassName = projectIconColorClassName(color);
   const monogram = letters.normalize("NFKC").trim().toUpperCase();
   const validMonogram = isMonogramText(monogram);
+  const invalidCustomEmoji = customEmoji.trim().length > 0 && firstEmoji(customEmoji) === null;
+  const saveDisabled =
+    (mode === "monogram" && !validMonogram) || (mode === "emoji" && invalidCustomEmoji);
   const save = () => {
-    if (mode === "monogram" && !validMonogram) return;
+    if (saveDisabled) return;
     onSelect(
       mode === "monogram"
         ? { kind: "monogram", text: monogram, color }
@@ -219,7 +228,10 @@ export function ProjectIconPickerDialog({
                         "flex aspect-square items-center justify-center rounded-md border border-transparent text-xl outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                         emoji === option.emoji && "border-border bg-accent",
                       )}
-                      onClick={() => setEmoji(option.emoji)}
+                      onClick={() => {
+                        setEmoji(option.emoji);
+                        setCustomEmoji("");
+                      }}
                     >
                       {option.emoji}
                     </button>
@@ -233,14 +245,26 @@ export function ProjectIconPickerDialog({
                 <Input
                   value={customEmoji}
                   aria-label="Custom emoji"
+                  aria-invalid={invalidCustomEmoji}
+                  aria-describedby={invalidCustomEmoji ? "project-custom-emoji-error" : undefined}
                   placeholder="Paste an emoji"
                   onChange={(event) => {
                     const value = event.currentTarget.value;
                     setCustomEmoji(value);
                     const nextEmoji = firstEmoji(value);
                     if (nextEmoji) setEmoji(nextEmoji);
+                    else if (!value.trim() && !PRESET_EMOJIS.has(emoji)) setEmoji(DEFAULT_EMOJI);
                   }}
                 />
+                {invalidCustomEmoji ? (
+                  <p
+                    id="project-custom-emoji-error"
+                    role="alert"
+                    className="mt-1.5 text-xs text-destructive"
+                  >
+                    Paste an emoji.
+                  </p>
+                ) : null}
               </div>
             </>
           )}
@@ -249,7 +273,7 @@ export function ProjectIconPickerDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={mode === "monogram" && !validMonogram}>
+          <Button onClick={save} disabled={saveDisabled}>
             Save icon
           </Button>
         </DialogFooter>

@@ -38,6 +38,7 @@ import {
   rehypeFileLocations,
   CHAT_MARKDOWN_REMARK_PLUGINS,
   CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
+  withLiteralBareMarkers,
 } from "./markdownPipeline.ts";
 
 // Inline wrappers (including Shiki token spans) must not split a search phrase.
@@ -122,6 +123,15 @@ export function fileLocationAlias(filePath: string, label: string) {
     : null;
 }
 
+function hasOnlyPlainCharacters(markdown: string) {
+  // Only underscores between letters or digits are guaranteed not to mark emphasis.
+  if (markdown.includes("_") && /(?:^|[^\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u.test(markdown))
+    return false;
+  // A log's process[123]: is neither a link nor a reference definition.
+  const text = markdown.includes("]:") ? markdown.replace(/[a-zA-Z0-9]\[\d+\]:/g, "") : markdown;
+  return !/[^\p{L}\p{N}_ \t\r\n.,!?:;'"()%-]/u.test(text);
+}
+
 /** Uses the renderer's Markdown transforms, without mounting folded/virtualized rows. */
 function markdownThreadFindText(
   markdown: string,
@@ -135,8 +145,8 @@ function markdownThreadFindText(
   // there cannot be markup, a list, an indented code block, a card or a skill chip.
   if (
     (userMessage || lineBreaks) &&
-    !/[^\p{L}\p{N} \r\n.,!?:;'"()%-]/u.test(markdown) &&
-    !/^(?: {4}| *-| *\d+[.)]| *::)/m.test(markdown)
+    hasOnlyPlainCharacters(markdown) &&
+    !/^(?: {4}| *(?:\t|-|\d+[.)]|::))/m.test(markdown)
   ) {
     const lines: string[] = [];
     let continuing = false;
@@ -285,7 +295,7 @@ export function searchableMessageSegments(
 ): readonly ThreadSearchSegment[] | null {
   if (message.role === "user") {
     const text = message.context ? message.text : upgradeLegacyContextMessage(message.text).text;
-    return markdownThreadFindText(text, true, cwd, skills);
+    return markdownThreadFindText(withLiteralBareMarkers(text), true, cwd, skills);
   }
   if (message.role !== "assistant") return null;
   return markdownThreadFindText(

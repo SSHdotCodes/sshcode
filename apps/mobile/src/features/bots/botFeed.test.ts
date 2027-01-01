@@ -67,26 +67,29 @@ const project = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
     item,
   }));
 
-// The user asks; the bot checks chats, answers, messages one, then shows a card.
-const turn = buildThreadFeed(
-  project([
-    {
-      ...base("ask", 0),
-      type: "user_message",
-      messageId: MessageId.make("ask"),
-      createdBy: "user",
-      creationSource: "mobile",
-      inputIntent: "turn_start",
-      text: "What's running right now?",
-      attachments: [],
-    },
-    tool("list", 1, "mcp__t3-code__t3_thread_list"),
-    tool("read-a", 2, "mcp__t3-code__t3_thread_read"),
-    tool("read-b", 3, "mcp__t3-code__t3_thread_read"),
-    say("answer", 4, "Two chats are running."),
-    tool("send", 5, "mcp__t3-code__t3_thread_send"),
-    tool("card", 6, "mcp__t3-code__show_card"),
-  ]),
+const ask: OrchestrationV2TurnItem = {
+  ...base("ask", 0),
+  type: "user_message",
+  messageId: MessageId.make("ask"),
+  createdBy: "user",
+  creationSource: "mobile",
+  inputIntent: "turn_start",
+  text: "What's running right now?",
+  attachments: [],
+};
+const checks = [
+  tool("list", 1, "mcp__t3-code__t3_thread_list"),
+  tool("read-a", 2, "mcp__t3-code__t3_thread_read"),
+  tool("read-b", 3, "mcp__t3-code__t3_thread_read"),
+  say("answer", 4, "Two chats are running."),
+];
+const card = tool("card", 6, "mcp__t3-code__show_card");
+
+// The user asks; the bot checks chats, answers, then shows a card.
+const turn = buildThreadFeed(project([ask, ...checks, card]));
+// Here it also messages a chat after its answer.
+const goesOn = buildThreadFeed(
+  project([ask, ...checks, tool("send", 5, "mcp__t3-code__t3_thread_send"), card]),
 );
 
 describe("bot chat timeline", () => {
@@ -122,11 +125,20 @@ describe("bot chat timeline", () => {
       true,
     );
     expect(rows.filter((row) => row.type === "run-fold")).toHaveLength(1);
-    expect(callIds(rows)).toEqual(["list", "read-a", "read-b", "send", "card"]);
+    expect(callIds(rows)).toEqual(["list", "read-a", "read-b", "card"]);
   });
 
-  it("keeps the normal chat rule: work after prose does not fold", () => {
-    const rows = deriveThreadFeedPresentation(turn, null, new Set());
+  it.each([false, true])("leaves work after an answer below it, as on the Mac (bot %s)", (bot) => {
+    const rows = deriveThreadFeedPresentation(
+      goesOn,
+      null,
+      new Set(),
+      new Set(),
+      null,
+      false,
+      undefined,
+      bot,
+    );
     expect(rows.some((row) => row.type === "run-fold")).toBe(false);
   });
 });

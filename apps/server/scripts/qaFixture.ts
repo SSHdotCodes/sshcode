@@ -28,6 +28,31 @@ function configuredQaModels(raw: string | undefined) {
 
 export const QA_MODELS = configuredQaModels(process.env.T3_QA_MODELS);
 
+// Stop can arrive before the agent starts. Its first prompt then includes the
+// stopped turn as history. Only the new message should run fixture commands.
+// After a restart the cut request can come once more, with the words to go on. Real agents go on
+// with it; here a command of that request has run its course, or "qa:hold" would hold for good.
+export function qaActionPrompt(prompt: AcpSchema.PromptRequest["prompt"]) {
+  const marker = "\n\nUser message:\n";
+  return prompt.map((part) => {
+    if (part.type !== "text" || typeof part.text !== "string") return part;
+    const repeated = part.text.search(
+      /^(?:This request may not have reached you|The saved chat lacks this request)\./mu,
+    );
+    const goOn = part.text.lastIndexOf("SSHCode restarted and cut your last turn short.");
+    if (repeated >= 0 && goOn > repeated)
+      return { ...part, text: part.text.slice(0, repeated) + part.text.slice(goOn) };
+    const context = part.text.indexOf("Context handoff (");
+    if (context < 0) return part;
+    const message = part.text.lastIndexOf(marker);
+    if (message < context) return part;
+    return {
+      ...part,
+      text: part.text.slice(0, context) + part.text.slice(message + marker.length),
+    };
+  });
+}
+
 /** Ordinary ACP descriptors, available only to the sandbox's local mock command. */
 export function qaConfigOptions(state: {
   model: string;

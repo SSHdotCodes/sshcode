@@ -179,6 +179,17 @@ describe("registry usage composition", () => {
       expect(yield* kimi.directories(instance("kimi", "two"))).toEqual([
         { dir: "/sandbox/kimi-two/sessions", fileName: "wire.jsonl" },
       ]);
+      // The new registry entry always runs Kimi Code, even with a legacy home in the environment.
+      const modern = instance("kimi-code");
+      expect(yield* kimi.directories(modern)).toEqual([
+        { dir: "/sandbox/.kimi-code/sessions", fileName: "wire.jsonl" },
+      ]);
+      expect(
+        yield* kimi.directories({
+          ...modern,
+          environment: { ...modern.environment, KIMI_CODE_HOME: "~/code-profile" },
+        }),
+      ).toEqual([{ dir: "/sandbox/code-profile/sessions", fileName: "wire.jsonl" }]);
       const kimiHomes = (environment: NodeJS.ProcessEnv) =>
         kimi
           .directories({ ...instance("kimi"), environment })

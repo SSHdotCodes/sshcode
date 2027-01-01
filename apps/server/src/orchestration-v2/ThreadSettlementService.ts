@@ -33,6 +33,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { forkParked, forkParkedChore } from "../serverActivation.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as ClaudeTimers from "./ClaudeTimers.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { pullRequestMatchesProject } from "./ThreadPullRequestService.ts";
@@ -182,6 +183,8 @@ export function resolveAutoSettlementAt(input: {
   readonly autoSettleAfterDays: number | null;
   readonly autoSettleOnMerge: boolean;
   readonly autoSettleKeepPullRequests?: boolean;
+  /** Claude said that it goes on here later. Settling would call that off. */
+  readonly goesOnLater?: boolean;
 }): DateTime.Utc | null {
   const { thread } = input;
   let pullRequest = input.pullRequest;
@@ -227,6 +230,7 @@ export function resolveAutoSettlementAt(input: {
     thread.linkedPullRequest != null ||
     thread.branchPullRequest != null;
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
+  if (input.goesOnLater === true) return null;
   if (input.autoSettleAfterDays === null || activityAtMs === null) return null;
   // A passed wake timer restarts inactivity. An earlier wake can only delay settlement.
   const snoozedUntilMs = toMillis(thread.snoozedUntil);
@@ -302,6 +306,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const terminals = yield* TerminalManager.TerminalManager;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+  const claudeTimers = yield* ClaudeTimers.ClaudeTimers;
   // Settling a settled thread re-emits thread.settled with the same settledAt,
   // so this keeps the settle action to one run per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
@@ -325,6 +330,7 @@ export const make = Effect.gen(function* () {
     // sweep on a possibly stale cached answer.
     const candidates = threads.filter((thread) => isAutoSettlementCandidate(thread, nowMs));
 
+    const timers = claudeTimers.all();
     const settleThread = Effect.fn("ThreadSettlementServiceV2.settleThread")(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         // A dispatch can finish synchronously and start the next one before sockets get a turn.
@@ -342,6 +348,7 @@ export const make = Effect.gen(function* () {
           autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
           autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
           autoSettleKeepPullRequests: currentSettings.sidebarAutoSettleKeepPullRequests,
+          goesOnLater: timers[thread.id] !== undefined,
         });
         if (settledAt === null) return thread;
         const uuid = yield* crypto.randomUUIDv4();
@@ -382,6 +389,7 @@ export const make = Effect.gen(function* () {
           autoSettleAfterDays: projectSettings.sidebarAutoSettleAfterDays,
           autoSettleOnMerge: projectSettings.sidebarAutoSettleOnMerge,
           autoSettleKeepPullRequests: projectSettings.sidebarAutoSettleKeepPullRequests,
+          goesOnLater: timers[thread.id] !== undefined,
         });
         return settledAt === null ? Effect.succeed(thread) : settleThread(thread, null);
       },
@@ -481,6 +489,7 @@ export const make = Effect.gen(function* () {
             autoSettleAfterDays: settings.sidebarAutoSettleAfterDays,
             autoSettleOnMerge: settings.sidebarAutoSettleOnMerge,
             autoSettleKeepPullRequests: settings.sidebarAutoSettleKeepPullRequests,
+            goesOnLater: timers[thread.id] !== undefined,
           }) !== null
         );
       });
@@ -625,7 +634,9 @@ export const make = Effect.gen(function* () {
       if (settledAtMs === null || settleActionRunAt.get(threadId) === settledAtMs) return;
       const worktreeFolder = path.resolve(worktreePath);
       const isChat = ({ lineage }: typeof thread) => lineage.relationshipToParent !== "subagent";
-      const sharing = (yield* projections.getThreadWorktreePaths()).filter(
+      const sharing = (yield* projections.getThreadWorktreePaths({
+        protectProjectId: thread.projectId,
+      })).filter(
         (other) =>
           other.threadId !== threadId && path.resolve(other.worktreePath) === worktreeFolder,
       );

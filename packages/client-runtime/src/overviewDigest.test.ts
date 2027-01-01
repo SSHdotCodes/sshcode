@@ -14,6 +14,7 @@ import {
   compactOverviewDigest,
   overviewDigest,
   overviewSections,
+  overviewListRows,
   overviewDigestByEnvironment,
   overviewSummaryPlainText,
 } from "./overviewDigest.ts";
@@ -283,6 +284,31 @@ describe("overviewDigest", () => {
     }
     const settled = { ...lead, settledOverride: "settled" as const, settledAt: ago(1) };
     expect(overviewDigest([settled], since, now).working).toEqual([]);
+  });
+
+  it("counts a quiet agent as working without adding to the requests", () => {
+    const digest = overviewDigestByEnvironment(
+      [
+        {
+          environmentId: EnvironmentId.make("desk"),
+          source: chat("silent", {
+            status: "running",
+            activeRunId: runId,
+            latestRunStartedAt: ago(90),
+            updatedAt: ago(45),
+          }),
+        },
+      ],
+      [],
+      since,
+      now,
+    );
+    const rows = overviewListRows(digest);
+    expect(rows.working).toMatchObject([
+      { kind: "no-progress", detail: "No new output for 45 min" },
+    ]);
+    expect(rows.stuck).toEqual([]);
+    expect(overviewSections(digest, 1).map((section) => section.count)).toEqual([1, 1, 0]);
   });
 
   it("does not call a chat stuck for the time its computer was away", () => {

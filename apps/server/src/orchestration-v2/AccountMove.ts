@@ -1,7 +1,12 @@
 import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
 import {
+  EventId,
+  MOVE_NOTICE_PREFIX,
+  TurnItemId,
+  type ThreadId,
   isOrchestrationV2WorkActive,
   isProviderAvailable,
+  resolveProjectProviderInstanceEnabled,
   type ModelSelection,
   type CommandId,
   type OrchestrationV2DomainEvent,
@@ -172,6 +177,41 @@ export function moveQueue(
 
 export const ACCOUNT_MOVE_COMMAND_WAIT_MS = 15 * 60_000;
 type PendingMove = NonNullable<OrchestrationV2AppThread["pendingAccountMove"]>;
+
+/** Tell the chat why a pending account switch was called off. */
+export function accountMoveCalledOff(
+  move: PendingMove,
+  threadId: ThreadId,
+  reason: string,
+  now: DateTime.Utc,
+): OrchestrationV2DomainEvent {
+  const id = TurnItemId.make(`${MOVE_NOTICE_PREFIX}account:${move.requestId}`);
+  return {
+    id: EventId.make(`notice:${id}`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id,
+      threadId,
+      type: "system_notice",
+      message: `Did not switch to ${move.accountName}. ${reason}`,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      // Placed after the chat's latest turn when stored.
+      ordinal: 0,
+      status: "completed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    },
+  };
+}
 
 export function accountMoveHasDeadline(move: PendingMove | undefined): boolean {
   return move?.waitingForCommand === true || move?.waitingForAgentWake === true;
@@ -756,5 +796,33 @@ export const makeAccountMove = Effect.gen(function* () {
       clearsUsageLimit: failure?.class === "usage_limit",
     };
   });
-  return { prepare, displayName };
+  /** Why the account of a move that waits cannot take the chat any more, as the chat says it. */
+  const lostAccount = Effect.fn("AccountMove.lostAccount")(function* (
+    thread: OrchestrationV2AppThread,
+    { accountName, modelSelection }: PendingMove,
+  ) {
+    const { instanceId, model } = modelSelection;
+    const policy = yield* settings.getProviderPolicy.pipe(Effect.orDie);
+    if (
+      !resolveProjectProviderInstanceEnabled(policy, thread.projectId, instanceId) ||
+      Option.isNone(yield* Effect.option(adapters.get(instanceId)))
+    )
+      return `${accountName} was turned off or removed.`;
+    const provider = Option.isNone(registry)
+      ? undefined
+      : (yield* registry.value.getProviders).find((entry) => entry.instanceId === instanceId);
+    // The initial snapshot says "not installed" until the first probe answers.
+    if (
+      provider?.refreshing &&
+      provider.enabled &&
+      !provider.installed &&
+      provider.status === "warning" &&
+      provider.auth.status === "unknown"
+    )
+      return accountLimit(provider, model, yield* Clock.currentTimeMillis);
+    return (
+      (provider && destinationBlocker(provider, model, yield* Clock.currentTimeMillis)) || undefined
+    );
+  });
+  return { prepare, displayName, lostAccount };
 });

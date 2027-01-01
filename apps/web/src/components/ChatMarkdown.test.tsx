@@ -15,7 +15,7 @@ import { MarkdownFindContext } from "./chat/markdownFindContext";
 import { act, useState, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { create, type ReactTestRenderer } from "react-test-renderer";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   chatMarkdownClipboardPayload,
@@ -936,6 +936,64 @@ describe("ChatMarkdown streaming", () => {
     },
   );
 
+  it("does not keep the check from a previous copy after the clipboard refuses a retry", async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Denied"));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.spyOn(toastManager, "add").mockReturnValue("copy-error");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const button = (label: string) =>
+      container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    try {
+      await act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} text={"```text\nExample\n```"} />),
+      );
+      await act(async () => button("Copy code")!.click());
+      await act(async () => button("Copied")!.click());
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(button("Copy code")).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("confirms a copy of code that grew while the clipboard took it", async () => {
+    let written = () => {};
+    const writeText = vi.fn(() => new Promise<void>((resolve) => (written = resolve)));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const render = (code: string) =>
+      act(async () =>
+        root.render(<ChatMarkdown cwd={undefined} isStreaming text={"```text\n" + code} />),
+      );
+    const button = (label: string) =>
+      container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+    try {
+      await render("first li");
+      await act(async () => button("Copy code")!.click());
+      await render("first line\nsecond");
+      await act(async () => written());
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("first li");
+      expect(button("Copied")).not.toBeNull();
+      await render("first line\nsecond line");
+      expect(button("Copied")).not.toBeNull();
+      await render("something else");
+      expect(button("Copied")).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("copies code on a page served over plain HTTP, which has no Clipboard API", async () => {
     vi.stubGlobal("navigator", {});
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -1021,6 +1079,7 @@ describe("ChatMarkdown streaming", () => {
       expect(codeBlock.props["data-wrap"]).toBe(String(!initialWrap));
       expect(mounted.root.findByProps({ "data-markdown-details": "" })).toBe(details);
       expect(details.props["data-markdown-details-open"]).toBe("true");
+      expect(codeButton(mounted, "Copied")).toBeDefined();
       await act(async () => {
         mounted.update(
           <ChatMarkdown
@@ -1030,11 +1089,12 @@ describe("ChatMarkdown streaming", () => {
           />,
         );
       });
-      const copyUpdated = codeButton(mounted, "Copied");
+      const copyUpdated = codeButton(mounted, "Copy code");
       await act(async () => {
         copyUpdated.onClick?.({} as Parameters<NonNullable<typeof copyUpdated.onClick>>[0]);
       });
       expect(writeText).toHaveBeenLastCalledWith("Updated code block");
+      expect(codeButton(mounted, "Copied")).toBeDefined();
       expect(highlight).toHaveBeenCalledTimes(2);
     } finally {
       await act(async () => renderer?.unmount());
@@ -1377,6 +1437,66 @@ describe("ChatMarkdown file option chips", () => {
     expect(nestedLinkText).toContain(
       "Bad :codex-file-citation{path=&quot;/tmp/project/report.xlsx&quot;}",
     );
+  });
+});
+
+describe("sent Markdown markers", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each(["1.", "2)", "-", "+", "*", "##", ">>>", "1.\r\n\r\n2)"])(
+    "shows a sent message made of bare markers %j and finds the same characters",
+    async (text) => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const host = document.createElement("div");
+      const root = createRoot(host);
+      try {
+        await act(async () =>
+          root.render(
+            <ChatMarkdown
+              text={text}
+              cwd={undefined}
+              lineBreaks
+              writtenListNumbers
+              parseRawHtml={false}
+            />,
+          ),
+        );
+        const expected = text.replace(/\s/g, "");
+        expect(host.textContent?.replace(/\s/g, "")).toBe(expected);
+        const segments = searchableMessageSegments({ role: "user", text, streaming: false });
+        expect(segments?.join("").replace(/\s/g, "")).toBe(expected);
+      } finally {
+        await act(async () => root.unmount());
+      }
+    },
+  );
+
+  it("keeps actual list, heading, rule and code markup in sent messages", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      for (const [text, selector] of [
+        ["1. first\n2.", "ol"],
+        ["# Title", "h1"],
+        ["---", "hr"],
+        ["    1.", "pre"],
+      ] as const) {
+        await act(async () =>
+          root.render(
+            <ChatMarkdown
+              text={text}
+              cwd={undefined}
+              lineBreaks
+              writtenListNumbers
+              parseRawHtml={false}
+            />,
+          ),
+        );
+        expect(host.querySelector(selector), text).toBeTruthy();
+      }
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 });
 
@@ -2840,6 +2960,31 @@ it("quotes a selection in a drawn formula and returns to the visible equation", 
     );
     selection.setBaseAndExtent(drawn, 1, source.querySelector("p")!.firstChild!, 0);
     expect(captureAssistantTextSelection(source, selection)?.selector.text).toBe("Speed x^2 + y^2");
+  } finally {
+    await act(async () => root.unmount());
+    source.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("leaves an equation out of a copy and quote ending just before its first glyph", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const source = document.body.appendChild(document.createElement("div"));
+  source.dataset.assistantCitationSource = "sample";
+  const root = createRoot(source);
+  try {
+    await Promise.all([import("remark-math"), import("./chat/MathTypeset")]);
+    await act(async () => root.render(<ChatMarkdown cwd="/sample" text="Before $x$ after" />));
+    const drawn = source.querySelector(".katex-html .mathnormal")!.firstChild!;
+    const paragraph = source.querySelector("p")!;
+    const selection = window.getSelection()!;
+    const last = paragraph.lastChild!;
+    selection.setBaseAndExtent(drawn, 1, last, last.textContent!.length);
+    expect.soft(chatMarkdownClipboardPayload(selection)?.text).toBe("after");
+    expect(captureAssistantTextSelection(source, selection)?.selector.text).toBe(" after");
+    selection.setBaseAndExtent(drawn, 0, paragraph.firstChild!, 0);
+    expect.soft(chatMarkdownClipboardPayload(selection)?.text).toBe("Before");
+    expect(captureAssistantTextSelection(source, selection)?.selector.text).toBe("Before ");
   } finally {
     await act(async () => root.unmount());
     source.remove();

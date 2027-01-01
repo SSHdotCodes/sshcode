@@ -78,7 +78,18 @@ const readonlyBrowserTool = <T extends Tool.Any>(tool: T): T =>
 const QaSandboxTool = Tool.make("qa_sandbox", {
   description:
     "Start/reuse an isolated copy of this checkout's app with fake models for SSHCode UI checks. Background tab; stop removes it; status lists yours (30m idle TTL).",
-  parameters: QaSandbox.QaSandboxInput,
+  parameters: QaSandbox.QaSandboxInput.check(
+    Schema.makeFilter(({ action, id, repositoryPath, seed }) => {
+      if (action === "start") return !id || "Start takes repositoryPath and seed only.";
+      // With no id, stop closes every sandbox owned by this thread.
+      if (action === "stop" && !id?.trim())
+        return (
+          (id === undefined && !repositoryPath && !seed) ||
+          "To stop one sandbox, send its id from status. Stop with no other field stops them all."
+        );
+      return true;
+    }),
+  ),
   success: Schema.Record(Schema.String, Schema.Unknown),
   failure: PreviewToolFailure,
   dependencies,

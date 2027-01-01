@@ -14,6 +14,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 /** The project's folder. */
 const added = vi.hoisted(() => vi.fn());
+const interrupt = vi.hoisted(() => vi.fn(() => false));
 const files = vi.hoisted(() => new Map<string, string>());
 
 vi.mock("../ChatMarkdown", () => ({ default: () => null }));
@@ -44,6 +45,7 @@ vi.mock("~/state/use-atom-command", () => ({
           Cause.fail(new ProjectWriteFileError({ ...input, failure: "file_changed" })),
         );
       files.set(input.relativePath, input.contents);
+      if (interrupt()) return AsyncResult.failure(Cause.interrupt());
       return AsyncResult.success({ relativePath: input.relativePath });
     },
 }));
@@ -97,6 +99,13 @@ it("asks before a saved plan replaces a file in the project", async () => {
   expect(files.get(name!)).toContain("my own notes");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("already a file");
   expect(document.activeElement).toBe(path());
+  const replace = () =>
+    [...document.querySelectorAll("button")].find((each) => each.textContent === "Replace")!;
+  // A fast answer changes Save into Replace under the second click.
+  await act(async () => {
+    replace().dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+  });
+  expect(files.get(name!)).toContain("my own notes");
   await enter();
   expect(files.get(name!)).toContain("my own notes");
 
@@ -116,8 +125,6 @@ it("asks before a saved plan replaces a file in the project", async () => {
   path().dispatchEvent(copy);
   expect(setData).toHaveBeenCalledWith("text/plain", name);
   // Nobody can agree to replace a file they cannot see.
-  const replace = () =>
-    [...document.querySelectorAll("button")].find((each) => each.textContent === "Replace")!;
   expect(replace().disabled).toBe(true);
   expect(document.querySelector('[role="alert"]')?.textContent).toContain(
     "Turn off screen recording privacy",
@@ -146,5 +153,18 @@ it("asks before a saved plan replaces a file in the project", async () => {
   await enter();
   expect(files.get(name!)).toContain("Second idea");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("already a file");
+  interrupt.mockReturnValueOnce(true);
+  added.mockClear();
+  await press("Replace");
+  expect(files.get(name!)).toContain("Third idea");
+  expect(added.mock.calls.map(([notice]) => notice)).toMatchObject([
+    { type: "warning", description: expect.stringMatching(/check the file/i) },
+  ]);
+  // The first write may have arrived. A retry needs fresh permission to overwrite later edits.
+  files.set(name!, "New notes");
+  expect(path().value).toBe(name);
+  await press("Save");
+  expect(files.get(name!)).toBe("New notes");
+  expect(replace()).toBeDefined();
   await act(async () => root.unmount());
 });

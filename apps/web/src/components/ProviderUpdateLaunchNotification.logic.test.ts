@@ -18,6 +18,7 @@ import {
   environmentGroupsWithUpdates,
   firstFailedProviderUpdateMessage,
   firstRejectedProviderUpdateMessage,
+  getProviderUpdateName,
   getProviderUpdateInitialToastView,
   getProviderUpdateProgressToastView,
   getProviderUpdateRejectedToastView,
@@ -553,6 +554,32 @@ describe("provider update launch notification logic", () => {
     });
   });
 
+  it("says an undone update was restored, not updated", () => {
+    const undone = (id: string) =>
+      provider({
+        driver: driver("codex"),
+        instanceId: instanceId(id),
+        version: "1.0.0",
+        updateState: {
+          status: "succeeded",
+          startedAt: null,
+          finishedAt: checkedAt,
+          message: "Restored Codex 1.0.0",
+          output: null,
+          previousVersion: "1.0.0",
+        },
+      });
+    const options = { visibleAfterIso: sessionStartedAt };
+    expect(getProviderUpdateSidebarPillView([undone("codex")], options)).toMatchObject({
+      tone: "success",
+      title: "Codex restored: v1.0.0",
+      description: "New sessions will use the restored version.",
+    });
+    expect(
+      getProviderUpdateSidebarPillView([undone("codex"), undone("codex_work")], options),
+    ).toMatchObject({ title: "2 providers restored" });
+  });
+
   it("keeps unchanged sidebar pill states dismissible", () => {
     const view = getProviderUpdateSidebarPillView(
       [
@@ -1079,6 +1106,7 @@ describe("getProviderUpdateRunToastView", () => {
   ) => ({
     environmentId: EnvironmentId.make(machineLabel),
     machineLabel,
+    providerName: getProviderUpdateName({ driver: driver(providerDriver) }),
     driver: driver(providerDriver),
     instanceId: instanceId(providerDriver),
     result,

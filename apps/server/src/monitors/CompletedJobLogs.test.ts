@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "vite-plus/test";
 
 import {
@@ -38,6 +39,7 @@ it("expires delivered job directories by age and keeps pending or recoverable lo
     const invalid = await job("unknown", "not an exit code");
     const now = Date.now();
     await markJobLogDelivered(delivered.logPath, now - 8 * 86_400_000);
+    await NodeFSP.writeFile(NodePath.join(delivered.directory, ".DS_Store"), "Finder was here");
     await markJobLogDelivered(recoverable.logPath, now - 8 * 86_400_000);
     const before = await NodeFSP.readFile(recoverable.logPath);
     const protectedDirectories = new Set([
@@ -149,6 +151,49 @@ it("forgets a request key after a month, and nothing else beside it", async () =
     }
     await sweepJobRequests(root, now);
     expect((await NodeFSP.readdir(root)).sort()).toEqual(["b".repeat(64), "notes.txt"]);
+  } finally {
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
+  "goes on past a job it cannot read, and says which one that was",
+  async () => {
+    const { root, job } = await temporaryJobs();
+    const broken = await job();
+    try {
+      const now = Date.now();
+      const readOnly = await job();
+      const old = await job();
+      for (const { logPath } of [broken, readOnly, old])
+        await markJobLogDelivered(logPath, now - 8 * 86_400_000);
+      await NodeFSP.chmod(broken.directory, 0o000);
+      await NodeFSP.chmod(readOnly.directory, 0o555);
+
+      const result = await sweepCompletedJobLogs({ root, now, isProtected: () => false });
+
+      expect(result.removed).toBe(2);
+      expect(result.failures.map(({ path }) => path)).toEqual([broken.directory]);
+      expect(await NodeFSP.readdir(root)).toEqual([NodePath.basename(broken.directory)]);
+    } finally {
+      await NodeFSP.chmod(broken.directory, 0o700);
+      await NodeFSP.rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("does not expire files through a linked job request directory", async () => {
+  const { root } = await temporaryJobs();
+  try {
+    const real = NodePath.join(root, "project");
+    const requests = NodePath.join(root, "job-requests");
+    const file = NodePath.join(real, "a".repeat(64));
+    await NodeFSP.mkdir(real);
+    await NodeFSP.writeFile(file, "mine");
+    await NodeFSP.utimes(file, 1, 1);
+    await NodeFSP.symlink(real, requests, "junction");
+    await sweepJobRequests(requests, Date.now());
+    expect(await NodeFSP.readFile(file, "utf8")).toBe("mine");
   } finally {
     await NodeFSP.rm(root, { recursive: true, force: true });
   }

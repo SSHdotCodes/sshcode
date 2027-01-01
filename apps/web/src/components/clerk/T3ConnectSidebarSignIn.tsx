@@ -1,9 +1,8 @@
 import { ClerkFailed, UserButton, useAuth } from "@clerk/react";
 import { LogInIcon } from "lucide-react";
-import { useState } from "react";
 
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
-import { formatConnectionTime } from "../settings/settingsTime";
+import { useFirstSeenTime } from "../settings/settingsTime";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { T3_CONNECT_ACCOUNT_PAGES } from "./T3ConnectAccountPages";
 import { useT3ConnectAuthPrompt } from "./useT3ConnectAuthPrompt";
@@ -49,7 +48,7 @@ function ConfiguredT3ConnectSidebarAvatar() {
 }
 
 function SignInUnavailable() {
-  const [noticedAt] = useState(() => formatConnectionTime(Date.now()));
+  const noticedAt = useFirstSeenTime();
   return (
     <div role="status" className="px-2 py-1 text-xs text-sidebar-muted-foreground">
       <p className="font-medium text-sidebar-foreground">Can't load T3 Connect sign-in</p>

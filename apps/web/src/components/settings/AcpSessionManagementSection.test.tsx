@@ -1,3 +1,6 @@
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
+import { toastManager } from "../ui/toast";
 import { isValidElement, type ReactElement } from "react";
 import {
   EnvironmentId,
@@ -451,3 +454,34 @@ it("rechecks task access after confirming deletion", async () => {
   await flushPromises();
   expect(commands.delete).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["List sessions", "Import", "import"],
+  ["List sessions", "Delete", "delete"],
+  ["List providers", "Save", "setProvider"],
+  ["List providers", "Disable", "disableProvider"],
+  [null, "Sign out", "logout"],
+] as const)(
+  "warns about an unanswered change in the cached ACP list (%s, %s)",
+  async (list, action, command) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    commands[command].mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    const click = async (label: string) => {
+      (findByLabel(render(), label).props.onClick as () => void)();
+      await flushPromises();
+    };
+    try {
+      if (list) await click(list);
+      await click(action);
+      expect(commands[command]).toHaveBeenCalledOnce();
+      expect(add).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "warning",
+          description: expect.stringMatching(/before trying again/i),
+        }),
+      );
+    } finally {
+      add.mockRestore();
+    }
+  },
+);

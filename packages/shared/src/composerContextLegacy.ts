@@ -82,6 +82,14 @@ function inlineTerminalLabel(record: TerminalContextRecord): string {
   return `@${slug}:${range}`;
 }
 
+function isEmbeddedOnLeft(text: string, index: number): boolean {
+  if (index === 0) return false;
+  // Electron 44 can miss a surrogate pair in a Unicode class anchored at the end
+  // of a string. Test just the preceding code point, without the end anchor.
+  const width = (text.codePointAt(index - 2) ?? 0) > 0xffff ? 2 : 1;
+  return /[\p{L}\p{N}\p{M}_@.-]/u.test(text.slice(index - width, index));
+}
+
 function legacyId(kind: string, index: number): ComposerContextId {
   return `legacy_${kind}_${index}` as ComposerContextId;
 }
@@ -422,7 +430,7 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
     let at = body.indexOf(label);
     while (
       at !== -1 &&
-      (/[\p{L}\p{N}\p{M}_@.-]$/u.test(body.slice(0, at)) ||
+      (isEmbeddedOnLeft(body, at) ||
         /^(?:[\p{L}\p{N}\p{M}_-]|[.@]+[\p{L}\p{N}\p{M}_-])/u.test(body.slice(at + label.length)))
     ) {
       at = body.indexOf(label, at + 1);

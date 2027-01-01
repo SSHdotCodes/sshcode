@@ -192,6 +192,12 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
+it("answering a question advertises only the sequence, without chat undo fields", () => {
+  const tool = ThreadToolkit.tools.t3_pending_request_respond;
+  const schema = Tool.getJsonSchemaFromSchema(tool.successSchema);
+  expect(Object.keys(schema.properties ?? {})).toEqual(["sequence"]);
+});
+
 it.effect("checks capability through the production registration", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1091,6 +1097,68 @@ it.effect("discovers workflow stop targets and requires orchestration capability
   );
 });
 
+it.effect("an accepted attachment send with a lost reply never advises a second send", () => {
+  const attachment = ChatImageAttachment.make({
+    type: "image",
+    id: "owned-image",
+    name: "a.png",
+    mimeType: "image/png",
+    sizeBytes: 12,
+  });
+  const shell = McpToolAccessTestkit.liveThreadShell(threadId);
+  const sent: CommandId[] = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({
+        name: "t3_thread_send_attachments",
+        arguments: { threadId, attachments: [attachment] },
+      })
+      .pipe(
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          clientScope("full-access"),
+        ),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(sent).toHaveLength(1);
+    expect(declaredFailure(result).message).toContain("accepted");
+    expect(declaredFailure(result).message).toContain("t3_thread_read");
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAttachmentToolkit.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(shell),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                ...McpToolAccessTestkit.idleThreadProjection(shell),
+                messages: [{ attachments: [attachment] } as never],
+              }),
+            sendToThread: ({ commandId, projectId, threadId }) => {
+              sent.push(commandId);
+              return Effect.fail(
+                new ThreadManagement.ThreadManagementProjectionLoadError({
+                  projectId,
+                  threadId,
+                  cause: "confirmation failed",
+                }),
+              );
+            },
+            hasReceipt: (id, options) =>
+              Effect.succeed(options?.acceptedOnly === true && sent.includes(id)),
+          }),
+        ),
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-send-" })),
+        Layer.provide(NodeServices.layer),
+        Layer.provide(NodeCrypto.layer),
+      ),
+    ),
+  );
+});
+
 it.effect("only the caller that prepared a pending upload can discard it", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
@@ -1129,6 +1197,22 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
       scope,
     );
 
+    // Removing the primary file can succeed while a partial upload remains locked.
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const pending = path.join(config.attachmentsDir, `${attachmentId}.png`);
+    const blocked = `${pending}.upload.part`;
+    yield* fs.writeFileString(pending, "shot");
+    yield* fs.makeDirectory(blocked);
+    yield* fs.writeFileString(path.join(blocked, "busy"), "busy");
+    const partial = yield* call("t3_attachment_discard", { attachmentId }, scope);
+    expect(yield* fs.exists(pending)).toBe(false);
+    expect(yield* fs.exists(blocked)).toBe(true);
+    expect(declaredFailure(partial)).toMatchObject({ code: "orchestration_error" });
+    yield* fs.remove(blocked, { recursive: true });
+    yield* fs.writeFileString(blocked, "part");
+
     // A new provider session of the same thread still owns the upload.
     const discarded = yield* call(
       "t3_attachment_discard",
@@ -1136,14 +1220,32 @@ it.effect("only the caller that prepared a pending upload can discard it", () =>
       { ...scope, requestNamespace: "mcp-core-session-2" },
     );
     expect(discarded.isError).toBe(false);
+    expect(yield* fs.exists(blocked)).toBe(false);
+
+    // Discarding an upload cancelled before any file or attachmentsDir existed still succeeds.
+    const preparedNeverUploaded = yield* call(
+      "t3_attachment_prepare_upload",
+      { upload: { name: "cancelled.png", mimeType: "image/png", sizeBytes: 4 } },
+      scope,
+    );
+    const { attachmentId: cancelledId } = preparedNeverUploaded.structuredContent as {
+      readonly attachmentId: string;
+    };
+    yield* fs.remove(config.attachmentsDir, { recursive: true });
+    const discardedMissingDir = yield* call(
+      "t3_attachment_discard",
+      { attachmentId: cancelledId },
+      scope,
+    );
+    expect(discardedMissingDir.isError).toBe(false);
   }).pipe(
     Effect.provide(
       McpHttpServer.layerAttachmentToolkit.pipe(
         Layer.provideMerge(McpServer.McpServer.layer),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(ServerSecretStore.layer),
-        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
-        Layer.provide(NodeServices.layer),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-attachment-" })),
+        Layer.provideMerge(NodeServices.layer),
       ),
     ),
   ),

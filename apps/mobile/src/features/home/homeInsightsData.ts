@@ -116,8 +116,10 @@ export function buildHomeInsights(
     if (seen.has(key) || !Number.isFinite(instant)) continue;
     seen.add(key);
     const day = localDayOrdinal(instant);
-    if (day > today || day < earliest) continue;
+    if (day > today) continue;
     counts.set(day, (counts.get(day) ?? 0) + 1);
+    // A streak can begin before the chart. Only the visible days need a harness mix.
+    if (day < earliest) continue;
     const harness = harnessOf(thread);
     let mix = mixes.get(day);
     if (!mix) {
@@ -154,8 +156,7 @@ export function buildHomeInsights(
   };
   const elapsed = today - monthStart;
   let streak = 0;
-  for (let day = (counts.get(today) ?? 0) > 0 ? today : today - 1; day >= earliest; day--) {
-    if ((counts.get(day) ?? 0) === 0) break;
+  for (let day = counts.has(today) ? today : today - 1; counts.has(day); day--) {
     streak++;
   }
   const runningTotals = (from: number, length: number) => {

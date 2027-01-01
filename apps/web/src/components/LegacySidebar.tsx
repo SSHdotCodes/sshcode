@@ -117,6 +117,7 @@ import { isElectron } from "../env";
 import { useTerminalFocus } from "../hooks/useTerminalFocus";
 import { useOpenPrLink } from "../lib/openPullRequestLink";
 import { settleRemovedProjectDrafts } from "../lib/settleRemovedProjectDrafts";
+import { resolveRenameCommit } from "../lib/renameCommit";
 import { renameOrOfferAgain } from "../lib/renameFailedToast";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isMacPlatform } from "../lib/utils";
@@ -1433,6 +1434,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     SidebarProjectGroupingMode | "inherit"
   >("inherit");
   const renamingCommittedRef = useRef(false);
+  const renameStartTitleRef = useRef("");
   const renamingInputRef = useRef<HTMLInputElement | null>(null);
   const confirmArchiveButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const memberProjectByScopedKey = useMemo(
@@ -2335,6 +2337,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     if (!threadRef || !checkTaskPermission(threadRef.environmentId)) return;
     setRenamingThreadKey(threadKey);
     setRenamingTitle(title);
+    renameStartTitleRef.current = title;
     renamingCommittedRef.current = false;
   }, []);
 
@@ -2349,8 +2352,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         });
       };
 
-      const trimmed = newTitle.trim();
-      if (trimmed.length === 0) {
+      const startTitle = renameStartTitleRef.current;
+      const resolution = resolveRenameCommit({ title: newTitle, originalTitle, startTitle });
+      if (resolution.action === "reject-empty") {
         toastManager.add({
           type: "warning",
           title: "Chat title cannot be empty",
@@ -2358,16 +2362,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         finishRename();
         return;
       }
-      if (trimmed === originalTitle) {
+      if (resolution.action === "noop") {
         finishRename();
         return;
       }
-      await renameOrOfferAgain(() =>
-        updateThreadMetadata({
-          environmentId: threadRef.environmentId,
-          input: { threadId: threadRef.threadId, title: trimmed },
-        }),
-      );
+      await renameOrOfferAgain(updateThreadMetadata, {
+        environmentId: threadRef.environmentId,
+        input: { threadId: threadRef.threadId, title: resolution.title, expectedTitle: startTitle },
+      });
       finishRename();
     },
     [updateThreadMetadata],

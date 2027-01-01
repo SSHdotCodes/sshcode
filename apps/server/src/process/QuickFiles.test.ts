@@ -26,6 +26,92 @@ const layerQuick = QuickFiles.layerFileSystem.pipe(Layer.provide(NodeServices.la
 
 describe("QuickFiles", () => {
   const makeTempDir = useTempDirs();
+  // Two length-prefixed records followed by the single byte in the archived file "ab".
+  const archive = Buffer.concat([
+    Buffer.from(new Uint32Array([4, 48, 44, 40]).buffer),
+    Buffer.from('{"files":{"ab":{"size":1,"offset":"0"}}}x'),
+  ]);
+
+  it.effect("sees the actual archive before, during and after a download", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = NodeFS.realpathSync(makeTempDir("disk-archive-"));
+      const file = `${root}/app.asar`;
+      expect(yield* fs.exists(file)).toBe(false);
+      for (const bytes of [archive.subarray(0, 4), archive]) {
+        NodeFS.writeFileSync(`${root}/download`, bytes);
+        NodeFS.renameSync(`${root}/download`, file);
+        expect(yield* fs.exists(file)).toBe(true);
+        expect(yield* fs.realPath(file)).toBe(file);
+        const stat = yield* fs.stat(file);
+        expect([stat.type, Number(stat.size)]).toEqual(["File", bytes.length]);
+      }
+      NodeFS.unlinkSync(file);
+      expect(yield* fs.exists(file)).toBe(false);
+    }).pipe(Effect.provide(layerQuick)),
+  );
+
+  it.effect.each(["app.asar", "APP.ASAR", "Folder.Asar/"])(
+    "copies, saves and looks at %s as what it is on disk",
+    (name) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = NodeFS.realpathSync(makeTempDir("disk-archive-names-"));
+        const at = `${root}/${name}`;
+        if (name.endsWith("/")) {
+          yield* fs.makeDirectory(at);
+          expect((yield* fs.stat(at)).type).toBe("Directory");
+        } else {
+          // What an attached file goes through on its way into a chat.
+          yield* fs.writeFile(`${root}/upload`, archive);
+          yield* fs.copyFile(`${root}/upload`, at);
+          yield* fs.copyFile(at, `${root}/back`);
+          expect(Buffer.from(yield* fs.readFile(`${root}/back`))).toEqual(archive);
+          yield* fs.writeFileString(at, "text");
+          expect(yield* fs.readFileString(at)).toBe("text");
+          expect((yield* fs.stat(at)).type).toBe("File");
+        }
+        expect(yield* fs.exists(at)).toBe(true);
+        expect(yield* fs.realPath(at)).toBe(at.replace(/\/$/, ""));
+        yield* fs.remove(at, { recursive: true });
+        expect(yield* fs.exists(at)).toBe(false);
+      }).pipe(Effect.provide(layerQuick)),
+  );
+
+  it.effect("lists only real paths in a project and reads all bytes of its archive", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const file = NodePath.join("build", "app.asar");
+      yield* fs.makeDirectory(`${root}/build`);
+      yield* fs.writeFile(`${root}/part`, archive);
+      yield* fs.rename(`${root}/part`, NodePath.join(root, file));
+      const names = yield* fs.readDirectory(root, { recursive: true });
+      expect(names.sort()).toEqual(["build", file]);
+      expect(Buffer.from(yield* fs.readFile(NodePath.join(root, file)))).toEqual(archive);
+    }).pipe(Effect.provide(layerQuick)),
+  );
+
+  it.effect("removes the whole transfer folder, including a nested archive", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = makeTempDir("transfer-");
+      const staged = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const dir = yield* fs.makeTempDirectoryScoped({ directory: root });
+          NodeFS.mkdirSync(`${dir}/tree`);
+          for (const name of ["tree/build.asar", "app.asar"]) {
+            NodeFS.writeFileSync(`${dir}/part`, archive);
+            NodeFS.renameSync(`${dir}/part`, `${dir}/${name}`);
+          }
+          yield* fs.remove(`${dir}/tree`, { recursive: true, force: true });
+          expect(NodeFS.readdirSync(dir)).toEqual(["app.asar"]);
+          return dir;
+        }),
+      );
+      expect(NodeFS.existsSync(staged)).toBe(false);
+    }).pipe(Effect.provide(layerQuick)),
+  );
 
   /** A folder with a file, links to things there and gone, a loop, and a folder inside. */
   const makeTree = () => {

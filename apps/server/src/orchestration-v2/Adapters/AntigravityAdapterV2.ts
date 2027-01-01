@@ -16,6 +16,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
@@ -493,6 +494,13 @@ export function makeAntigravityAcpAdapterFlavor(
                 return undefined;
               const step = yield* readOutcome(retired);
               if (step === undefined || step === "completed") return step;
+              if (step === "blank")
+                return makeProviderFailure({
+                  class: "provider_error",
+                  code: "EMPTY_RESPONSE",
+                  retryable: true,
+                  message: "Antigravity ended this turn without an answer. Try again.",
+                });
               return antigravityPromptStopFailure({
                 stopReason: "error",
                 error: { code: -32603, message: step.message },

@@ -41,6 +41,8 @@ import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { isBlank } from "../../repairToolInput.ts";
+import { toolInputAdvice } from "../../toolInputAdvice.ts";
 import {
   assertFullAccess,
   type Caller,
@@ -328,9 +330,32 @@ const runPreviewAct = (
         "Uploading local files through the preview browser requires full-access/default mode.",
       );
     }
+    // The shared schema includes fields for other actions. Dropping a target
+    // here could send text or a key to whatever happens to have focus.
+    const fields = PreviewAutomationActInputs[action].fields;
+    const extra = Object.entries(input).find(
+      ([key, value]) => !Object.hasOwn(fields, key) && !isBlank(value),
+    )?.[0];
+    if (extra !== undefined)
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          action === "press"
+            ? "Press uses the focused element, so click the target first and send key with optional modifiers."
+            : action === "type"
+              ? "Type takes text and an optional locator or selector, so click first to target coordinates."
+              : `Remove ${extra} from ${action} or choose another action.`,
+      });
     const decoded = yield* decodeActInput[action](input).pipe(
       Effect.mapError(
-        (cause) => new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message }),
+        (cause) =>
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              cause.message === "Provide exactly one target."
+                ? "Send just one target (locator, selector, or both x and y)."
+                : toolInputAdvice("preview_act", cause.message),
+          }),
       ),
     );
     const { tabId, ...operationInput } = decoded;

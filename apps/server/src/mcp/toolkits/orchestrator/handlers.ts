@@ -1150,11 +1150,16 @@ const mergeHandlers = {
       if (typeof taskId === "string") {
         return yield* merge.merge(scope, { taskId, message }, yield* read(taskId));
       }
-      const tasks = yield* Effect.forEach([...new Set(taskId)], (id) =>
-        read(id).pipe(
-          Effect.result,
-          Effect.map((task) => ({ taskId: id, task })),
-        ),
+      // Each remote status can wait on a different checkout. Read alongside one
+      // another as in merge validation, preserving the lead's order for the merge.
+      const tasks = yield* Effect.forEach(
+        [...new Set(taskId)],
+        (id) =>
+          read(id).pipe(
+            Effect.result,
+            Effect.map((task) => ({ taskId: id, task })),
+          ),
+        { concurrency: 4 },
       );
       return yield* merge.mergeSeveral(scope, { message }, tasks);
     }),

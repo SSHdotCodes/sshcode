@@ -87,6 +87,11 @@ export function resolveExternalWebLinkHref(href: string | null | undefined): str
   return resolveExternalWebLink(href)?.href ?? null;
 }
 
+/** Codex reports a page it opened alongside ordinary search terms. */
+export function webSearchPatternHref(pattern: string): string | null {
+  return /^https?:\/\/\S+$/iu.test(pattern) ? resolveExternalWebLinkHref(pattern) : null;
+}
+
 export function resolveExternalWebLinkHost(href: string | undefined): string | null {
   return resolveExternalWebLink(href)?.hostname || null;
 }

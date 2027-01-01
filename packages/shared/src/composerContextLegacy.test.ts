@@ -153,6 +153,16 @@ describe("upgradeLegacyContextMessage", () => {
     );
   });
 
+  it("keeps a terminal label inside a word and binds the later one after an emoji", () => {
+    const prompt = "name@build:7 café@build:7 𠀀@build:7 𝟎@build:7 🙂@build:7";
+    const upgraded = upgradeLegacyContextMessage(
+      `${prompt}\n<terminal_context>\n- Build line 7:\n  output\n</terminal_context>`,
+    );
+    expect(upgraded.text).toBe(
+      "name@build:7 café@build:7 𠀀@build:7 𝟎@build:7 🙂[Build line 7](t3-context://v1/terminal/legacy_terminal_1)",
+    );
+  });
+
   it.each([".", ",", ":", ";", "!", "?", ")", "@", ". Next sentence", "@ next", ".)"])(
     "upgrades terminal labels before punctuation %s",
     (suffix) => {

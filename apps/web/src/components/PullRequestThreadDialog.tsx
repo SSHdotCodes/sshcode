@@ -1,6 +1,7 @@
 import { copyHiddenField } from "~/lib/copyHiddenField";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useRouter } from "@tanstack/react-router";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { checkoutFailure } from "./checkoutFailure";
 import {
   AuthOrchestrationOperateScope,
@@ -41,6 +42,10 @@ import {
 import { Input } from "./ui/input";
 import { Spinner } from "./ui/spinner";
 import { toastManager } from "./ui/toast";
+
+const unconfirmedWorktree = {
+  description: "Check the worktree before trying again. Its setup script may have run.",
+};
 
 interface PullRequestThreadDialogProps {
   open: boolean;
@@ -176,7 +181,10 @@ export function PullRequestThreadDialog({
       });
       setPreparingMode(null);
       if (result._tag === "Failure") {
-        if (isAtomCommandInterrupted(result)) {
+        if (mode === "worktree" && isUnconfirmed(result)) {
+          preparePullRequestThreadAction.resetError();
+          setPrepareError(unconfirmedWorktree);
+        } else if (isAtomCommandInterrupted(result)) {
           preparePullRequestThreadAction.resetError();
         } else {
           setPrepareError(
@@ -313,7 +321,7 @@ export function PullRequestThreadDialog({
 
           {errorMessage ? (
             <p role="alert" className="text-destructive text-xs">
-              {hidden && !validationMessage
+              {hidden && !validationMessage && prepareError !== unconfirmedWorktree
                 ? "Could not check out this pull request."
                 : errorMessage}
               {prepareError?.actionProps && !validationMessage ? (

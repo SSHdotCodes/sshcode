@@ -5,6 +5,7 @@ import {
   type ProjectScript,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -33,6 +34,7 @@ vi.mock("../../state/use-atom-command", () => ({
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
+import { toastManager } from "../ui/toast";
 import { useProjectScriptSettings } from "./useProjectScriptSettings";
 
 const environmentId = EnvironmentId.make("remote");
@@ -78,9 +80,13 @@ function Probe(props: {
     useProjectScriptSettings([
       {
         environmentId,
+        label: "Computer",
         settings: DEFAULT_SERVER_SETTINGS,
         keybindings: props.keybindings,
-        project: { id: ProjectId.make("project"), scripts: [lint] },
+        project: {
+          id: ProjectId.make("project"),
+          scripts: [{ ...lint, runOnWorktreeCreate: true }],
+        },
       },
     ]),
   );
@@ -156,4 +162,115 @@ describe("useProjectScriptSettings in a browser client", () => {
     });
     expect(commands.upsertKeybinding).not.toHaveBeenCalled();
   });
+});
+
+it("does not clear another action's setup role when the edited action is gone", async () => {
+  const { submit } = renderSettings([]);
+  await act(async () => {
+    const result = await submit("gone", { ...input(null), runOnWorktreeCreate: true });
+    expect(result._tag).toBe("Failure");
+  });
+  expect(commands.updateSettings).not.toHaveBeenCalled();
+});
+
+it.each(["shortcut", "second computer", "lost reply"])(
+  "retries one new action after a problem with the %s without adding a second copy",
+  async (failure) => {
+    const saved = new Map<string, readonly ProjectScript[]>();
+    const computers = [environmentId, EnvironmentId.make("second")];
+    let settings!: ProjectScriptSettings;
+    function Editor({ changed }: { changed: (value: ProjectScriptSettings) => void }) {
+      changed(
+        useProjectScriptSettings(
+          computers.map((id) => ({
+            environmentId: id,
+            label: String(id),
+            settings: { ...DEFAULT_SERVER_SETTINGS, defaultProjectScripts: saved.get(id) ?? [] },
+            keybindings: [],
+          })),
+        ),
+      );
+      return null;
+    }
+    const refused = AsyncResult.failure(Cause.fail(new Error("Disk full")));
+    let first = true;
+    commands.updateSettings.mockImplementation(async ({ environmentId: id, input: { patch } }) => {
+      if (first && failure === "second computer" && id === "second") return refused;
+      saved.set(id, patch.defaultProjectScripts);
+      if (first && failure === "lost reply") return AsyncResult.failure(Cause.interrupt());
+      return AsyncResult.success(undefined);
+    });
+    if (failure === "shortcut") commands.upsertKeybinding.mockResolvedValueOnce(refused);
+    const draft = { scriptId: null, initial: input("mod+l") };
+    const save = () => settings.submit(null, draft.initial, draft);
+    act(() => {
+      renderer = create(<Editor changed={(next) => (settings = next)} />);
+    });
+    await act(async () => {
+      expect((await save())._tag).toBe("Failure");
+    });
+    expect(saved.get(environmentId)).toEqual([lint]);
+    first = false;
+    await act(async () => {
+      expect((await save())._tag).toBe("Success");
+    });
+    for (const id of computers) expect(saved.get(id)).toEqual([lint]);
+    expect(toastManager.add).toHaveBeenCalledWith(
+      expect.objectContaining({
+        description: expect.stringContaining(
+          failure === "lost reply" ? "Check" : "Actions saved on remote",
+        ),
+        title:
+          failure === "shortcut"
+            ? "Actions saved, shortcut not saved"
+            : failure === "lost reply"
+              ? "Action save not confirmed"
+              : "Actions saved on some computers",
+      }),
+    );
+  },
+);
+
+it("saves an edited retry after the computer that kept the first version refused it once", async () => {
+  const saved = new Map<string, readonly ProjectScript[]>();
+  const computers = [environmentId, EnvironmentId.make("second")];
+  let settings!: ProjectScriptSettings;
+  function Editor({ changed }: { changed: (value: ProjectScriptSettings) => void }) {
+    changed(
+      useProjectScriptSettings(
+        computers.map((id) => ({
+          environmentId: id,
+          label: String(id),
+          settings: { ...DEFAULT_SERVER_SETTINGS, defaultProjectScripts: saved.get(id) ?? [] },
+          keybindings: [],
+        })),
+      ),
+    );
+    return null;
+  }
+  let refusing: string | null = "second";
+  commands.updateSettings.mockImplementation(async ({ environmentId: id, input: { patch } }) => {
+    if (id === refusing) return AsyncResult.failure(Cause.fail(new Error("Disk full")));
+    saved.set(id, patch.defaultProjectScripts);
+    return AsyncResult.success(undefined);
+  });
+  const draft = { scriptId: null, initial: input(null) };
+  const save = async (command: string) => {
+    let result: Awaited<ReturnType<ProjectScriptSettings["submit"]>> | undefined;
+    await act(async () => {
+      result = await settings.submit(null, { ...input(null), command }, draft);
+    });
+    return result!._tag;
+  };
+  act(() => {
+    renderer = create(<Editor changed={(next) => (settings = next)} />);
+  });
+  // The first computer has the action, the second one not.
+  expect(await save("vp lint")).toBe("Failure");
+  refusing = environmentId;
+  expect(await save("vp lint src")).toBe("Failure");
+  expect(saved.get(environmentId)).toEqual([lint]);
+  refusing = null;
+  expect(await save("vp lint src")).toBe("Success");
+  for (const id of computers) expect(saved.get(id)).toEqual([{ ...lint, command: "vp lint src" }]);
 });

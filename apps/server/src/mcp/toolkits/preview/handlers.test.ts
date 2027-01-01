@@ -67,6 +67,7 @@ it.effect.each(["steer", "promoted_queued_to_steer"])(
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadEventSequence: () => Effect.succeed(0),
+          getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
           getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
           mayHaveThreadLink: () => Effect.succeed(false),
           streamStoredEventsFrom: () => Stream.fromQueue(events),
@@ -90,7 +91,14 @@ it.effect.each(["steer", "promoted_queued_to_steer"])(
           event: {
             type: "turn-item.updated",
             threadId,
-            payload: { type: "user_message", runId, inputIntent: intent },
+            payload: {
+              type: "user_message",
+              runId,
+              createdBy: "user",
+              creationSource: "web",
+              status: "completed",
+              inputIntent: intent,
+            },
           },
         } as OrchestrationV2StoredEvent);
         expect(yield* Fiber.join(waiting)).toEqual({ notice: "Read the user's new message now." });

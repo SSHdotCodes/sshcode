@@ -85,7 +85,9 @@ import {
 } from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerActivation from "../serverActivation.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -143,6 +145,8 @@ const layerOrchestratorService = layerWithProviderStubs.pipe(Layer.provide(layer
 const makeHeldParentHarness = Effect.gen(function* () {
   const parentThreadId = ThreadId.make("thread:mcp-held-parent");
   const childThreadId = ThreadId.make("thread:mcp-held-child");
+  /** The chat that takes the subagent over, once `childTaken` is set. */
+  const newLeadId = ThreadId.make("thread:mcp-held-new-lead");
   const childShell = liveThreadShell(childThreadId);
   const childProjection: OrchestrationV2ThreadProjection = {
     ...idleThreadProjection(childShell),
@@ -166,6 +170,9 @@ const makeHeldParentHarness = Effect.gen(function* () {
   };
   const parentShell = liveThreadShell(parentThreadId, { activeRunId: null });
   const parentProjection = idleThreadProjection(parentShell);
+  const childGone = yield* Ref.make(false);
+  const childTaken = yield* Ref.make(false);
+  const parentDeleted = yield* Ref.make(false);
   const parentRunning = yield* Ref.make(false);
   const parentModes = yield* Ref.make<DispatchModes>({
     runtimeMode: "full-access",
@@ -204,8 +211,39 @@ const makeHeldParentHarness = Effect.gen(function* () {
     };
   });
   const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+  /** What a lead that waits for its usage limit still listens to. */
+  const leadEvents = {
+    moved: yield* Queue.unbounded<OrchestrationV2StoredEvent>(),
+    deleted: yield* Queue.unbounded<OrchestrationV2StoredEvent>(),
+  };
   const failedSends = yield* Ref.make(0);
+  /** Commands the orchestrator refused. It refuses each of them for good. */
+  const refuseNext = yield* Ref.make(false);
+  const refused = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
+  const failConfirmation = yield* Ref.make(false);
   const sendError = yield* Ref.make<ThreadManagementService.ThreadManagementError | null>(null);
+  const intakeGate = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+  const sendGate = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+  /** What a takeover leaves in the old lead. */
+  const movedNotice = {
+    sequence: 1,
+    commandId: null,
+    event: {
+      type: "turn-item.updated",
+      threadId: parentThreadId,
+      payload: {
+        id: "subagents-moved:take-over:from",
+        type: "system_notice",
+        movedSubagents: { threadId: newLeadId, taskIds: [] },
+      },
+    },
+  } as unknown as Extract<OrchestrationV2StoredEvent, unknown> & {
+    readonly event: { readonly type: "turn-item.updated" };
+  };
+  const takeOver = Ref.set(childTaken, true).pipe(
+    Effect.andThen(Queue.offer(events, movedNotice)),
+    Effect.andThen(Queue.offer(leadEvents.moved, movedNotice)),
+  );
   const attempts = yield* Queue.unbounded<ThreadManagementService.ThreadManagementSendInput>();
   const accepted = yield* Queue.unbounded<ThreadManagementService.ThreadManagementSendInput>();
   const sent = yield* Ref.make<ReadonlyArray<ThreadManagementService.ThreadManagementSendInput>>(
@@ -216,9 +254,24 @@ const makeHeldParentHarness = Effect.gen(function* () {
     layerThreadManagementMock({
       mayHaveThreadLink: () => Effect.succeed(false),
       getThreadRecords: (threadId) =>
-        threadId === childThreadId ? Effect.succeed(childProjection) : currentParentProjection,
-      getThreadShell: () =>
+        threadId === childThreadId
+          ? Effect.succeed(childProjection)
+          : threadId === newLeadId
+            ? Effect.succeed(idleThreadProjection(liveThreadShell(newLeadId)))
+            : currentParentProjection,
+      getThreadShell: (id) =>
         Effect.gen(function* () {
+          if (id === childThreadId && (yield* Ref.get(childGone))) return null;
+          if (id === newLeadId) return liveThreadShell(newLeadId, { activeRunId: null });
+          if (id === childThreadId && (yield* Ref.get(childTaken)))
+            return {
+              ...childShell,
+              lineage: {
+                rootThreadId: newLeadId,
+                parentThreadId: newLeadId,
+                relationshipToParent: "subagent" as const,
+              },
+            };
           const modes = yield* Ref.get(parentModes);
           const linked = yield* Ref.get(parentLinked);
           const resetAt = yield* Ref.get(parentResetAt);
@@ -227,6 +280,7 @@ const makeHeldParentHarness = Effect.gen(function* () {
             ...parentShell,
             ...modes,
             ...moveState,
+            ...((yield* Ref.get(parentDeleted)) ? { deletedAt: yield* DateTime.now } : {}),
             ...(resetAt === null
               ? {}
               : {
@@ -247,7 +301,41 @@ const makeHeldParentHarness = Effect.gen(function* () {
         }),
       getProjectThreadRecords: () => currentParentProjection,
       getThreadEventSequence: () => Effect.succeed(0),
-      streamStoredEventsFrom: () => Stream.fromQueue(events),
+      streamStoredEventsFrom: (input) =>
+        input?.threadId === newLeadId
+          ? Stream.never
+          : input?.eventType === undefined || input.eventType === "provider-turn.updated"
+            ? Stream.fromQueue(events)
+            : Stream.fromQueue(
+                input.eventType === "thread.deleted" ? leadEvents.deleted : leadEvents.moved,
+              ),
+      hasReceipt: (id, options) =>
+        Ref.get(sent).pipe(
+          Effect.map(
+            (requests) =>
+              options?.acceptedOnly !== false &&
+              requests.some(
+                (request) =>
+                  request.commandId === id &&
+                  (options?.threadId === undefined || request.threadId === options.threadId),
+              ),
+          ),
+        ),
+      withIntakeReceipt: (command, run) => {
+        const accepted = Ref.get(sent).pipe(
+          Effect.map((requests) =>
+            requests.some(
+              (request) =>
+                request.commandId === command.commandId && request.threadId === command.threadId,
+            ),
+          ),
+        );
+        return Ref.get(intakeGate).pipe(
+          Effect.flatten,
+          Effect.andThen(accepted),
+          Effect.flatMap((alreadySent) => run(alreadySent, accepted)),
+        );
+      },
       // The parent is idle, so it has no turn to steer.
       sendToThread: (input) =>
         input.mode === "steer"
@@ -259,6 +347,21 @@ const makeHeldParentHarness = Effect.gen(function* () {
             )
           : Effect.gen(function* () {
               yield* Queue.offer(attempts, input);
+              yield* Effect.flatten(Ref.get(sendGate));
+              if ((yield* Ref.get(refused)).has(input.commandId))
+                return yield* new OrchestratorCommandPreviouslyRejectedError({
+                  commandId: input.commandId,
+                  commandType: "message.dispatch",
+                  detail: "Archived meanwhile.",
+                });
+              if (yield* Ref.getAndSet(refuseNext, false)) {
+                yield* Ref.update(refused, (ids) => new Set([...ids, input.commandId]));
+                return yield* new OrchestratorDispatchError({
+                  commandId: input.commandId,
+                  commandType: "message.dispatch",
+                  cause: "Archived meanwhile.",
+                });
+              }
               if (input.mode !== "queue" && (yield* Ref.get(parentAsking))) {
                 return yield* new OrchestratorSteerBlockedByQuestionError({
                   commandId: input.commandId,
@@ -267,7 +370,7 @@ const makeHeldParentHarness = Effect.gen(function* () {
                 });
               }
               const permanentError = yield* Ref.get(sendError);
-              if (permanentError !== null) {
+              if (permanentError !== null && input.threadId !== newLeadId) {
                 return yield* permanentError;
               }
               if ((yield* Ref.get(failedSends)) > 0) {
@@ -284,6 +387,12 @@ const makeHeldParentHarness = Effect.gen(function* () {
               if (first === undefined) {
                 yield* Ref.update(sent, (inputs) => [...inputs, input]);
                 yield* Queue.offer(accepted, input);
+                if (yield* Ref.get(failConfirmation))
+                  return yield* new ThreadManagementService.ThreadManagementProjectionLoadError({
+                    projectId: input.projectId,
+                    threadId: input.threadId,
+                    cause: "read failed",
+                  });
               }
               return {
                 message: {
@@ -320,10 +429,19 @@ const makeHeldParentHarness = Effect.gen(function* () {
   return {
     parentThreadId,
     childThreadId,
+    newLeadId,
     childScope,
     events,
+    leadEvents,
+    takeOver,
+    parentDeleted,
+    refuseNext,
     failedSends,
+    failConfirmation,
     sendError,
+    intakeGate,
+    sendGate,
+    childGone,
     parentRunning,
     parentModes,
     parentAsking,
@@ -356,7 +474,7 @@ describe("OrchestratorMcpService", () => {
             assert.equal(result.delivery, "held");
             assert.equal(
               result.notice,
-              "Delivery within 2m unless out of quota, then on the next turn. Restart loses held notes. Queue mode sends now.",
+              "Tries within 2m or next turn if out of quota. Queue mode sends now.",
             );
             assert.isNull(result.runId);
           }
@@ -405,6 +523,522 @@ describe("OrchestratorMcpService", () => {
             );
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect(
+    "distinguishes a committed send from an unconfirmed one when the target read fails",
+    () =>
+      Effect.gen(function* () {
+        const { parentThreadId, childScope, sent, layer, failConfirmation, sendError } =
+          yield* makeHeldParentHarness;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        const send = (clientRequestId?: string) =>
+          service.sendToThread(childScope, {
+            threadId: parentThreadId,
+            message: "Results",
+            mode: "queue",
+            ...(clientRequestId === undefined ? {} : { clientRequestId }),
+          });
+        yield* Ref.set(failConfirmation, true);
+        const accepted = yield* send().pipe(Effect.flip);
+        assert.lengthOf(yield* Ref.get(sent), 1);
+        assert.include(accepted.message, "accepted");
+        assert.include(accepted.message, "t3_thread_read");
+        yield* Ref.set(failConfirmation, false);
+        yield* Ref.set(
+          sendError,
+          new ThreadManagementService.ThreadManagementProjectionLoadError({
+            projectId: ProjectId.make("project:mcp-test"),
+            threadId: parentThreadId,
+            cause: "first read failed",
+          }),
+        );
+        const unknown = yield* send().pipe(Effect.flip);
+        assert.include(unknown.message, "unconfirmed");
+        const key = unknown.message.match(/clientRequestId "([^"]+)"/u)?.[1];
+        assert.isDefined(key);
+        yield* Ref.set(sendError, null);
+        const retry = yield* send(key);
+        assert.equal((yield* send(key)).messageId, retry.messageId);
+        assert.lengthOf(yield* Ref.get(sent), 2);
+      }),
+  );
+
+  it.effect(
+    "never reports a reused clientRequestId with different words or another target as accepted when reading fails",
+    () =>
+      Effect.gen(function* () {
+        const { parentThreadId, childThreadId, childScope, sent, layer, sendError } =
+          yield* makeHeldParentHarness;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        // 1. Original send succeeds with key "k-reused".
+        yield* service.sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "First words",
+          mode: "queue",
+          clientRequestId: "k-reused",
+        });
+        assert.lengthOf(yield* Ref.get(sent), 1);
+
+        // 2. Same key, DIFFERENT words, read fails -> must never claim "Send accepted".
+        yield* Ref.set(
+          sendError,
+          new ThreadManagementService.ThreadManagementProjectionLoadError({
+            projectId: ProjectId.make("project:mcp-test"),
+            threadId: parentThreadId,
+            cause: "read failed",
+          }),
+        );
+        const differentWords = yield* service
+          .sendToThread(childScope, {
+            threadId: parentThreadId,
+            message: "Different words",
+            mode: "queue",
+            clientRequestId: "k-reused",
+          })
+          .pipe(Effect.flip);
+        assert.notInclude(differentWords.message, "Send accepted");
+
+        // 3. Same key aimed at ANOTHER thread (childThreadId) -> must refuse as reused key, never "Send accepted".
+        const otherTarget = yield* service
+          .sendToThread(childScope, {
+            threadId: childThreadId,
+            message: "For another thread",
+            mode: "queue",
+            clientRequestId: "k-reused",
+          })
+          .pipe(Effect.flip);
+        assert.equal(otherTarget.code, "invalid_request");
+        assert.notInclude(otherTarget.message, "Send accepted");
+
+        // 4. Fresh send to a thread that disappeared before dispatch -> thread_not_found, not "Send unconfirmed".
+        yield* Ref.set(
+          sendError,
+          new ThreadManagementService.ThreadManagementThreadNotFoundError({
+            projectId: ProjectId.make("project:mcp-test"),
+            threadId: parentThreadId,
+          }),
+        );
+        const missing = yield* service
+          .sendToThread(childScope, {
+            threadId: parentThreadId,
+            message: "To vanished thread",
+            mode: "queue",
+            clientRequestId: "k-vanished",
+          })
+          .pipe(Effect.flip);
+        assert.equal(missing.code, "thread_not_found");
+        assert.notInclude(missing.message, "unconfirmed");
+      }),
+  );
+
+  it.effect("keeps the original held deadline and batch receipts when the server restarts", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, accepted, sent, childGone } =
+        yield* makeHeldParentHarness;
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const server = layer.pipe(
+        Layer.provideMerge(
+          EffectOutbox.layer.pipe(
+            Layer.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+          ),
+        ),
+      );
+      const send = (message: string, clientRequestId = message) =>
+        OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+          service.sendToThread(childScope, { threadId: parentThreadId, message, clientRequestId }),
+        );
+      yield* Effect.gen(function* () {
+        assert.equal((yield* send("first")).delivery, "held");
+        assert.equal((yield* send("second")).delivery, "held");
+        yield* TestClock.adjust("90 seconds");
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        // The notes stay pending until the lead receives them.
+        assert.isTrue(yield* outbox.hasPendingContinuation(parentThreadId));
+        // The effect worker may still start the very turn that will take these notes.
+        yield* outbox.enqueue([
+          {
+            id: "start",
+            threadId: parentThreadId,
+            commandId: CommandId.make("parent-start"),
+            request: { type: "provider-turn.start", runId: RunId.make("new-turn") },
+          },
+        ]);
+        const claim = yield* outbox.claimNext({ workerId: "worker", leaseDurationMs: 30_000 });
+        assert.equal(Option.getOrThrow(claim).id, "start");
+      }).pipe(Effect.provide(server));
+
+      yield* Effect.gen(function* () {
+        // The subagent has ended and its chat has been cleaned up.
+        yield* Ref.set(childGone, true);
+        yield* TestClock.adjust("29 seconds");
+        assert.isEmpty(yield* Ref.get(sent));
+        yield* TestClock.adjust("1 second");
+        const batch = yield* Queue.take(accepted);
+        assert.include(batch.text, "first");
+        assert.include(batch.text, "second");
+      }).pipe(Effect.provide(server));
+
+      yield* Effect.gen(function* () {
+        yield* Ref.set(childGone, false);
+        const retry = yield* send("second");
+        assert.include(retry.notice ?? "", "Already sent");
+        assert.equal((yield* send("third", "second").pipe(Effect.flip)).code, "invalid_request");
+        yield* TestClock.adjust("2 minutes");
+        assert.lengthOf(yield* Ref.get(sent), 1);
+        assert.isFalse(
+          yield* (yield* EffectOutbox.EffectOutboxV2).hasPendingContinuation(parentThreadId),
+        );
+      }).pipe(Effect.provide(server));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "starts and delivers the other notes when one saved by another build is unreadable",
+    () =>
+      Effect.gen(function* () {
+        const { parentThreadId, childScope, layer, accepted } = yield* makeHeldParentHarness;
+        const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const database = SqlitePersistence.layerFromPath(`${dir}/state.sqlite`);
+        const server = layer.pipe(
+          Layer.provideMerge(EffectOutbox.layer),
+          Layer.provideMerge(database),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          for (const message of ["broken", "readable"])
+            yield* service.sendToThread(childScope, {
+              threadId: parentThreadId,
+              message,
+              clientRequestId: message,
+            });
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE orchestration_v2_effect_outbox
+          SET payload_json = json_remove(payload_json, '$.message.projectId')
+          WHERE json_extract(payload_json, '$.message.text') = 'broken'`;
+        }).pipe(Effect.provide(server));
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("2 minutes");
+          assert.equal((yield* Queue.take(accepted)).text, "readable");
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          assert.isFalse(yield* outbox.hasPendingContinuation(parentThreadId));
+        }).pipe(Effect.provide(server));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["delivers", "forgets after a week"] as const)(
+    "%s a note that an older build could not read",
+    (outcome) =>
+      Effect.gen(function* () {
+        const { parentThreadId, childScope, layer, accepted } = yield* makeHeldParentHarness;
+        const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const server = layer.pipe(
+          Layer.provideMerge(EffectOutbox.layer),
+          Layer.provideMerge(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.sendToThread(childScope, { threadId: parentThreadId, message: "Kept." });
+        }).pipe(Effect.provide(server));
+        // What the build before held notes does with a row once it is due.
+        yield* TestClock.adjust("2 minutes");
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE orchestration_v2_effect_outbox SET status = 'failed', attempt_count = 1,
+            completed_at = ${DateTime.formatIso(yield* DateTime.now)},
+            last_error = 'This server build cannot decode the subagent-update.held effect.'`;
+        }).pipe(Effect.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)));
+        if (outcome === "delivers") {
+          yield* Queue.take(accepted).pipe(
+            Effect.tap((input) => Effect.sync(() => assert.equal(input.text, "Kept."))),
+            Effect.andThen(TestClock.adjust("2 minutes")),
+            Effect.andThen(EffectOutbox.EffectOutboxV2),
+            Effect.flatMap((outbox) => outbox.hasPendingContinuation(parentThreadId)),
+            Effect.tap((waits) => Effect.sync(() => assert.isFalse(waits))),
+            Effect.provide(server),
+          );
+          assert.equal(yield* Queue.size(accepted), 0);
+          return;
+        }
+        yield* TestClock.adjust("8 days");
+        yield* Effect.gen(function* () {
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          assert.equal(yield* outbox.pruneSettled, 1);
+          assert.lengthOf(yield* outbox.heldUpdates, 0);
+        }).pipe(
+          Effect.provide(
+            EffectOutbox.layer.pipe(
+              Layer.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+            ),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not regroup a committed batch with notes that arrived during a lost reply", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, accepted, sent, failConfirmation } =
+        yield* makeHeldParentHarness;
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const server = layer.pipe(
+        Layer.provide(
+          EffectOutbox.layer.pipe(
+            Layer.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const send = (message: string) =>
+          service.sendToThread(childScope, {
+            threadId: parentThreadId,
+            message,
+            clientRequestId: message,
+          });
+        yield* Ref.set(failConfirmation, true);
+        yield* send("first");
+        yield* send("second");
+        yield* TestClock.adjust("2 minutes");
+        yield* Queue.take(accepted);
+        yield* send("later");
+      }).pipe(Effect.provide(server));
+      yield* Ref.set(failConfirmation, false);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const retry = yield* service.sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "first",
+          clientRequestId: "first",
+        });
+        assert.include(retry.notice ?? "", "Already sent");
+        yield* TestClock.adjust("2 minutes");
+        assert.equal((yield* Queue.take(accepted)).text, "later");
+        assert.lengthOf(yield* Ref.get(sent), 2);
+      }).pipe(Effect.provide(server));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a note held before archive waits until the lead returns", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, attempts, accepted, sendError, events } =
+        yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "Saved note",
+        });
+        yield* Ref.set(
+          sendError,
+          new ThreadManagementService.ThreadManagementThreadArchivedError({
+            threadId: parentThreadId,
+          }),
+        );
+        yield* TestClock.adjust("2 minutes");
+        yield* Queue.take(attempts);
+        yield* Ref.set(sendError, null);
+        yield* Queue.offer(events, {
+          sequence: 1,
+          commandId: null,
+          event: { type: "thread.unarchived", threadId: parentThreadId },
+        } as unknown as OrchestrationV2StoredEvent);
+        assert.equal((yield* Queue.take(accepted)).text, "Saved note");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("leaves overdue notes alone until the restarted server is ready", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, attempts, accepted } =
+        yield* makeHeldParentHarness;
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const server = layer.pipe(
+        Layer.provide(
+          EffectOutbox.layer.pipe(
+            Layer.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+          ),
+        ),
+      );
+      yield* OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+        service.sendToThread(childScope, { threadId: parentThreadId, message: "overdue" }),
+      ).pipe(Effect.provide(server));
+      yield* TestClock.adjust("5 minutes");
+      const ready = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        // The lead's turn that the restart cut still looks like a running one.
+        yield* TestClock.adjust("1 minute");
+        assert.equal(yield* Queue.size(attempts), 0);
+        yield* Deferred.succeed(ready, undefined);
+        assert.equal((yield* Queue.take(accepted)).text, "overdue");
+      }).pipe(
+        Effect.provide(
+          server.pipe(
+            Layer.provide(Layer.succeed(ServerActivation.ServerActivation, Deferred.await(ready))),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("a note waits two minutes at most after a start with the clock set back", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, accepted } = yield* makeHeldParentHarness;
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const server = layer.pipe(
+        Layer.provide(
+          EffectOutbox.layer.pipe(
+            Layer.provide(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+          ),
+        ),
+      );
+      yield* TestClock.setTime(Duration.toMillis(Duration.days(2)));
+      yield* OrchestratorMcpService.OrchestratorMcpService.use((service) =>
+        service.sendToThread(childScope, { threadId: parentThreadId, message: "Yesterday." }),
+      ).pipe(Effect.provide(server));
+      yield* TestClock.setTime(Duration.toMillis(Duration.days(1)));
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("2 minutes");
+        assert.equal((yield* Queue.take(accepted)).text, "Yesterday.");
+      }).pipe(Effect.provide(server));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["out of usage", "archived"] as const)(
+    "a note for a lead that is %s goes to the chat that took its subagent over",
+    (lead) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHeldParentHarness;
+        const { parentThreadId, newLeadId, childScope, accepted } = harness;
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.sendToThread(childScope, {
+            threadId: parentThreadId,
+            message: "Progress.",
+          });
+          if (lead === "archived")
+            yield* Ref.set(
+              harness.sendError,
+              new ThreadManagementService.ThreadManagementThreadArchivedError({
+                threadId: parentThreadId,
+              }),
+            );
+          else
+            yield* Ref.set(
+              harness.parentResetAt,
+              DateTime.formatIso(DateTime.add(yield* DateTime.now, { days: 3 })),
+            );
+          yield* TestClock.adjust("3 minutes");
+          assert.equal(yield* Queue.size(accepted), 0);
+          yield* harness.takeOver;
+          yield* TestClock.adjust("2 minutes");
+          assert.equal((yield* Queue.take(accepted)).threadId, newLeadId);
+          assert.lengthOf(yield* Ref.get(harness.sent), 1);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("a note for a lead deleted while out of usage ends, and nothing private stays", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeldParentHarness;
+      const { parentThreadId, childScope, leadEvents } = harness;
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const sql = yield* SqlClient.SqlClient;
+        yield* service.sendToThread(childScope, { threadId: parentThreadId, message: "Progress." });
+        yield* Ref.set(
+          harness.parentResetAt,
+          DateTime.formatIso(DateTime.add(yield* DateTime.now, { days: 3 })),
+        );
+        yield* TestClock.adjust("3 minutes");
+        yield* Ref.set(harness.parentDeleted, true);
+        yield* Ref.set(
+          harness.sendError,
+          new ThreadManagementService.ThreadManagementThreadNotFoundError({
+            projectId: ProjectId.make("project:mcp-held"),
+            threadId: parentThreadId,
+          }),
+        );
+        yield* Queue.offer(leadEvents.deleted, {
+          sequence: 1,
+          commandId: null,
+          event: { type: "thread.deleted", threadId: parentThreadId },
+        } as unknown as OrchestrationV2StoredEvent);
+        yield* TestClock.adjust("1 minute");
+        const rows = yield* sql<{ status: string; payload_json: string }>`
+          SELECT status, payload_json FROM orchestration_v2_effect_outbox`;
+        assert.deepEqual(
+          rows.map(({ status }) => status),
+          ["cancelled"],
+        );
+        for (const { payload_json } of rows) {
+          assert.notInclude(payload_json.toLowerCase(), "progress.");
+          assert.notInclude(payload_json, "sol-moe");
+        }
+      }).pipe(
+        Effect.provide(
+          harness.layer.pipe(
+            Layer.provideMerge(EffectOutbox.layer),
+            Layer.provideMerge(SqlitePersistence.layerFromPath(`${dir}/state.sqlite`)),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("delivers a held note whose first command was refused for good", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, refuseNext, accepted, sent, layer } =
+        yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.sendToThread(childScope, { threadId: parentThreadId, message: "Refused." });
+        // The lead was archived between the look at it and the send, and came back since.
+        yield* Ref.set(refuseNext, true);
+        yield* TestClock.adjust("3 minutes");
+        assert.equal((yield* Queue.take(accepted)).text, "Refused.");
+        yield* TestClock.adjust("10 minutes");
+        assert.lengthOf(yield* Ref.get(sent), 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("keeps delivering held notes after a send that crashed", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, sendGate, accepted, layer } =
+        yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.sendToThread(childScope, { threadId: parentThreadId, message: "Crashed." });
+        yield* Ref.set(sendGate, Effect.die("broken once"));
+        yield* TestClock.adjust("2 minutes");
+        yield* Ref.set(sendGate, Effect.void);
+        yield* TestClock.adjust("1 minute");
+        assert.equal((yield* Queue.take(accepted)).text, "Crashed.");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a full held batch does not evict an accepted note", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, accepted } = yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const updates = ["first", "second", "third"].map((label) => label + "x".repeat(7000));
+        for (const message of updates) {
+          yield* service.sendToThread(childScope, { threadId: parentThreadId, message });
+        }
+        yield* TestClock.adjust("2 minutes");
+        const batch = yield* Queue.take(accepted);
+        assert.include(batch.text, updates[0]!);
+        assert.include(batch.text, updates[1]!);
+        assert.equal((yield* Queue.take(accepted)).text, updates[2]);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("wakes a parent still idle two minutes after the first held update", () =>
@@ -506,8 +1140,8 @@ describe("OrchestratorMcpService", () => {
       const { parentThreadId, childScope, accepted, sent, layer } = yield* makeHeldParentHarness;
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const send = (message: string) =>
-          service.sendToThread(childScope, {
+        const send = (message: string, scope = childScope) =>
+          service.sendToThread(scope, {
             threadId: parentThreadId,
             clientRequestId: message,
             message,
@@ -518,7 +1152,10 @@ describe("OrchestratorMcpService", () => {
         const batch = yield* Queue.take(accepted);
         assert.include(batch.text, "first");
         assert.include(batch.text, "second");
-        yield* send("first");
+        // Retries may arrive with a fresh value-equal scope for the same requestNamespace.
+        const replay = yield* send("first", { ...childScope, thread: { ...childScope.thread! } });
+        assert.include(replay.notice ?? "", "Already sent");
+        assert.notInclude(replay.notice ?? "", "within 2m");
         yield* TestClock.adjust("2 minutes");
         const distinct = new Set((yield* Ref.get(sent)).map((delivery) => delivery.commandId));
         assert.equal(distinct.size, 1);
@@ -697,11 +1334,15 @@ describe("OrchestratorMcpService", () => {
             message: prefix + "x".repeat(9_000),
           });
         const first = yield* send("first");
+        assert.include(first.notice ?? "", "Only the end");
         assert.deepEqual(yield* send("first"), first);
         assert.equal((yield* send("changed").pipe(Effect.flip)).code, "invalid_request");
         yield* TestClock.adjust("2 minutes");
         assert.include((yield* Queue.take(accepted)).text, "Earlier text omitted");
-        assert.deepEqual(yield* send("first"), first);
+        assert.deepEqual(yield* send("first"), {
+          ...first,
+          notice: "Already sent from held updates. Only the end fit.",
+        });
         assert.equal((yield* send("changed").pipe(Effect.flip)).code, "invalid_request");
       }).pipe(Effect.provide(layer));
     }),
@@ -725,13 +1366,190 @@ describe("OrchestratorMcpService", () => {
 
         yield* Ref.set(parentRunning, false);
         const retry = yield* service.sendToThread(childScope, input);
-        assert.equal(retry.delivery, "held");
+        assert.equal(retry.delivery, first.delivery);
+        assert.equal(retry.runId, first.runId);
+        assert.isNull(retry.status);
+        assert.include(retry.notice ?? "", "Already sent");
         yield* TestClock.adjust("2 minutes");
         yield* Effect.repeat(Effect.yieldNow, { times: 50 });
         assert.deepEqual(
           (yield* Ref.get(sent)).map((delivery) => delivery.text),
           ["Direct progress."],
         );
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("refuses a concurrent held call that reuses clientRequestId with different words", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, layer, intakeGate } = yield* makeHeldParentHarness;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(layer),
+      );
+      const gate = yield* Deferred.make<void>();
+      const entered = yield* Queue.unbounded<void>();
+      yield* Ref.set(
+        intakeGate,
+        Queue.offer(entered, undefined).pipe(Effect.andThen(Deferred.await(gate))),
+      );
+      const first = yield* service
+        .sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "First held words",
+          clientRequestId: "concurrent-key",
+        })
+        .pipe(Effect.forkScoped);
+      yield* Queue.take(entered);
+      const second = yield* service
+        .sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "Different held words",
+          clientRequestId: "concurrent-key",
+        })
+        .pipe(Effect.result, Effect.forkScoped);
+      yield* Effect.yieldNow;
+      yield* Deferred.succeed(gate, undefined);
+      const firstResult = yield* Fiber.join(first);
+      const secondResult = yield* Fiber.join(second);
+      assert.equal(firstResult.delivery, "held");
+      assert.equal(secondResult._tag, "Failure");
+      if (secondResult._tag === "Failure") {
+        assert.equal(secondResult.failure.code, "invalid_request");
+      }
+    }),
+  );
+
+  it.effect(
+    "never double-sends when a retry arrives after the parent goes idle while the first direct send is still in flight",
+    () =>
+      Effect.gen(function* () {
+        const {
+          parentThreadId,
+          childScope,
+          parentRunning,
+          sent,
+          layer,
+          sendGate,
+          attempts,
+          accepted,
+        } = yield* makeHeldParentHarness;
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const gate = yield* Deferred.make<void>();
+          yield* Ref.set(parentRunning, true);
+          yield* Ref.set(sendGate, Deferred.await(gate));
+          const first = yield* service
+            .sendToThread(childScope, {
+              threadId: parentThreadId,
+              message: "In-flight update",
+              clientRequestId: "inflight-key",
+            })
+            .pipe(Effect.forkScoped);
+          yield* Queue.take(attempts);
+          // Parent finishes its turn while the first send is still in flight.
+          yield* Ref.set(parentRunning, false);
+          const retry = yield* service
+            .sendToThread(childScope, {
+              threadId: parentThreadId,
+              message: "In-flight update",
+              clientRequestId: "inflight-key",
+            })
+            .pipe(Effect.forkScoped);
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(gate, undefined);
+          yield* Ref.set(sendGate, Effect.void);
+          const firstResult = yield* Fiber.join(first);
+          const retryResult = yield* Fiber.join(retry);
+          assert.equal(retryResult.delivery, firstResult.delivery);
+          yield* Queue.take(accepted);
+          // A later held note must not batch a duplicate of the first message.
+          yield* service.sendToThread(childScope, {
+            threadId: parentThreadId,
+            message: "Later note",
+            clientRequestId: "later-key",
+          });
+          yield* TestClock.adjust("2 minutes");
+          yield* Queue.take(accepted);
+          assert.deepEqual(
+            (yield* Ref.get(sent)).map((item) => item.text),
+            ["In-flight update", "Later note"],
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("refuses reusing a held or batched clientRequestId on another target thread", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childThreadId, childScope, layer, sent, accepted } =
+        yield* makeHeldParentHarness;
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        // Held for parentThreadId.
+        yield* service.sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "Note A",
+          clientRequestId: "cross-thread-held",
+        });
+        // Reusing the same key for another thread while held must fail.
+        const whileHeld = yield* service
+          .sendToThread(childScope, {
+            threadId: childThreadId,
+            message: "Note B",
+            clientRequestId: "cross-thread-held",
+          })
+          .pipe(Effect.flip);
+        assert.equal(whileHeld.code, "invalid_request");
+
+        // Batch-deliver with a second note so the key is recorded in acceptedHeldByNamespace.
+        yield* service.sendToThread(childScope, {
+          threadId: parentThreadId,
+          message: "Note C",
+          clientRequestId: "cross-thread-second",
+        });
+        yield* TestClock.adjust("2 minutes");
+        yield* Queue.take(accepted);
+        assert.lengthOf(yield* Ref.get(sent), 1);
+
+        // Reusing the delivered batched key for another thread must also fail.
+        const afterBatch = yield* service
+          .sendToThread(childScope, {
+            threadId: childThreadId,
+            message: "Note D",
+            clientRequestId: "cross-thread-held",
+          })
+          .pipe(Effect.flip);
+        assert.equal(afterBatch.code, "invalid_request");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a restarted service never batches a delivered local note with a new update", () =>
+    Effect.gen(function* () {
+      const { parentThreadId, childScope, parentRunning, sent, layer } =
+        yield* makeHeldParentHarness;
+      const send = (message: string) =>
+        OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.flatMap((service) =>
+            service.sendToThread(childScope, {
+              threadId: parentThreadId,
+              message,
+              clientRequestId: message,
+            }),
+          ),
+        );
+      yield* Ref.set(parentRunning, true);
+      const first = yield* send("first").pipe(Effect.provide(layer));
+      yield* Ref.set(parentRunning, false);
+      yield* Effect.gen(function* () {
+        const replay = yield* send("first");
+        yield* send("second");
+        yield* TestClock.adjust("2 minutes");
+        assert.deepEqual(
+          (yield* Ref.get(sent)).map((item) => item.text),
+          ["first", "second"],
+        );
+        assert.equal(replay.delivery, first.delivery);
+        assert.equal(replay.runId, first.runId);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -3393,6 +4211,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         siblingAdapter?: boolean;
         siblingEnabledForProject?: boolean;
         replay?: boolean;
+        failStatus?: boolean;
+        failDispatchAfterCommit?: boolean;
         /** The first start was refused, for a reason that has passed since. */
         refusedOnce?: boolean;
         /** The chat's turns, newest first, and the subagents they started before a restart. */
@@ -3425,6 +4245,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       };
       let task: unknown;
       let refused: CommandId | undefined;
+      const acceptedReceipts = new Set<CommandId>();
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         input.currentProviders
@@ -3450,6 +4271,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: (id, options) =>
             Effect.sync(() => {
+              if (acceptedReceipts.has(id)) return true;
               if (input.beforeRestart?.refused === id) return options?.acceptedOnly !== true;
               if (input.beforeRestart?.started.some(({ command }) => command === id)) return true;
               refused ??= id;
@@ -3479,6 +4301,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                       : [{ id: taskId, childThreadId, runId: parentRunId }]),
                   ]),
               }),
+          ...(input.failStatus
+            ? {
+                getOwnSubagentIds: () =>
+                  Effect.fail(new OrchestratorProjectionError({ threadId: parentThreadId })),
+              }
+            : {}),
           getThreadRecords: (id, _fields, filter) =>
             Effect.succeed(
               id === parentThreadId
@@ -3516,10 +4344,18 @@ describe("OrchestratorMcpService provider resolution", () => {
                   },
             ),
           dispatch: (command) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               commands.push(command);
               if (command.type !== "delegated_task.request")
                 return { sequence: 1, storedEvents: [] } as never;
+              if (input.failDispatchAfterCommit) {
+                acceptedReceipts.add(command.commandId);
+                return yield* new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause: new Error("lost reply after commit"),
+                });
+              }
               task = {
                 id: taskId,
                 threadId: parentThreadId,
@@ -3962,6 +4798,62 @@ describe("OrchestratorMcpService provider resolution", () => {
             );
         assert.notInclude(yield* listed(), model);
         assert.include(yield* listed(model), model);
+      }),
+    );
+
+    it.effect(
+      "names the accepted task and upgrades wake if wait fails on first status read or lost dispatch reply",
+      () =>
+        Effect.gen(function* () {
+          const statusCase = harness({ failStatus: true });
+          const statusService = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(statusCase.layer),
+          );
+          const statusError = yield* statusService
+            .delegateTask(scope, { task: "Review.", mode: "wait" })
+            .pipe(Effect.flip);
+          assert.include(statusError.message, `Accepted ${taskReference(taskId)}`);
+          assert.include(statusError.message, "task_status");
+          assert.lengthOf(
+            statusCase.commands.filter((command) => command.type === "delegated_task.wake-policy"),
+            1,
+          );
+
+          const lostReply = harness({ failDispatchAfterCommit: true });
+          const lostService = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.provide(lostReply.layer),
+          );
+          const lostError = yield* lostService
+            .delegateTask(scope, {
+              task: "Review.",
+              mode: "wait",
+              clientRequestId: "lost-dispatch",
+            })
+            .pipe(Effect.flip);
+          assert.include(lostError.message, "Accepted ");
+          assert.include(lostError.message, "task_status");
+          assert.lengthOf(
+            lostReply.commands.filter((command) => command.type === "delegated_task.wake-policy"),
+            1,
+          );
+        }),
+    );
+
+    it.effect("names the accepted task if its first status read fails", () =>
+      Effect.gen(function* () {
+        const { layer, commands } = harness({ failStatus: true });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        const error = yield* service
+          .delegateTask(scope, { task: "Review.", mode: "async" })
+          .pipe(Effect.flip);
+        assert.lengthOf(
+          commands.filter((command) => command.type === "delegated_task.request"),
+          1,
+        );
+        assert.include(error.message, `Accepted ${taskReference(taskId)}`);
+        assert.include(error.message, "task_status");
       }),
     );
 
@@ -6065,7 +6957,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             event: {
               type: "turn-item.updated",
               threadId: parentThreadId,
-              payload: { type: "user_message", runId: parentRunId, inputIntent: intent },
+              payload: {
+                type: "user_message",
+                runId: parentRunId,
+                createdBy: "user",
+                creationSource: "web",
+                status: "completed",
+                inputIntent: intent,
+              },
             },
           } as OrchestrationV2StoredEvent);
           const result = yield* Fiber.join(waiting);
@@ -6115,6 +7014,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     | { readonly is: "answered"; readonly text: string }
     | { readonly is: "failed"; readonly message: string }
     | { readonly is: "paused"; readonly resetAt: string }
+    | { readonly is: "unreadable" }
     | { readonly is: "asking" };
 
   const askCouncil = (members: ReadonlyArray<CouncilMember>) =>
@@ -6188,11 +7088,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           getThreadShell: () =>
             Effect.succeed(liveThreadShell(parentThreadId, { activeRunId: parentRunId })),
           getThreadRecords: (id) =>
-            Effect.sync(() =>
-              id === parentThreadId
-                ? parentProjection(tasks)
-                : child(tasks.find((task) => task.childThreadId === id)!),
-            ),
+            Effect.gen(function* () {
+              if (id === parentThreadId) return parentProjection(tasks);
+              const task = tasks.find((task) => task.childThreadId === id)!;
+              if (task.member.is === "unreadable")
+                return yield* new OrchestratorProjectionError({ threadId: id });
+              return child(task);
+            }),
           recoverDelegatedTask: () => Effect.void,
           delegatedTaskResultPending: () => Effect.succeed(false),
           streamStoredEventsFrom: () => Stream.never,
@@ -6293,6 +7195,22 @@ describe("OrchestratorMcpService provider resolution", () => {
         { id: RuntimeRequestId.make("request:council"), kind: "user_input", label: "user_input" },
       ]);
       assert.include(note, "1 member asks something and waits for the reply");
+      assert.notInclude(note, "still answering");
+    }),
+  );
+
+  it.effect("a council keeps an accepted member's id if its status cannot be read", () =>
+    Effect.gen(function* () {
+      const { answers, note } = yield* askCouncil([
+        { is: "answered", text: "Use a queue." },
+        { is: "unreadable" },
+      ]);
+      assert.equal(answers[0]?.answer, "Use a queue.");
+      assert.equal(answers[1]?.taskId, "node:council-1");
+      assert.equal(answers[1]?.status, "unknown");
+      assert.include(answers[1]!.error, "task_status");
+      assert.include(note, "task_status");
+      assert.notInclude(note, "gave no answer");
       assert.notInclude(note, "still answering");
     }),
   );
@@ -6445,6 +7363,9 @@ describe("OrchestratorMcpService provider resolution", () => {
             payload: {
               type: "user_message",
               runId: parentRunId,
+              createdBy: "user",
+              creationSource: "web",
+              status: "completed",
               inputIntent: unrelated ? "steer" : intent,
             },
           },
@@ -6821,6 +7742,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               payload: {
                 type: "user_message",
                 runId: parentRunId,
+                createdBy: "user",
+                creationSource: "web",
+                status: "completed",
                 inputIntent: wake === "a steer" ? "steer" : "promoted_queued_to_steer",
               },
             },

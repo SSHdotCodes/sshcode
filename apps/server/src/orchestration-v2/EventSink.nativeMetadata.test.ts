@@ -317,3 +317,32 @@ it.effect("Stop's settle keeps a mark and reading stored after it read the row",
     assert.strictEqual(afterStop?.contextUsage?.usedTokens, 31_382);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect.each(["thread.background-work.settle", "run.interrupt", "thread.stop"] as const)(
+  "keeps a goal set or cleared after %s read the thread",
+  (commandType) =>
+    Effect.gen(function* () {
+      const { eventSink, now, thread, threadUpdate, stored } = yield* seedProviderThread;
+      const active = { objective: "Finish the review", status: "active" as const };
+      for (const goal of [active, null]) {
+        const snapshot = yield* stored;
+        assert.isDefined(snapshot);
+        yield* eventSink.write({ events: [yield* threadUpdate({ ...thread, goal })] });
+        yield* eventSink.commitCommand({
+          commandId: CommandId.make(`command:stop-goal:${goal?.status ?? "clear"}`),
+          threadId,
+          commandType,
+          acceptedAt: now,
+          events: [
+            yield* threadUpdate(
+              EventSink.providerThreadStatusWrite({ ...snapshot!, status: "idle" }),
+            ),
+          ],
+          effects: [],
+        });
+        const after = yield* stored;
+        assert.deepEqual(after?.goal, goal);
+        assert.equal(after?.status, "idle");
+      }
+    }).pipe(Effect.provide(layerTest)),
+);

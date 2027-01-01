@@ -6,7 +6,8 @@ import type { MessagesTimelineRow } from "./MessagesTimeline.logic";
 
 interface HistoryGap {
   readonly rowIndex: number;
-  readonly rowId: string;
+  /** Null when an undo left no visible row after this gap. */
+  readonly rowId: string | null;
   readonly cursor: string;
   readonly nextEntryId: string;
 }
@@ -36,8 +37,7 @@ export function historyGaps(
       if (projected && compareHistoryItems(projected.item, first, forkOrder) >= 0) break;
       rowIndex++;
     }
-    if (rowIndex < rows.length)
-      result.push({ rowIndex, rowId: rows[rowIndex]!.id, cursor, nextEntryId: next.id });
+    result.push({ rowIndex, rowId: rows[rowIndex]?.id ?? null, cursor, nextEntryId: next.id });
   }
   return result;
 }

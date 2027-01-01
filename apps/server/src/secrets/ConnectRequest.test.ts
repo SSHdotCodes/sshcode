@@ -20,6 +20,10 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
+import {
+  registerThreadLinkAndLineageCheck,
+  unregisterThreadLinkAndLineageCheck,
+} from "../bots/botsRuntime.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import * as ServerConfig from "../config.ts";
@@ -56,11 +60,25 @@ const other = ThreadId.make("thread:asks-too");
 
 /** A whole server with a real key store, and two chats whose agents work. */
 const startComputer = Effect.gen(function* () {
+  const parents = new Map<string, ThreadId>();
+  const index = {
+    isLive: () => true,
+    isLinked: () => false,
+    lineageOf: (id: string) => {
+      const parentThreadId = parents.get(id);
+      return parentThreadId ? { parentThreadId, relationshipToParent: "subagent" } : undefined;
+    },
+  };
+  yield* Effect.acquireRelease(
+    Effect.sync(() => registerThreadLinkAndLineageCheck(index)),
+    () => Effect.sync(() => unregisterThreadLinkAndLineageCheck(index)),
+  );
   const fs = yield* FileSystem.FileSystem;
   const folder = yield* makeFaultFolder;
   const home = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-connect-" });
+  const vault = yield* Layer.build(ApiKeyVault.layerMemory);
   const layerOutside = Layer.merge(
-    Layer.succeedContext(yield* Layer.build(ApiKeyVault.layerMemory)),
+    Layer.succeedContext(vault),
     ServerConfig.layerTest(home, home),
   ).pipe(Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)));
   const boot = (from?: CrashPoint) =>
@@ -142,7 +160,9 @@ const startComputer = Effect.gen(function* () {
   const shell = yield* fs.realPath("/bin/sh");
   return {
     computer,
+    parents,
     key,
+    vault: Context.get(vault, ApiKeyVault.ApiKeyVault),
     shell,
     /** Ends the server as a crash does and starts it again on the same disk. */
     reboot: ({ server }: Pick<typeof computer, "server">) =>
@@ -463,6 +483,322 @@ it.effect("an evening with a key allowed in the chat: one card in all", () =>
         ]),
         VALUE,
       );
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("allowing a lead's key answers its subagent's outstanding access and command cards", () =>
+  Effect.gen(function* () {
+    const { computer, parents, shell, reboot } = yield* startComputer;
+    const name = "OPENAI_WORK_KEY";
+    yield* computer.keys.save({
+      name,
+      provider: "OPENAI_API_KEY",
+      label: "OpenAI",
+      scope: "all",
+      threadId: chat,
+      expiresAt: null,
+      value: Redacted.make(VALUE),
+    });
+    const lead = ThreadId.make("thread:lead");
+    yield* startWork(computer.server, lead, "lead");
+    const child = yield* subagentOf(computer.server, lead);
+    parents.set(child, lead);
+    const agent = yield* agentOf(computer);
+    for (const thread of [lead, child, other]) {
+      assert.equal((yield* agent(thread, "prepare_api_key", { name })).status, "asked");
+    }
+    const program = { name, connect: { target: shell, args: ["/w/check.py"] } };
+    assert.equal((yield* agent(child, "prepare_api_key", program)).status, "asked");
+    const [card] = yield* computer.cards(lead);
+    yield* computer.answer(card!, { type: "approve-project", scope: "chat", itself: true });
+    yield* computer.server.settle(5);
+    // Preparing again already works. The agent waiting for the answer must hear that too.
+    assert.match(
+      (yield* agent(child, "prepare_api_key", program)).command ?? "",
+      itselfLine(name, `${shell} /w/check.py`),
+    );
+    assert.deepEqual(yield* computer.statuses(child), ["saved", "saved"]);
+    assert.deepEqual(yield* computer.statuses(other), ["pending"]);
+    const heard = yield* computer.heard(child);
+    assert.lengthOf(heard, 2);
+    const after = yield* reboot(computer);
+    yield* after.server.settle(5);
+    assert.deepEqual(yield* after.heard(child), heard);
+    assert.deepEqual(yield* after.statuses(other), ["pending"]);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect(
+  "a repo approval answers another chat's access request but not its separate program",
+  () =>
+    Effect.gen(function* () {
+      const { computer, shell } = yield* startComputer;
+      const fs = yield* FileSystem.FileSystem;
+      const git = `${computer.server.workspace}/.git`;
+      yield* fs.makeDirectory(`${git}/objects`, { recursive: true });
+      yield* fs.makeDirectory(`${git}/refs`);
+      yield* fs.writeFileString(`${git}/HEAD`, "ref: refs/heads/example\n");
+      const agent = yield* agentOf(computer);
+      const name = "OPENAI_WORK_KEY";
+      yield* computer.keys.save({
+        name,
+        provider: "OPENAI_API_KEY",
+        label: "OpenAI",
+        scope: "all",
+        threadId: chat,
+        expiresAt: null,
+        value: Redacted.make(VALUE),
+      });
+      for (const thread of [chat, other])
+        assert.equal((yield* agent(thread, "prepare_api_key", { name })).status, "asked");
+      const command = { name, connect: { target: shell, args: ["/w/check.py"] } };
+      assert.equal((yield* agent(other, "prepare_api_key", command)).status, "asked");
+      const [card] = yield* computer.cards(chat);
+      yield* computer.answer(card!, { type: "approve-project", scope: "repo", itself: true });
+      yield* computer.server.settle(5);
+      assert.match((yield* agent(other, "prepare_api_key", { name })).command ?? "", SDK_LINE);
+      assert.deepEqual(yield* computer.statuses(other), ["saved", "pending"]);
+      assert.equal(yield* inEnvironment(computer, other, name), "asks");
+    }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect.each(["allow", "settle"] as const)(
+  "a chat key replaces a pending request for the shared key of that name (%s)",
+  (how) =>
+    Effect.gen(function* () {
+      const { computer, key } = yield* startComputer;
+      const agent = yield* agentOf(computer);
+      for (const thread of [chat, other])
+        assert.equal((yield* agent(thread, "prepare_api_key", { name: NAME })).status, "asked");
+      const [old] = yield* computer.cards(chat);
+      assert.equal(old!.apiKey!.access!.keys[0]!.id, key.id);
+      const own = yield* computer.keys.save({
+        name: NAME,
+        label: "Own",
+        scope: "chat",
+        threadId: chat,
+        expiresAt: null,
+        value: Redacted.make("local-fixture"),
+      });
+      if (how === "allow") {
+        yield* computer.answer(old!, { type: "approve-project", scope: "chat", itself: true });
+      } else {
+        yield* computer.requests.manageApiKeys({ action: "update", id: key.id, expiresAt: null });
+      }
+      yield* computer.server.settle(5);
+      assert.deepEqual(yield* computer.statuses(chat), ["cancelled"]);
+      assert.include((yield* computer.heard(chat))[0], "Call prepare_api_key again");
+      assert.deepEqual(yield* computer.statuses(other), ["pending"]);
+      assert.isString((yield* agent(chat, "prepare_api_key", { name: NAME })).command);
+      assert.isTrue((yield* computer.keys.list()).every((row) => !row.projectPermissions?.length));
+      yield* computer.keys.remove(own.id);
+      assert.equal((yield* agent(chat, "prepare_api_key", { name: NAME })).status, "asked");
+    }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("a synced repo approval answers only the requests it covers, once", () =>
+  Effect.gen(function* () {
+    const { computer, key, shell } = yield* startComputer;
+    const fs = yield* FileSystem.FileSystem;
+    const git = `${computer.server.workspace}/.git`;
+    yield* fs.makeDirectory(`${git}/objects`, { recursive: true });
+    yield* fs.makeDirectory(`${git}/refs`);
+    yield* fs.writeFileString(`${git}/HEAD`, "ref: refs/heads/example\n");
+    const name = "OPENAI_API_KEY";
+    yield* computer.keys.manage({
+      id: key.id,
+      action: "assign",
+      previous: null,
+      projectKey: { provider: name },
+      replaceId: null,
+    });
+    const agent = yield* agentOf(computer);
+    for (const thread of [chat, other])
+      assert.equal((yield* agent(thread, "prepare_api_key", { name })).status, "asked");
+    const program = { name, connect: { target: shell, args: ["/w/check.py"] } };
+    assert.equal((yield* agent(chat, "prepare_api_key", program)).status, "asked");
+    yield* linkChat(computer.server, other).pipe(Effect.asVoid);
+
+    const home = yield* fs.makeTempDirectoryScoped();
+    const mac = Context.get(
+      yield* Layer.build(
+        ApiKeyStore.layerForDevice("Mac").pipe(
+          Layer.provide(Layer.fresh(ApiKeyVault.layerMemory)),
+          Layer.provide(ServerConfig.layerTest(home, home)),
+        ),
+      ),
+      ApiKeyStore.ApiKeyStore,
+    );
+    const peer = computer.keys.peer!;
+    yield* mac.peer!.receive(yield* peer.snapshot);
+    const access = (yield* computer.cards(chat))[0]!.apiKey!.access!;
+    const repo = { name: "example", root: "/other/example", otherRoot: access.repo!.root };
+    yield* mac.projectCommands!.approve(
+      chat,
+      {
+        ...access,
+        chat: { ...access.chat, device: "Mac" },
+        repo,
+      },
+      repo,
+      true,
+    );
+    const packet = yield* mac.peer!.snapshot;
+    yield* peer.receive(packet);
+    yield* peer.receive(packet);
+    yield* computer.server.settle(5);
+    assert.match((yield* agent(chat, "prepare_api_key", { name })).command ?? "", SDK_LINE);
+    assert.deepEqual(yield* computer.statuses(chat), ["saved", "pending"]);
+    assert.deepEqual(yield* computer.statuses(other), ["pending"]);
+    assert.lengthOf(yield* computer.heard(chat), 1);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("a program's card for the chat's own key stays while only the address is allowed", () =>
+  Effect.gen(function* () {
+    const { computer, shell } = yield* startComputer;
+    const agent = yield* agentOf(computer);
+    const name = "SIDE_KEY";
+    yield* computer.keys.save({
+      name,
+      provider: "OPENAI_API_KEY",
+      label: "OpenAI",
+      scope: "chat",
+      threadId: chat,
+      expiresAt: null,
+      value: Redacted.make(VALUE),
+    });
+    const program = { name, connect: { target: shell, args: ["/w/check.py"] } };
+    assert.equal((yield* agent(chat, "prepare_api_key", program)).status, "asked");
+    // An older app answers: it only promised the provider's address.
+    yield* computer.answer((yield* computer.cards(chat))[0]!, {
+      type: "approve-project",
+      scope: "chat",
+    });
+    yield* computer.server.settle(5);
+    assert.equal((yield* agent(chat, "prepare_api_key", program)).status, "asked");
+    // The owner answers something else, in another chat.
+    const input = { name: "ELSE_KEY", label: "Else", reason: "Run the sample." };
+    assert.equal((yield* agent(other, "request_api_key", input)).status, "asked");
+    yield* computer.answer((yield* computer.cards(other))[0]!, {
+      type: "save",
+      secret: VALUE,
+      scope: "chat",
+    });
+    yield* computer.server.settle(5);
+    assert.equal(yield* inEnvironment(computer, chat, name), "asks");
+    assert.deepEqual(yield* computer.statuses(chat), ["saved", "pending"]);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("a repo approval answers a chat of the repo that asked before the key was saved", () =>
+  Effect.gen(function* () {
+    const { computer } = yield* startComputer;
+    const fs = yield* FileSystem.FileSystem;
+    const git = `${computer.server.workspace}/.git`;
+    yield* fs.makeDirectory(`${git}/objects`, { recursive: true });
+    yield* fs.makeDirectory(`${git}/refs`);
+    yield* fs.writeFileString(`${git}/HEAD`, "ref: refs/heads/example\n");
+    const agent = yield* agentOf(computer);
+    const name = "SIDE_KEY";
+    const input = { name, provider: "OPENAI_API_KEY", label: "OpenAI", reason: "Run it." };
+    assert.equal((yield* agent(other, "request_api_key", input)).status, "asked");
+    yield* computer.keys.save({
+      name,
+      provider: "OPENAI_API_KEY",
+      label: "OpenAI",
+      scope: "all",
+      threadId: chat,
+      expiresAt: null,
+      value: Redacted.make(VALUE),
+    });
+    assert.equal((yield* agent(chat, "prepare_api_key", { name })).status, "asked");
+    const [card] = yield* computer.cards(chat);
+    yield* computer.answer(card!, { type: "approve-project", scope: "repo", itself: true });
+    yield* computer.server.settle(5);
+    assert.equal((yield* agent(other, "request_api_key", input)).status, "api_key_saved");
+    assert.deepEqual(yield* computer.statuses(other), ["saved"]);
+    assert.lengthOf(yield* computer.heard(other), 1);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("allowing a key's address in a chat also answers its earlier request for the key", () =>
+  Effect.gen(function* () {
+    const { computer } = yield* startComputer;
+    const agent = yield* agentOf(computer);
+    const name = "OPENAI_API_KEY";
+    yield* computer.keys.save({
+      name,
+      provider: name,
+      label: "OpenAI",
+      scope: "all",
+      threadId: chat,
+      expiresAt: null,
+      value: Redacted.make(VALUE),
+    });
+    const address = { name, connect: { target: "https://api.openai.com/v1" } };
+    for (const thread of [chat, other])
+      assert.equal((yield* agent(thread, "prepare_api_key", { name })).status, "asked");
+    assert.equal((yield* agent(chat, "prepare_api_key", address)).status, "asked");
+    yield* computer.answer((yield* computer.cards(chat))[1]!, { type: "connect" });
+    yield* computer.server.settle(5);
+    assert.match((yield* agent(chat, "prepare_api_key", { name })).command ?? "", SDK_LINE);
+    assert.deepEqual(yield* computer.statuses(chat), ["saved", "saved"]);
+    assert.deepEqual(yield* computer.statuses(other), ["pending"]);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("an approval without its value after a restart cannot answer a waiting card", () =>
+  Effect.gen(function* () {
+    const { computer, reboot, vault, key } = yield* startComputer;
+    const agent = yield* agentOf(computer);
+    assert.equal((yield* agent(chat, "prepare_api_key", { name: NAME })).status, "asked");
+    const [card] = yield* computer.cards(chat);
+    // The server ended between recording the decision and telling the agent. Only the ledger survived.
+    yield* computer.keys.projectCommands!.approve(chat, card!.apiKey!.access!);
+    yield* vault.remove(key.id);
+    const after = yield* reboot(computer);
+    yield* after.server.settle(5);
+    assert.deepEqual(yield* after.statuses(chat), ["pending"]);
+    assert.deepEqual(yield* after.heard(chat), []);
+    yield* vault.set(key.id, Redacted.make(VALUE));
+    const restored = yield* reboot(after);
+    yield* restored.server.settle(5);
+    assert.deepEqual(yield* restored.statuses(chat), ["saved"]);
+    assert.lengthOf(yield* restored.heard(chat), 1);
+  }).pipe(Effect.scoped, provideOutside),
+);
+
+it.effect("a key pasted in the lead answers a subagent that asked before the key existed", () =>
+  Effect.gen(function* () {
+    const { computer, parents, reboot } = yield* startComputer;
+    const lead = ThreadId.make("thread:lead");
+    yield* startWork(computer.server, lead, "lead");
+    const child = yield* subagentOf(computer.server, lead);
+    parents.set(child, lead);
+    const agent = yield* agentOf(computer);
+    const input = {
+      name: "SIDE_KEY",
+      provider: "OPENAI_API_KEY",
+      label: "OpenAI key",
+      reason: "Run the sample.",
+    };
+    for (const thread of [lead, child, other])
+      assert.equal((yield* agent(thread, "request_api_key", input)).status, "asked");
+    assert.equal(
+      (yield* agent(child, "request_api_key", { ...input, provider: "OPENROUTER_API_KEY" })).status,
+      "asked",
+    );
+    const [card] = yield* computer.cards(lead);
+    yield* computer.answer(card!, { type: "save", secret: VALUE, scope: "all", itself: true });
+    yield* computer.server.settle(5);
+    assert.equal((yield* agent(child, "request_api_key", input)).status, "api_key_saved");
+    assert.deepEqual(yield* computer.statuses(child), ["saved", "pending"]);
+    assert.deepEqual(yield* computer.statuses(other), ["pending"]);
+    const after = yield* reboot(computer);
+    yield* after.server.settle(5);
+    assert.lengthOf(yield* after.heard(child), 1);
+    assert.deepEqual(yield* after.statuses(other), ["pending"]);
   }).pipe(Effect.scoped, provideOutside),
 );
 
@@ -985,6 +1321,35 @@ it.effect(
     }).pipe(Effect.scoped, provideOutside),
 );
 
+it.effect(
+  "a restart after allowing an address finishes only the card covered by that approval",
+  () =>
+    Effect.gen(function* () {
+      const { computer, key, reboot } = yield* startComputer;
+      const target = "https://api.example.invalid/v1";
+      const { connection } = yield* askFor(computer, key.id, { target });
+      yield* askFor(computer, key.id, { target }, [], other);
+      // The owner answered in one chat. Its approval made it to disk just before the server ended.
+      yield* computer.keys.allowConnection({
+        id: key.id,
+        connection,
+        thread: { id: chat, title: "Chat" },
+      });
+      const after = yield* reboot(computer);
+      yield* after.server.settle(5);
+      const agent = yield* agentOf(after);
+      assert.match((yield* agent(chat, "prepare_api_key", { name: NAME })).command ?? "", SDK_LINE);
+      assert.deepEqual(yield* after.statuses(other), ["pending"]);
+      assert.deepEqual(yield* after.statuses(chat), ["saved"]);
+      assert.lengthOf(yield* after.heard(chat), 1);
+      assert.deepEqual(yield* after.heard(other), []);
+      const again = yield* reboot(after);
+      yield* again.server.settle(5);
+      assert.lengthOf(yield* again.heard(chat), 1);
+      assert.deepEqual(yield* again.statuses(other), ["pending"]);
+    }).pipe(Effect.scoped, provideOutside),
+);
+
 it.effect("chats that run a script of the same name each keep their key", () =>
   Effect.gen(function* () {
     const { computer, key, shell } = yield* startComputer;
@@ -1073,11 +1438,11 @@ it.effect("a request ends after a day without waking the agent", () =>
     const { computer, key, shell } = yield* startComputer;
     const late = yield* askFor(computer, key.id, { target: shell }, ["late"]);
     yield* askFor(computer, key.id, { target: shell }, ["later"], other);
-    // Allowed after its day, but before the hourly check has closed it.
+    // Allowed after its day, just as the hourly check closes it: either may come first.
     yield* TestClock.setTime((yield* Clock.currentTimeMillis) + 86_400_000);
     assert.deepEqual(yield* computer.proposals, []);
     const error = yield* computer.answer(late.card, { type: "connect" }).pipe(Effect.flip);
-    assert.equal(error.reason, "proposal_ended");
+    assert.include(["proposal_ended", "already_answered"], error.reason);
     assert.deepEqual(yield* computer.statuses(chat), ["cancelled"]);
     yield* TestClock.adjust("1 hour");
     yield* computer.server.settle(5);

@@ -1,14 +1,12 @@
-import { privateNameNow, usePrivacyLabel } from "../../hooks/usePrivacyMode";
+import { privateNameNow, usePrivacyLabel, usePrivacyMode } from "../../hooks/usePrivacyMode";
 import { lazyWithPreload } from "~/lib/lazyWithPreload";
 import { useComposerMenuState } from "../chat/useComposerMenuState";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope, readEnvironmentScope } from "../../state/session";
 import {
-  isAtomCommandInterrupted,
   mapAtomCommandResult,
   settlePromise,
-  squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -32,7 +30,9 @@ import { ProjectFavicon } from "../ProjectFavicon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { stackedThreadToast, toastManager } from "../ui/toast";
+import { settingSaveFailure, settingSaveNotice } from "../../state/settingSaveNotice";
+import { toastCommandFailure } from "../../state/commandFailureToast";
+import { toastManager } from "../ui/toast";
 import {
   SettingResetButton,
   SettingsPageContainer,
@@ -207,15 +207,10 @@ function ProjectDetail({
       : undefined;
 
   const reportFailure = useCallback((title: string, result: AtomCommandResult<void, unknown>) => {
-    if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
-    const error = squashAtomCommandFailure(result);
-    toastManager.add(
-      stackedThreadToast({
-        type: "error",
-        title,
-        description: error instanceof Error ? error.message : "An error occurred.",
-      }),
-    );
+    toastCommandFailure(result, title, {
+      hiddenTitle: "Could not change project",
+      unconfirmed: "Check the project list before trying again.",
+    });
   }, []);
 
   const checkProjectAccess = useCallback(
@@ -262,7 +257,12 @@ function ProjectDetail({
         reportFailure(failureTitle, result);
         return result;
       }
-      for (const member of group.memberProjects) {
+
+      const computer = (member: SidebarProjectGroupMember) => ({
+        environmentId: member.environmentId,
+        label: member.environmentLabel ?? "the current computer",
+      });
+      for (const [index, member] of group.memberProjects.entries()) {
         const revoked = checkProjectAccess([member], failureTitle);
         if (revoked) return revoked;
         const result = mapAtomCommandResult(
@@ -273,14 +273,18 @@ function ProjectDetail({
           () => undefined,
         );
         if (result._tag === "Failure") {
-          // A partial fan-out is possible: earlier members already took the
-          // write. Name the environment so the user knows where it stopped.
-          reportFailure(
-            group.memberProjects.length > 1
-              ? `${failureTitle} on ${member.environmentLabel ?? "the current computer"}`
-              : failureTitle,
-            result,
-          );
+          const message = settingSaveFailure(result.cause);
+          if (message === null || index > 0) {
+            const saved = group.memberProjects.slice(0, index).map(computer);
+            toastManager.add(settingSaveNotice([{ ...computer(member), message }], saved));
+          } else {
+            reportFailure(
+              group.memberProjects.length > 1
+                ? `${failureTitle} on ${member.environmentLabel ?? "the current computer"}`
+                : failureTitle,
+              result,
+            );
+          }
           return result;
         }
       }
@@ -331,6 +335,7 @@ function ProjectDetail({
   );
 
   const privateLabel = usePrivacyLabel();
+  const hideNames = usePrivacyMode();
   const hasMultipleCheckouts = group.memberProjects.length > 1;
 
   const removeMembers = useCallback(
@@ -523,7 +528,11 @@ function ProjectDetail({
                   ? `${projectIcon.text} · ${projectIcon.color}`
                   : projectIcon?.kind === "emoji"
                     ? projectIcon.emoji
-                    : (faviconPath ?? "Automatic")
+                    : faviconPath
+                      ? hideNames
+                        ? "Custom image"
+                        : faviconPath
+                      : "Automatic"
             }
             resetAction={
               group.memberProjects.some(
@@ -616,7 +625,7 @@ function ProjectDetail({
       {iconPickerOpen && canEditGroup ? (
         <ProjectIconPickerDialog
           current={projectIcon}
-          projectName={representative.title}
+          projectName={privateLabel("Project", group.projectKey, representative.title)}
           open
           onOpenChange={setIconPickerOpen}
           onSelect={(icon) => void setProjectIcon({ faviconPath: null, projectIcon: icon })}

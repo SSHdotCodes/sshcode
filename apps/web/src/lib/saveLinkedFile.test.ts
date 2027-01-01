@@ -244,6 +244,8 @@ it("never navigates an iframe to the ticket URL; browsers without a save dialog 
   const init = mocks.environmentFetch.mock.calls[0]?.[1];
   expect(new Headers(init?.headers).get("authorization")).toBe("Bearer owner-bearer");
   expect(mocks.downloadBlob).toHaveBeenCalledWith(expect.any(Blob), "Q3_ plan.xlsx");
+  expect(said().title).toBe("Download started: Q3_ plan.xlsx");
+  expect(mocks.update.mock.calls.at(-1)?.[1].data?.whenNamesHidden?.title).toBe("Download started");
 });
 
 it("sends cookies for same-origin plaintext saves and aborts on pagehide", async () => {

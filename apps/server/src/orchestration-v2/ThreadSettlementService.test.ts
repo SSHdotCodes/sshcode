@@ -47,6 +47,7 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ClaudeTimers from "./ClaudeTimers.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -573,6 +574,7 @@ function makeBranchPullRequest(state: "open" | "closed" | "merged") {
 }
 
 interface HarnessOptions {
+  readonly timers?: Parameters<typeof ClaudeTimers.makeTimers>[0];
   readonly snapshot: SettlementSnapshot;
   readonly settings?: ContractServerSettings;
   readonly branchPullRequest?: GitManager.GitManager["Service"]["branchPullRequest"];
@@ -740,6 +742,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       ),
     }),
     Path.layer,
+    Layer.succeed(
+      ClaudeTimers.ClaudeTimers,
+      ClaudeTimers.makeTimers(options.timers ?? {}, () => undefined),
+    ),
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(Crypto.Crypto, testCrypto),
@@ -849,6 +855,32 @@ describe("ThreadSettlementServiceV2 worker", () => {
       }),
     ),
   );
+
+  it.effect("a quiet chat that Claude wakes later stays open, unless its work was merged", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const waits = makeThread("waits");
+        const merged = makeThread("merged", { branch: "feature" });
+        const timer = { id: "report", at: Date.parse(NOW) + 5 * DAY_MS, prompt: "Report." };
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("quiet"), waits, merged]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 2 },
+          timers: { [waits.id]: [timer], [merged.id]: [timer] },
+          branchPullRequest: () => Effect.succeed(makeBranchPullRequest("merged")),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          assert.sameMembers(
+            (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+            ["quiet", "merged"],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
   it.effect("settles a merged pull request stored only in the thread links", () =>
     Effect.scoped(
       Effect.gen(function* () {

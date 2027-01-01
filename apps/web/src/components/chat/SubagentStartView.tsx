@@ -1,7 +1,4 @@
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { commandFailureMessage } from "../../state/settingSaveNotice";
 import {
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
@@ -330,12 +327,9 @@ function SubagentStartFailure(props: {
       props.onDone();
       return;
     }
-    if (isAtomCommandInterrupted(result)) return;
-    const cause = squashAtomCommandFailure(result);
     setError(
-      cause instanceof Error && cause.message.length > 0
-        ? cause.message
-        : "The lead could not be asked. Try again.",
+      commandFailureMessage(result.cause, "The lead could not be asked. Try again.") ??
+        "Check the lead’s chat before asking again.",
     );
   };
   return (

@@ -205,6 +205,12 @@ describe("Open VSX themes", () => {
     );
   });
 
+  it("says that Open VSX can't be reached when the connection fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
+
+    await expect(searchOpenVsxThemes("nord")).rejects.toThrow("Open VSX can't be reached.");
+  });
+
   it("reports an unavailable search when every detail request fails", async () => {
     vi.stubGlobal(
       "fetch",

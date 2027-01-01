@@ -123,6 +123,7 @@ import { buildBaseRefChoices, filterBaseRefChoices } from "../lib/baseRefChoices
 import { createGitDiffFileContentsLoader } from "../lib/diffFileContents";
 
 import GitActionsControl from "./GitActionsControl";
+import { PopupPortalRef, usePopupLayout } from "../lib/popupLayout";
 import { useReviewFilePatches } from "./diffs/useReviewFilePatches";
 import { DiffFileLoadingBoundary } from "./diffs/DiffFileLoadingBoundary";
 import { DiffFileStatus } from "./diffs/DiffFileStatus";
@@ -265,6 +266,7 @@ export default function DiffPanel({
   const resolvedTheme = useResolvedTheme();
   const settings = useClientSettings();
   const diffLayout = settings.diffLayout;
+  const [gitActionsVisible, gitPortalRef] = usePopupLayout(showGitActions);
   const updateClientSettings = useUpdateClientSettings();
   const [fileTreeOpen, setFileTreeOpen] = useLocalStorage(
     DIFF_FILE_TREE_STORAGE_KEY,
@@ -1806,20 +1808,22 @@ export default function DiffPanel({
                 </div>
               </div>
             )}
-            {showGitActions &&
+            {gitActionsVisible &&
             gitScope &&
             isGitRepo &&
             activeCwd &&
             routeThreadRef &&
             selectedGitSource?.files?.length ? (
               <div className="shrink-0 border-t border-border/60 p-1">
-                <GitActionsControl
-                  displayMode="panel"
-                  showsChanges={false}
-                  gitCwd={activeCwd}
-                  activeThreadRef={routeThreadRef}
-                  {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
-                />
+                <PopupPortalRef value={gitPortalRef}>
+                  <GitActionsControl
+                    displayMode="panel"
+                    showsChanges={false}
+                    gitCwd={activeCwd}
+                    activeThreadRef={routeThreadRef}
+                    {...(onComposerFocusRequest ? { onComposerFocusRequest } : {})}
+                  />
+                </PopupPortalRef>
               </div>
             ) : null}
           </div>

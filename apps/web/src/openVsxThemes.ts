@@ -215,6 +215,16 @@ function extensionFromDetail(value: unknown): OpenVsxThemeExtension | null {
   };
 }
 
+/** A connection that fails otherwise reads "Failed to fetch". */
+async function openVsxFetch(url: string | URL, init: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (cause) {
+    if (init.signal?.aborted || !(cause instanceof TypeError)) throw cause;
+    throw new Error("Open VSX can't be reached. Check your internet connection.", { cause });
+  }
+}
+
 async function withSearchTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
   parentSignal?: AbortSignal,
@@ -252,7 +262,7 @@ export async function searchOpenVsxThemes(
   // are intentionally omitted.
   url.searchParams.set("size", "16");
   const value = await withSearchTimeout(async (requestSignal) => {
-    const response = await fetch(url, { signal: requestSignal });
+    const response = await openVsxFetch(url, { signal: requestSignal });
     if (!response.ok) throw new Error("Open VSX search is unavailable right now.");
     const searchBytes = await readCappedResponse(
       response,
@@ -278,7 +288,7 @@ export async function searchOpenVsxThemes(
     identities.slice(0, 16).map(([namespace, name]) =>
       withSearchTimeout(async (requestSignal) => {
         const detailUrl = `https://open-vsx.org/api/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}`;
-        const detailResponse = await fetch(detailUrl, { signal: requestSignal });
+        const detailResponse = await openVsxFetch(detailUrl, { signal: requestSignal });
         if (!detailResponse.ok) throw new Error("Open VSX theme details are unavailable.");
         const detailBytes = await readCappedResponse(
           detailResponse,
@@ -289,8 +299,8 @@ export async function searchOpenVsxThemes(
           const extension = extensionFromDetail(JSON.parse(new TextDecoder().decode(detailBytes)));
           if (!extension) return null;
           const [manifestResponse, packageResponse] = await Promise.all([
-            fetch(extension.manifestUrl, { signal: requestSignal }),
-            fetch(extension.vsixUrl, { method: "HEAD", signal: requestSignal }),
+            openVsxFetch(extension.manifestUrl, { signal: requestSignal }),
+            openVsxFetch(extension.vsixUrl, { method: "HEAD", signal: requestSignal }),
           ]);
           if (!manifestResponse.ok) throw new Error("manifest unavailable");
           if (!packageResponse.ok) return null;
@@ -616,7 +626,7 @@ async function readCappedResponse(
 }
 
 async function fetchPackage(url: string, signal?: AbortSignal): Promise<Uint8Array> {
-  const response = await fetch(url, signal ? { signal } : {});
+  const response = await openVsxFetch(url, signal ? { signal } : {});
   if (!response.ok) throw new Error("That Open VSX theme could not be downloaded.");
   return readCappedResponse(
     response,
@@ -629,7 +639,7 @@ export async function importOpenVsxThemeExtension(
   extension: OpenVsxThemeExtension,
   signal?: AbortSignal,
 ): Promise<ReadonlyArray<ThemeDefinition>> {
-  const manifestResponse = await fetch(extension.manifestUrl, signal ? { signal } : {});
+  const manifestResponse = await openVsxFetch(extension.manifestUrl, signal ? { signal } : {});
   if (!manifestResponse.ok) throw new Error("That Open VSX extension has no readable manifest.");
   const manifestBytes = await readCappedResponse(
     manifestResponse,
@@ -647,7 +657,7 @@ export async function importOpenVsxThemeExtension(
 
   const packageBytes = await fetchPackage(extension.vsixUrl, signal);
   signal?.throwIfAborted();
-  const checksumResponse = await fetch(extension.sha256Url, signal ? { signal } : {});
+  const checksumResponse = await openVsxFetch(extension.sha256Url, signal ? { signal } : {});
   if (!checksumResponse.ok) throw new Error("That Open VSX theme has no readable checksum.");
   const expectedChecksum = new TextDecoder()
     .decode(

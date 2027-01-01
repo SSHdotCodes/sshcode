@@ -95,6 +95,8 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   makeProviderFailure,
+  PROVIDER_EVENT_QUEUE_FULL,
+  PROVIDER_EVENT_STREAM_ENDED,
   RUNTIME_MODE_CHANGED,
   SELECTION_CHANGED,
 } from "@t3tools/provider-core/server/failure";
@@ -114,6 +116,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ClaudeKeepWarm from "./ClaudeKeepWarm.ts";
+import * as ClaudeTimers from "./ClaudeTimers.ts";
 import { readClaudeKeepWarmRestore } from "./ClaudeKeepWarmRestore.ts";
 import { appendKeepWarmUsageRows } from "./ClaudeKeepWarmUsageLog.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -565,6 +568,7 @@ export const layerWithOptions = (
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const apiKeys = yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore);
       const commandRelay = yield* Effect.serviceOption(CommandRelay.CommandRelay);
+      const claudeTimers = yield* Effect.serviceOption(ClaudeTimers.ClaudeTimers);
       const sharedSkills = yield* Effect.serviceOption(SharedSkills.SharedSkills);
       const readLoginShellVariables = yield* loginShellEnvironmentCache;
       const newlyMissing = missingMcpReferenceWarnings(LOGIN_SHELL_CACHE_PERIOD_MS);
@@ -1232,7 +1236,7 @@ export const layerWithOptions = (
                 raisedByT3: true,
                 driver: entry.runtime.driver,
                 providerSessionId: entry.runtime.providerSessionId,
-                cause: "The server could not save provider events fast enough.",
+                cause: PROVIDER_EVENT_QUEUE_FULL,
               }),
             ),
           );
@@ -2611,7 +2615,7 @@ export const layerWithOptions = (
         if (chat !== undefined) yield* unloadUnusedChat({ providerSessionId, threadId }, chat);
       });
 
-      // Ends an idle session whose program is gone from the disk, so this turn starts the new one.
+      // Ends an idle session whose program was updated or put back, so this turn starts that one.
       // A session with work, or with another thread about to begin a turn, is kept.
       const dropReplacedProgram = Effect.fn("ProviderSessionManager.dropReplacedProgram")(
         function* (entry: LiveSessionEntry, threadId: ThreadId) {
@@ -3047,14 +3051,14 @@ export const layerWithOptions = (
 
       /** Without a key, its next turn has to load it. */
       const markProviderThreadLoaded = (input: {
-        readonly providerSessionId: ProviderSessionId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly threadId: ThreadId;
         readonly providerThreadKey: string | undefined;
       }) =>
         Ref.update(sessions, (current) => {
-          const key = sessionKey(input.providerSessionId);
+          const key = sessionKey(input.runtime.providerSessionId);
           const entry = current.get(key);
-          if (entry === undefined || !entry.attachedThreadIds.has(input.threadId)) {
+          if (entry?.runtime !== input.runtime || !entry.attachedThreadIds.has(input.threadId)) {
             return current;
           }
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
@@ -3091,6 +3095,7 @@ export const layerWithOptions = (
       });
 
       const ensureThreadAttached = (input: {
+        readonly runtime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
         readonly providerInstanceId: ProviderInstanceId;
@@ -3278,7 +3283,9 @@ export const layerWithOptions = (
        * lasts until this is called again.
        */
       const useChat = (
-        input: ChatInSession,
+        input: ChatInSession & {
+          readonly runtime?: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        },
         providerThread?: OrchestrationV2ProviderThread,
         goesOn = false,
       ): Effect.Effect<void> =>
@@ -3286,6 +3293,7 @@ export const layerWithOptions = (
           const entry = Ref.getUnsafe(sessions).get(sessionKey(input.providerSessionId));
           if (
             entry === undefined ||
+            (input.runtime !== undefined && input.runtime !== entry.runtime) ||
             !entry.supportsMultipleProviderThreads ||
             entry.exposedRuntime.unloadThread === undefined
           ) {
@@ -3367,9 +3375,8 @@ export const layerWithOptions = (
       ) =>
         Effect.suspend(() => {
           if (isLoadedForOtherChat(latestOf(entry), threadId, providerThread)) return Effect.void;
-          const { providerSessionId } = entry.runtime;
           return markProviderThreadLoaded({
-            providerSessionId,
+            runtime: entry.runtime,
             threadId,
             providerThreadKey: undefined,
           }).pipe(
@@ -3737,6 +3744,7 @@ export const layerWithOptions = (
               observeActivity(
                 providerSessionId,
                 ensureThreadAttached({
+                  runtime,
                   providerSessionId,
                   threadId,
                   providerInstanceId: runtime.instanceId,
@@ -3747,7 +3755,7 @@ export const layerWithOptions = (
             ).pipe(
               Effect.onExit((exit) =>
                 useChat(
-                  { providerSessionId, threadId },
+                  { runtime, providerSessionId, threadId },
                   Exit.isSuccess(exit) ? loaded(exit.value) : undefined,
                 ),
               ),
@@ -3782,7 +3790,7 @@ export const layerWithOptions = (
             ).pipe(
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
-                  providerSessionId,
+                  runtime,
                   threadId: input.threadId,
                   providerThreadKey: providerThreadLoadKey({
                     providerThread,
@@ -3829,7 +3837,7 @@ export const layerWithOptions = (
             ).pipe(
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
-                  providerSessionId,
+                  runtime,
                   threadId,
                   providerThreadKey: providerThreadLoadKey({
                     providerThread,
@@ -3853,7 +3861,7 @@ export const layerWithOptions = (
             ).pipe(
               Effect.tap((providerThread) =>
                 markProviderThreadLoaded({
-                  providerSessionId,
+                  runtime,
                   threadId: input.targetThreadId,
                   providerThreadKey: providerThreadLoadKey({
                     providerThread,
@@ -4350,7 +4358,7 @@ export const layerWithOptions = (
                         raisedByT3: true,
                         driver: entry.runtime.driver,
                         providerSessionId: entry.runtime.providerSessionId,
-                        cause: "Provider event stream ended unexpectedly.",
+                        cause: PROVIDER_EVENT_STREAM_ENDED,
                       }),
                     );
               yield* releaseEntry({
@@ -4629,6 +4637,7 @@ export const layerWithOptions = (
                 .openSession({
                   threadId: input.threadId,
                   keepWarm,
+                  ...(Option.isNone(claudeTimers) ? {} : { timers: claudeTimers.value.session }),
                   backgroundCompaction: backgroundCompactionEnabled,
                   ...(input.isSubagent ? { isSubagent: true } : {}),
                   providerSessionId: input.providerSessionId,

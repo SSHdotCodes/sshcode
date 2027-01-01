@@ -146,3 +146,37 @@ it("asks before Escape throws away a typed comment", async () => {
   container.remove();
   vi.unstubAllGlobals();
 });
+
+it("keeps the selected words when focus returns to a draft", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(() =>
+      root.render(
+        <DiffCommentAnnotation
+          kind="draft"
+          rangeLabel="3"
+          text="Replace this part"
+          onTextChange={vi.fn()}
+          onComment={vi.fn()}
+          onCancel={vi.fn()}
+          focusOnMount={false}
+        />,
+      ),
+    );
+    const field = container.querySelector("textarea")!;
+    field.focus();
+    expect(field.selectionStart).toBe(field.value.length);
+    field.setSelectionRange(8, 12, "backward");
+    container.querySelector("button")!.focus();
+    field.focus();
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe("this");
+    expect(field.selectionDirection).toBe("backward");
+  } finally {
+    await act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

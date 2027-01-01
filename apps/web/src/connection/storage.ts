@@ -39,11 +39,13 @@ import { typedMessageText } from "@t3tools/client-runtime/user-message";
 import { EnvironmentId, ServerConfig, ThreadId, VcsListRefsResult } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -804,8 +806,44 @@ function makeSavedCatalogBackend(database: DatabaseHandle): CatalogBackend {
   };
 }
 
+/** Another window says only once that the list changed, so one failed read must not lose it. */
+const CHANGED_LIST_RETRY = { times: 4, schedule: Schedule.exponential("250 millis") };
+
+const byConnection = (item: { readonly connectionId: string }) => item.connectionId;
+const byComputer = (item: { readonly environmentId: EnvironmentId }) => item.environmentId;
+
+/** What `next` has that `previous` had not, or had otherwise. */
+function changedItems<A>(
+  previous: ReadonlyArray<A>,
+  next: ReadonlyArray<A>,
+  key: (item: A) => string,
+): ReadonlyArray<A> {
+  const before = new Map(previous.map((item) => [key(item), item]));
+  return next.filter((item) => !Equal.equals(before.get(key(item)), item));
+}
+
+/**
+ * The saved list for a window that keeps its own changes: what was saved since the last look wins,
+ * and for everything else this window's own version stays, also when that is "none".
+ */
+function withOwnChanges<A>(
+  lastSaved: ReadonlyArray<A>,
+  saved: ReadonlyArray<A>,
+  own: ReadonlyArray<A>,
+  key: (item: A) => string,
+): ReadonlyArray<A> {
+  const changed = changedItems(lastSaved, saved, key);
+  const savedKeys = new Set(saved.map(key));
+  const settled = new Set([
+    ...changed.map(key),
+    ...lastSaved.map(key).filter((id) => !savedKeys.has(id)),
+  ]);
+  return [...changed, ...own.filter((item) => !settled.has(key(item)))];
+}
+
 interface CatalogStore {
   readonly removedElsewhere: Stream.Stream<EnvironmentId>;
+  readonly changedElsewhere: Stream.Stream<ReadonlySet<EnvironmentId>>;
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
   readonly update: (
     transform: (catalog: ConnectionCatalogDocumentType) => ConnectionCatalogDocumentType,
@@ -818,6 +856,25 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
 ) {
   const state = yield* Ref.make<Option.Option<ConnectionCatalogDocumentType>>(Option.none());
   const lock = yield* Semaphore.make(1);
+  // Chat windows can renew a token without saving the list. Compare the next
+  // saved value to the last one seen, so a rename doesn't undo a renewal.
+  let lastSaved = EMPTY_CONNECTION_CATALOG_DOCUMENT;
+  // Sign-ins another window saved. A save here can see one before its message arrives.
+  let signedInElsewhere = new Set<EnvironmentId>();
+  const noteSignIns = (saved: ConnectionCatalogDocumentType) => {
+    for (const item of changedItems(lastSaved.credentials, saved.credentials, byConnection)) {
+      const target = saved.targets.find(
+        (t) => "connectionId" in t && t.connectionId === item.connectionId,
+      );
+      if (target) signedInElsewhere.add(target.environmentId);
+    }
+    for (const token of changedItems(
+      lastSaved.remoteDpopTokens,
+      saved.remoteDpopTokens,
+      byComputer,
+    ))
+      signedInElsewhere.add(token.environmentId);
+  };
   let toldUnreadable = false;
   const notifyUnreadable = () => {
     if (toldUnreadable) return;
@@ -863,6 +920,7 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     }
     const { document } = yield* readSaved(yield* backend.read);
     const catalog = Option.getOrElse(document, () => EMPTY_CONNECTION_CATALOG_DOCUMENT);
+    lastSaved = catalog;
     yield* Ref.set(state, Option.some(catalog));
     return catalog;
   });
@@ -892,8 +950,10 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
               });
             }
             const next = transform(current);
+            if (raw !== null) noteSignIns(current);
             const result = yield* backend.write(yield* encodeCatalog(next), raw, keepOriginal);
             if (result === "changed") continue;
+            if (!backend.keepsChangesInWindow) lastSaved = next;
             yield* Ref.set(state, Option.some(next));
             return;
           }
@@ -902,11 +962,13 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
     },
   );
 
-  // Listen before the first read so a removal during startup isn't missed.
+  // Listen before the first read. A single notification covers all pending saves.
+  const changes = yield* Queue.sliding<void>(1);
   const removals = yield* Queue.unbounded<EnvironmentId>();
   yield* Effect.acquireRelease(
     Effect.sync(() =>
       onWindowMessage((message) => {
+        if (message.type === "connections-changed") Queue.offerUnsafe(changes, undefined);
         if (message.type === "connection-removed")
           Queue.offerUnsafe(removals, message.environmentId);
       }),
@@ -915,23 +977,88 @@ export const makeCatalogStore = Effect.fn("web.connectionStorage.makeCatalogStor
   );
   const removedElsewhere = Stream.fromQueue(removals).pipe(
     Stream.filterEffect((environmentId) =>
-      lock.withPermits(1)(
-        Effect.gen(function* () {
-          // The message is just a hint. A later registration or a failed read wins.
-          const raw = yield* backend.read;
-          if (raw === null) return false;
-          const saved = yield* decodeConnectionCatalogDocument(raw);
-          if (saved.targets.some((target) => target.environmentId === environmentId)) return false;
-          yield* Ref.update(
-            state,
-            Option.map((document) => removeConnectionFromCatalog(document, environmentId)),
-          );
-          return true;
-        }).pipe(Effect.orElseSucceed(() => false)),
-      ),
+      lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            // The message is just a hint. A later registration or a failed read wins.
+            const raw = yield* backend.read;
+            if (raw === null) return false;
+            const saved = yield* decodeConnectionCatalogDocument(raw);
+            if (saved.targets.some((target) => target.environmentId === environmentId))
+              return false;
+            yield* Ref.update(
+              state,
+              Option.map((document) => removeConnectionFromCatalog(document, environmentId)),
+            );
+            // Added again with the same sign-in, it must count as new.
+            lastSaved = removeConnectionFromCatalog(lastSaved, environmentId);
+            return true;
+          }),
+        )
+        .pipe(
+          Effect.retry(CHANGED_LIST_RETRY),
+          Effect.orElseSucceed(() => false),
+        ),
     ),
   );
-  return { read, update, removedElsewhere } satisfies CatalogStore;
+  const changedElsewhere = Stream.fromQueue(changes).pipe(
+    Stream.mapEffect(() =>
+      lock
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const raw = yield* backend.read;
+            if (raw === null) return Option.none<ReadonlySet<EnvironmentId>>();
+            const saved = yield* decodeConnectionCatalogDocument(raw);
+            const local = Option.getOrElse(yield* Ref.get(state), () => lastSaved);
+            noteSignIns(saved);
+            let next = saved;
+            if (backend.keepsChangesInWindow) {
+              const overRelay = new Set(
+                saved.targets
+                  .filter((target) => target._tag === "RelayConnectionTarget")
+                  .map((target) => target.environmentId),
+              );
+              const stillRelay = (item: { readonly environmentId: EnvironmentId }) =>
+                overRelay.has(item.environmentId);
+              next = {
+                ...saved,
+                // Also holds the sign-in of this app's own computers, which the list never names.
+                credentials: withOwnChanges(
+                  lastSaved.credentials,
+                  saved.credentials,
+                  local.credentials,
+                  byConnection,
+                ),
+                remoteDpopTokens: withOwnChanges(
+                  lastSaved.remoteDpopTokens,
+                  saved.remoteDpopTokens,
+                  local.remoteDpopTokens.filter(stillRelay),
+                  byComputer,
+                ),
+                relayDirectSignInRefusals: withOwnChanges(
+                  lastSaved.relayDirectSignInRefusals ?? [],
+                  saved.relayDirectSignInRefusals ?? [],
+                  (local.relayDirectSignInRefusals ?? []).filter(stillRelay),
+                  byComputer,
+                ),
+              };
+            }
+            lastSaved = saved;
+            yield* Ref.set(state, Option.some(next));
+            const signedIn = signedInElsewhere;
+            signedInElsewhere = new Set();
+            return Option.some<ReadonlySet<EnvironmentId>>(signedIn);
+          }),
+        )
+        .pipe(
+          Effect.retry(CHANGED_LIST_RETRY),
+          Effect.orElseSucceed(() => Option.none<ReadonlySet<EnvironmentId>>()),
+        ),
+    ),
+    Stream.filter(Option.isSome),
+    Stream.map((value) => value.value),
+  );
+  return { read, update, removedElsewhere, changedElsewhere } satisfies CatalogStore;
 });
 
 const GITHUB_ROUTING_KEY_PREFIX = "t3code:github-routing:";
@@ -1063,6 +1190,7 @@ export const layer = Layer.effectContext(
 
     const targetStore = Persistence.ConnectionTargetStore.of({
       removedElsewhere: catalog.removedElsewhere,
+      changedElsewhere: catalog.changedElsewhere,
       list: catalog.read.pipe(
         Effect.map((document) => document.targets),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),

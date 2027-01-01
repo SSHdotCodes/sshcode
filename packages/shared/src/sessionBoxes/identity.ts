@@ -44,8 +44,8 @@ export function sessionBoxDefaultFace(threadId: string, topic: SessionBoxTopic):
  * Paintings for a list of chats, so chats on the same topic look different. Oldest first,
  * each chat takes its `preferred` painting (the one its title step picked) or else the one
  * its id picks, unless a chat on that topic already has it; then a painting no chat has,
- * or else the one whose last chat is oldest. So the newest chats on a topic, up to its
- * number of paintings, all differ, and a chat keeps its painting as newer ones arrive.
+ * or else the one whose last chat is oldest. On a changed list, reserve the paintings
+ * already shown for unchanged chats before choosing for new arrivals.
  */
 export function sessionBoxFaces(
   chats: Iterable<{
@@ -53,25 +53,28 @@ export function sessionBoxFaces(
     readonly topic: SessionBoxTopic;
     readonly createdAt: string;
     readonly preferred?: string | null | undefined;
+    readonly retained?: SessionBoxIconId | undefined;
   }>,
   counts: Readonly<Record<SessionBoxTopic, number>> = SESSION_BOX_FACE_COUNTS,
 ): Map<string, SessionBoxIconId> {
   // UTC ISO timestamps already sort in time order. Locale comparison is expensive
   // on Hermes and only needed to break ties between chat ids.
   const ordered = [...chats].sort((left, right) => {
+    if (!!left.retained !== !!right.retained) return left.retained ? -1 : 1;
     if (left.createdAt === right.createdAt) return left.id.localeCompare(right.id);
     return left.createdAt < right.createdAt ? -1 : 1;
   });
   const lastUse = new Map<SessionBoxTopic, number[]>();
   const faces = new Map<string, SessionBoxIconId>();
   ordered.forEach((chat, order) => {
-    const preferred = chat.preferred ? sessionBoxFaceOf(chat.preferred, counts) : null;
+    const face = chat.retained ?? chat.preferred;
+    const preferred = face ? sessionBoxFaceOf(face, counts) : null;
     const topic = preferred?.topic ?? chat.topic;
     const count = counts[topic];
     const uses = lastUse.get(topic) ?? Array.from({ length: count }, () => -1);
     lastUse.set(topic, uses);
     let pick = preferred !== null ? preferred.variant - 1 : fnv1a(`${chat.id}#face`) % count;
-    if (uses[pick] !== -1) {
+    if (!chat.retained && uses[pick] !== -1) {
       const free = uses.indexOf(-1);
       pick = free !== -1 ? free : uses.indexOf(Math.min(...uses));
     }

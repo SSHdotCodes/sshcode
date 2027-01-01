@@ -109,7 +109,12 @@ export function normalizePastedCloneUrl(input: string): string {
   // Leave options, destination folders and local paths alone.
   const command = /^(git|gh\s+repo)\s+clone\s+([^\s"'&;|]+)$/.exec(trimmed);
   const source = command?.[2] ?? trimmed;
-  if (command && /^(?:https?:\/\/|ssh:\/\/|git@).+/.test(source)) return source;
+  if (
+    command &&
+    (/^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/.+/.test(source) ||
+      /^\w[\w.-]*@(?:\[[^\]]+\]|[^:/\\@]+):.+/.test(source))
+  )
+    return source;
   if (command?.[1] === "git" || !GITHUB_REPOSITORY_SHORTHAND.test(source)) return trimmed;
   const repository = source.endsWith(".git") ? source : `${source}.git`;
   return `https://github.com/${repository}`;

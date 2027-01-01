@@ -634,6 +634,44 @@ describe("work entry labels", () => {
     ).toBe("Searched TODO in web");
   });
 
+  it("masks a page address in a running search and the row kept after it finishes", () => {
+    const url = "https://marble.example/report";
+    const item = {
+      ...makeStreamingTimelineFixture("Done")
+        .visibleTurnItems.map((row) => row.item)
+        .find((item) => item.type === "dynamic_tool")!,
+      type: "web_search",
+      patterns: ["chapter", url],
+    } satisfies OrchestrationV2TurnItem;
+    const search = { ...entry, itemType: item.type, structuredPayload: item };
+    for (const label of [`chapter, ${url}`, `Fetch: ${url}`, url]) {
+      expect(privateWorkFileLabel(true, search, label, undefined)).toMatch(/Site \w+$/);
+      expect(privateWorkFileLabel(true, search, label, undefined)).not.toContain("marble");
+      expect(privateWorkFileLabel(false, search, label, undefined)).toBe(label);
+    }
+    expect(privateWorkFileLabel(true, search, "chapter", undefined)).toBe("chapter");
+  });
+
+  it.each(["https://x.com/marble/status/123", "x.com/marble/status/123"])(
+    "hides the account in the X post address %s while keeping the action",
+    (url) => {
+      const item = makeStreamingTimelineFixture()
+        .visibleTurnItems.map((row) => row.item)
+        .find((item) => item.type === "dynamic_tool")!;
+      const read = {
+        ...entry,
+        structuredPayload: { ...item, toolName: "t3-code.read_x_post", input: { url } },
+      };
+      for (const verb of ["Read", "Reading", "Failed to read"]) {
+        const label = `${verb} ${url}`;
+        expect(privateWorkFileLabel(false, read, label, undefined)).toBe(label);
+        expect(privateWorkFileLabel(true, read, label, undefined)).toMatch(
+          new RegExp(`^${verb} Site \\w+$`),
+        );
+      }
+    },
+  );
+
   it("keeps a multi-line approval prompt as its label", () => {
     const prompt = "Allow this command?\nrm -rf dist";
     expect(
@@ -657,6 +695,35 @@ describe("work entry labels", () => {
     expect(liveWorkEntryLabel(commandEntry, undefined, true)).toBe("Running vp");
     expect(liveWorkEntryLabel(commandEntry, undefined, false)).toBe("Ran vp");
     expect(workEntryDisplayLabel(commandEntry, undefined)).toBe("vp test run");
+  });
+
+  it.each([
+    ["cancelled", "declined", "Declined"],
+    ["failed", "permission_denied", "Declined"],
+    ["interrupted", undefined, "Stopped"],
+  ] as const)("keeps a %s command's outcome when the group opens", (status, kind, label) => {
+    const row = makeStreamingTimelineFixture("Done").visibleTurnItems.find(
+      (row) => row.item.type === "command_execution",
+    );
+    if (row?.item.type !== "command_execution") throw new Error("Expected a command fixture");
+    const { output: _output, exitCode: _exitCode, ...base } = row.item;
+    const [command] = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          ...row,
+          item: {
+            ...base,
+            status,
+            toolNonExecutionKind: kind,
+            input: "npm run build",
+          },
+        },
+      ],
+      optimisticMessages: [],
+    });
+    if (command?.kind !== "work") throw new Error("Expected a command");
+    expect(liveWorkEntryLabel(command.entry, undefined, false)).toBe(`${label} npm`);
+    expect(workEntryDisplayLabel(command.entry, undefined)).toBe(`${label} npm run build`);
   });
 
   it("summarizes the program inside a shell wrapper while preserving the expanded command", () => {
@@ -5290,7 +5357,7 @@ describe("v2 run and attempt history", () => {
     expect(stoppedRows.map((row) => row.id)).toEqual(["stopped-command-entry", "interrupt-result"]);
     expect(stoppedRows[0]).toMatchObject({
       kind: "work",
-      displayLabel: "sleep 90 && echo slept",
+      displayLabel: "Stopped sleep 90 && echo slept",
     });
     // No Stop asked for this one: the run was cut short some other way.
     expect(stoppedRows[1]).toMatchObject({ kind: "event" });

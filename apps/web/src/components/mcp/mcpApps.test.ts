@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { MCP_APPS, OTHER_MCP_APPS, mcpDestinationMismatch, mcpHandoffAction } from "./mcpApps";
+import { MCP_APPS, OTHER_MCP_APPS, mcpHandoffAction } from "./mcpApps";
+import { mcpDestinationMismatch } from "./mcpGate";
+
 const MCP_URL = "https://example.test/mcp?x=1&y=two words";
 
 describe("MCP app handoffs", () => {

@@ -103,6 +103,24 @@ describe("sidebar pointer lifecycle", () => {
     expect(drag.onMove).toHaveBeenCalledExactlyOnceWith({ x: 10, y: 90 });
   });
 
+  it.each([false, true])("only an active drag consumes Escape (started=%s)", (started) => {
+    const drag = gesture();
+    if (started) document.dispatchEvent(pointer("pointermove", { clientY: 20 }));
+    const escape = Object.assign(new Event("keydown", { cancelable: true, bubbles: true }), {
+      key: "Escape",
+      code: "Escape",
+    });
+    document.dispatchEvent(escape);
+    expect(drag.onCancel).toHaveBeenCalledOnce();
+    expect(escape.defaultPrevented).toBe(started);
+    expect(escape.cancelBubble).toBe(started);
+    const next = Object.assign(new Event("keydown", { cancelable: true }), {
+      key: "Escape",
+      code: "Escape",
+    });
+    expect(document.dispatchEvent(next)).toBe(true);
+  });
+
   const interruptions = {
     blur: () => window.dispatchEvent(new Event("blur")),
     hidden: () => {

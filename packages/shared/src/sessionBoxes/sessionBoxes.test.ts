@@ -107,6 +107,13 @@ describe("sessionBoxActivity", () => {
     );
   });
 
+  it.each(["dynamic_tool", "mcp_tool_call"])("recognizes X activity in %s rows", (itemType) => {
+    for (const detail of ["t3-code.search_x", "mcp__t3_code__read_x_post"]) {
+      expect(sessionBoxActivity({ itemType, detail })).toBe("browsing");
+    }
+    expect(sessionBoxActivity({ itemType, detail: "search_xml_files" })).toBe("searching");
+  });
+
   it("classifies the command inside provider shell wrappers", () => {
     const raw = '/bin/zsh -lc "cd /tmp/project && CI=1 timeout 30 pnpm vitest run"';
     expect(commandLine(raw)).toBe("pnpm vitest run");

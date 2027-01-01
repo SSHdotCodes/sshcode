@@ -103,8 +103,6 @@ interface TeamRow extends TeamRowFacts {
   readonly driver: ProviderDriverKind;
   readonly provider: ServerProvider | undefined;
   readonly computer: string | null;
-  /** Its computer can't be reached from here, so its state and clock are old. */
-  readonly away: boolean;
   readonly finishedAtText: string | null;
   /** The request the subagent waits on, when its row names one. */
   readonly requestId: string | null;
@@ -161,7 +159,7 @@ export function TeamPage(props: {
   );
   // A long chat has a thousand of them: they come on request, unless there is nothing newer.
   const hidden = usePrivacyMode();
-  const { scroller, query, searchFor, remember, olderWanted, setOlderWanted } =
+  const { scroller, query, searchFor, remember, olderWanted, setOlderWanted, openReports } =
     useResultList<HTMLDivElement>(ref);
   const searchInput = useRef<HTMLInputElement>(null);
   const search = query.trim();
@@ -273,6 +271,7 @@ export function TeamPage(props: {
         liveActivity: showsActivity && !searchActivity ? activity : undefined,
         line: subagentLine({
           status: agent.status,
+          formatClockTime,
           needsYou,
           usageLimitPause: agent.usageLimitPause,
           away,
@@ -314,6 +313,7 @@ export function TeamPage(props: {
     deleted,
     environmentId,
     environments,
+    formatClockTime,
     hidden,
     removed,
     searchActivity,
@@ -564,6 +564,7 @@ export function TeamPage(props: {
                     >
                       <TeamRowButton
                         row={row}
+                        reopen={openReports?.has(row.agent.id) === true}
                         eager={index < 32}
                         lead={lead}
                         detail={detail}
@@ -653,6 +654,7 @@ function LiveActivity(props: {
 }
 
 function TeamRowButton(props: {
+  readonly reopen: boolean;
   readonly eager: boolean;
   readonly showReport: boolean;
   readonly row: TeamRow;
@@ -668,7 +670,7 @@ function TeamRowButton(props: {
   // The button inside a content-visibility:auto item gets its first size when the browser
   // starts laying it out, including after a jump to the end. Fill in the columns before
   // that paint. Until then the button and its text still support Tab and find-in-page.
-  const [seen, setSeen] = useState(false);
+  const [seen, setSeen] = useState(props.reopen);
   const detailed = props.eager || seen || typeof ResizeObserver === "undefined";
   const attach = useCallback(
     (button: HTMLButtonElement | null) => {
@@ -784,17 +786,35 @@ function TeamRowButton(props: {
     <>
       <div className="me-9">{button}</div>
       {report ? (
-        <TeamReport key={row.agent.id} title={title} report={report} query={query} />
+        <TeamReport
+          key={row.agent.id}
+          id={row.agent.id}
+          initialOpen={props.reopen}
+          title={title}
+          report={report}
+          query={query}
+        />
       ) : null}
     </>
   );
 }
 
-function TeamReport(props: { title: string; report: string; query: string }) {
+function TeamReport(props: {
+  id: string;
+  initialOpen: boolean;
+  title: string;
+  report: string;
+  query: string;
+}) {
   // A lead can have thousands of long reports. Only mount the ones being read.
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(props.initialOpen);
   return (
-    <details className="group/report" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details
+      data-team-report={props.id}
+      open={open}
+      className="group/report"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <Tooltip>
         <TooltipTrigger
           render={

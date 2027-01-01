@@ -1,3 +1,4 @@
+import type { FileTree } from "@pierre/trees";
 import type { ProjectEntry } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -57,6 +58,35 @@ export function setAllDirectoriesExpanded(
     if (expanded) item.expand();
     else item.collapse();
   }
+}
+
+/** Pierre notifies once per folder. Scan and save once at the end of a bulk action,
+ * keeping individual opens and the final save synchronous, even if the panel closes. */
+export function createDirectoryExpansion(model: FileTree) {
+  let pending: Set<() => void> | undefined;
+  return {
+    subscribe(listener: () => void) {
+      const unsubscribe = model.subscribe(() => {
+        if (pending) pending.add(listener);
+        else listener();
+      });
+      return () => {
+        pending?.delete(listener);
+        unsubscribe();
+      };
+    },
+    setAll(paths: readonly string[], expanded: boolean) {
+      if (pending) return setAllDirectoriesExpanded(model, paths, expanded);
+      const changes = new Set<() => void>();
+      pending = changes;
+      try {
+        setAllDirectoriesExpanded(model, paths, expanded);
+      } finally {
+        pending = undefined;
+        for (const listener of changes) listener();
+      }
+    },
+  };
 }
 
 /** Maps each listed parent path to its only child, or to null when it holds several entries. */

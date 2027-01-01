@@ -1,4 +1,5 @@
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useSplitChatStore } from "../splitChatStore";
@@ -139,11 +140,19 @@ function currentUndo() {
   return notice!.undo;
 }
 
+const changedAt = "2026-12-24T12:00:00.000Z";
+const archived = { _tag: "Success", value: { sequence: 1, archivedAt: changedAt } };
+
 beforeEach(() => {
   vi.useFakeTimers();
   for (const command of Object.values(commands)) {
     command.mockReset().mockResolvedValue({ _tag: "Success", value: undefined });
   }
+  commands.archive.mockResolvedValue(archived);
+  commands.settle.mockResolvedValue({
+    _tag: "Success",
+    value: { sequence: 1, settledAt: changedAt },
+  });
   router.navigate.mockClear();
   newChat.mockClear();
   useSplitChatStore.setState({ split: null });
@@ -237,7 +246,7 @@ describe("where archiving the open chat leads", () => {
     open(target);
     commands.archive.mockImplementation(async () => {
       open(beside);
-      return { _tag: "Success", value: undefined };
+      return archived;
     });
     await useThreadActions().archiveThread(target);
     expect(newChat).not.toHaveBeenCalled();
@@ -249,13 +258,58 @@ describe("where archiving the open chat leads", () => {
   });
 });
 
+it.each(["archive", "settle"] as const)(
+  "keeps an accepted %s but refuses an unchecked Undo when the older computer supplied no time",
+  async (kind) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+    commands[kind].mockResolvedValueOnce({ _tag: "Success", value: { sequence: 10 } });
+    threadShell.pinnedAt = "2026-12-24T11:00:00.000Z";
+    const actions = useThreadActions();
+    const result = await (kind === "archive"
+      ? actions.archiveThread(target)
+      : actions.settleThread(target));
+    expect(result._tag).toBe("Success");
+    await currentUndo()();
+    expect(commands.unarchive).not.toHaveBeenCalled();
+    expect(commands.unsettle).not.toHaveBeenCalled();
+    expect(commands.pin).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledWith(expect.objectContaining({ title: `Could not undo ${kind}` }));
+  },
+);
+
 describe("archive Undo", () => {
+  it("does not reopen a chat another window restored and archived again", async () => {
+    const first = "2026-12-24T12:00:00.000Z";
+    const second = "2026-12-24T12:00:01.000Z";
+    commands.archive.mockResolvedValueOnce({
+      _tag: "Success",
+      value: { sequence: 1, archivedAt: first },
+    });
+    commands.unarchive.mockImplementationOnce(async ({ input }) => {
+      if (input.expectedArchivedAt && input.expectedArchivedAt !== threadShell.archivedAt)
+        return { _tag: "Failure", cause: Cause.fail(new Error("The archive changed.")) };
+      setThreadShellArchivedAt(null);
+      return { _tag: "Success", value: undefined };
+    });
+    router.state.matches[0]!.params = { ...target };
+    await useThreadActions().archiveThread(target);
+    setThreadShellArchivedAt(second);
+    router.navigate.mockClear();
+    await currentUndo()();
+    expect(commands.unarchive).toHaveBeenCalledExactlyOnceWith({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId, expectedArchivedAt: first },
+    });
+    expect(threadShell.archivedAt).toBe(second);
+    expect(router.navigate).not.toHaveBeenCalled();
+  });
+
   it("stays offered after a double press, which archives once", async () => {
     let arrive = () => {};
     commands.archive.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          arrive = () => resolve({ _tag: "Success", value: undefined });
+          arrive = () => resolve(archived);
         }),
     );
     // What the computer answers to the second one.
@@ -302,7 +356,7 @@ describe("archive Undo", () => {
     await currentUndo()();
     expect(commands.unarchive).toHaveBeenCalledExactlyOnceWith({
       environmentId: target.environmentId,
-      input: { threadId: target.threadId },
+      input: { threadId: target.threadId, expectedArchivedAt: changedAt },
     });
     expect(router.navigate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -322,7 +376,7 @@ describe("archive Undo", () => {
     // Split view lets go of an archived chat.
     commands.archive.mockImplementation(async () => {
       store.getState().close();
-      return { _tag: "Success", value: undefined };
+      return archived;
     });
     await useThreadActions().archiveThread(target);
     await currentUndo()();
@@ -373,6 +427,21 @@ describe("archive Undo", () => {
 });
 
 describe("settle and snooze Undo", () => {
+  it("does not bring back a pin when another window settled the chat again", async () => {
+    const settledAt = "2026-12-24T12:00:00.000Z";
+    threadShell.pinnedAt = "2026-12-24T11:00:00.000Z";
+    commands.settle.mockResolvedValueOnce({ _tag: "Success", value: { sequence: 8, settledAt } });
+    commands.unsettle.mockImplementationOnce(async ({ input }) =>
+      input.expectedSettledAt === settledAt
+        ? { _tag: "Failure", cause: Cause.fail(new Error("Chat changed.")) }
+        : { _tag: "Success", value: undefined },
+    );
+    await useThreadActions().settleThread(target);
+    await currentUndo()();
+    expect(commands.unsettle).toHaveBeenCalledOnce();
+    expect(commands.pin).not.toHaveBeenCalled();
+  });
+
   it("un-settles from the notice and expires the Undo after a manual un-settle", async () => {
     const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
     const actions = useThreadActions();
@@ -395,7 +464,12 @@ describe("settle and snooze Undo", () => {
       await currentUndo()();
       expect(commands.unsettle).toHaveBeenCalledExactlyOnceWith({
         environmentId: target.environmentId,
-        input: { threadId: target.threadId, reason: "user", unsettledAt },
+        input: {
+          threadId: target.threadId,
+          reason: "user",
+          unsettledAt,
+          expectedSettledAt: changedAt,
+        },
       });
     },
   );
@@ -557,3 +631,143 @@ describe("settle and snooze Undo", () => {
     });
   });
 });
+
+it.each(["archive", "settle"] as const)(
+  "Undo %s restores the other watches when one pull request is gone",
+  async (kind) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+    threadShell.pullRequests = [1, 2, 3].map((number) => ({
+      host: "host.invalid",
+      repository: "team/app",
+      number,
+      watch: { startedAt: changedAt },
+    }));
+    const watching: number[] = [];
+    commands.watch.mockImplementation(async ({ input }) => {
+      if (input.number === 2)
+        return { _tag: "Failure", cause: Cause.fail(new Error("Pull request no longer exists.")) };
+      watching.push(input.number);
+      return { _tag: "Success" };
+    });
+    const actions = useThreadActions();
+    await (kind === "settle" ? actions.settleThread(target) : actions.archiveThread(target));
+    await currentUndo()();
+    expect(watching).toEqual([1, 3]);
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        title: "Chat restored",
+        description: expect.stringContaining("watch for #2"),
+      }),
+    );
+  },
+);
+
+it("a pin refusal during Undo leaves the chat snoozed and explains the missing pin", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  threadShell.pinnedAt = changedAt;
+  threadShell.snoozedUntil = new Date(Date.now() + 60_000).toISOString();
+  commands.pin.mockResolvedValueOnce({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("Pin refused.")),
+  });
+  await useThreadActions().settleThread(target);
+  await currentUndo()();
+  expect(commands.snooze).toHaveBeenCalledOnce();
+  expect(add).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      title: "Chat restored",
+      description: expect.stringContaining("pin"),
+    }),
+  );
+});
+
+it("Undo unpin distinguishes a restored pin from an unanswered snooze", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  threadShell.snoozedUntil = new Date(Date.now() + 60_000).toISOString();
+  commands.snooze.mockResolvedValueOnce({ _tag: "Failure", cause: Cause.interrupt() });
+  await useThreadActions().unpinThread(target);
+  await currentUndo()();
+  expect(commands.pin).toHaveBeenCalledOnce();
+  expect(add).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      title: "Chat pinned again",
+      description: expect.stringContaining("confirm"),
+    }),
+  );
+});
+
+it("a failed navigation after unarchiving does not abandon the watches", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  router.state.matches[0]!.params = { ...target };
+  threadShell.pullRequests = [
+    { host: "host.invalid", repository: "team/app", number: 1, watch: { startedAt: changedAt } },
+  ];
+  await useThreadActions().archiveThread(target);
+  router.navigate.mockRejectedValueOnce(new Error("Page closed."));
+  await currentUndo()();
+  expect(commands.watch).toHaveBeenCalledOnce();
+  expect(add).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      title: "Chat restored",
+      description: expect.stringContaining("open"),
+    }),
+  );
+});
+
+it("says once what Undo could not put back when the connection drops halfway", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+  threadShell.pinnedAt = changedAt;
+  threadShell.snoozedUntil = new Date(Date.now() + 60_000).toISOString();
+  threadShell.pullRequests = [1, 2].map((number) => ({
+    host: "host.invalid",
+    repository: "team/app",
+    number,
+    watch: { startedAt: changedAt },
+  }));
+  const lost = { _tag: "Failure", cause: Cause.interrupt() };
+  commands.pin.mockResolvedValue(lost);
+  commands.snooze.mockResolvedValue(lost);
+  commands.watch.mockResolvedValue(lost);
+  await useThreadActions().settleThread(target);
+  await currentUndo()();
+  expect(add).toHaveBeenCalledOnce();
+  const { description } = add.mock.calls[0]![0] as { description: string };
+  for (const part of ["pin", "snooze", "#1", "#2"]) expect(description).toContain(part);
+});
+
+it.each(["settle", "archive"] as const)(
+  "Undo of %s stops when the chat was put away again meanwhile",
+  async (kind) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("toast");
+    threadShell.pinnedAt = changedAt;
+    threadShell.activeOrderKey = "m5";
+    threadShell.pullRequests = [1, 2].map((number) => ({
+      host: "host.invalid",
+      repository: "team/app",
+      number,
+      watch: { startedAt: changedAt },
+    }));
+    const actions = useThreadActions();
+    await (kind === "settle" ? actions.settleThread(target) : actions.archiveThread(target));
+    const again = async () => {
+      // The same chat is put away once more while Undo still waits for this answer.
+      await (kind === "settle" ? actions.settleThread(target) : actions.archiveThread(target));
+      return { _tag: "Failure", cause: Cause.fail(new Error("Refused.")) };
+    };
+    if (kind === "settle") commands.reorderActive.mockImplementationOnce(again);
+    else commands.watch.mockImplementationOnce(again);
+    try {
+      await currentUndo()();
+    } finally {
+      threadShell.activeOrderKey = null;
+    }
+    // Pinning would bring the settled chat back, and an archived chat follows no pull request.
+    expect(commands.pin).not.toHaveBeenCalled();
+    expect(commands.watch).toHaveBeenCalledTimes(kind === "settle" ? 0 : 1);
+    expect(add).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Chat restored" }));
+  },
+);

@@ -76,11 +76,14 @@ export function getArm64IntelBuildWarningDescription(state: DesktopUpdateState):
   return "This Mac has Apple Silicon, but SSHCode is still running the Intel build under Rosetta. The next app update will replace it with the native Apple Silicon build.";
 }
 
+const CHECKING_CHATS = "Checking for working chats";
+
 export function getDesktopUpdateButtonTooltip(
   state: DesktopUpdateState,
   workflowWait?: string | null,
 ): string {
   if (workflowWait) return `${workflowWait}. Click to restart now.`;
+  if (state.installWhenIdle?.counting) return `${CHECKING_CHATS}. Click to restart now.`;
   if (
     state.notAppliedVersion !== undefined &&
     (state.status === "available" || state.status === "downloaded") &&
@@ -125,8 +128,11 @@ export function getDesktopUpdateButtonTooltip(
   return "Up to date";
 }
 
-export const formatWorkingChats = (working: number) =>
-  `${working} ${working === 1 ? "chat" : "chats"}`;
+export const formatWorkingChats = ({
+  working,
+  counting,
+}: NonNullable<DesktopUpdateState["installWhenIdle"]>) =>
+  counting ? CHECKING_CHATS : `${working} ${working === 1 ? "chat" : "chats"} working`;
 
 /**
  * Confirms an install. A shell that can wait for idle chats waits for them;
@@ -139,7 +145,9 @@ export function getDesktopUpdateInstallConfirmationMessage(
   const version = state.downloadedVersion ?? state.availableVersion;
   const named = version ? ` ${version}` : "";
   if (state.installWhenIdle !== undefined) {
-    const { working } = state.installWhenIdle;
+    const { working, counting } = state.installWhenIdle;
+    if (counting)
+      return `Restart SSHCode now to install${named}?\n\nAny working chats will be interrupted.`;
     if (working === 0) return `Restart SSHCode now to install${named}?`;
     return `Restart SSHCode now to install${named}?\n\n${working} working ${working === 1 ? "chat" : "chats"} will be interrupted.`;
   }

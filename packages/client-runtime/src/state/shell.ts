@@ -37,6 +37,7 @@ import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
+import { sameData } from "./sameData.ts";
 import { subscribeDynamic, subscriptionRetryDelay } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
@@ -68,9 +69,15 @@ export type { EnvironmentShellPreview } from "../platform/persistence.ts";
 
 export type EnvironmentShellStatus = "empty" | "cached" | "synchronizing" | "live";
 
+/** The sample holds the time the list took to arrive, which on a slow line or a busy start is
+ * more than two set clocks ever differ. Only a clock that is really off is worth correcting. */
+const clockOffset = (sampleMs: number) => (Math.abs(sampleMs) < 15_000 ? 0 : sampleMs);
+
 export interface EnvironmentShellState {
   readonly snapshot: Option.Option<OrchestrationV2ShellSnapshot>;
   readonly status: EnvironmentShellStatus;
+  /** Server minus local wall time, sampled on each sync and never saved to disk. */
+  readonly serverClockOffsetMs?: number | undefined;
   readonly error: Option.Option<string>;
   /**
    * Changes with each authoritative snapshot (not enrichment refreshes); 0 until the first one.
@@ -176,6 +183,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
 
   const persistenceLock = yield* Semaphore.make(1);
   let lastPersisted: OrchestrationV2ShellSnapshot | undefined;
+  let persistedIdentities = knownProjectIdentities;
+  const alreadySaved = (snapshot: OrchestrationV2ShellSnapshot, identities: string | undefined) =>
+    snapshot === lastPersisted && identities === persistedIdentities;
   // Rows still waiting for their deferred pull request links, which must not be saved:
   // the cache would keep them without links until the next server refresh.
   let pendingLinkRows = new Set<OrchestrationV2ThreadShell>();
@@ -187,7 +197,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       // Read before the snapshot, so what is saved never claims more than the copy holds.
       const projectIdentities = knownProjectIdentities;
       const latest = yield* Ref.get(latestLiveSnapshot);
-      if (Option.isNone(latest) || latest.value === lastPersisted) return;
+      if (Option.isNone(latest) || alreadySaved(latest.value, projectIdentities)) return;
       if (latest.value.threads.some((thread) => pendingLinkRows.has(thread))) return;
       const snapshot = latest.value;
       const saved = yield* cache.saveShell(environmentId, snapshot).pipe(
@@ -202,6 +212,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       // Removed during the save: the copy is gone, so its sequence must not be kept either.
       if (!saved || supervisor.isRemoved?.() === true) return;
       lastPersisted = snapshot;
+      persistedIdentities = projectIdentities;
       yield* bootCursorStore
         .save(environmentId, {
           shellSequence: snapshot.snapshotSequence,
@@ -310,6 +321,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     items: ReadonlyArray<OrchestrationV2ShellStreamItem>,
     // Ids of rows whose links will fill later; they are held out of saves before one queues.
     pendingLinkIds?: ReadonlySet<ThreadId>,
+    receivedAtMs?: number,
   ) {
     // If a boot-cursor fast-start subscribed before full cached shell hydration completed,
     // wait for disk hydration before applying incremental deltas or completion (unless an
@@ -371,6 +383,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                 removedAt: next.removedAt,
                 deletedIds: next.deletedIds,
                 snapshot: synchronizedNextSnapshot,
+                serverClockOffsetMs:
+                  item.serverTimeMs !== undefined && receivedAtMs !== undefined
+                    ? clockOffset(item.serverTimeMs - receivedAtMs)
+                    : undefined,
                 status: "live",
                 error: Option.none(),
                 generation:
@@ -447,6 +463,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             snapshot: Option.some(nextSnapshot),
             status: waiting ? "synchronizing" : "live",
             error: Option.none(),
+            serverClockOffsetMs: authoritative && !waiting ? undefined : next.serverClockOffsetMs,
             generation: authoritative ? ++lastShellGeneration : next.generation,
             removedAt: authoritative ? EMPTY_REMOVALS : removedAt,
             deletedIds: authoritative ? undefined : next.deletedIds,
@@ -475,7 +492,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             yield* Ref.set(lastAuthoritativeSession, session);
           }
         }
-        if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
+        if (
+          next.snapshot !== initial.snapshot &&
+          Option.isSome(next.snapshot) &&
+          !alreadySaved(next.snapshot.value, knownProjectIdentities)
+        ) {
           yield* Queue.offer(persistence, next.snapshot.value);
         }
       }),
@@ -569,6 +590,16 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           // Only install disk snapshot if a live authoritative snapshot did not already arrive.
           if (Option.isNone(current.snapshot) && Option.isSome(loaded)) {
             const plain = withoutDeferredPullRequests(loaded.value);
+            // Going into the background flushes even a quiet connection. Its list is
+            // already on disk unless a previous save stopped before updating the cursor.
+            if (
+              bootCursor?.shellSequence === plain.snapshotSequence &&
+              sameData(bootCursor.decorationCursor, plain.decorationCursor) &&
+              bootCursor.idleSubagentsOmitted === plain.idleSubagentsOmitted &&
+              bootCursor.idleAppOwnedSubagentsOmitted === plain.idleAppOwnedSubagentsOmitted
+            ) {
+              lastPersisted = plain;
+            }
             yield* SubscriptionRef.set(state, {
               ...current,
               snapshot: Option.some(plain),
@@ -1054,6 +1085,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           Effect.gen(function* () {
             const applyBatch = Effect.fnUntraced(function* (
               items: ReadonlyArray<OrchestrationV2ShellStreamItem>,
+              receivedAtMs?: number,
             ) {
               if (pendingColdHttp !== undefined) {
                 const active = yield* Ref.get(activeSubscriptionSession);
@@ -1064,7 +1096,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                   }
                 }
               }
-              yield* applyItems(items);
+              yield* applyItems(items, undefined, receivedAtMs);
               defectRetries = 0;
             });
 
@@ -1118,7 +1150,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                       activeTimerToken = undefined;
                       const batch = pending.length === 0 ? items : [...pending, ...items];
                       pending = [];
-                      yield* applyBatch(batch);
+                      // Measure before a cold start waits for the saved list.
+                      yield* applyBatch(batch, yield* Clock.currentTimeMillis);
                       lastDeltaFlushAt = undefined;
                       return;
                     }

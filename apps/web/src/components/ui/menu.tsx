@@ -4,6 +4,7 @@ import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { CheckIcon, ChevronRightIcon } from "lucide-react";
 import * as React from "react";
 
+import { PopupPortalRef } from "~/lib/popupLayout";
 import { useKeptViewHidden } from "~/lib/keptViewHidden";
 import { cn } from "~/lib/utils";
 import { buttonVariants } from "./button";
@@ -83,7 +84,11 @@ function MenuPopup({
 }) {
   const viewHidden = useKeptViewHidden();
   return (
-    <MenuPrimitive.Portal hidden={viewHidden} keepMounted={keepMounted}>
+    <MenuPrimitive.Portal
+      ref={keepMounted ? null : React.use(PopupPortalRef)}
+      hidden={viewHidden}
+      keepMounted={keepMounted}
+    >
       <MenuPrimitive.Positioner
         align={align}
         alignOffset={alignOffset}

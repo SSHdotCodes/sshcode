@@ -227,6 +227,19 @@ These filters use the current chat list on connected computers and skip message 
 After opening a match, reopen the palette and choose the last filter at the bottom
 to use it again. Only the filter stays in this window, without the words after it.
 
+### Find a pinned reply
+
+On web and desktop, choose **Pin message** on an agent reply. Open the pin
+in the chat header to jump back to the reply or unpin it.
+
+Choose **All chats** there or **Pinned messages** in the command palette
+to see pins across connected computers, including archived chats
+and subagents. Search reply previews (up to 240 characters) or enter a chat,
+project or computer name. With names hidden, the list omits reply previews
+and searches the names shown on screen.
+
+### Find actions and files
+
 The palette remembers recently used actions on this device. Start a search with
 `>` to show only actions, including layout choices and settings sections.
 

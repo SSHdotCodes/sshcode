@@ -2,10 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { botStatus, deleteBotConfirm, serverBotsView } from "@t3tools/client-runtime/state/bots";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { toastCommandFailure } from "../../state/commandFailureToast";
 import {
   type Bot,
   type BotOperation,
@@ -20,6 +17,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 
 import { environmentCatalog } from "../../connection/catalog";
+import { privacyLabel } from "@t3tools/client-runtime/privacy";
 import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { readLocalApi } from "../../localApi";
 import { buildThreadRouteParams } from "../../threadRoutes";
@@ -30,7 +28,6 @@ import { sendOnceWithinMinutes } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useUiStateStore } from "../../uiStateStore";
 import { resolveSidebarThreadStatus, sidebarThreadIsUnread } from "../Sidebar.logic";
-import { stackedThreadToast, toastManager } from "../ui/toast";
 import type { BotAvatarState } from "./BotAvatar";
 
 const OFF_VIEW: BotsView = { enabled: false, list: [], active: false };
@@ -173,6 +170,8 @@ export function useBotCommand() {
       environmentId: EnvironmentId,
       operation: BotOperation,
       failureTitle: string,
+      /** The title without the bot's name, when `failureTitle` holds it. */
+      hiddenTitle?: string,
     ): Promise<BotCommandResult> => {
       const result =
         operation.type === "send" || operation.type === "create"
@@ -181,17 +180,13 @@ export function useBotCommand() {
             )
           : await mutate({ environmentId, input: operation });
       if (result._tag === "Success") return { ok: true, result: result.value };
-      if (!isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: failureTitle,
-            description:
-              error instanceof Error && error.message.trim() ? error.message : "Try again.",
-          }),
-        );
-      }
+      toastCommandFailure(result, failureTitle, {
+        ...(hiddenTitle ? { hiddenTitle } : {}),
+        unconfirmed:
+          operation.type === "send"
+            ? "Check the bot’s chat before trying again."
+            : "Check the bot before trying again.",
+      });
       return { ok: false };
     },
     [mutate],
@@ -218,12 +213,15 @@ export function useBotActions() {
     [router],
   );
   const setPaused = useCallback(
-    (environmentId: EnvironmentId, bot: Bot, paused: boolean) =>
-      runBotCommand(
+    (environmentId: EnvironmentId, bot: Bot, paused: boolean) => {
+      const title = paused ? "Couldn't pause" : "Couldn't resume";
+      return runBotCommand(
         environmentId,
         { type: "pause", botId: bot.id, paused },
-        paused ? `Couldn't pause ${bot.name}` : `Couldn't resume ${bot.name}`,
-      ),
+        `${title} ${bot.name}`,
+        `${title} ${privacyLabel(true, "Bot", bot.id, bot.name)}`,
+      );
+    },
     [runBotCommand],
   );
   const remove = useCallback(

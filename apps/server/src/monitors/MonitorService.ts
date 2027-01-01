@@ -682,7 +682,7 @@ const make = Effect.gen(function* () {
         );
         const protects = (logPath: string | undefined, directory: string) =>
           logPath !== undefined && pathService.dirname(logPath) === directory;
-        yield* Effect.tryPromise(() =>
+        const logs = yield* Effect.tryPromise(() =>
           sweepCompletedJobLogs({
             root: pathService.join(stateDir, "jobs"),
             now,
@@ -695,9 +695,16 @@ const make = Effect.gen(function* () {
               [...running.values()].some((entry) => protects(entry.info.logPath, directory)),
           }),
         );
-        yield* Effect.tryPromise(() =>
+        const keys = yield* Effect.tryPromise(() =>
           sweepJobRequests(pathService.join(stateDir, "job-requests"), now),
         );
+        const failures = [...logs.failures, ...keys.failures];
+        if (failures.length > 0)
+          yield* Effect.logWarning("Some old job logs could not be deleted", {
+            removed: logs.removed + keys.removed,
+            failed: failures.length,
+            first: failures[0],
+          });
       }),
     )
     .pipe(

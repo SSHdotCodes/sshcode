@@ -245,3 +245,31 @@ it("deletes a folder that holds an Electron app, in the app and in its server", 
     await NodeFSP.rm(directory, { recursive: true, force: true });
   }
 });
+
+it("deletes a scratch folder that holds Electron archives, also a broken one", async () => {
+  const electron = NodeModule.createRequire(import.meta.url)("electron");
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-desktop-scratch-"));
+  try {
+    const project = NodePath.join(directory, "project");
+    await NodeFSP.mkdir(project);
+    await NodeFSP.writeFile(NodePath.join(project, "app.asar"), asarArchive());
+    await NodeFSP.writeFile(NodePath.join(project, "broken.asar"), "");
+    await NodeFSP.symlink(NodePath.join(directory, "gone.asar"), NodePath.join(project, "l.asar"));
+    const script = NodePath.join(directory, "remove.mjs");
+    const folderRemoval = new URL("../../server/src/workspace/folderRemoval.ts", import.meta.url)
+      .href;
+    await NodeFSP.writeFile(
+      script,
+      `import { removeFolder } from ${JSON.stringify(folderRemoval)};
+await removeFolder(process.argv.at(-1));`,
+    );
+    const child = NodeChildProcess.spawnSync(electron, [script, project], {
+      encoding: "utf8",
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual((await NodeFSP.readdir(directory)).toSorted(), ["remove.mjs"]);
+  } finally {
+    await NodeFSP.rm(directory, { recursive: true, force: true });
+  }
+});

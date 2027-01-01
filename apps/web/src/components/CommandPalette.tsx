@@ -64,6 +64,7 @@ import {
 } from "@t3tools/client-runtime/state/filesystem";
 import {
   isAtomCommandInterrupted,
+  mapAtomCommandResult,
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -75,7 +76,8 @@ import {
   type EnvironmentId,
   type EnvironmentMachineKind,
   type FilesystemBrowseResult,
-  type ProjectId,
+  ProjectId,
+  CommandId,
   type PullRequestSummary,
   type SourceControlDiscoveryResult,
   SourceControlProviderKind,
@@ -103,6 +105,7 @@ import {
   MessagesSquareIcon,
   MonitorIcon,
   PaletteIcon,
+  PinIcon,
   RotateCcwIcon,
   SettingsIcon,
   SquarePenIcon,
@@ -168,6 +171,8 @@ import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
+import { sendOnceWithinMinutes } from "../state/sendOnce";
+import { toastCommandFailure } from "../state/commandFailureToast";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useNewProject } from "../hooks/useNewProject";
@@ -256,6 +261,7 @@ import { Checkbox } from "./ui/checkbox";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
+import { pinnedMessagesView, usePinnedMessages } from "./search/usePinnedMessages";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
 import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import {
@@ -783,6 +789,7 @@ function OpenCommandPaletteDialog(props: {
   }, [environments, primaryEnvironmentId, providers]);
   const [viewStack, setViewStack] = useState<CommandPaletteView[]>([]);
   const currentView = viewStack.at(-1) ?? null;
+  const viewingPins = currentView?.groups[0]?.value === "pinned-messages";
   const environmentIds = useMemo(
     () =>
       environments
@@ -1069,6 +1076,7 @@ function OpenCommandPaletteDialog(props: {
         folderQuery,
         browseEnvironmentPlatform,
         currentView !== null &&
+          !viewingPins &&
           browseEnvironmentId !== null &&
           !isRemoteProjectRepositoryStep &&
           newProjectFlow === null,
@@ -1077,6 +1085,7 @@ function OpenCommandPaletteDialog(props: {
       browseEnvironmentId,
       browseEnvironmentPlatform,
       currentView,
+      viewingPins,
       isRemoteProjectRepositoryStep,
       newProjectFlow,
       folderQuery,
@@ -2097,6 +2106,15 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  actionItems.push({
+    ...pinnedMessagesView,
+    kind: "submenu",
+    value: "action:pinned-messages",
+    title: "Pinned messages",
+    searchTerms: ["pinned messages", "find pins", "bookmarks", "saved replies"],
+    icon: <PinIcon className={ITEM_ICON_CLASS} />,
+  });
+
   if (activeThreadId && supportsThreadFind) {
     actionItems.push({
       kind: "action",
@@ -2612,7 +2630,7 @@ function OpenCommandPaletteDialog(props: {
   actionItems.push(changeAppearanceItem, ...appearanceItems);
 
   useLayoutEffect(() => {
-    if (openIntent?.kind !== "change-theme") return;
+    if (openIntent?.kind !== "change-theme" && openIntent?.kind !== "pinned-messages") return;
     clearOpenIntent();
     browseNavigation.invalidate();
     cloneLookupGeneration.current += 1;
@@ -2620,10 +2638,14 @@ function OpenCommandPaletteDialog(props: {
     setAddProjectCloneFlow(null);
     setNewProjectFlow(null);
     setViewStack([]);
-    pushPaletteView({
-      addonIcon: <PaletteIcon className={ADDON_ICON_CLASS} />,
-      groups: [{ value: "themes", label: "Change theme", items: [] }],
-    });
+    pushPaletteView(
+      openIntent.kind === "pinned-messages"
+        ? pinnedMessagesView
+        : {
+            addonIcon: <PaletteIcon className={ADDON_ICON_CLASS} />,
+            groups: [{ value: "themes", label: "Change theme", items: [] }],
+          },
+    );
   }, [browseNavigation, clearOpenIntent, openIntent, pushPaletteView]);
 
   actionItems.push({
@@ -3007,31 +3029,38 @@ function OpenCommandPaletteDialog(props: {
       }
       if (addingProjectRef.current) return;
       addingProjectRef.current = true;
-      const projectId = newProjectId();
-      const createResult = await createProject({
-        environmentId: input.environmentId,
-        input: {
-          projectId,
-          title: inferProjectTitleFromPath(cwd),
-          workspaceRoot: cwd,
-          createWorkspaceRootIfMissing: true,
-          defaultModelSelection: null,
-        },
-      });
+      const addFolder = () =>
+        sendOnceWithinMinutes(["add folder", input.environmentId, cwd], async (id) => {
+          const projectId = ProjectId.make(id);
+          const result = await createProject({
+            environmentId: input.environmentId,
+            input: {
+              commandId: CommandId.make(id),
+              projectId,
+              title: inferProjectTitleFromPath(cwd),
+              workspaceRoot: cwd,
+              createWorkspaceRootIfMissing: true,
+              defaultModelSelection: null,
+            },
+          });
+          return mapAtomCommandResult(result, (project) => ({
+            projectId,
+            removedSince: Boolean(project?.deletedAt),
+          }));
+        });
+      let createResult = await addFolder();
+      // The unanswered first try had arrived, and its project was removed since. The computer
+      // answers with that one, so ask for a new project.
+      if (createResult._tag === "Success" && createResult.value.removedSince)
+        createResult = await addFolder();
       if (createResult._tag === "Failure") {
         addingProjectRef.current = false;
-        if (!isAtomCommandInterrupted(createResult)) {
-          const error = squashAtomCommandFailure(createResult);
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Could not add project",
-              description: error instanceof Error ? error.message : "An error occurred.",
-            }),
-          );
-        }
+        toastCommandFailure(createResult, "Could not add project", {
+          unconfirmed: "Check the project list before adding this folder again.",
+        });
         return;
       }
+      const { projectId } = createResult.value;
 
       const navigationResult = await settlePromise(() =>
         handleNewThread(scopeProjectRef(input.environmentId, projectId)),
@@ -3261,15 +3290,9 @@ function OpenCommandPaletteDialog(props: {
       });
       setIsRemoteProjectCloning(false);
       if (cloneResult._tag === "Failure") {
-        if (!isAtomCommandInterrupted(cloneResult)) {
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: "Clone failed",
-              description: errorMessage(squashAtomCommandFailure(cloneResult)),
-            }),
-          );
-        }
+        toastCommandFailure(cloneResult, "Clone failed", {
+          unconfirmed: "Check the destination folder before cloning again.",
+        });
         return;
       }
       await handleAddProject(cloneResult.value.cwd);
@@ -3294,15 +3317,9 @@ function OpenCommandPaletteDialog(props: {
     });
     setIsRemoteProjectCloning(false);
     if (startResult._tag === "Failure") {
-      if (!isAtomCommandInterrupted(startResult)) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Clone failed",
-            description: errorMessage(squashAtomCommandFailure(startResult)),
-          }),
-        );
-      }
+      toastCommandFailure(startResult, "Clone failed", {
+        unconfirmed: "Check the project list before cloning again.",
+      });
       return;
     }
     closeWhenDone();
@@ -3598,7 +3615,17 @@ function OpenCommandPaletteDialog(props: {
           },
         ];
 
-  let displayedGroups: CommandPaletteView["groups"] = filteredGroups;
+  const pins = usePinnedMessages({
+    open: viewingPins,
+    query: deferredQuery,
+    hidden: privacy,
+    heldKeys: heldChatKeys,
+    threads,
+    computers: environmentLabelById,
+    connected: environmentIds,
+    projects: projectByKey,
+  });
+  let displayedGroups: CommandPaletteView["groups"] = pins?.groups ?? filteredGroups;
   if (newProjectFlow !== null) {
     displayedGroups = [
       ...(newProjectMachineGroup ? [newProjectMachineGroup] : []),
@@ -3621,7 +3648,10 @@ function OpenCommandPaletteDialog(props: {
     }
     if (query !== deferredQuery || heldChatKeys?.includes(key)) return;
     const chats = displayedGroups.find(
-      (group) => group.value === "threads-search" || group.value === "recent-threads",
+      (group) =>
+        group.value === "threads-search" ||
+        group.value === "recent-threads" ||
+        group.value === "pinned-messages",
     );
     const index = chats?.items.findIndex((item) => paletteItemKey(item) === key) ?? -1;
     if (chats && index >= 0) setHeldChatKeys(chats.items.slice(0, index + 1).map(paletteItemKey));
@@ -4185,7 +4215,7 @@ function OpenCommandPaletteDialog(props: {
       key={`${viewStack.length}-${browseGeneration}-${isBrowsing}-${newProjectFlow ? "new-project" : (addProjectCloneFlow?.step ?? "none")}`}
       aria-label="Command palette"
       autoHighlight={autoHighlightsFirstRow ? "always" : false}
-      footerActionLabel={footerActionLabel}
+      footerActionLabel={pins ? "Open" : footerActionLabel}
       footerTrailing={footerTrailing}
       inputAccessory={inputAccessory}
       inputProps={{
@@ -4201,7 +4231,11 @@ function OpenCommandPaletteDialog(props: {
                   hasHighlightedBrowseItem,
                 })
               : undefined,
-        placeholder: inputPlaceholder,
+        placeholder: pins
+          ? privacy
+            ? "Search by chat or computer"
+            : "Search pinned messages"
+          : inputPlaceholder,
         ...(isSubmenu
           ? {
               startAddon: (
@@ -4325,12 +4359,27 @@ function OpenCommandPaletteDialog(props: {
                       emptyStateMessage:
                         "Press Enter to create this folder and add it as a project.",
                     }
-                  : searchNotice !== null
-                    ? { emptyStateMessage: searchNotice }
-                    : {})}
+                  : pins
+                    ? { emptyStateMessage: pins.empty }
+                    : searchNotice !== null
+                      ? { emptyStateMessage: searchNotice }
+                      : {})}
         />
+        {pins?.status ? (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-muted-foreground"
+          >
+            {pins.status}
+            {pins.retry ? (
+              <Button size="xs" variant="ghost" onClick={pins.retry}>
+                Try again
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         <ThreadSearchMoreButton
-          pagination={threadSearch.pagination}
+          pagination={pins ? undefined : threadSearch.pagination}
           className="mx-1.5 mb-1.5 w-[calc(100%-0.75rem)] text-muted-foreground hover:bg-accent/70 hover:text-foreground active:bg-accent"
         />
       </PaletteThreadSearchQueryContext>

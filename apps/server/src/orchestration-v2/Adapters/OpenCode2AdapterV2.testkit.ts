@@ -257,7 +257,7 @@ export const replayServer = (
         ),
       ),
     );
-    const connection = {
+    let connection = {
       ...(yield* opencode.connect({ baseUrl: BASE_URL, password: "replay" })),
       url: BASE_URL,
       version: transcript.version,
@@ -268,8 +268,12 @@ export const replayServer = (
     const borrowers = options?.borrowers;
     return OpenCode2Server.OpenCode2Server.of({
       retire: Effect.void,
-      withConnection: (use) =>
-        borrowers === undefined
+      withConnection: (use) => {
+        // A new process has a new API client. A live process can lose only its event stream.
+        if (controller.exited && !connection.external && !options?.processExit) {
+          connection = { ...connection, client: { ...connection.client } };
+        }
+        return borrowers === undefined
           ? use(connection)
           : Effect.acquireUseRelease(
               Effect.sync(() => {
@@ -280,7 +284,8 @@ export const replayServer = (
                 Effect.sync(() => {
                   borrowers.current -= 1;
                 }),
-            ),
+            );
+      },
     });
   });
 

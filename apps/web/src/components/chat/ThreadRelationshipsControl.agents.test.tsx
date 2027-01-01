@@ -111,7 +111,12 @@ vi.mock("../../state/subagentStart", () => ({
   rememberSubagentLead: () => {},
   useRemovedSubagents: () => ({ removed: state.removed, remove: () => {} }),
 }));
-vi.mock("../../state/environments", () => ({ useEnvironment: () => state.computer }));
+vi.mock("../../state/environments", () => ({
+  useEnvironment: (id: string | null) => (id === null ? null : state.computer),
+  useEnvironmentIds: () => (state.computer ? [state.computer.environmentId] : []),
+  useConnectedEnvironmentIds: () =>
+    state.computer?.connection?.phase === "connected" ? [state.computer.environmentId] : [],
+}));
 vi.mock("../../lib/archivedThreadsState", () => ({
   useArchivedThreadSnapshots: () => ({ snapshots: [] }),
 }));
@@ -191,6 +196,15 @@ afterEach(async () => {
   state.remoteDeletedKeys = new Set();
   state.finishedRecords = [];
 });
+
+/** What a row says: its words alone, also when they sit in a span that shortens them. */
+const ownText = (node: ReactTestInstance) =>
+  node.children
+    .flatMap((child) =>
+      typeof child === "string" ? child : child.type === "span" ? child.children : [],
+    )
+    .filter((child) => typeof child === "string")
+    .join("");
 
 it("stops the entire native workflow through its parent without changing state before acknowledgement", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -314,48 +328,53 @@ it("stops the entire native workflow through its parent without changing state b
   expect(buttons).toContain("Stop workflow ");
 });
 
-it("says that a subagent's computer went away instead of its last words and a running clock", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const subagent = (id: string, change: object = {}) => ({
-    id,
-    origin: "app_owned",
-    driver: "codex",
-    providerInstanceId: "codex",
-    childThreadId: `${id}-chat`,
-    title: id,
-    status: "running",
-    progress: `${id} writes a test.`,
-    startedAt: DateTime.makeUnsafe(Date.now() - 65_000),
-    completedAt: null,
-    updatedAt: DateTime.makeUnsafe(Date.now()),
-    ...change,
-  });
-  state.projection = {
-    thread: { id: "parent", lineage: { relationshipToParent: null } },
-    runs: [],
-    providerThreads: [],
-    providerSessions: [],
-    contextTransfers: [],
-    subagents: [subagent("Far", { remote: { environmentId: "tower" } })],
-  };
-  const lines = async (phase: string) => {
-    state.computer = { environmentId: "tower", label: "Tower", connection: { phase } };
-    await act(async () => renderer?.unmount());
-    await act(async () => {
-      renderer = create(
-        <ThreadRelationshipsPanel
-          environmentId={EnvironmentId.make("mac")}
-          threadId={ThreadId.make("parent")}
-        />,
-      );
+it.each(["desk", "hill"])(
+  "reports loss of the subagent's computer %s instead of a running clock",
+  async (id) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const subagent = (id: string, change: object = {}) => ({
+      id,
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: "codex",
+      childThreadId: `${id}-chat`,
+      title: id,
+      status: "running",
+      progress: `${id} writes a test.`,
+      startedAt: DateTime.makeUnsafe(Date.now() - 65_000),
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe(Date.now()),
+      ...change,
     });
-    return JSON.stringify(renderer.toJSON());
-  };
-  expect(await lines("connected")).toContain("Far writes a test.");
-  const away = await lines("offline");
-  expect(away).toContain('"Offline"');
-  expect(away).not.toContain("Far writes a test.");
-});
+    state.projection = {
+      thread: { id: "parent", lineage: { relationshipToParent: null } },
+      runs: [],
+      providerThreads: [],
+      providerSessions: [],
+      contextTransfers: [],
+      subagents: [subagent("Far", id === "desk" ? {} : { remote: { environmentId: id } })],
+    };
+    const lines = async (phase: string) => {
+      state.computer = { environmentId: id, label: id, connection: { phase } };
+      await act(async () => renderer?.unmount());
+      await act(async () => {
+        renderer = create(
+          <ThreadRelationshipsPanel
+            environmentId={EnvironmentId.make("desk")}
+            threadId={ThreadId.make("parent")}
+          />,
+        );
+      });
+      return JSON.stringify(renderer.toJSON());
+    };
+    expect(await lines("connected")).toContain("Far writes a test.");
+    const away = await lines("offline");
+    expect(away).toContain('"Offline"');
+    expect(away).not.toContain("Far writes a test.");
+    expect(away).toContain("Subagents · 1 unreachable");
+    expect(await lines("connected")).toContain("Subagents · 1 running");
+  },
+);
 
 it.each([
   ["claudeAgent", "provider_native", "completed"],
@@ -970,13 +989,11 @@ it("shows the matching child agent details and refreshes them when the agent set
   // The newest three show; the rest wait behind one row.
   const rows = () => renderer.root.findAllByProps({ "data-subagent-row": true }).length;
   const button = (label: RegExp) =>
-    renderer.root
-      .findAllByType("button")
-      .find((node) => label.test(node.children.filter((c) => typeof c === "string").join("")))!;
+    renderer.root.findAllByType("button").find((node) => label.test(ownText(node)))!;
   expect(text()).toContain("Old job 59");
   expect(text()).not.toContain("Old job 7 ");
   expect(rows()).toBe(3);
-  await act(async () => button(/58 finished · 1 failed · 1 stopped/u).props.onClick());
+  await act(async () => button(/^All 60 · 1 failed · 1 stopped$/u).props.onClick());
   // Only the rows near the viewport are drawn.
   expect(rows()).toBeGreaterThan(10);
   expect(rows()).toBeLessThan(30);
@@ -1601,7 +1618,7 @@ it("merges back without pulling a reader who went to another chat away from it",
       <ThreadRelationshipsPanel environmentId={environmentId} threadId={ThreadId.make("fork")} />,
     );
   });
-  const mergeWhile = async (meanwhile: () => void) => {
+  const mergeWhile = async (meanwhile: () => void, result: unknown = { _tag: "Success" }) => {
     let finish!: (result: unknown) => void;
     state.command.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
     await act(async () =>
@@ -1610,14 +1627,23 @@ it("merges back without pulling a reader who went to another chat away from it",
         .props.onClick(),
     );
     meanwhile();
-    await act(async () => finish({ _tag: "Success" }));
+    await act(async () => finish(result));
   };
 
   state.pathname = "/test/fork";
+  await mergeWhile(() => {}, AsyncResult.failure(Cause.interrupt()));
+  expect(state.navigate).not.toHaveBeenCalled();
+  expect(state.toast.mock.calls).toMatchObject([
+    [{ type: "warning", description: expect.stringMatching(/parent chat/i) }],
+  ]);
+  const firstId = state.command.mock.lastCall![0].input.commandId;
+  expect(firstId).toBeTypeOf("string");
+  state.toast.mockClear();
   await mergeWhile(() => {
     state.pathname = "/test/elsewhere";
   });
   expect(state.navigate).not.toHaveBeenCalled();
+  expect(state.command.mock.lastCall![0].input.commandId).toBe(firstId);
   const notice = state.toast.mock.calls[0]?.[0] as {
     title: string;
     actionProps: { onClick: () => void };
@@ -1786,6 +1812,36 @@ it("opens and stops a remote subagent without a local child, then lists it with 
     to: "/$environmentId/$threadId",
     params: { environmentId: "studio", threadId: "studio-child" },
   });
+
+  // The user continues in the child's own chat. The lead's report stays finished.
+  const followUp = DateTime.makeUnsafe("2026-09-16T12:02:00Z");
+  const showChild = async (running: boolean) => {
+    const source = {
+      id: agent.childThreadId,
+      title: agent.title,
+      lineage: {
+        parentThreadId: "parent",
+        parentEnvironmentId: "mac",
+        relationshipToParent: "subagent",
+      },
+      status: running ? "running" : "completed",
+      updatedAt: followUp,
+      latestRunRequestedAt: followUp,
+      latestRunStartedAt: followUp,
+      latestRunCompletedAt: running ? null : DateTime.makeUnsafe("2026-09-16T12:03:00Z"),
+      activityRunStatus: running ? "running" : null,
+      activityRunStartedAt: running ? followUp : null,
+      pendingRuntimeRequest: null,
+    };
+    state.shells = [{ environmentId: agent.remote.environmentId, id: source.id, source }];
+    await act(async () => renderer.update(cloneElement(panel)));
+  };
+  await showChild(true);
+  expect(text()).toContain("Subagents · 1 running");
+  expect(text()).not.toContain("Finished");
+  await showChild(false);
+  expect(text()).toContain("Finished");
+  expect(text()).not.toContain("1 running");
 });
 
 it("asks before stopping a subagent, and stops nothing when the answer is no", async () => {
@@ -1854,6 +1910,28 @@ it("asks before stopping a subagent, and stops nothing when the answer is no", a
     expect(state.command).toHaveBeenCalledExactlyOnceWith({
       environmentId: "test",
       input: { threadId: "child" },
+    });
+
+    const working = (runId: string) => ({
+      environmentId: "test",
+      source: { ...child, activeRunId: runId, latestRunId: runId },
+    });
+    state.command.mockClear();
+    state.shells = [working("original")];
+    await act(async () => stopButton().props.onClick());
+    // A second window stopped this turn and gave the subagent another task.
+    state.shells = [working("next")];
+    await act(async () => respondToConfirmDialog(true));
+    completeConfirmDialogClose();
+    expect(state.command).not.toHaveBeenCalled();
+    expect(state.toast).toHaveBeenCalledWith(expect.objectContaining({ type: "info" }));
+
+    await act(async () => stopButton().props.onClick());
+    await act(async () => respondToConfirmDialog(true));
+    completeConfirmDialogClose();
+    expect(state.command).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "test",
+      input: { threadId: "child", runId: "next" },
     });
   } finally {
     unregister();
@@ -2079,10 +2157,7 @@ it("counts older finished subagents it has no rows for, and reads them once the 
   // 12 rows and 488 ids, one of them recorded in the chat: 500 in all.
   const all = renderer.root
     .findAllByType("button")
-    .find(
-      (node) =>
-        node.children.filter((child) => typeof child === "string").join("") === "All 500 finished",
-    );
+    .find((node) => ownText(node) === "All 500 finished");
   expect(all).toBeDefined();
   const recorded = renderer.root
     .findAllByType("button")
@@ -2151,11 +2226,7 @@ it("counts and lists the subagents that finished on the other computer in turns 
     renderer = create(<ThreadRelationshipsPanel environmentId={environmentId} threadId={parent} />);
   });
   const button = (label: string) =>
-    renderer.root
-      .findAllByType("button")
-      .find(
-        (node) => node.children.filter((child) => typeof child === "string").join("") === label,
-      );
+    renderer.root.findAllByType("button").find((node) => ownText(node) === label);
   expect(button("All 1,000 on one page")).toBeDefined();
   await act(async () => button("All 1,000 finished")?.props.onClick());
   const field = renderer.root.findByProps({ "aria-label": "Find a finished subagent" });

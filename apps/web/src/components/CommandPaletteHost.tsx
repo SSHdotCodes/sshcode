@@ -6,7 +6,7 @@ import { MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import { isChatWindow } from "../chatWindow/chatWindowRole";
-import { onOpenCommandPalette } from "../commandPaletteBus";
+import { onOpenCommandPalette, useCommandPalettePopupMount } from "../commandPaletteBus";
 import { ComposerHandleContext } from "../composerHandleContext";
 import { readConfirmDialogState } from "../confirmDialog";
 import { useTheme } from "../hooks/useTheme";
@@ -65,6 +65,7 @@ export function CommandPalette({ children }: { children: ReactNode }) {
     mode: "command",
     openIntent: null,
   });
+  useCommandPalettePopupMount(state.open);
   const setOpen = useCallback((open: boolean) => change({ _tag: "SetOpen", open }), []);
   /** Opens something. A question that waits for its answer lies above it, so that comes first. */
   const dispatch = useCallback((action: Parameters<typeof change>[0]) => {
@@ -304,6 +305,8 @@ export function CommandPalette({ children }: { children: ReactNode }) {
             openNewThreadIn();
           } else if (detail.open === "add-project") {
             openAddProject();
+          } else if (detail.open === "pinned-messages") {
+            dispatch({ _tag: "OpenPinnedMessages" });
           } else if (detail.query !== undefined) {
             dispatch({
               _tag: "OpenSearch",

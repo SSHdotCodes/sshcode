@@ -425,15 +425,15 @@ export const layer = McpToolAccess.toLayer(
                     }),
                 ),
               );
-            const project = yield* projects.getById(created.projectId).pipe(
-              Effect.mapError(unavailable),
-              Effect.flatMap(
-                Option.match({
-                  onNone: () => Effect.fail(unavailable()),
-                  onSome: Effect.succeed,
-                }),
-              ),
-            );
+            const unreadable = () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: `Created ${created.projectId}. Could not read it. Check t3_project_list.`,
+              });
+            const project = yield* projects
+              .getById(created.projectId)
+              .pipe(Effect.mapError(unreadable), Effect.map(Option.getOrNull));
+            if (project === null) return yield* unreadable();
             return {
               ...project,
               ...(created.commitError === undefined ? {} : { commitError: created.commitError }),
@@ -449,7 +449,18 @@ export const layer = McpToolAccess.toLayer(
           // Creating a project records no model, as apps send one nobody chose. An agent chose this.
           return yield* projects
             .update({ projectId, defaultModelSelection, commandId: yield* newCommandId() })
-            .pipe(Effect.mapError(projectFailure));
+            .pipe(
+              Effect.mapError((error) => {
+                const mapped = projectFailure(error);
+                return new OrchestratorMcpFailure({
+                  code: mapped.code,
+                  message:
+                    mapped.code === "orchestration_error"
+                      ? `Created ${projectId}. Check the default model with t3_project_read.`
+                      : `Created ${projectId}, but defaultModelSelection was not set: ${mapped.message} Check the default model with t3_project_read.`,
+                });
+              }),
+            );
         }),
       ),
       t3_project_update: McpToolAccess.writesEnvironment((input, check) =>

@@ -185,8 +185,8 @@ describe("GitCafeSourceControlProvider", () => {
       title: `Change ${number}`,
       state: "open",
       draft: false,
-      sourceBranch: "patch-1",
-      targetBranch: "main",
+      sourceBranch: "patch-1\u00a0",
+      targetBranch: "main\u00a0",
       headOid: null,
       updatedAt: null,
       sourceRepo,
@@ -212,7 +212,7 @@ describe("GitCafeSourceControlProvider", () => {
     return Effect.gen(function* () {
       const provider = yield* GitCafeSourceControlProvider.make;
       // What the caller asks about a branch, and its own default for a host that names nothing.
-      const headSelectors = ["patch-1"];
+      const headSelectors = ["patch-1\u00a0"];
       const probe = provider.headBranchProbe?.({ headSelectors, state: "open" }) ?? {
         headSelectors,
         limit: 1,
@@ -234,6 +234,7 @@ describe("GitCafeSourceControlProvider", () => {
           limit: probe.limit,
         }),
       );
+      assert.strictEqual(found.flat()[0]?.baseRefName, "main\u00a0");
       assert.deepStrictEqual(
         found.flat().map((row) => [row.number, row.headRepositoryNameWithOwner]),
         [

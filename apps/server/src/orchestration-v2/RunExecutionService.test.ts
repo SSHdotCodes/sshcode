@@ -4980,12 +4980,14 @@ it.effect("refreshes pull requests after a provider stream exits with an error",
 
 it.effect("fails the run when its event stream ends without a root terminal", () =>
   Effect.gen(function* () {
-    const { observed, finalEvents } = yield* captureRootRunTermination({
+    const { observed, finalEvents, written } = yield* captureRootRunTermination({
       key: "stream-end-without-terminal",
       shouldFinalizeRun: () => Effect.succeed(true),
       events: () => Stream.empty,
     });
     assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
+    const error = written.find((item) => item.type === "error");
+    assert.include(error?.failure.message ?? "", "before the agent reported how this turn ended");
     assert.equal(
       finalEvents.find((event) => event.type === "provider-thread.updated")?.payload.status,
       "idle",

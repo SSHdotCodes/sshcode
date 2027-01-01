@@ -641,6 +641,17 @@ describe("copying a table as HTML", () => {
 
     expect(content(new FakeText("a"), br(), br(), new FakeText("b"))).toBe(td("a<br><br>b"));
     expect(content(br(), new FakeText(" lead "), br())).toBe(td("<br>lead<br>"));
+    expect(
+      content(
+        new FakeText("  first   "),
+        new FakeElement("EM").append(new FakeText(" word  ")),
+        br(),
+        new FakeText("   "),
+        br(),
+        new FakeElement("DIV").append(new FakeText("   last  ")),
+        new FakeElement("DIV").append(new FakeText("  \u00a0  ")),
+      ),
+    ).toBe(td("first word<br><br>last<br>&nbsp;"));
     // A break that ends a paragraph already ends the line.
     expect(
       content(

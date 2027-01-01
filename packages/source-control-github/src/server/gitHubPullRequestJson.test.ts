@@ -807,7 +807,7 @@ describe("review thread decoding", () => {
           {
             id: "PRRT_a",
             isResolved: false,
-            path: "apps/server/src/ws.ts",
+            path: " apps/server/src/ws.ts ",
             comments: {
               nodes: [{ id: "t1", body: "fix this", createdAt: "2026-07-01T00:00:00Z" }],
             },
@@ -826,7 +826,7 @@ describe("review thread decoding", () => {
     expect(comments[0]).toMatchObject({
       id: "t1",
       kind: "review-comment",
-      path: "apps/server/src/ws.ts",
+      path: " apps/server/src/ws.ts ",
     });
   });
 

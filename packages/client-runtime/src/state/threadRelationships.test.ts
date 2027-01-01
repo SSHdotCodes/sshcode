@@ -123,6 +123,28 @@ describe("thread relationships", () => {
     });
   });
 
+  it("keeps a remote lead's child out of the local team with the same lead id", () => {
+    const lead = ThreadId.make("lead");
+    const child = ThreadId.make("child");
+    const other = EnvironmentId.make("other");
+    const threads = [
+      { id: lead, lineage: { parentThreadId: null } },
+      {
+        id: child,
+        lineage: {
+          parentThreadId: lead,
+          parentEnvironmentId: other,
+          relationshipToParent: "subagent",
+        },
+      },
+    ] as never;
+    const team = deriveThreadRelationshipGraph({ threads, projection: null, around: lead });
+    expect(immediateThreadRelationships(team, lead)).toEqual([]);
+    expect(team.nodes.get(lead)?.thread?.id).toBe(lead);
+    const worker = deriveThreadRelationshipGraph({ threads, projection: null, around: child });
+    expect(worker.nodes.get(lead)?.environmentId).toBe(other);
+  });
+
   it("opens a remote parent without treating it as an unavailable local chat", () => {
     const parent = ThreadId.make("parent");
     const child = ThreadId.make("child");

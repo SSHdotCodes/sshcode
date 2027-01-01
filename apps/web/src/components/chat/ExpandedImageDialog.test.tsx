@@ -205,3 +205,77 @@ it("shows the sent size and the full size saved from a large attachment", async 
     "Sent to the model at 2000 px · saving full size (8000 × 5000)",
   );
 });
+
+it("keeps the zoom and the point being read when the window changes shape", async () => {
+  vi.stubGlobal("innerWidth", 1300);
+  vi.stubGlobal("innerHeight", 910);
+  await act(async () =>
+    root.render(
+      <ExpandedImageDialog
+        preview={{ index: 0, images: [{ name: "shot.png", src: "data:image/png;base64,AA" }] }}
+        onClose={onClose}
+      />,
+    ),
+  );
+  const viewport = find<HTMLDivElement>('[aria-label="shot.png, zoomable image"]')!;
+  const image = viewport.querySelector("img")!;
+  Object.defineProperties(image, { naturalWidth: { value: 2000 }, naturalHeight: { value: 1000 } });
+  // The wide image fits the available width before and after the resize.
+  let top = 0;
+  Object.defineProperties(viewport, {
+    scrollTop: {
+      get: () => top,
+      set: (offset: number) => {
+        top = Math.max(0, Math.min(offset, viewport.scrollHeight - viewport.clientHeight));
+      },
+    },
+    clientWidth: { get: () => window.innerWidth * 0.92 - 96 },
+    clientHeight: { get: () => window.innerHeight - 160 },
+    scrollWidth: { get: () => Number.parseFloat(image.style.width) },
+    scrollHeight: { get: () => Number.parseFloat(image.style.height) },
+  });
+  await act(async () => image.dispatchEvent(new Event("load")));
+  const press = (key: string) =>
+    act(async () => viewport.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
+  await press("Enter");
+  viewport.scrollLeft = 660;
+  viewport.scrollTop = 165;
+  await act(async () => viewport.dispatchEvent(new Event("scroll")));
+  vi.stubGlobal("innerWidth", 800);
+  vi.stubGlobal("innerHeight", 640);
+  await act(async () => window.dispatchEvent(new Event("resize")));
+  expect(viewport.parentElement?.textContent).toContain("200% zoom");
+  expect(viewport.scrollLeft + viewport.clientWidth / 2).toBeCloseTo(0.55 * viewport.scrollWidth);
+  expect(viewport.scrollTop + viewport.clientHeight / 2).toBeCloseTo(
+    (540 / 1100) * viewport.scrollHeight,
+  );
+  // A tall window can temporarily fit the entire height. The browser
+  // clamps its scroll position and reports that change as a scroll.
+  vi.stubGlobal("innerHeight", 1100);
+  await act(async () => window.dispatchEvent(new Event("resize")));
+  await act(async () => viewport.dispatchEvent(new Event("scroll")));
+  // Partway back the viewport is just shorter than the image. It can now
+  // scroll, but the original center would still require a negative offset.
+  vi.stubGlobal("innerHeight", 796);
+  await act(async () => window.dispatchEvent(new Event("resize")));
+  expect(viewport.scrollTop).toBe(0);
+  await act(async () => viewport.dispatchEvent(new Event("scroll")));
+  vi.stubGlobal("innerHeight", 640);
+  await act(async () => window.dispatchEvent(new Event("resize")));
+  expect(viewport.scrollTop + viewport.clientHeight / 2).toBeCloseTo(
+    (540 / 1100) * viewport.scrollHeight,
+  );
+  // Chrome can clamp the old image and fire scroll between the resize
+  // event and React committing the new image size. Try another resize too.
+  vi.stubGlobal("innerWidth", 1200);
+  await act(async () => {
+    window.dispatchEvent(new Event("resize"));
+    viewport.scrollLeft = viewport.scrollWidth - viewport.clientWidth;
+    viewport.dispatchEvent(new Event("scroll"));
+  });
+  vi.stubGlobal("innerWidth", 800);
+  await act(async () => window.dispatchEvent(new Event("resize")));
+  expect(viewport.scrollLeft + viewport.clientWidth / 2).toBeCloseTo(0.55 * viewport.scrollWidth);
+  await press("0");
+  expect(viewport.parentElement?.textContent).toContain("100% zoom");
+});

@@ -1,3 +1,4 @@
+import { isUnanswered } from "@t3tools/client-runtime/state/send-once";
 import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
@@ -20,7 +21,12 @@ import { useEnvironmentQuery } from "../../state/query";
 import { sendOnce } from "../../state/sendOnce";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { workflowsFixture } from "./workflowsFixture";
+import { CHECK_WORKFLOWS } from "./workflowFailure";
+
+// A static import brings the example drawings and their renderer into both windows.
+const workflowsFixture = import.meta.env.DEV
+  ? (await import("./workflowsFixture")).workflowsFixture
+  : () => null;
 
 export type WorkflowResult<A> =
   | { readonly ok: true; readonly value: A }
@@ -33,10 +39,14 @@ export type WorkflowResult<A> =
       readonly changed?: true;
     };
 
-function toResult<A, E>(result: AtomCommandResult<A, E>, fallback: string): WorkflowResult<A> {
+function toResult<A, E>(
+  result: AtomCommandResult<A, E>,
+  fallback: string,
+  unconfirmed?: string,
+): WorkflowResult<A> {
   if (result._tag === "Success") return { ok: true, value: result.value };
-  if (isAtomCommandInterrupted(result)) {
-    return { ok: false, message: fallback, issues: [], interrupted: true };
+  if (unconfirmed ? isUnanswered(result) : isAtomCommandInterrupted(result)) {
+    return { ok: false, message: unconfirmed ?? fallback, issues: [], interrupted: true };
   }
   const cause = squashAtomCommandFailure(result);
   const issues =
@@ -66,7 +76,7 @@ export interface WorkflowsView {
  * exercised before or without the real one.
  */
 export function useWorkflowsState(environmentId: EnvironmentId | null): WorkflowsView {
-  const fixture = import.meta.env.DEV ? workflowsFixture() : null;
+  const fixture = workflowsFixture();
   const fixtureState = useSyncExternalStore(
     fixture?.subscribe ?? noopSubscribe,
     fixture?.getState ?? noFixture,
@@ -97,13 +107,18 @@ export function useWorkflowCommands(environmentId: EnvironmentId | null) {
   const mutate = useAtomCommand(serverEnvironment.mutateWorkflows, { reportFailure: false });
   const compile = useAtomCommand(serverEnvironment.compileWorkflow, { reportFailure: false });
   const start = useAtomCommand(serverEnvironment.startWorkflow, { reportFailure: false });
-  const fixture = import.meta.env.DEV ? workflowsFixture() : null;
+  const fixture = workflowsFixture();
 
   const run = useCallback(
     async (operation: WorkflowOperation): Promise<WorkflowResult<void>> => {
       if (fixture) return fixture.mutate(operation);
       if (environmentId === null) return offline();
-      return toResult(await mutate({ environmentId, input: operation }), "Couldn't save.");
+      const drawing = operation.type === "save" && operation.expectedUpdatedAt !== undefined;
+      return toResult(
+        await mutate({ environmentId, input: operation }),
+        "Couldn't save.",
+        drawing ? undefined : CHECK_WORKFLOWS,
+      );
     },
     [environmentId, fixture, mutate],
   );
@@ -119,11 +134,13 @@ export function useWorkflowCommands(environmentId: EnvironmentId | null) {
     async (input: WorkflowStartRequest): Promise<WorkflowResult<WorkflowStartResult>> => {
       if (fixture) return fixture.start(input);
       if (environmentId === null) return offline();
+      const result = await sendOnce([environmentId, "workflow", input], (startKey) =>
+        start({ environmentId, input: { ...input, startKey } }),
+      );
       return toResult(
-        await sendOnce([environmentId, "workflow", input], (startKey) =>
-          start({ environmentId, input: { ...input, startKey } }),
-        ),
+        result,
         "Couldn't start the run.",
+        `Could not confirm the start. ${CHECK_WORKFLOWS}`,
       );
     },
     [environmentId, fixture, start],

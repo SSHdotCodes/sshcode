@@ -582,9 +582,9 @@ export function decodeDiscussionsJson(
     // A comment on an added or context line carries `new_line`; one on a removed line carries
     // only `old_line`, and belongs against the file as it was.
     const side = position.new_line === null || position.new_line === undefined ? "left" : "right";
-    const path = trimmed(side === "left" ? position.old_path : position.new_path);
+    const path = side === "left" ? position.old_path : position.new_path;
     const line = side === "left" ? position.old_line : position.new_line;
-    if (path === null) continue;
+    if (!path) continue;
     threads.push({
       id: discussion.value.id,
       path,
@@ -644,7 +644,7 @@ export function decodeNotesJson(
       body,
       createdAt: toIsoUtc(value.created_at),
       url: null,
-      path: trimmed(value.position?.new_path) ?? trimmed(value.position?.old_path),
+      path: value.position?.new_path || value.position?.old_path || null,
       reviewState: null,
     });
   }

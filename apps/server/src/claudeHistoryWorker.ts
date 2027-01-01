@@ -1,9 +1,5 @@
-import {
-  forkSession,
-  type ForkSessionOptions,
-  getSessionMessages,
-  getSubagentMessages,
-} from "@anthropic-ai/claude-agent-sdk";
+import type { ForkSessionOptions } from "@anthropic-ai/claude-agent-sdk";
+import { loadClaudeSdk } from "./provider/claudeSdk.ts";
 import * as Schema from "effect/Schema";
 
 // A separate process gives SDK history helpers the provider's environment without
@@ -26,6 +22,7 @@ const decodeHistoryOptions = Schema.decodeSync(Schema.fromJsonString(ClaudeHisto
 /** A moved chat may still live in its old folder. If the current transcript exists, a
  * failed cut or write must never fall back to a stale copy with the same session id. */
 export async function forkClaudeSession(sessionId: string, options: ForkSessionOptions) {
+  const { forkSession } = await loadClaudeSdk();
   try {
     return await forkSession(sessionId, options);
   } catch (error) {
@@ -49,6 +46,7 @@ export async function runClaudeHistoryWorker(
 ): Promise<void> {
   const options = decodeHistoryOptions(rawOptions ?? "{}");
   if (!sessionId) throw new Error("Claude history session id is required.");
+  const { getSessionMessages, getSubagentMessages } = await loadClaudeSdk();
   let result: unknown;
   switch (method) {
     case "getSessionMessages":

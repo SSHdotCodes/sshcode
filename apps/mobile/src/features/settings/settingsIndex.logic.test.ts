@@ -68,7 +68,7 @@ describe("settings landing search", () => {
 
   it.each([
     ["link", ["environments"]],
-    ["guest", ["environments"]],
+    ["linked computers", ["environments"]],
     ["encryption", ["environments"]],
     ["api key", ["provider-accounts"]],
     ["steer", ["chats"]],

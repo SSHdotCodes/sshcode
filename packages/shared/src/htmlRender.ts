@@ -15,6 +15,8 @@ import { EVENT_CODE_SHORTCUT_KEYS } from "./keybindings.ts";
  */
 
 export const HTML_RENDER_TOOL_NAME = "html_render";
+/** Names the frame of a page an agent or a tool server made. The desktop app keeps it there. */
+export const AGENT_PAGE_FRAME_NAME = "sshcode-agent-page";
 export const HTML_RENDER_MIN_HEIGHT = 80;
 export const HTML_RENDER_MAX_HEIGHT = 2000;
 // A client fits the frame to the live page up to this height. It only stops a

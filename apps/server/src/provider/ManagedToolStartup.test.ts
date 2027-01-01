@@ -3,8 +3,9 @@ import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
-import { pruneLocalManagedTools } from "./ManagedToolStartup.ts";
+import { logManagedToolPrune, pruneLocalManagedTools } from "./ManagedToolStartup.ts";
 
 it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "prunes verified steer versions on startup using their selected symlink",
@@ -40,3 +41,19 @@ it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("summarizes a large number of failed tool removals in a bounded warning", () => {
+  const lines: unknown[] = [];
+  const logger = Logger.make(({ message, logLevel }) => {
+    if (logLevel === "Warn") lines.push(message);
+  });
+  return Effect.gen(function* () {
+    const failed = Array.from({ length: 1000 }, (_, i) => `/tools/agent/1.0.${i}`);
+    yield* logManagedToolPrune([
+      ["agent", { candidates: [], skippedInUse: [], failed, processScanFailed: false }],
+    ]);
+    expect(lines).toHaveLength(1);
+    expect(JSON.stringify(lines)).toContain("1000");
+    expect(JSON.stringify(lines).length).toBeLessThan(1024);
+  }).pipe(Effect.provide(Logger.layer([logger])));
+});

@@ -188,7 +188,9 @@ export function SidebarUpdateCapsule({
                 </span>
               </div>
               {machine.failure !== null ? (
-                <span className="break-words text-muted-foreground">{machine.failure}</span>
+                <span className="whitespace-pre-line break-words text-muted-foreground">
+                  {machine.failure}
+                </span>
               ) : null}
             </div>
           ))}

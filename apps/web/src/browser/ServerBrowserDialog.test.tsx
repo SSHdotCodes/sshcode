@@ -337,3 +337,10 @@ it("answers one question of the page for a double click, not the next one too", 
   await accept(1);
   expect(answers()).toHaveLength(2);
 });
+
+it("tells the address bar when the connection closed before navigation", async () => {
+  await control("you");
+  Object.assign(sockets.at(-1)!, { readyState: 3 });
+  expect(browser.current!.navigate("https://example.com/page")).toBe(false);
+  expect(sent).not.toContainEqual(expect.objectContaining({ type: "navigate" }));
+});

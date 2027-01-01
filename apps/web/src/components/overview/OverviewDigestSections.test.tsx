@@ -85,6 +85,52 @@ it.each(["failed", "no-progress"] as const)(
 );
 
 it.each([1, 8])(
+  "keeps the quiet chat's warning and Stop in progress among %d rows",
+  async (count) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    const now = Date.now();
+    const rows = Array.from({ length: count }, (_, index) => ({
+      environmentId: EnvironmentId.make("here"),
+      at: now - 45 * 60_000,
+      detail: "No new output for 45 min",
+      kind: "no-progress" as const,
+      shell: {
+        id: ThreadId.make("quiet-" + index),
+        title: "Private task",
+        activeRunId: "run",
+      } as never,
+    }));
+    const render = () =>
+      act(async () =>
+        root.render(
+          <OverviewDigestSection
+            title="In progress"
+            rows={rows}
+            now={now}
+            since={null}
+            opened={0}
+            namesComputers={false}
+          />,
+        ),
+      );
+    try {
+      await render();
+      expect(host.textContent).toContain("No new output for 45 min");
+      expect(host.textContent).toContain("Stop");
+      privacy.hidden = true;
+      await render();
+      expect(host.textContent).not.toContain("Private task");
+    } finally {
+      privacy.hidden = false;
+      await act(async () => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it.each([1, 8])(
   "says that the computer of a chat at work is away, among %d rows",
   async (count) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

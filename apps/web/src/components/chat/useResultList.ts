@@ -4,6 +4,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import { observeResize } from "../../lib/observeResize";
 
 // Only the last list in this window. Search words stay out of browser history.
 interface Place {
@@ -12,6 +13,7 @@ interface Place {
   older: boolean;
   top: number;
   row?: { id: ThreadId; offset: number };
+  openReports?: ReadonlySet<string>;
 }
 let last: Place | undefined;
 
@@ -28,7 +30,7 @@ export function useResultList<T extends HTMLElement>(ref: ScopedThreadRef) {
     const entry = router.state.location.state?.__TSR_key;
     return entry && `${entry}:${hidden}:${scopedThreadKey(ref)}`;
   };
-  const [place] = useState(() => (last?.key === key() ? last : undefined));
+  const [place, setPlace] = useState(() => (last?.key === key() ? last : undefined));
   const [query, setQuery] = useState(place?.query ?? "");
   const [olderWanted, setOlderWanted] = useState(place?.older ?? false);
   const scroller = useRef<T>(null);
@@ -40,9 +42,21 @@ export function useResultList<T extends HTMLElement>(ref: ScopedThreadRef) {
     const saved = pending.current;
     if (!list || !saved) return;
     if (saved.row) {
-      const top = rowTop(list, saved.row.id);
+      const { id, offset } = saved.row;
+      const top = rowTop(list, id);
       if (top === undefined) return;
-      list.scrollTop = top - saved.row.offset;
+      list.scrollTop = top - offset;
+      // Team rows use content-visibility. Scroll to their estimated positions first, then
+      // correct once before paint when wrapped titles and open reports have their real heights.
+      if (rowTop === teamRowTop && typeof ResizeObserver !== "undefined") {
+        const stop = observeResize(list, () => {
+          stop();
+          const measured = teamRowTop(list, id);
+          if (measured !== undefined) list.scrollTop = measured - offset;
+          pending.current = undefined;
+        });
+        return stop;
+      }
     } else {
       list.scrollTop = saved.top;
       if (list.scrollTop < saved.top) return;
@@ -64,20 +78,35 @@ export function useResultList<T extends HTMLElement>(ref: ScopedThreadRef) {
     const list = scroller.current;
     const top = list?.scrollTop ?? 0;
     const position = rowTop ?? (id && list ? teamRowTop(list, id) : undefined);
+    // Remember only task ids, and only when leaving the page. Report text stays in its row.
+    const open = id && list?.querySelectorAll<HTMLElement>("details[open][data-team-report]");
     last = {
       key: entry,
       query: words,
       older: olderWanted,
       top,
+      ...(open?.length
+        ? { openReports: new Set(Array.from(open, (el) => el.dataset.teamReport!)) }
+        : {}),
       ...(id && position !== undefined ? { row: { id, offset: position - top } } : {}),
     };
   };
   const remember = (id: ThreadId, rowTop?: number) => savePlace(query, id, rowTop);
   const searchFor = (words: string) => {
     pending.current = undefined;
+    setPlace(undefined);
     if (scroller.current) scroller.current.scrollTop = 0;
     savePlace(words);
     setQuery(words);
   };
-  return { scroller, query, searchFor, remember, restoreWindow, olderWanted, setOlderWanted };
+  return {
+    scroller,
+    query,
+    searchFor,
+    remember,
+    restoreWindow,
+    olderWanted,
+    setOlderWanted,
+    openReports: place?.openReports,
+  };
 }

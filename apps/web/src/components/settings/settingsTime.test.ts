@@ -25,5 +25,6 @@ describe("settings status times", () => {
     expect(formatConnectionTime(at, new Date(2026, 11, 27, 0, 1).getTime())).toBe(
       "Dec 26, 6:44 PM",
     );
+    expect(formatConnectionTime(at, new Date(2027, 0, 1).getTime())).toBe("Dec 26, 2026, 6:44 PM");
   });
 });

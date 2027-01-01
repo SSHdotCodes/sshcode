@@ -5,6 +5,7 @@ import type {
   ServerConfig,
   TurnItemId,
 } from "@t3tools/contracts";
+import type { ConnectionIssue } from "./connection/observation.ts";
 import { HELD_BOT_ROUTINE } from "./scheduledTaskHistory.ts";
 
 /**
@@ -77,6 +78,13 @@ export function scheduledMessageInstant(value: string | number, now = Date.now()
     if (at <= now || scheduledMessageLocalDateTime(at) !== value) return null;
   }
   return new Date(at).toISOString();
+}
+
+/** A blocked sign-in needs action in Connections before scheduling can resume. */
+export function scheduleSignInHint(issue: ConnectionIssue | null): string | null {
+  if (issue?.kind === "expired") return "Sign in again with a new pairing link in Connections.";
+  if (issue?.kind === "cloud-sign-in") return "Sign in to T3 Connect again in Connections.";
+  return null;
 }
 
 /** Older environments must opt in before a client offers a one-shot write. */

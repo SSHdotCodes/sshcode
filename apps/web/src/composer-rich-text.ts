@@ -30,8 +30,9 @@ export const RICH_TEXT_DELIMITERS: Record<RichTextMark, string> = {
 };
 
 // Word characters in any script; callers pass two code units so a letter outside the BMP matches whole.
-const WORD_CHARACTER_BEFORE = /[\p{L}\p{M}\p{N}_]$/u;
-const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
+// Electron 44 misses such a letter in a class right before "$"; looking back from the end finds it.
+const WORD_CHARACTER_BEFORE = /(?<=[\p{L}\p{M}\p{N}_])$/u;
+export const WORD_CHARACTER_AFTER = /^[\p{L}\p{M}\p{N}_]/u;
 
 /** After `***`: a `**` that can only close, or one with a lone marker after it for the italic. */
 const BOLD_ENDS_FIRST = {

@@ -14,6 +14,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -60,12 +61,22 @@ const asOperationFailed = (prefix: string) =>
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const path = yield* Path.Path;
+  const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
   const setupScriptRunner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+
+  const canonicalPath = (target: string) => {
+    const resolved = path.resolve(target);
+    return Option.isNone(fileSystem)
+      ? Effect.succeed(resolved)
+      : fileSystem.value.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+  };
+  const sameCheckout = (left: string, right: string) =>
+    Effect.all([canonicalPath(left), canonicalPath(right)]).pipe(Effect.map(([a, b]) => a === b));
 
   // Serializes handoffs per thread: two concurrent calls could otherwise both
   // pass the worktreePath === null check and each create a worktree, leaving
@@ -290,6 +301,17 @@ const make = Effect.gen(function* () {
     // request's connection and interrupt the fiber).
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        // Keep the original refusal, including when a second failure leaves work behind.
+        let checkCleanup: string | undefined;
+        const reportCleanup = (error: WorktreeMcpFailure) =>
+          checkCleanup === undefined
+            ? error
+            : failure(error.code, `${error.message} Cleanup failed. Check ${checkCleanup}.`);
+        const cleanupFailed = (target: string) => () =>
+          Effect.sync(() => {
+            checkCleanup = target;
+          });
+
         // Git makes the branch first, and stops there when the path is taken or a cancel cuts the
         // checkout. The branch was not there before, so one without a commit of its own is ours.
         const dropUnusedBranch = (refName: string) =>
@@ -303,11 +325,13 @@ const make = Effect.gen(function* () {
               revision: worktreeBaseRef,
             });
             if (tip.commitSha !== start.commitSha) return;
-            yield* gitWorkflow.deleteLocalBranch({
-              cwd: projectCwd,
-              refName,
-              force: true,
-            });
+            yield* gitWorkflow
+              .deleteLocalBranch({
+                cwd: projectCwd,
+                refName,
+                force: true,
+              })
+              .pipe(Effect.onError(cleanupFailed(`branch ${refName}`)));
           }).pipe(Effect.ignoreCause);
 
         // Removing the worktree must succeed before deleting its freshly created branch;
@@ -316,6 +340,7 @@ const make = Effect.gen(function* () {
           gitWorkflow
             .removeWorktree({ cwd: projectCwd, path: created.path, force: true })
             .pipe(
+              Effect.onError(cleanupFailed(created.path)),
               Effect.andThen(Effect.suspend(() => dropUnusedBranch(created.refName))),
               Effect.ignoreCause({ log: true }),
             );
@@ -362,6 +387,7 @@ const make = Effect.gen(function* () {
                 : dropUnusedBranch(input.branch)
               : removeCreated({ path: claimedPath, refName: input.branch }),
           ),
+          Effect.mapError(reportCleanup),
         );
         const worktreePath = worktree.worktree.path;
 
@@ -380,7 +406,7 @@ const make = Effect.gen(function* () {
         // suspend: build the rollback only if cleanup actually runs.
         const removeCreatedWorktree = Effect.suspend(() => removeCreated(worktree.worktree));
 
-        let adoptedByThread = false;
+        let keepCheckout = false;
         const recheckAndBind = Effect.gen(function* () {
           // The projection was read before the potentially slow git work
           // above; a concurrent binding (for example from the UI) could have
@@ -388,8 +414,7 @@ const make = Effect.gen(function* () {
           // the race cannot leave a second, untracked worktree.
           const recheck = yield* loadThread(scope);
           if (recheck.thread.worktreePath !== null) {
-            adoptedByThread =
-              path.resolve(recheck.thread.worktreePath) === path.resolve(worktreePath);
+            keepCheckout = yield* sameCheckout(recheck.thread.worktreePath, worktreePath);
             return yield* alreadyInWorktree(recheck.thread.worktreePath);
           }
           // Mirror the up-front archived check: the thread may have been
@@ -398,7 +423,7 @@ const make = Effect.gen(function* () {
           if (recheck.thread.archivedAt !== null) {
             return yield* failure(
               "invalid_request",
-              `Thread '${scope.thread.threadId}' was archived while the worktree was being created; the handoff was rolled back.`,
+              `Thread '${scope.thread.threadId}' was archived during handoff.`,
             );
           }
           if (
@@ -421,30 +446,55 @@ const make = Effect.gen(function* () {
             })
             .pipe(
               Effect.catchCause((cause) =>
-                // Interrupt-only causes propagate unchanged: whether the
-                // dispatch committed is unknown, so neither a typed failure
-                // nor a rollback would be correct. Failures and defects
-                // (including mixed causes) map to a typed operation_failed.
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.failCause(cause as Cause.Cause<never>)
-                  : Effect.fail(
-                      failure(
-                        "operation_failed",
-                        `Unable to re-point the thread at the worktree: ${errorMessage(Cause.squash(cause))}`,
+                Effect.gen(function* () {
+                  if (Cause.hasInterruptsOnly(cause))
+                    return yield* Effect.failCause(cause as Cause.Cause<never>);
+
+                  // A lost reply or a concurrent binding can leave the thread using our checkout.
+                  // Roll back only if we can still establish that it is unused.
+                  keepCheckout = true;
+                  const current = yield* threadManagement
+                    .getThreadRecords(scope.thread.threadId, [])
+                    .pipe(
+                      Effect.mapError(() =>
+                        failure(
+                          "operation_failed",
+                          `Handoff unconfirmed. Kept ${worktreePath}. Check t3_worktree_status.`,
+                        ),
                       ),
-                    ),
+                    );
+                  const bound = current.thread.worktreePath;
+                  const accepted = yield* threadManagement.hasReceipt(ids.commandId, {
+                    acceptedOnly: true,
+                  });
+                  if (bound !== null && (yield* sameCheckout(bound, worktreePath))) {
+                    if (accepted && current.thread.deletedAt === null) return;
+                    return yield* alreadyInWorktree(bound);
+                  }
+                  if (accepted)
+                    return yield* failure(
+                      "operation_failed",
+                      `Handoff recorded, then changed. Kept ${worktreePath}. Check t3_worktree_status.`,
+                    );
+                  keepCheckout = false;
+                  if (current.thread.deletedAt !== null) {
+                    return yield* failure(
+                      "thread_not_found",
+                      `Thread '${scope.thread.threadId}' was not found.`,
+                    );
+                  }
+                  return yield* failure(
+                    "operation_failed",
+                    `Unable to re-point the thread at the worktree: ${errorMessage(Cause.squash(cause))}`,
+                  );
+                }),
               ),
             );
         }).pipe(
-          // onError: the worktree was already created, so any failure between
-          // here and the committed binding (recheck read, recheck race,
-          // dispatch typed failure or defect) must remove it again so a failed
-          // handoff leaves nothing behind on disk. Interrupt-only causes skip
-          // the removal: the binding may have committed, and force-deleting a
-          // worktree the thread now points at would be worse than leaking one.
           Effect.onError((cause) =>
-            adoptedByThread || Cause.hasInterruptsOnly(cause) ? Effect.void : removeCreatedWorktree,
+            keepCheckout || Cause.hasInterruptsOnly(cause) ? Effect.void : removeCreatedWorktree,
           ),
+          Effect.mapError(reportCleanup),
         );
 
         // Queue the continuation right after the binding commits: the detach

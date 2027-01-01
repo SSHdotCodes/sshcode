@@ -118,7 +118,16 @@ requireTrue(["@openai/codex","@anthropic-ai/claude-code","@earendil-works/pi-cod
 requireTrue(/^\d+\.\d+\.\d+$/.test(version));
 const config={...process.env,npm_config_userconfig:'/dev/null',npm_config_globalconfig:path.join(process.cwd(),'.npmrc.empty'),npm_config_cache:path.join(process.cwd(),'.npm-cache'),npm_config_registry:'https://registry.npmjs.org/'};
 await fs.writeFile('.npmrc.empty','',{flag:'wx'});
-const npm=(args)=>child.execFileSync('/opt/homebrew/bin/npm',args,{stdio:['ignore','pipe','ignore'],encoding:'utf8',timeout:600000,env:config});
+// What failed says so in one short line: npm's error code, or the last thing it printed.
+const call=(program,args,options)=>{
+ try{return child.execFileSync(program,args,{stdio:['ignore','pipe','pipe'],encoding:'utf8',env:config,maxBuffer:16*1024**2,...options})}
+ catch(error){
+  const said=String(error.stderr??'').trim();
+  const code=error.code==='ETIMEDOUT'?error.code:/^npm error code (\w+)/m.exec(said)?.[1];
+  throw Error(code?'npm error '+code:said.split('\n').at(-1)||path.basename(program)+' stopped early');
+ }
+};
+const npm=(args)=>call('/opt/homebrew/bin/npm',args,{timeout:600000});
 const options=['--ignore-scripts','--no-fund','--no-audit','--omit=dev'];
 const published=JSON.parse(npm(['view',name+'@'+version,'name','version','dist.integrity','--json']));
 requireTrue(published.name===name&&published.version===version);
@@ -131,9 +140,9 @@ for (const [location,dependency] of Object.entries(tree)){
  if(!location)continue;
  requireTrue(/^https:\/\/registry\.npmjs\.org\//.test(dependency.resolved)&&/^sha512-[\w+/]{86}==$/.test(dependency.integrity));
 }
-const approved=JSON.parse(child.execFileSync(process.execPath,[
+const approved=JSON.parse(call(process.execPath,[
   '--input-type=module','-e',${JSON.stringify(npmTrustScript)},name,version,previous,'/opt/homebrew/bin/npm'
-],{stdio:['ignore','pipe','ignore'],encoding:'utf8',timeout:120000,maxBuffer:4096,env:config}));
+],{timeout:120000,maxBuffer:4096}));
 requireTrue(approved.integrity===item.integrity && typeof approved.provenance==='boolean');
 const prior=JSON.parse(saved);
 if(prior)requireTrue(prior.repo===approved.repo&&prior.publisher===approved.publisher&&(!prior.provenance||approved.provenance));
@@ -145,7 +154,7 @@ const setup=name==="@anthropic-ai/claude-code"?"install.cjs":name==="@opencode/c
 if(setup){
  const native=tree["node_modules/"+name+"-darwin-"+process.arch];
  requireTrue(native?.version===version);
- child.execFileSync(process.execPath,[setup],{cwd,stdio:"ignore",env:config,timeout:60000});
+ call(process.execPath,[setup],{cwd,timeout:60000});
 }
 await fs.access(path.resolve("node_modules/.bin",bin),fs.constants.X_OK);
 await fs.rm('.npm-cache',{recursive:true,force:true});

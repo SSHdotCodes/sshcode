@@ -1,6 +1,7 @@
 import { fromLinkedChat } from "@t3tools/provider-core/server/linkedPeerText";
 import { onlyInAgentSession } from "./importedSession.ts";
 import {
+  attachedLinkTargets,
   linkedEditPrompt,
   linkedPeerPrompt,
   liveLinkById,
@@ -20,7 +21,6 @@ import {
   currentAgentToolPolicyState,
   remoteLinkFileAccessForThread,
 } from "../mcp/AgentToolPolicy.ts";
-import { chatsOwnerAttachedInRun } from "../mcp/ownerAttachedChats.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { SUBAGENTS_OFF_USER_LINE, SUBAGENTS_ON_USER_LINE } from "@t3tools/shared/chatControls";
 import {
@@ -33,6 +33,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2AppThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -377,15 +378,17 @@ export const layer: Layer.Layer<
           ? Effect.succeed([])
           : projectionStore.getInheritedBackgroundTurnItems(input);
     // A turn can be on disk before its prompt reaches the native session. Only check
-    // a silent cut, never repeat a request the agent already acted on.
+    // a silent cut, never repeat a request the agent already acted on. `lost` is false
+    // when nothing can tell: the agent, which sees its own chat, is asked to look.
     const missingRestartRequest = Effect.fnUntraced(function* (
       run: OrchestrationV2Run,
-      projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerTurns">,
+      projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
       providerThread: OrchestrationV2ThreadProjection["providerThreads"][number],
-      check: NonNullable<ProviderAdapter.ProviderAdapterV2SessionRuntime["hasRestartPrompt"]>,
+      check: ProviderAdapter.ProviderAdapterV2SessionRuntime["hasRestartPrompt"],
     ) {
       const cut = new Set<RunId>();
       let source = run;
+      let turn: OrchestrationV2ProviderTurn | undefined;
       while (source.restartContinuationOfRunId !== undefined) {
         const previous = projection.runs.find((r) => r.id === source.restartContinuationOfRunId);
         if (
@@ -397,9 +400,21 @@ export const layer: Layer.Layer<
           return;
         cut.add(previous.id);
         source = previous;
+        // A restart before admission sends the original request again. Check the first
+        // turn that could have taken it, even when it belongs to a later run.
+        const candidate = latestProviderTurnForAttempt(
+          projection.providerTurns,
+          source.activeAttemptId,
+        );
+        if (candidate && !candidate.promptDropped) turn = candidate;
       }
-      const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
-      if (!turn || turn.status !== "cancelled" || turn.promptDropped) return;
+      if (turn?.status !== "cancelled") return;
+      // A message that restarted the turn is a steer. The continuation already repeats it.
+      if (
+        projection.attempts.find((attempt) => attempt.id === source.activeAttemptId)?.reason ===
+        "steering_restart"
+      )
+        return;
       const { messages, turnItems } = yield* projectionStore.getThreadRecords(
         run.threadId,
         ["messages", "turnItems"],
@@ -438,10 +453,23 @@ export const layer: Layer.Layer<
         request.senderThreadId,
         request.senderLabel,
       );
-      const present = yield* check({ providerThread, turn, text }).pipe(
-        Effect.orElseSucceed(() => undefined),
+      const previous = projection.providerTurns.findLast(
+        (candidate) =>
+          candidate.providerThreadId === providerThread.id &&
+          candidate.ordinal === turn.ordinal - 1 &&
+          candidate.status === "completed",
       );
-      return present === false ? { text, attachments: request.attachments } : undefined;
+      const present = check
+        ? yield* check({
+            providerThread,
+            turn,
+            previousNativeTurnId: previous?.nativeTurnRef?.nativeId ?? undefined,
+            text,
+          }).pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      return present === true
+        ? undefined
+        : { text, attachments: request.attachments, lost: present === false };
     });
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
@@ -2221,8 +2249,7 @@ export const layer: Layer.Layer<
           run.restartContinuationOfRunId !== undefined &&
           !resumeFellBack &&
           !run.accountMoveContinuation &&
-          attempt.reason !== "steering_restart" &&
-          session.hasRestartPrompt
+          attempt.reason !== "steering_restart"
             ? yield* missingRestartRequest(
                 run,
                 projection,
@@ -2628,6 +2655,8 @@ export const layer: Layer.Layer<
             projection.attempts,
             projection.providerTurns,
           ) ||
+            // Codex resumes with empty input, which would discard the restored request.
+            (missing !== undefined && session.driver === "codex") ||
             carriedTaskIds.length > 0 ||
             !isBareRestartContinuePrompt(message.text) ||
             message.attachments.length > 0 ||
@@ -2893,7 +2922,7 @@ export const layer: Layer.Layer<
         const userText =
           (missing === undefined
             ? ""
-            : `The saved chat lacks this request. Check what ran before repeating work.\n${missing.text}\n\n`) +
+            : `${missing.lost ? "The saved chat lacks this request. Check what ran before repeating work." : "This request may not have reached you. If it is in your chat already, don't start it again."}\n${missing.text}\n\n`) +
           (cutMessages.length === 0
             ? ""
             : projectComposerContextForProvider({
@@ -3149,7 +3178,7 @@ export const layer: Layer.Layer<
               ),
             )
           : [];
-        const attachesChat = chatsOwnerAttachedInRun([message], run.id).length > 0;
+        const attachesChat = attachedLinkTargets([message], run.id).length > 0;
         const quiet =
           acceptsLinkContext &&
           !attachesChat &&

@@ -264,7 +264,12 @@ function CommandPaletteResultRow(props: {
       {...(props.index === undefined ? {} : { index: props.index })}
       value={paletteItemKey(props.item)}
       active={props.isActive}
-      onMouseMove={() => props.onPointAtChat?.(props.item.threadSearchKey ?? null)}
+      onMouseMove={() =>
+        props.onPointAtChat?.(
+          props.item.threadSearchKey ??
+            (props.item.value.startsWith("pin:") ? props.item.value : null),
+        )
+      }
       onMouseDown={(event) => {
         event.preventDefault();
       }}

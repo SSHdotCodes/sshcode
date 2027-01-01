@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FileFinder } from "@ff-labs/fff-node";
 import { it, afterEach, describe, expect } from "@effect/vitest";
@@ -20,12 +18,13 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { diskFiles as NodeFSP } from "./diskFiles.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, readdir: vi.fn(actual.readdir) };
+vi.mock("./diskFiles.ts", async (importOriginal) => {
+  const { diskFiles } = await importOriginal<typeof import("./diskFiles.ts")>();
+  return { diskFiles: { ...diskFiles, readdir: vi.fn(diskFiles.readdir) } };
 });
 
 const encodeList = Schema.encodeEffect(ProjectListEntriesResult);
@@ -185,6 +184,36 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
+    it.effect("checks the index only for possible ignores when expanding a source folder", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir({ git: true });
+        yield* writeTextFile(cwd, ".gitignore", "*.map\nvendor/\n");
+        yield* Effect.forEach(
+          Array.from({ length: 80 }, (_, i) => `src/file-${i}.ts`),
+          (name) => writeTextFile(cwd, name),
+          { concurrency: 8, discard: true },
+        );
+        yield* writeTextFile(cwd, "src/vendor/lib/file.ts");
+        yield* writeTextFile(cwd, "src/kept.map");
+        yield* writeTextFile(cwd, "src/built.map");
+        yield* git(cwd, ["add", "-f", "src/kept.map", "src/vendor/lib/file.ts"]);
+        const run = vi.spyOn(yield* VcsProcess.VcsProcess, "run");
+        const workspace = yield* WorkspaceEntries.WorkspaceEntries;
+        const { entries } = yield* workspace.list({ cwd, directoryPath: "src" });
+        expect(entries).toHaveLength(83);
+        expect(entries.filter((entry) => entry.ignored).map((entry) => entry.path)).toEqual([
+          "src/built.map",
+        ]);
+        const indexed = run.mock.calls.filter(
+          ([request]) =>
+            request.args.includes("check-ignore") && !request.args.includes("--no-index"),
+        );
+        expect(
+          indexed.flatMap(([request]) => request.stdin?.split("\0").filter(Boolean) ?? []),
+        ).toHaveLength(3);
+      }),
+    );
+
     it.effect("labels the children of wide folders exactly as git does for each child", () =>
       Effect.gen(function* () {
         // Above 1,000 children, listing first asks whether the whole folder is ignored.
@@ -259,6 +288,22 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
             ).toHaveLength(1);
           }
         }
+      }),
+    );
+
+    it.effect("lists a link to a project archive as a file, never as a folder", () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const cwd = yield* makeTempDir();
+        const fs = yield* FileSystem.FileSystem;
+        const entries = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* writeTextFile(cwd, "build/part", "downloading");
+        yield* fs.rename(`${cwd}/build/part`, `${cwd}/build/app.asar`);
+        yield* fs.symlink("build/app.asar", `${cwd}/latest`);
+        const listed = yield* entries.list({ cwd, directoryPath: "" });
+        expect(listed.entries).toContainEqual({ path: "latest", kind: "file" });
+        expect((yield* entries.browse({ partialPath: `${cwd}/lat` })).entries).toEqual([]);
+        yield* fs.rename(`${cwd}/build/app.asar`, `${cwd}/build/part`);
       }),
     );
 

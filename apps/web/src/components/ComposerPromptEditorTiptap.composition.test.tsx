@@ -133,6 +133,29 @@ it("needs one Return after a composition nobody else touched", async () => {
   expect(handle.current!.pendingInputWarning()).toBeNull();
 });
 
+it("keeps an identifier's underscores as an input method finishes its next word", async () => {
+  const { view } = box();
+  const insert = (text: string) => {
+    const { from, to } = view.state.selection;
+    const write = () => view.state.tr.insertText(text, from, to);
+    const handled = view.someProp("handleTextInput", (handler) =>
+      handler(view, from, to, text, write),
+    );
+    if (!handled) view.dispatch(write());
+  };
+  await act(async () => {
+    for (const letter of "_my_") insert(letter);
+  });
+  const composing = vi.spyOn(view, "composing", "get").mockReturnValue(true);
+  await act(async () => insert("bian"));
+  const caret = view.state.selection.from;
+  await act(async () => compose(box(), caret - 4, caret, "变量"));
+  composing.mockReturnValue(false);
+  view.dom.dispatchEvent(new CompositionEvent("compositionend", { data: "变量" }));
+  expect(shown()).toBe("local _my_变量");
+  expect(draft.value).toBe(shown());
+});
+
 function press(key: string, keyCode: number, repeat = false) {
   box().view.dom.dispatchEvent(
     new KeyboardEvent("keydown", { key, keyCode, repeat, bubbles: true, cancelable: true }),

@@ -2,10 +2,12 @@ import { assert, it } from "@effect/vitest";
 import {
   EnvironmentId,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2TurnItem,
   ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -13,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
@@ -39,13 +42,22 @@ const steerEvent = (
   inputIntent = "steer",
   eventRunId = runId,
   eventThreadId = threadId,
+  fields: Partial<Extract<OrchestrationV2TurnItem, { type: "user_message" }>> = {},
 ) =>
   ({
     sequence,
     event: {
       type: "turn-item.updated",
       threadId: eventThreadId,
-      payload: { type: "user_message", runId: eventRunId, inputIntent },
+      payload: {
+        type: "user_message",
+        runId: eventRunId,
+        inputIntent,
+        createdBy: "user",
+        creationSource: "web",
+        status: "completed",
+        ...fields,
+      },
     },
   }) as OrchestrationV2StoredEvent;
 
@@ -58,6 +70,7 @@ it.effect.each(["steer", "promoted_queued_to_steer"])(
       const released = yield* Deferred.make<void>();
       const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadEventSequence: () => Effect.succeed(10),
+        getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
         getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
         streamStoredEventsFrom: () => Stream.fromQueue(events),
       });
@@ -85,6 +98,7 @@ it.effect(
       const history: OrchestrationV2StoredEvent[] = [steerEvent(10)];
       const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadEventSequence: () => Effect.succeed(10),
+        getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
         getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
         streamStoredEventsFrom: (input) =>
           Stream.unwrap(
@@ -108,6 +122,7 @@ it.effect("ignores old steers, queued inputs, other threads and other runs", () 
     const checked = yield* Deferred.make<void>();
     const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadEventSequence: () => Effect.succeed(10),
+      getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
       getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
       streamStoredEventsFrom: () =>
         Stream.fromIterable([
@@ -130,6 +145,7 @@ it.effect.each(["client", "idle"])("keeps normal wait behavior for an %s caller"
   Effect.gen(function* () {
     const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
       getThreadEventSequence: () => Effect.succeed(10),
+      getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
       getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: null })),
     });
     yield* Effect.gen(function* () {
@@ -138,5 +154,95 @@ it.effect.each(["client", "idle"])("keeps normal wait behavior for an %s caller"
       );
       assert.deepEqual(yield* raceWithSteer(Effect.succeed("done"), steer), Option.some("done"));
     }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect.each(["pending", "old", "read", "clock moved back"] as const)(
+  "a steer already on the active turn when the tool starts (%s)",
+  (state) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const pending = {
+        type: "user_message",
+        runId,
+        inputIntent: "steer",
+        createdBy: "user",
+        status: state === "read" ? "completed" : "pending",
+        startedAt:
+          state === "old"
+            ? DateTime.subtract(now, { minutes: 1 })
+            : state === "clock moved back"
+              ? DateTime.add(now, { hours: 1 })
+              : now,
+        creationSource: "mobile",
+      };
+      const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadEventSequence: () => Effect.succeed(10),
+        getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
+        getThreadRecords: () => Effect.succeed({ turnItems: [pending] } as never),
+        streamStoredEventsFrom: () => Stream.never,
+      });
+      const steer = yield* captureCallerSteer(scope).pipe(Effect.provide(layer));
+      const waiter = yield* raceWithSteer(Effect.sleep("1 second"), steer).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      assert.equal(Option.isNone(yield* Fiber.join(waiter)), state === "pending");
+    }),
+);
+
+it.effect("an agent message or a delivery receipt does not interrupt a wait a second time", () =>
+  Effect.gen(function* () {
+    const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadEventSequence: () => Effect.succeed(10),
+      getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
+      getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
+      streamStoredEventsFrom: () =>
+        Stream.make(
+          steerEvent(11, "steer", runId, threadId, { createdBy: "agent", creationSource: "mcp" }),
+          steerEvent(12, "steer", runId, threadId, { steerDeliveryRunId: runId }),
+          steerEvent(13, "steer", runId, threadId, { status: "cancelled" }),
+        ),
+    });
+    const steer = yield* captureCallerSteer(scope).pipe(Effect.provide(layer));
+    const waiter = yield* raceWithSteer(Effect.sleep("1 second"), steer).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.isTrue(Option.isSome(yield* Fiber.join(waiter)));
+  }),
+);
+
+it.effect.each([
+  { sender: "its lead", fields: { senderThreadId: ThreadId.make("lead") }, ends: true },
+  {
+    sender: "its lead on the other computer",
+    fields: { remoteSenderThreadId: ThreadId.make("remote-lead") },
+    ends: true,
+  },
+  { sender: "another chat", fields: { senderThreadId: ThreadId.make("peer") }, ends: false },
+])("a message to a waiting subagent from $sender ends its wait: $ends", ({ fields, ends }) =>
+  Effect.gen(function* () {
+    const layer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadEventSequence: () => Effect.succeed(10),
+      getThreadShell: () =>
+        Effect.succeed({
+          ...liveThreadShell(threadId, { activeRunId: runId }),
+          lineage: {
+            rootThreadId: ThreadId.make("lead"),
+            parentThreadId: ThreadId.make("lead"),
+            relationshipToParent: "subagent",
+          },
+        }),
+      getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
+      streamStoredEventsFrom: () =>
+        Stream.make(
+          steerEvent(11, "steer", runId, threadId, {
+            createdBy: "agent",
+            creationSource: "mcp",
+            ...fields,
+          }),
+        ).pipe(Stream.concat(Stream.never)),
+    });
+    const steer = yield* captureCallerSteer(scope).pipe(Effect.provide(layer));
+    const waiter = yield* raceWithSteer(Effect.sleep("1 second"), steer).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.equal(Option.isNone(yield* Fiber.join(waiter)), ends);
   }),
 );

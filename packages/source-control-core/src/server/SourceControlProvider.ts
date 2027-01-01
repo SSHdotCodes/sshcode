@@ -4,6 +4,7 @@ import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   GitCommandError,
+  trimAsciiWhitespace,
   type RepositoryIdentity,
   type ChangeRequest,
   type ChangeRequestState,
@@ -82,14 +83,14 @@ export function transportSafeSourceControlErrorValue(value: string): string {
 export function parseSourceControlOwnerRef(
   headSelector: string,
 ): SourceControlRefSelector | undefined {
-  const match = /^([^:/\s]+):(.+)$/u.exec(headSelector.trim());
-  const owner = match?.[1]?.trim();
-  const refName = match?.[2]?.trim();
+  const match = /^([^:/\s]+):([^\r\n]+)$/u.exec(trimAsciiWhitespace(headSelector));
+  const owner = match?.[1];
+  const refName = trimAsciiWhitespace(match?.[2] ?? "");
   return owner && refName ? { owner, refName } : undefined;
 }
 
 function normalizeSourceBranch(headSelector: string): string {
-  return parseSourceControlOwnerRef(headSelector)?.refName ?? headSelector.trim();
+  return parseSourceControlOwnerRef(headSelector)?.refName ?? trimAsciiWhitespace(headSelector);
 }
 
 export function sourceBranch(input: {

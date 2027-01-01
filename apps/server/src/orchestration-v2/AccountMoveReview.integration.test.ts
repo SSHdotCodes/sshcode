@@ -15,6 +15,8 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   type ServerProvider,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -85,6 +87,7 @@ const reviewFixture = Effect.fnUntraced(function* (
     readonly separateThirdAccount?: boolean;
     readonly fixedSelection?: boolean;
     readonly secondSwitchBlocker?: "disabled" | "signed-out" | "limited";
+    readonly targetOff?: boolean;
     readonly usageProbes?: Ref.Ref<number>;
     readonly databaseLayer?: NonNullable<
       Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
@@ -111,6 +114,7 @@ const reviewFixture = Effect.fnUntraced(function* (
         ? GrokProviderCapabilitiesV2
         : caps;
   const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+  let targetRemoved = false;
   // Turns the source account was asked to run (its runs are not in `captured`).
   const sourceStarts: Array<{
     readonly runId: string;
@@ -406,7 +410,12 @@ const reviewFixture = Effect.fnUntraced(function* (
           ),
       };
       return {
-        get: (id) => Effect.succeed(id === old.instanceId ? sourceWithWake : replacement),
+        get: (id) =>
+          targetRemoved && id === target.instanceId
+            ? Effect.fail(
+                new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId: id }),
+              )
+            : Effect.succeed(id === old.instanceId ? sourceWithWake : replacement),
         list: () => Effect.succeed([old.instanceId, target.instanceId]),
         getMetadata: (id) =>
           (options.onSwitchPlan ?? Effect.void).pipe(
@@ -481,7 +490,7 @@ const reviewFixture = Effect.fnUntraced(function* (
   const settings = ServerSettings.layerTest({
     continueThreadsAfterServerUpdate: options.continueAfterRestart ?? false,
     providerInstances: {
-      [target.instanceId]: { driver, enabled: true },
+      [target.instanceId]: { driver, enabled: options.targetOff !== true },
       [third.instanceId]: { driver, enabled: true },
     },
     projectSettingsOverrides: {
@@ -491,7 +500,7 @@ const reviewFixture = Effect.fnUntraced(function* (
         },
       },
     },
-  });
+  }).pipe(Layer.orDie);
   const probes = options.usageProbes;
   const layer = ProviderReplayHarness.layerWithRegistry(
     { name: `account-move-review-${name}` },
@@ -501,7 +510,7 @@ const reviewFixture = Effect.fnUntraced(function* (
       runContinuationWorker: options.wakeWorker === true,
       recoverOnStartup: options.restarted === true,
       ...(options.databaseLayer === undefined ? {} : { databaseLayer: options.databaseLayer }),
-      serverSettingsLayer: settings.pipe(Layer.orDie),
+      serverSettingsLayer: settings,
       accountProviders: providers,
       ...(probes === undefined
         ? {}
@@ -512,8 +521,27 @@ const reviewFixture = Effect.fnUntraced(function* (
     },
   );
   return {
-    layer,
+    layer: Layer.merge(layer, settings),
     captured,
+    checkingTarget: () => {
+      providers[0] = {
+        ...provider,
+        installed: false,
+        refreshing: true,
+        status: "warning",
+        auth: { status: "unknown" },
+      };
+    },
+    /** What happens to the destination account after it was chosen. */
+    loseTarget: (reason: "turned off" | "removed" | "signed out") =>
+      Effect.gen(function* () {
+        if (reason === "turned off")
+          yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+            providerInstances: { [target.instanceId]: { driver, enabled: false } },
+          });
+        else if (reason === "removed") targetRemoved = true;
+        else providers[0] = { ...provider, auth: { status: "unauthenticated" } };
+      }),
     sourceStarts,
     completeSourceTurn,
     failSourceTurn,
@@ -527,6 +555,32 @@ const reviewFixture = Effect.fnUntraced(function* (
     nativeResumes,
   };
 });
+
+/** Recovery on its own, for what a stopping server does after its providers are gone. */
+const recoveryOf = (
+  databaseLayer: NonNullable<NonNullable<Parameters<typeof reviewFixture>[1]>["databaseLayer"]>,
+  continueThreadsAfterServerUpdate: boolean,
+) => {
+  const stores = Layer.mergeAll(
+    ProjectionStore.layer,
+    EffectOutbox.layer,
+    EventStore.layer,
+    CommandReceiptStore.layer,
+    TurnItemPositionStore.layer,
+  ).pipe(Layer.provide(databaseLayer));
+  return ProviderRuntimeRecoveryService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        stores,
+        EventSink.layer.pipe(Layer.provide(stores), Layer.provide(databaseLayer)),
+        IdAllocator.layer,
+        ServerSettings.layerTest({
+          continueThreadsAfterServerUpdate,
+        }).pipe(Layer.orDie),
+      ),
+    ),
+  );
+};
 
 const startSource = Effect.fnUntraced(function* (workspace: string, initial: ModelSelection = old) {
   const o = yield* Orchestrator.OrchestratorV2;
@@ -1408,6 +1462,95 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
+it.live.each([
+  { reason: "turned off", end: "turn" },
+  { reason: "removed", end: "turn" },
+  { reason: "signed out", end: "turn" },
+  { reason: "removed", end: "step" },
+  { reason: "signed out", end: "step" },
+] as const)(
+  "a move whose account is $reason before the $end ends is called off",
+  ({ reason, end }) =>
+    Effect.gen(function* () {
+      const workspace = yield* checkpointWorkspace("account-move-lost");
+      const fixture = yield* reviewFixture("account-lost");
+      yield* Effect.gen(function* () {
+        const { o } = yield* startSource(workspace);
+        yield* select(target, "switch-account");
+        yield* queueMessage("next message", target);
+        assert.isDefined((yield* o.getThreadProjection(root)).thread.pendingAccountMove);
+        yield* fixture.loseTarget(reason);
+        const calledOff = yield* watch(
+          (e) => e.type === "turn-item.updated" && e.payload.type === "system_notice",
+        );
+        const delivered = yield* watch(
+          (e) =>
+            e.type === "run.updated" &&
+            e.payload.userMessageId === "next message" &&
+            e.payload.status === "starting",
+        );
+        yield* EffectWorker.runDaemon.pipe(Effect.forkScoped({ startImmediately: true }));
+        if (end === "step") {
+          yield* fixture.emitSourceStep.get(root)!("running");
+          yield* fixture.emitSourceStep.get(root)!("completed");
+          yield* Fiber.join(calledOff);
+          // The turn that goes well on its own account goes on.
+          assert.equal((yield* o.getThreadProjection(root)).runs[0]?.status, "running");
+        }
+        yield* fixture.completeSourceTurn.get(root)!;
+        yield* Fiber.join(calledOff);
+        yield* Fiber.join(delivered);
+        const after = yield* o.getThreadProjection(root);
+        assert.isUndefined(after.thread.pendingAccountMove);
+        assert.equal(after.thread.providerInstanceId, old.instanceId);
+        assert.isEmpty(fixture.interruptedTurns);
+        assert.deepEqual(
+          after.runs.map((run) => [run.userMessageId, run.providerInstanceId]),
+          [
+            ["original work", old.instanceId],
+            ["next message", old.instanceId],
+          ],
+        );
+        assert.deepEqual(
+          after.turnItems.flatMap((item) => (item.type === "system_notice" ? [item.message] : [])),
+          [
+            `Did not switch to Work. Work ${reason === "signed out" ? "is signed out" : "was turned off or removed"}.`,
+          ],
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }).pipe(Effect.scoped),
+);
+
+it.live("a pending provider probe cannot cancel the chosen account behind a turn", () =>
+  Effect.gen(function* () {
+    const workspace = yield* checkpointWorkspace("account-checking");
+    const fixture = yield* reviewFixture("account-checking");
+    yield* Effect.gen(function* () {
+      const { o } = yield* startSource(workspace);
+      yield* select(target, "switch-account");
+      yield* queueMessage("next message", target);
+      fixture.checkingTarget();
+      const started = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.userMessageId === "next message" &&
+          event.payload.status === "starting",
+      );
+      yield* EffectWorker.runDaemon.pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* fixture.completeSourceTurn.get(root)!;
+      yield* Fiber.join(started);
+      const after = yield* o.getThreadProjection(root);
+      assert.equal(after.thread.providerInstanceId, target.instanceId);
+      assert.deepEqual(
+        after.runs
+          .filter((run) => run.userMessageId === "next message")
+          .map((run) => run.providerInstanceId),
+        [target.instanceId],
+      );
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.scoped),
+);
+
 it.live.each(["disabled", "signed-out", "limited"] as const)(
   "a pending move rejects a %s replacement destination",
   (blocker) =>
@@ -1958,6 +2101,90 @@ it.live("startup applies a deferred account choice even with automatic recovery 
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
+it.live.each([
+  { stop: "crash", account: "there" },
+  { stop: "clean stop", account: "there" },
+  { stop: "crash", account: "gone" },
+  { stop: "clean stop", account: "gone" },
+] as const)(
+  "a pending move with a queued message goes on after a $stop · chosen account $account",
+  ({ stop, account }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-account-move-lost-restart-" });
+      const databaseLayer = SqlitePersistence.layerFromPath(`${dir}/state.sqlite`).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const recoveryLayer = recoveryOf(databaseLayer, true);
+      const workspace = yield* checkpointWorkspace("account-move-lost-restart");
+      const first = yield* reviewFixture("lost-restart-first", { databaseLayer });
+      yield* Effect.gen(function* () {
+        yield* startSource(workspace);
+        yield* select(target, "switch-before-restart");
+        yield* queueMessage("survives restart", target);
+        if (stop === "crash") return;
+        yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService.use(
+          (recovery) => recovery.prepareForShutdown,
+        ).pipe(Effect.provide(recoveryLayer));
+        yield* ProviderSessionManagerV2.use((sessions) => sessions.shutdown);
+      }).pipe(Effect.provide(first.layer), Effect.scoped);
+      if (stop === "clean stop")
+        yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService.use((recovery) =>
+          recovery.reconcile("shutdown"),
+        ).pipe(Effect.provide(recoveryLayer), Effect.scoped);
+      const second = yield* reviewFixture("lost-restart-second", {
+        databaseLayer,
+        restarted: true,
+        continueAfterRestart: true,
+        targetOff: account === "gone",
+      });
+      yield* Effect.gen(function* () {
+        const o = yield* Orchestrator.OrchestratorV2;
+        const going = account === "gone" ? old : target;
+        /** Waits for what the start may have brought about already. */
+        const reached = Effect.fnUntraced(function* (
+          happens: (event: OrchestrationV2DomainEvent) => boolean,
+          happened: (now: OrchestrationV2ThreadProjection) => boolean,
+        ) {
+          const later = yield* watch(happens);
+          if (!happened(yield* o.getThreadProjection(root))) yield* Fiber.join(later);
+        });
+        const delivered = (status: OrchestrationV2Run["status"]) =>
+          reached(
+            (e) =>
+              e.type === "run.updated" &&
+              e.payload.userMessageId === "survives restart" &&
+              e.payload.status === status,
+            ({ runs }) =>
+              runs.some((run) => run.userMessageId === "survives restart" && run.status === status),
+          );
+        if (account === "gone") {
+          yield* reached(
+            (e) => e.type === "provider-turn.updated" && e.payload.status === "running",
+            ({ providerTurns }) => providerTurns.some((turn) => turn.status === "running"),
+          );
+          yield* second.completeSourceTurn.get(root)!;
+          yield* delivered("running");
+        } else yield* delivered("completed");
+        const after = yield* o.getThreadProjection(root);
+        assert.isUndefined(after.thread.pendingAccountMove);
+        assert.equal(after.thread.providerInstanceId, going.instanceId);
+        assert.sameDeepMembers(
+          after.runs.map((run) => [run.userMessageId, run.providerInstanceId]),
+          [
+            ["original work", old.instanceId],
+            [`message:restart-continuation:${after.runs[0]!.id}`, going.instanceId],
+            ["survives restart", going.instanceId],
+          ],
+        );
+        assert.deepEqual(
+          after.turnItems.flatMap((item) => (item.type === "system_notice" ? [item.message] : [])),
+          account === "gone" ? ["Did not switch to Work. Work was turned off or removed."] : [],
+        );
+      }).pipe(Effect.provide(second.layer));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
 it.live("a steer reaches the source, and assistant prose alone does not apply the move", () =>
   Effect.gen(function* () {
     const workspace = yield* checkpointWorkspace("account-move-steer");
@@ -2028,25 +2255,7 @@ it.live.each([true, false])(
       const databaseLayer = SqlitePersistence.layerFromPath(`${dir}/state.sqlite`).pipe(
         Layer.provide(NodeServices.layer),
       );
-      const stores = Layer.mergeAll(
-        ProjectionStore.layer,
-        EffectOutbox.layer,
-        EventStore.layer,
-        CommandReceiptStore.layer,
-        TurnItemPositionStore.layer,
-      ).pipe(Layer.provide(databaseLayer));
-      const recoveryLayer = ProviderRuntimeRecoveryService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            stores,
-            EventSink.layer.pipe(Layer.provide(stores), Layer.provide(databaseLayer)),
-            IdAllocator.layer,
-            ServerSettings.layerTest({
-              continueThreadsAfterServerUpdate: continueAfterRestart,
-            }).pipe(Layer.orDie),
-          ),
-        ),
-      );
+      const recoveryLayer = recoveryOf(databaseLayer, continueAfterRestart);
       const workspace = yield* checkpointWorkspace("account-move-graceful");
       const first = yield* reviewFixture("graceful-first", { databaseLayer, continueAfterRestart });
       const source = yield* Effect.gen(function* () {

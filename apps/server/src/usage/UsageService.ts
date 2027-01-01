@@ -563,16 +563,19 @@ export const make = Effect.gen(function* () {
       Effect.timeout(10_000),
       Effect.catchCause(() => Effect.succeed(null)),
     );
-    ratesUnreachableAtMs = fetched === null ? yield* Clock.currentTimeMillis : null;
-    if (fetched === null) {
+    // An answer without a single price is no better than none.
+    const parsed: RateTable = fetched === null ? new Map() : parseRateTable(fetched);
+    ratesUnreachableAtMs = parsed.size === 0 ? yield* Clock.currentTimeMillis : null;
+    if (parsed.size === 0) {
       // The refresh failed; whatever we are serving is now past its TTL and
       // must not keep claiming to be fresh.
       if (rates.size > 0) ratesStatus = "cached";
+      if (fetched !== null)
+        yield* Effect.logWarning("The public price table was read but lists no prices", {
+          source: LITELLM_RATES_URL,
+        });
       return;
     }
-
-    const parsed = parseRateTable(fetched);
-    if (parsed.size === 0) return;
 
     rates = parsed;
     ratesFetchedAtMs = now;
@@ -1504,22 +1507,31 @@ export const make = Effect.gen(function* () {
       return cached.bindings;
     }
     const bindings = yield* sql<UsageAccountBinding>`
+      -- An attempt usually has its original session. Only look up the provider
+      -- thread when that id is missing.
       SELECT a.provider_instance_id AS instanceId,
-        COALESCE(json_extract(a.payload_json, '$.nativeThreadId'),
-          json_extract(p.payload_json, '$.nativeThreadRef.nativeId')) AS sessionId,
+        COALESCE(json_extract(a.payload_json, '$.nativeThreadId'), (
+          SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+          FROM orchestration_v2_projection_provider_threads p
+          WHERE p.provider_thread_id = a.provider_thread_id
+        )) AS sessionId,
         json_extract(a.payload_json, '$.startedAt') AS startedAt
       FROM orchestration_v2_projection_run_attempts a
-      LEFT JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = a.provider_thread_id
       WHERE a.provider_instance_id IN ${sql.in(sharedInstanceIds)}
       UNION ALL
+      -- Check for an attempt using only the two indexes before opening either row.
       SELECT r.provider_instance_id,
         json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
         COALESCE(json_extract(r.payload_json, '$.startedAt'), r.requested_at)
       FROM orchestration_v2_projection_runs r
-      JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = r.provider_thread_id
+        INDEXED BY orchestration_v2_projection_runs_instance_idx
+      CROSS JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id = r.provider_thread_id
       WHERE r.provider_instance_id IN ${sql.in(sharedInstanceIds)}
         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a WHERE a.run_id = r.run_id)
     `.pipe(
+      // Keep this worker reserved until the account scan finishes. Otherwise a
+      // resumed turn can queue behind it even when another reader is idle.
+      sql.withTransaction,
       NodeSqliteClient.readOnly,
       Effect.mapError(
         (cause) =>

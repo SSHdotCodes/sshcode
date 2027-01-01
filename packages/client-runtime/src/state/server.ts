@@ -1378,7 +1378,12 @@ export function createServerEnvironmentAtoms<R, E>(
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,
-      concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
+      concurrency: {
+        mode: "singleFlight",
+        // Reopening Storage can start a different action while a review is still running.
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.action, input.previewId, input.path]),
+      },
     }),
     storageCleanupReport: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:storage-cleanup-report",

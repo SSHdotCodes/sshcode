@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import * as Cause from "effect/Cause";
+import { toastManager } from "../ui/toast";
 import { RegistryProvider } from "@effect/atom-react";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -8,7 +10,10 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 const computer = EnvironmentId.make("tower");
-const { calls } = vi.hoisted(() => ({ calls: [] as string[] }));
+const { calls, interrupted } = vi.hoisted(() => ({
+  calls: [] as string[],
+  interrupted: vi.fn(() => false),
+}));
 
 vi.mock("@tanstack/react-router", () => ({
   useLocation: () => "link",
@@ -43,6 +48,7 @@ vi.mock("~/state/sourceControl", () => ({ sourceControlEnvironment: {} }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: () => async () => {
     calls.push("clone");
+    if (interrupted()) return AsyncResult.failure(Cause.interrupt());
     return AsyncResult.success(undefined);
   },
 }));
@@ -53,33 +59,51 @@ vi.mock("../WorkspacePageHeader", () => ({ WorkspacePageHeader: () => null }));
 
 import { NewThreadLinkView } from "./NewThreadLinkView";
 
-it("clones a linked repository on the computer last used", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  calls.length = 0;
-  const container = document.createElement("div");
-  document.body.append(container);
-  const root = createRoot(container);
-  await act(() =>
-    root.render(
-      <RegistryProvider>
-        <NewThreadLinkView
-          link={{
-            kind: "new",
-            repository: { owner: "acme", name: "shop" },
-            prompt: { text: "Fix the cart", hiddenCharacters: 0 },
-            provider: null,
-            model: null,
-          }}
-        />
-      </RegistryProvider>,
-    ),
-  );
-  const button = (name: string) =>
-    [...container.querySelectorAll("button")].find((node) => node.textContent === name);
-  await act(() => button("Clone acme/shop")!.click());
+it.each([false, true])(
+  "clones on the computer last used and warns if the reply is lost (lost reply: %s)",
+  async (lostReply) => {
+    const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+    interrupted.mockReturnValue(lostReply);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    calls.length = 0;
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(() =>
+      root.render(
+        <RegistryProvider>
+          <NewThreadLinkView
+            link={{
+              kind: "new",
+              repository: { owner: "acme", name: "shop" },
+              prompt: { text: "Fix the cart", hiddenCharacters: 0 },
+              provider: null,
+              model: null,
+            }}
+          />
+        </RegistryProvider>,
+      ),
+    );
+    // The link opens once per history entry, so the second case asks for it again.
+    const button = (name: string) =>
+      [...container.querySelectorAll("button")].find((node) => node.textContent === name);
+    const again = button("Open it again");
+    if (again) await act(() => again.click());
 
-  expect(calls).toEqual(["clone"]);
-  await act(() => root.unmount());
-  container.remove();
-  vi.unstubAllGlobals();
-});
+    await act(() => button("Clone acme/shop")!.click());
+
+    expect(calls).toEqual(["clone"]);
+    if (lostReply)
+      expect(add).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "warning",
+          description: expect.stringMatching(/project/i),
+        }),
+      );
+    else expect(add).not.toHaveBeenCalled();
+    add.mockRestore();
+    await act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  },
+);

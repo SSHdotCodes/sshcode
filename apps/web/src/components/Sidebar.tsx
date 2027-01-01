@@ -41,7 +41,10 @@ import {
   workStatusLines,
 } from "@t3tools/client-runtime/state/session-boxes";
 import { hasSubagentsToMessage, openBroadcast, openMessageToChats } from "../state/broadcast";
-import { useEnvironmentPresentationValue } from "../state/presentation";
+import {
+  useBackgroundComputerPhases,
+  useEnvironmentPresentationValue,
+} from "../state/presentation";
 import { serverEnvironment } from "../state/server";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -54,7 +57,9 @@ import {
   ThreadHoverCardPopup,
 } from "./ThreadHoverCard";
 import { resolveRenameCommit } from "../lib/renameCommit";
-import { renameOrOfferAgain } from "../lib/renameFailedToast";
+import { toastCommandFailure } from "../state/commandFailureToast";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import { keepTypedName, renameOrOfferAgain } from "../lib/renameFailedToast";
 import { Collapsible, CollapsiblePanel } from "./ui/collapsible";
 import {
   useSidebarChatTabCatalog,
@@ -947,9 +952,10 @@ function SidebarWorkDetail({ thread }: { thread: SidebarThreadSummary }) {
   // The card can show the whole progress line even when the row only
   // has room for counts and one time. Keep decisions ahead of progress.
   const status = resolveSidebarThreadStatus(thread);
+  const phases = useBackgroundComputerPhases(thread.pendingBackgroundTasks);
   const progress =
     thread.runtime?.activeRunId == null && (status === "waiting" || status === "ready")
-      ? waitingChatProgress(thread.pendingBackgroundTasks, now, formatClockTime)
+      ? waitingChatProgress(thread.pendingBackgroundTasks, now, formatClockTime, phases)
       : null;
   const lines = progress ? [progress.line] : workStatusLines(thread.source, now);
   if (!lines.length) return null;
@@ -2704,17 +2710,19 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   const settledAtWork = variantAction === "settle" && thread.settledOverride === "settled";
   const progressAt = useNowMinuteValue((now) => (quietSince || showBackground ? now : 0));
   const quietMinutes = antigravityCommandWaitMinutes(quietSince, progressAt);
+  const phases = useBackgroundComputerPhases(thread.pendingBackgroundTasks);
   const background =
     showBackground && quietMinutes === null
       ? waitingChatProgress(
           thread.pendingBackgroundTasks,
           progressAt,
           clockTimeCallback(props.timestampFormat),
+          phases,
         )
       : null;
   const progress =
     !privacy && pause
-      ? subagentUsageLimitStatusLine(pause)
+      ? subagentUsageLimitStatusLine(pause, clockTimeCallback(props.timestampFormat))
       : quietMinutes !== null
         ? antigravityCommandWaitLine(quietMinutes)
         : (background?.line ?? "");
@@ -4378,6 +4386,7 @@ export default memo(function Sidebar() {
   const chatTabStripRef = useRef<HTMLDivElement | null>(null);
   const [discordServerSettings, setDiscordServerSettings] = useState<{
     tab: ChatTabView | null;
+    committedName?: string;
     threads?: readonly ScopedThreadRef[];
     suggestedName?: string;
   } | null>(null);
@@ -4485,34 +4494,62 @@ export default memo(function Sidebar() {
       name: privateLabel("Tab", tab.key, tab.name),
     }));
   const selectedChatTabRef = useCommittedRef(selectedChatTab);
+  // Match the spelling on screen. A rename can change only the case and keep the same tab key.
+  const unconfirmedTabRef = useRef<{ toastId: string; name: string } | null>(null);
+  useEffect(() => {
+    const unconfirmed = unconfirmedTabRef.current;
+    if (!unconfirmed || !chatTabViews.some((tab) => tab.name === unconfirmed.name)) return;
+    unconfirmedTabRef.current = null;
+    toastManager.close(unconfirmed.toastId);
+  }, [chatTabViews]);
   const sendChatTabsCommand = useStableCallback(
-    async (environmentIds: Iterable<EnvironmentId>, input: ChatTabsCommand) => {
+    async (
+      environmentIds: Iterable<EnvironmentId>,
+      input: ChatTabsCommand | ((environmentId: EnvironmentId) => ChatTabsCommand),
+      typedName?: string,
+    ) => {
+      const name = typedName && cleanChatTabName(typedName);
+      const alreadyShown = name && chatTabViewsRef.current.some((tab) => tab.name === name);
       const results = await Promise.all(
         [...new Set(environmentIds)]
           .filter(
             (environmentId) =>
               serverConfigs.get(environmentId)?.environment.capabilities.chatTabs === true,
           )
-          .map((environmentId) => runChatTabsCommand({ environmentId, input })),
+          .map((environmentId) =>
+            runChatTabsCommand({
+              environmentId,
+              input: typeof input === "function" ? input(environmentId) : input,
+            }),
+          ),
       );
-      for (const result of results) {
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) continue;
-        const error = squashAtomCommandFailure(result);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not update tabs",
-            description: error instanceof Error ? error.message : "An error occurred.",
-          }),
+      const unanswered = results.find(isUnconfirmed);
+      const failed = unanswered ?? results.find((result) => result._tag === "Failure");
+      if (!failed && results.length > 0) return true;
+      if (typedName) {
+        // A name already in use, or one on another computer, cannot confirm the change.
+        const checkName = unanswered && results.length === 1 && name && !alreadyShown;
+        if (checkName && chatTabViewsRef.current.some((tab) => tab.name === name)) return true;
+        const error =
+          !unanswered && failed?._tag === "Failure" ? squashAtomCommandFailure(failed) : null;
+        const toastId = keepTypedName(
+          unanswered ? "Check the tabs before trying again" : "Could not update tabs",
+          typedName,
+          "Tab name hidden.",
+          error instanceof Error ? error.message : undefined,
         );
-        return false;
+        if (checkName) unconfirmedTabRef.current = { toastId, name };
+      } else if (failed) {
+        toastCommandFailure(failed, "Could not update tabs", {
+          unconfirmed: "Check the tabs before trying again.",
+        });
       }
-      return results.length > 0;
+      return false;
     },
   );
   /** Files chats in the tab with this name (made if new), or takes them out of tabs. */
   const moveChatsToTab = useStableCallback(
-    async (refs: ReadonlyArray<ScopedThreadRef>, tab: string | null) => {
+    async (refs: ReadonlyArray<ScopedThreadRef>, tab: string | null, creating = false) => {
       const byEnvironment = new Map<EnvironmentId, ThreadId[]>();
       for (const ref of refs) {
         byEnvironment.set(ref.environmentId, [
@@ -4520,12 +4557,11 @@ export default memo(function Sidebar() {
           ref.threadId,
         ]);
       }
-      const results = await Promise.all(
-        [...byEnvironment].map(([environmentId, threadIds]) =>
-          sendChatTabsCommand([environmentId], { action: "move", threadIds, tab }),
-        ),
+      return sendChatTabsCommand(
+        byEnvironment.keys(),
+        (id) => ({ action: "move", threadIds: byEnvironment.get(id)!, tab }),
+        creating && tab ? tab : undefined,
       );
-      return results.every(Boolean);
     },
   );
   /** "New tab…": asks for the tab name inline before creating it on the server. */
@@ -4549,7 +4585,7 @@ export default memo(function Sidebar() {
   const confirmPendingNewChatTab = useStableCallback((name: string) => {
     const pending = pendingNewChatTab;
     setPendingNewChatTab(null);
-    if (pending) void moveChatsToTab(pending.refs, name);
+    if (pending) void moveChatsToTab(pending.refs, name, true);
   });
   const cancelPendingNewChatTab = useStableCallback(() => {
     setPendingNewChatTab(null);
@@ -4611,11 +4647,15 @@ export default memo(function Sidebar() {
       setRenamedChatTab({ from: tab.key, to });
       setChatTabSelection(to);
     }
-    const renamed = await sendChatTabsCommand(chatTabEnvironments(tab), {
-      action: "rename",
-      tab: tab.name,
-      to: name,
-    });
+    const renamed = await sendChatTabsCommand(
+      chatTabEnvironments(tab),
+      {
+        action: "rename",
+        tab: tab.name,
+        to: name,
+      },
+      name,
+    );
     // Refused everywhere, and still picked: the tab keeps its old name.
     if (
       isPicked &&
@@ -6004,12 +6044,14 @@ export default memo(function Sidebar() {
           return;
         }
         if (resolution.action === "noop") return;
-        await renameOrOfferAgain(() =>
-          updateThreadMetadata({
-            environmentId: threadRef.environmentId,
-            input: { threadId: threadRef.threadId, title: resolution.title },
-          }),
-        );
+        await renameOrOfferAgain(updateThreadMetadata, {
+          environmentId: threadRef.environmentId,
+          input: {
+            threadId: threadRef.threadId,
+            title: resolution.title,
+            expectedTitle: renameStartTitleRef.current,
+          },
+        });
       })();
     },
     [updateThreadMetadata],
@@ -8337,14 +8379,14 @@ export default memo(function Sidebar() {
           onClose={() => setDiscordServerSettings(null)}
           onSave={async (name, icon) => {
             const tab = discordServerSettings.tab;
+            const currentName = discordServerSettings.committedName ?? tab?.name ?? null;
+            const currentKey = currentName === null ? null : chatTabKey(currentName);
             if (
-              chatTabViews.some((other) => other.key === chatTabKey(name) && other.key !== tab?.key)
+              chatTabViews.some(
+                (other) => other.key === chatTabKey(name) && other.key !== currentKey,
+              )
             ) {
-              toastManager.add({
-                type: "warning",
-                title: "A server with that name already exists",
-              });
-              return false;
+              return "A server with that name already exists.";
             }
             const environments = tab
               ? chatTabEnvironments(tab)
@@ -8354,11 +8396,21 @@ export default memo(function Sidebar() {
                     readEnvironmentScope(id, AuthOrchestrationOperateScope) &&
                     presentationById.get(id)?.connection.phase === "connected",
                 );
-            const saved = await sendChatTabsCommand(
-              environments,
-              tab ? { action: "rename", tab: tab.name, to: name } : { action: "create", tab: name },
-            );
-            if (!saved) return false;
+            if (environments.length === 0) {
+              return "Connect to a computer first.";
+            }
+            if (currentName === null || currentName !== name) {
+              const saved = await sendChatTabsCommand(
+                environments,
+                currentName !== null
+                  ? { action: "rename", tab: currentName, to: name }
+                  : { action: "create", tab: name },
+              );
+              if (!saved) return false;
+              setDiscordServerSettings((current) =>
+                current ? { ...current, committedName: name } : current,
+              );
+            }
             setChatTabSelection(chatTabKey(name));
             if (
               icon !== undefined &&

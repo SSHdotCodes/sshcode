@@ -164,6 +164,42 @@ describe("notificationTurnItem", () => {
     });
   });
 
+  it("does not report every task as failed when a wake brings mixed results", () => {
+    const item = notificationTurnItem(userMessage, delivery(["a", "b", "c"]), [
+      task("a", "Review", "completed"),
+      task("b", "Test", "cancelled"),
+      task("c", "Build", "failed"),
+    ]);
+    assert.deepInclude(item, {
+      type: "notification",
+      outcome: "failed",
+      summary: "1 of 3 delegated tasks failed: Build · 1 stopped: Test · 1 finished: Review",
+    });
+  });
+
+  it("counts only the stopped members of a partial delivery", () => {
+    const item = notificationTurnItem(userMessage, delivery(["a", "b"]), [
+      task("a", "Review", "interrupted"),
+      task("b", "Test", "completed"),
+      task("c", "Build", "running"),
+    ]);
+    assert.deepInclude(item, {
+      type: "notification",
+      outcome: "cancelled",
+      summary: "1 of 3 delegated tasks stopped: Review · 1 finished: Test",
+    });
+  });
+
+  it("keeps later names behind the privacy separator even if the failure has no title", () => {
+    const item = notificationTurnItem(userMessage, delivery(["a", "b"]), [
+      { ...task("a", "", "failed"), prompt: "" },
+      task("b", "Review", "completed"),
+    ]);
+    assert.deepInclude(item, {
+      summary: "1 of 2 delegated tasks failed: Untitled · 1 finished: Review",
+    });
+  });
+
   it("keeps nothing of the message it was, except the model it switched to", () => {
     const selection = { instanceId: ProviderInstanceId.make("codex"), model: "one" };
     const modelSwitch = { from: selection, to: { ...selection, model: "two" } };

@@ -134,12 +134,14 @@ export function UsagePriceOverrides({
   const nextRowId = useRef(0);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const customModels = [
-    ...new Set(
-      selected.flatMap((environment) => [
+    ...new Set([
+      ...selected.flatMap((environment) => [
         ...Object.keys(environment.prices ?? {}),
         ...Object.keys(environment.aliases ?? {}),
       ]),
-    ),
+      // A reset in another window must not hide a staged edit or its validation error.
+      ...drafts.filter((draft) => !draft.isNew).map((draft) => draft.model),
+    ]),
   ].sort();
   const models = [
     ...new Set([
@@ -151,10 +153,21 @@ export function UsagePriceOverrides({
         .flatMap((environment) => environment.summary?.buckets.map((bucket) => bucket.model) ?? []),
     ]),
   ].sort();
-  // Keep new rows in place while successful environments publish their updated settings.
-  const newModels = new Set(
-    drafts.filter((draft) => draft.isNew).map((draft) => draft.model.trim()),
+  // "Set price" suggests a model. Until edited, it can yield to a price from another window.
+  const suggestion = drafts.find(
+    (draft) =>
+      draft.id === INITIAL_ROW_ID &&
+      draft.model === initialModel &&
+      isEmptyUsagePriceDraft({ ...draft, model: "" }),
   );
+  const stagedDrafts = drafts.filter(
+    (draft) => draft !== suggestion && !isEmptyUsagePriceDraft(draft),
+  );
+  const newRows = drafts.filter(
+    (draft) => draft.isNew && (draft !== suggestion || !customModels.includes(draft.model)),
+  );
+  // Keep new rows in place while successful environments publish their updated settings.
+  const newModels = new Set(newRows.map((draft) => draft.model.trim()));
   const rows: readonly UsagePriceDraft[] = [
     ...customModels
       .filter((model) => attempt === null || !newModels.has(model))
@@ -167,9 +180,8 @@ export function UsagePriceOverrides({
             values: {},
           },
       ),
-    ...drafts.filter((draft) => draft.isNew),
+    ...newRows,
   ];
-  const stagedDrafts = drafts.filter((draft) => !isEmptyUsagePriceDraft(draft));
   const errors = usagePriceTableErrors(selected, stagedDrafts);
   for (const draft of stagedDrafts) {
     if (!draft.isNew) continue;
@@ -181,22 +193,13 @@ export function UsagePriceOverrides({
     )
       errors.set(draft.id, "This model already has a row. Edit its prices there.");
   }
-  // A row speaks up once the user has typed in it. The row "Set price" opens
-  // with already names its model, so it stays quiet until a price is entered.
-  const showsRowError = (row: UsagePriceDraft) =>
-    errors.has(row.id) &&
-    (Object.values(row.values).some((value) => value !== "") ||
-      (row.model.trim() !== "" && !(row.id === INITIAL_ROW_ID && row.model === initialModel)));
   const failedDestinations =
-    attempt?.destinations.filter(
-      (destination) => attempt.results.get(destination.environmentId)?.status === "failed",
-    ) ?? [];
+    attempt?.destinations.filter((destination) => {
+      const status = attempt.results.get(destination.environmentId)?.status;
+      return status === "failed" || status === "unconfirmed";
+    }) ?? [];
   const locked = pending || failedDestinations.length > 0;
   const hasChanges = stagedDrafts.length > 0;
-  // The row "Set price" opens with holds nothing of the user's until something is typed in it.
-  const hasTypedChanges = stagedDrafts.some(
-    (draft) => draft.id !== INITIAL_ROW_ID || !isEmptyUsagePriceDraft({ ...draft, model: "" }),
-  );
   const destinationLabel =
     selected.length === 1 ? selected[0]!.label : `${selected.length} computers`;
   const selectionLabel = selectedIds === null ? "All computers" : destinationLabel;
@@ -278,7 +281,7 @@ export function UsagePriceOverrides({
           ? updateSettings(input)
           : { _tag: "Failure" },
       onResult: (environmentId, result) => {
-        if (result.status === "failed") failed = true;
+        if (result.status !== "saved") failed = true;
         setAttempt((previous) =>
           previous === null
             ? null
@@ -294,7 +297,7 @@ export function UsagePriceOverrides({
     <Dialog
       open
       // A click beside the window would throw away the prices typed so far.
-      disablePointerDismissal={hasTypedChanges}
+      disablePointerDismissal={hasChanges}
       onOpenChange={(open) => {
         if (!pending) onOpenChange(open);
       }}
@@ -430,7 +433,7 @@ export function UsagePriceOverrides({
                                     }
                                   }}
                                   aria-label="New model ID"
-                                  aria-invalid={showsRowError(row) || undefined}
+                                  aria-invalid={errors.has(row.id) || undefined}
                                   list="usage-price-models"
                                   placeholder="Model ID"
                                   autoComplete="off"
@@ -450,7 +453,7 @@ export function UsagePriceOverrides({
                                   {row.model}
                                 </span>
                               )}
-                              {showsRowError(row) ? (
+                              {errors.has(row.id) ? (
                                 <p role="alert" className="mt-1 text-xs text-destructive">
                                   {errors.get(row.id)}
                                 </p>
@@ -591,16 +594,18 @@ export function UsagePriceOverrides({
                     <span className="truncate text-muted-foreground">{destination.label}</span>
                     <span
                       className={
-                        result?.status === "failed"
+                        result?.status === "failed" || result?.status === "unconfirmed"
                           ? "text-right text-destructive"
                           : "text-muted-foreground"
                       }
                     >
-                      {result?.status === "failed"
-                        ? `Not saved · ${result.error}`
-                        : result?.status === "saved"
-                          ? "Saved"
-                          : "Saving…"}
+                      {result?.status === "unconfirmed"
+                        ? "Save not confirmed. Check prices before trying again."
+                        : result?.status === "failed"
+                          ? `Not saved · ${result.error}`
+                          : result?.status === "saved"
+                            ? "Saved"
+                            : "Saving…"}
                     </span>
                   </div>
                 );

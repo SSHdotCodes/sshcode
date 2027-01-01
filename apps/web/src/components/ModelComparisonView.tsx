@@ -31,6 +31,7 @@ import { formatContextWindowCost } from "./chat/ContextWindowMeter.logic";
 import { isElectron } from "../env";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import ChatView from "./ChatView";
+import { SplitChatPaneContext } from "./chat/SplitChatPaneContext";
 import {
   comparisonModelPresentation,
   sendFollowUpToCompared,
@@ -254,13 +255,16 @@ export function ModelComparisonView({
                   Continue with this
                 </Button>
               </div>
-              <ChatView
-                environmentId={environmentId}
-                threadId={member.id}
-                routeKind="server"
-                comparisonColumn
-                reserveTitleBarControlInset={false}
-              />
+              {/* A column's side panel opens in the column, not in the window's one dock. */}
+              <SplitChatPaneContext value={null}>
+                <ChatView
+                  environmentId={environmentId}
+                  threadId={member.id}
+                  routeKind="server"
+                  comparisonColumn
+                  reserveTitleBarControlInset={false}
+                />
+              </SplitChatPaneContext>
             </section>
           );
         })}

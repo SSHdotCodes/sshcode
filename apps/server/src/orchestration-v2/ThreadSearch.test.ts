@@ -960,7 +960,10 @@ it.effect("searches on the reader worker while the writer is busy", () =>
         { discard: true },
       );
 
-      yield* search.backfillBatch;
+      // While the initial history read is in progress the pool must see its reader
+      // as occupied, so startup recovery can use another one.
+      const { transactions } = yield* readRestartPage(search);
+      assert.include(transactions, "reader");
       // A write transaction holds the writer connection. A search on the writer would queue
       // behind it and never finish; one on the reader worker does not wait.
       const writerHeld = yield* Deferred.make<void>();
@@ -1203,7 +1206,10 @@ const readRestartPage = (search: ThreadSearch.ThreadSearch["Service"]) =>
         ? [text]
         : [];
     });
-    return { more, reads };
+    const transactions = spans
+      .filter((span) => span.name === "sql.transaction")
+      .map((span) => span.attributes.get("db.connection"));
+    return { more, reads, transactions };
   });
 
 it.effect(
@@ -2082,16 +2088,29 @@ it.effect(
           spans.length = 0;
           refreshedAlias = yield* Deferred.make<void>();
           repoDisplayName = "FreshRepoAlias";
-          yield* PubSub.publish(changesPubSub, {
-            workspaceRoot: repoRoot,
-            enrichment: makeEnrichment(repoDisplayName),
-            repositoryIdentityResolved: true,
-          });
+          yield* PubSub.publishAll(changesPubSub, [
+            // The initial scan already indexed B without any repository terms.
+            {
+              workspaceRoot: `/work/${projectB}`,
+              enrichment: {
+                repositoryIdentity: null,
+                faviconPath: null,
+                repositoryIdentityResolved: true,
+              },
+              repositoryIdentityResolved: true,
+            },
+            {
+              workspaceRoot: repoRoot,
+              enrichment: makeEnrichment(repoDisplayName),
+              repositoryIdentityResolved: true,
+            },
+          ]);
           yield* TestClock.adjust("300 millis");
           yield* Deferred.await(refreshedAlias);
           // Acquiring the search mutex via repair ensures index.patchThreads has finished.
           yield* search.repair;
           assert.isTrue(threadQueries().some((q) => q.includes("AND p.workspace_root IN")));
+          assert.isFalse(threadQueries().some((q) => q.includes("AND p.workspace_root IN (?,?")));
           assert.isFalse(threadQueries().some((q) => q.includes("ORDER BY activityAt DESC")));
           assert.deepEqual(
             (yield* search.search({ query: "FreshRepoAlias", mode: "keyword" })).matches.map(

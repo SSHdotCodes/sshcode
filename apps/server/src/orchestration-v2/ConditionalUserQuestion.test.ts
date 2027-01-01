@@ -230,6 +230,78 @@ const asyncAnswerMessages = (threadId: ThreadId) =>
     return records.messages.filter((message) => message.id.startsWith("async-answer:"));
   });
 
+it.effect.each(["interrupted", "completed", "failed"] as const)(
+  "a late answer before card cleanup needs a subagent with work left (%s)",
+  (status) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const lead = yield* createThreadWithRun("late-answer");
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate:late-answer"),
+        parentThreadId: lead.threadId,
+        parentRunId: lead.runId,
+        parentNodeId: lead.rootNodeId,
+        task: "Review",
+        completionWake: "always",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const task = (yield* projections.getThreadRecords(lead.threadId, ["subagents"]))
+        .subagents[0]!;
+      const threadId = task.childThreadId!;
+      const { requestId } = yield* askViaMcp(threadId, "question", [{ question: "Which file?" }]);
+      const run = (yield* projections.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const now = yield* DateTime.now;
+      // The run has ended but the parent's cleanup has not yet taken the child lock.
+      yield* projections.apply({
+        id: EventId.make("end-before-answer"),
+        type: "run.updated",
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          ...run,
+          status,
+          startedAt: now,
+          completedAt: now,
+          ...(status === "failed" && {
+            automaticProviderRetry: {
+              status: "scheduled",
+              attempt: 1,
+              scheduledAt: DateTime.formatIso(DateTime.add(now, { seconds: 5 })),
+            },
+          }),
+        },
+      });
+      assert.lengthOf(yield* pendingUserInputs(threadId), 1);
+      const answer = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("late-answer"),
+          threadId,
+          requestId,
+          mcpCallerThreadId: lead.threadId,
+          answers: { q1: "Example" },
+        }),
+      );
+      if (status === "failed") {
+        assert.isTrue(Exit.isSuccess(answer));
+        assert.lengthOf(yield* asyncAnswerMessages(threadId), 1);
+        return;
+      }
+      assert.isTrue(Exit.isFailure(answer));
+      assert.isEmpty(yield* asyncAnswerMessages(threadId));
+      assert.lengthOf((yield* projections.getThreadRecords(threadId, ["runs"])).runs, 1);
+      yield* orchestrator.recoverDelegatedTask(threadId, run.id);
+      assert.isEmpty(yield* pendingUserInputs(threadId));
+    }).pipe(Effect.provide(makeLayer())),
+);
+
 describe("ask_user with a key used before", () => {
   it.effect("finds its card after a restart, and refuses the key for another question", () =>
     Effect.gen(function* () {

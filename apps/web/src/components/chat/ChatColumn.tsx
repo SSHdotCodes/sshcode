@@ -3,9 +3,13 @@ import { cn } from "../../lib/utils";
 
 export function ChatColumn(props: {
   maximized: boolean;
+  sheet?: boolean;
   panelRef: RefObject<HTMLDivElement | null>;
   children: ReactNode;
 }) {
+  // Focus follows explicit maximize/restore actions. A temporary sheet only
+  // changes how the two columns fit, even if the panel stays maximized.
+  const collapsed = props.maximized && !props.sheet;
   const columnRef = useRef<HTMLDivElement>(null);
   // Inert may blur the chat control before the panel receives focus.
   const lastChatFocusRef = useRef<HTMLElement | null>(null);
@@ -20,6 +24,7 @@ export function ChatColumn(props: {
         document.activeElement instanceof HTMLElement && document.activeElement !== document.body
           ? document.activeElement
           : lastChatFocusRef.current;
+      if (props.sheet) return;
       const panel = props.panelRef.current;
       const tab = panel?.querySelector<HTMLElement>(
         '[data-active-tab="true"] [data-right-panel-activate-tab]',
@@ -36,22 +41,22 @@ export function ChatColumn(props: {
         target?.focus({ preventScroll: true });
       restoreFocusRef.current = null;
     }
-  }, [props.maximized, props.panelRef]);
+  }, [props.maximized, props.panelRef, props.sheet]);
   return (
     <div
       ref={columnRef}
-      inert={props.maximized}
+      inert={collapsed}
       onFocusCapture={(event) => {
-        if (!props.maximized && event.target instanceof HTMLElement) {
+        if (!collapsed && event.target instanceof HTMLElement) {
           lastChatFocusRef.current = event.target;
         }
       }}
       tabIndex={-1}
       className={cn(
         "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
-        props.maximized ? "w-0 flex-none" : "flex-1",
+        collapsed ? "w-0 flex-none" : "flex-1",
       )}
-      data-chat-column-maximized-away={props.maximized ? "true" : "false"}
+      data-chat-column-maximized-away={collapsed ? "true" : "false"}
     >
       {props.children}
     </div>

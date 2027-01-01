@@ -52,17 +52,25 @@ function* fields(bytes: Uint8Array) {
   if (offset > bytes.length) throw new Error("Truncated field");
 }
 
-function finalPlanner(payload: Uint8Array) {
+/** "answer" has words of its own. "completed" left the reply field out. */
+function finalPlanner(payload: Uint8Array): "answer" | "completed" | "blank" | undefined {
   try {
-    let found = false;
+    let result: "answer" | "completed" | "blank" | undefined;
     for (const [field, planner] of fields(payload)) {
       if (field !== 20) continue;
-      found = true;
-      for (const [key] of fields(planner)) if (key === 7) return false;
+      result = "completed";
+      for (const [key, value] of fields(planner)) {
+        if (key === 7) return undefined;
+        // Only an explicit reply field proves a blank answer. Missing text can be a tool result.
+        if (key === 1)
+          result = value.every((byte) => byte === 32 || (byte >= 9 && byte <= 13))
+            ? "blank"
+            : "answer";
+      }
     }
-    return found;
+    return result;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -128,12 +136,12 @@ export function makeAntigravityRetryWatcher(input: {
   });
 }
 
-const hasFinishedReply = Effect.fnUntraced(function* (file: string, start: number) {
+const finishedReply = Effect.fnUntraced(function* (file: string, start: number) {
   const columns = yield* query<{ name: string }>(
     file,
     "SELECT name FROM pragma_table_info('steps')",
   );
-  if (!columns.some((column) => column.name === "status")) return false;
+  if (!columns.some((column) => column.name === "status")) return undefined;
   const formatted = columns.some((column) => column.name === "step_format");
   const [last] = yield* query<{ payload: unknown; format: number | null }>(
     file,
@@ -145,11 +153,24 @@ const hasFinishedReply = Effect.fnUntraced(function* (file: string, start: numbe
         AND EXISTS (SELECT 1 FROM steps WHERE idx > ? AND step_type = ?)`,
     [MAX_PLANNER_BYTES, PLANNER_RESPONSE_STEP, DONE_STATUS, start, USER_INPUT_STEP],
   );
-  return (
-    last !== undefined &&
-    (!formatted ||
-      (last.format === 0 && last.payload instanceof Uint8Array && finalPlanner(last.payload)))
+  if (!last) return undefined;
+  if (!formatted) return "completed" as const;
+  if (last.format !== 0 || !(last.payload instanceof Uint8Array)) return undefined;
+  const reply = finalPlanner(last.payload);
+  if (reply !== "blank") return reply && ("completed" as const);
+  // A wake can set the same prompt to work again after its answer and leave nothing to add.
+  const earlier = yield* query<{ payload: unknown }>(
+    file,
+    `SELECT step_payload AS payload FROM steps
+      WHERE idx > (SELECT min(idx) FROM steps WHERE idx > ? AND step_type = ?)
+        AND step_type = ? AND status = ? AND step_format = 0 AND length(step_payload) <= ?`,
+    [start, USER_INPUT_STEP, PLANNER_RESPONSE_STEP, DONE_STATUS, MAX_PLANNER_BYTES],
   );
+  return earlier.some(
+    ({ payload }) => payload instanceof Uint8Array && finalPlanner(payload) === "answer",
+  )
+    ? ("completed" as const)
+    : ("blank" as const);
 });
 
 /** Each steer owns its terminal step, but can continue work begun earlier in the turn. */
@@ -206,8 +227,10 @@ export function makeAntigravityNativeTurnWatcher(input: {
         const after = yield* identity(cursor.file).pipe(Effect.orElseSucceed(() => undefined));
         if (after === undefined || (cursor.identity !== undefined && cursor.identity !== after))
           continue;
-        if (retired && (yield* hasFinishedReply(cursor.file, cursor.start)))
-          return "completed" as const;
+        if (retired) {
+          const reply = yield* finishedReply(cursor.file, cursor.start);
+          if (reply !== undefined) return reply;
+        }
         const [row] = yield* query<{ payload: unknown; reachedModel: number }>(
           cursor.file,
           `SELECT substr(last.step_payload, 1, ?) AS payload,

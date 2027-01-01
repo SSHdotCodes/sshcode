@@ -106,6 +106,32 @@ it.live(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("searches for a type: field without consuming it as a file filter", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    yield* fs.writeFileString(
+      path.join(cwd, "fields.ts"),
+      "type: string;\nname: string;\nmytype: string;\ntype:  string;\n",
+    );
+    yield* fs.writeFileString(path.join(cwd, "note.txt"), "type: string;");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content");
+    const lines = (query: string, useRegex = false, wholeWord = false, caseSensitive = false) =>
+      index
+        .searchContents({ query, limit: 20, caseSensitive, wholeWord, useRegex })
+        .pipe(Effect.map(({ matches }) => matches.map(({ lineNumber }) => lineNumber).sort()));
+
+    expect(yield* lines("type:")).toEqual([1, 1, 3, 4]);
+    expect(yield* lines("type: string")).toEqual([1, 1, 3]);
+    expect(yield* lines("*.ts TYPE: string", false, true)).toEqual([1]);
+    expect(yield* lines("type:  string *.ts")).toEqual([4]);
+    expect(yield* lines("*.ts type: str.ng", true)).toEqual([1, 3]);
+    expect(yield* lines("type: str.ng", true, false, true)).toEqual([1, 1, 3]);
+    expect(yield* lines("type:ts name:")).toEqual([2]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("plain search keeps alignment, tabs and literal backslashes", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

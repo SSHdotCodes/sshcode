@@ -11,6 +11,7 @@ import {
   type ProviderUpdateSidebarPillView,
 } from "../ProviderUpdateLaunchNotification.logic";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useUpdateEverythingRun } from "./updateEverythingRun";
 
 const PROVIDER_UPDATE_PILL_STYLES = {
   loading:
@@ -52,12 +53,20 @@ export function SidebarProviderUpdatePill() {
   const [dismissAfterExitKey, setDismissAfterExitKey] = useState<string | null>(null);
   const [visibleAfterIso, setVisibleAfterIso] = useState<string | undefined>();
   const effectiveVisibleAfterIso = visibleAfterIso ?? latestProviderCheckedAt(providers);
-  const view = getProviderUpdateSidebarPillView(providers, {
+  const notice = getProviderUpdateSidebarPillView(providers, {
     ...(effectiveVisibleAfterIso !== undefined
       ? { visibleAfterIso: effectiveVisibleAfterIso }
       : {}),
     dismissedKeys,
   });
+  // A run of "update everything" has its own button, which names what failed. Saying it here as
+  // well, or again once that is dismissed, would look like a second problem.
+  const runTellsIt = useUpdateEverythingRun() !== null;
+  const view = runTellsIt ? null : notice;
+  const toldKey = runTellsIt && notice !== null && notice.tone !== "loading" ? notice.key : null;
+  useEffect(() => {
+    if (toldKey !== null) setDismissedKeys((previous) => new Set(previous).add(toldKey));
+  }, [toldKey]);
 
   useEffect(() => {
     if (visibleAfterIso === undefined && effectiveVisibleAfterIso !== undefined) {

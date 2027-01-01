@@ -28,12 +28,50 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import { overviewSummaryDigest, readOverviewDigest } from "../overview/OverviewSummary.ts";
 import * as EventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { observeReads } from "../persistence/testkit/HotReads.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { listDueTasks } from "../scheduledTasks/ScheduledTaskService.ts";
 import { SNAPSHOT_BATCH_SIZE } from "./mapSnapshotRows.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderRecentUseReactor from "./ProviderRecentUseReactor.ts";
 import { readThreadCatchUp } from "./threadCatchUp.ts";
+
+it.effect("recent provider use skips old run bodies and counts open runs at startup", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-08-08T00:00:00.000Z"));
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (thread_id, run_id, ordinal, provider, provider_instance_id, status, requested_at, completed_at, payload_json)
+      VALUES
+        ('chat', 'old', 1, 'codex', 'old', 'completed', '2026-07-30T00:00:00.000Z', '2026-07-31T01:00:00.000Z', '{}'),
+        ('chat', 'crossing', 2, 'codex', 'past', 'completed', '2026-07-31T23:00:00.000Z', '2026-08-07T00:00:00.000Z', '{}'),
+        ('chat', 'boundary', 3, 'codex', 'first', 'completed', '2026-08-01T00:00:00.000Z', '2026-08-07T00:00:00.000Z', '{}'),
+        ('chat', 'open', 4, 'codex', 'second', 'running', '2026-08-07T23:00:00.000Z', NULL, '{}')
+    `;
+    const published = yield* Deferred.make<ReadonlyMap<ProviderInstanceId, number>>();
+    const registry = yield* ProviderRegistry.ProviderRegistry;
+    const reads: string[] = [];
+    const measured = yield* observeReads(
+      Deferred.await(published).pipe(
+        Effect.provide(ProviderRecentUseReactor.layer),
+        Effect.provideService(ProviderRegistry.ProviderRegistry, {
+          ...registry,
+          setProviderRecentUse: (use) => Deferred.succeed(published, use).pipe(Effect.asVoid),
+        }),
+      ),
+      (query) => reads.push(query),
+    );
+    assert.deepEqual(Object.fromEntries(measured), { first: 3, second: 1 });
+    const query = reads.find((read) => read.includes("orchestration_v2_projection_runs"));
+    assert.isDefined(query);
+    const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+    assert.include(plan.map((row) => row.detail).join(", "), "runs_dispatch_idx");
+  }).pipe(Effect.provide([Sqlite.layerMemory, ProviderRegistryMock.layer()])),
+);
 
 it.effect(
   "routes scheduler, shell watermark and thread replay reads to the reader and preserves transaction visibility",
@@ -121,6 +159,11 @@ it.effect(
             .map((span) => span.attributes.get("db.connection")),
           ["reader"],
         );
+        // One walk of the chat's steps for both tool results and question cards.
+        const stepReads = spans
+          .map((span) => span.attributes.get("db.query.text"))
+          .filter((query) => typeof query === "string" && query.includes("projection_turn_items"));
+        assert.lengthOf(stepReads, 1);
         spans.length = 0;
         const replay = {
           threadId: ThreadId.make("thread:replay"),
@@ -703,6 +746,76 @@ it.effect("keeps an idle subagent's reply preview on a family read", () =>
         "Child finished.",
       );
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(database))));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("finds a pinned reply in an idle subagent after reopening the database", () =>
+  Effect.gen(function* () {
+    const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const database = Sqlite.layerFromPath(dir + "/pins.sqlite");
+    const layer = ProjectionStore.layer.pipe(Layer.provideMerge(database));
+    const rootId = ThreadId.make("thread:pins:root");
+    const threadId = ThreadId.make("thread:pins:child");
+    const messageId = MessageId.make(`message:reply:${threadId}`);
+    const pin = (pinned: boolean | "copied from the lead") =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const { thread } = yield* store.getThreadProjection(threadId);
+        const now = yield* DateTime.now;
+        yield* store.apply({
+          id: EventId.make(`event:pin:${pinned}`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            pinnedMessages: pinned
+              ? [
+                  {
+                    messageId,
+                    pinnedAt:
+                      pinned === true ? now : DateTime.subtract(thread.createdAt, { days: 1 }),
+                    preview: "Receipt",
+                  },
+                ]
+              : [],
+          },
+        });
+      });
+    yield* Effect.gen(function* () {
+      yield* applyChat({ id: rootId });
+      yield* applyChat({ id: threadId, parentThreadId: rootId, reply: "Receipt" });
+      yield* pin(true);
+    }).pipe(Effect.provide(layer));
+    yield* Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const read = store
+        .getShellSnapshot({ location: "active", omitIdleSubagents: "all" })
+        .pipe(Effect.map(({ threads }) => threads.find((chat) => chat.id === threadId)));
+      assert.equal((yield* read)?.pinnedMessages?.[0]?.messageId, messageId);
+      yield* pin(false);
+      assert.isUndefined(yield* read);
+      yield* pin("copied from the lead");
+      assert.isUndefined(yield* read);
+      // Apps from before the slim list leave out only what a harness started by itself.
+      const { thread } = yield* store.getThreadProjection(threadId);
+      yield* store.apply({
+        id: EventId.make("event:native"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: yield* DateTime.now,
+        payload: { ...thread, creationSource: "provider" },
+      });
+      const older = yield* store.getShellSnapshot({
+        location: "active",
+        omitIdleSubagents: "provider",
+      });
+      assert.deepEqual(
+        older.threads.map((chat) => chat.id),
+        [rootId],
+      );
+      assert.isUndefined((yield* store.getThreadShell(threadId))?.pinnedMessages);
+    }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

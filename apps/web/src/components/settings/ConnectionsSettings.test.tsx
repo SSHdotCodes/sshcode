@@ -183,6 +183,7 @@ vi.mock("../clerk/RemoveT3ConnectEnvironmentDialog", () => ({
 
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { ConnectionsSettings } from "./ConnectionsSettings";
+import { deferred } from "../../test/deferred";
 
 const client = (sessionId: string, label: string, current = false) => ({
   sessionId,
@@ -287,6 +288,25 @@ describe("computer status", () => {
       alternateRoutes: [{ target: { _tag: "RelayConnectionTarget" }, profile: Option.none() }],
     },
   };
+
+  it("dates a continuing outage and the first list failure when the new year starts", async () => {
+    vi.useFakeTimers({ now: new Date(2026, 11, 31, 23, 59, 50) });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    mocks.environments = [saved];
+    mocks.issues.set(saved.environmentId, "unreachable");
+    mocks.queries = { access: { ...access, error: "HTTP 503" } };
+    await mount();
+    await click(button("Devices and linksCouldn't load"));
+    expect(container.textContent).toContain("First seen 11:59 PM");
+    expect(container.textContent).not.toMatch(/Since Dec \d+, 2026/);
+    await act(() => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(container.textContent).toMatch(/Since Dec \d+, 2026/);
+    expect(container.textContent).toContain("First seen Dec 31, 2026, 11:59 PM");
+  });
 
   it("names the live route and offers a retry only to the computer that stopped answering", async () => {
     const retry = vi.fn(async () => AsyncResult.success(undefined));
@@ -551,6 +571,62 @@ it("stops saying Loading when network access could not be read", async () => {
   );
   expect(container.textContent).not.toContain("Loading…");
 });
+
+it.each(["refused", "interrupted", "saved"])(
+  "reports a late route result (%s) without blaming the next computer",
+  async (outcome) => {
+    const desk = {
+      ...savedDesk,
+      label: "Desk",
+      entry: { ...savedDesk.entry, target: { ...savedDesk.entry.target, label: "Desk" } },
+    };
+    mocks.environments = [desk];
+    mocks.relay.set(desk.environmentId, {
+      environment: {
+        environmentId: desk.environmentId,
+        endpoint: { httpBaseUrl: "https://relay.example" },
+      },
+    });
+    const result = deferred<unknown>();
+    mocks.commands.register = () => result.promise;
+    await mount();
+    await click(document.querySelector<HTMLElement>('[aria-label="More actions for Desk"]')!);
+    await click(
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (item) => item.textContent === "Routes",
+      )!,
+    );
+    await click(button("Another way to connect"));
+    await click(button("Add T3 Connect"));
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    await act(async () => {
+      dialog.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await click(button("Add computer"));
+    if (outcome === "saved") {
+      await act(async () => result.resolve(AsyncResult.success(undefined)));
+      expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Route added" }));
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Add computer");
+      return;
+    }
+    const refused = outcome === "refused";
+    await act(async () =>
+      result.resolve(refused ? failure("Disk full") : AsyncResult.failure(Cause.interrupt())),
+    );
+    expect(mocks.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: refused ? "Could not add route" : "Route not confirmed",
+        description: refused ? "Disk full" : expect.stringContaining("Check"),
+      }),
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toMatch(
+      /Disk full|Check your computers/,
+    );
+  },
+);
 
 it("keeps a display-only number out of the saved fallback route", async () => {
   const desk = {

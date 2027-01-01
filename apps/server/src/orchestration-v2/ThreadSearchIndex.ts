@@ -510,7 +510,10 @@ function resultPage(candidates, query, limit, cursor, messageFirst, day) {
   });
   if (page.length === 0 || ordered.length <= page.length) return {matches};
   const {score, literal, matchStrength, closeness, updatedAt, threadId} = page[page.length - 1];
-  return {matches, nextCursor: {names: {score, literal, matchStrength, ...(closeness === undefined ? {} : {closeness}), archived: 0, updatedAt, threadId}}};
+  return {matches, nextCursor: {
+    names: {score, literal, matchStrength, ...(closeness === undefined ? {} : {closeness}), archived: 0, updatedAt, threadId},
+    ...(day ? {activityWindow: day} : {}),
+  }};
 }
 // On a broad search the title and opening question alone can fill the page. Only
 // those chats can be in the top tier unless a workspace matched. Read just rowids
@@ -1297,6 +1300,8 @@ export const openSearchIndex = Effect.fnUntraced(function* (
   ) => {
     const dated = (match: { readonly day: string; readonly topic: string }) =>
       Effect.flatMap(DateTime.now, (now) => {
+        if (input.cursor?.activityWindow)
+          return request(op, { ...input, query: match.topic, day: input.cursor.activityWindow });
         const today = DateTime.startOf(DateTime.setZone(now, DateTime.zoneMakeLocal()), "day");
         const week = match.day === "last week";
         const start = week

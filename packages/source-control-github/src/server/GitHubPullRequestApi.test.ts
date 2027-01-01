@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterEach, assert, expect, it, vi } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -832,6 +833,152 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "w1: repository(owner: $w1_owner, name: $w1_name) { pullRequest(number: $w1_number)",
       );
       expect(varsAt(0)).toMatchObject({ w1_owner: "acme", w1_name: "web", w1_number: 8 });
+    }),
+  );
+
+  it.effect("a silent GitHub does not cause another request per linked pull request", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const failure = new GitHubApi.GitHubApiRequestError({
+        host: "github.com",
+        operation: "getPullRequestSummary",
+        cause: new Cause.TimeoutError(),
+      });
+      mockedExecute.mockReturnValue(Effect.delay(Effect.fail(failure), "30 seconds"));
+      const reads = yield* Effect.forEach(
+        [1, 2, 3, 4, 5],
+        (number) =>
+          Effect.flip(
+            cli.getPullRequestSummary({
+              cwd: "/w",
+              repository: "acme/web",
+              host: "github.com",
+              number,
+            }),
+          ),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust(30_010);
+      expect(mockedExecute).toHaveBeenCalledOnce();
+      for (const error of yield* Fiber.join(reads)) expect(error).toBe(failure);
+    }),
+  );
+
+  it.effect.each([
+    { batch: "too large for GitHub", status: 502, answers: true, asked: 4 },
+    { batch: "unreadable", status: 200, answers: true, asked: 4 },
+    { batch: "answered by a broken GitHub", status: 502, answers: false, asked: 2 },
+  ])("a batch $batch asks $asked times for three pull requests", ({ status, answers, asked }) =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const broken = new GitHubApi.GitHubApiResponseError({
+        host: "github.com",
+        operation: "getPullRequestSummary",
+        status: 502,
+      });
+      mockedExecute.mockImplementation((request) => {
+        const single = request.kind === "graphql" && request.variables?.number !== undefined;
+        if (single && answers)
+          return Effect.succeed(
+            output(encodeJson({ data: { s0: coreResponse().data.repository } })),
+          );
+        return status === 200 ? Effect.succeed(output("not JSON")) : Effect.fail(broken);
+      });
+      const reads = yield* Effect.forEach(
+        [7, 8, 9],
+        (number) =>
+          Effect.result(
+            cli.getPullRequestSummary({
+              cwd: "/w",
+              repository: "acme/web",
+              host: "github.com",
+              number,
+            }),
+          ),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      const results = yield* Fiber.join(reads);
+      expect(results.map((result) => result._tag === "Success")).toEqual([
+        answers,
+        answers,
+        answers,
+      ]);
+      expect(mockedExecute).toHaveBeenCalledTimes(asked);
+    }),
+  );
+
+  it.effect("a connection that broke once costs no linked pull request its reading", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const dropped = new GitHubApi.GitHubApiRequestError({
+        host: "github.com",
+        operation: "getPullRequestSummary",
+        cause: new Error("other side closed"),
+      });
+      const read = () =>
+        Effect.gen(function* () {
+          const reads = yield* Effect.forEach(
+            [7, 8, 9],
+            (number) =>
+              Effect.result(
+                cli.getPullRequestSummary({
+                  cwd: "/w",
+                  repository: "acme/web",
+                  host: "github.com",
+                  number,
+                }),
+              ),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.forkChild);
+          yield* TestClock.adjust("10 millis");
+          return (yield* Fiber.join(reads)).map((result) => result._tag);
+        });
+      mockedExecute
+        .mockReturnValueOnce(Effect.fail(dropped))
+        .mockImplementation(() =>
+          Effect.succeed(output(encodeJson({ data: { s0: coreResponse().data.repository } }))),
+        );
+      expect(yield* read()).toEqual(["Success", "Success", "Success"]);
+      // Without a network, one more request finds out.
+      mockedExecute.mockReset().mockReturnValue(Effect.fail(dropped));
+      expect(yield* read()).toEqual(["Failure", "Failure", "Failure"]);
+      expect(mockedExecute).toHaveBeenCalledTimes(2);
+    }),
+  );
+
+  it.effect("one missing repository still gets separate reads for its neighbours", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const missing = new GitHubApi.GitHubApiNotFoundError({
+        host: "github.com",
+        operation: "getPullRequestSummary",
+      });
+      mockedExecute
+        .mockReturnValueOnce(Effect.fail(missing))
+        .mockImplementation((request) =>
+          request.kind === "graphql" && request.variables?.number === 7
+            ? Effect.succeed(output(encodeJson({ data: { s0: coreResponse().data.repository } })))
+            : Effect.fail(missing),
+        );
+      const reads = yield* Effect.forEach(
+        [7, 8],
+        (number) =>
+          Effect.result(
+            cli.getPullRequestSummary({
+              cwd: "/w",
+              repository: number === 7 ? "acme/web" : "acme/gone",
+              host: "github.com",
+              number,
+            }),
+          ),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      expect(yield* Fiber.join(reads)).toMatchObject([
+        { success: { number: 7 } },
+        { failure: missing },
+      ]);
     }),
   );
 
@@ -4572,6 +4719,30 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect(varsAt(1)["cursor"]).toBe("Y3Vyc29yOjE");
       expect(conversation.comments.map((comment) => comment.id)).toEqual(["c1", "c2"]);
       assert.isFalse(conversation.truncated);
+    }),
+  );
+
+  it.effect("keeps the newest review threads when GitHub stops answering on an older page", () =>
+    Effect.gen(function* () {
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const input = { cwd: "/w", repository: "acme/web", host: "github.com", number: 7 };
+      const failure = new GitHubApi.GitHubApiRequestError({
+        host: input.host,
+        operation: "listReviewThreadComments",
+        cause: "no response",
+      });
+      mockedExecute
+        .mockReturnValueOnce(
+          Effect.succeed(output(reviewThreadsPage([thread("PRRT_2", "c2")], "Y3Vyc29yOjE"))),
+        )
+        .mockReturnValue(Effect.fail(failure));
+
+      const conversation = yield* cli.listReviewThreadComments(input);
+      expect(conversation.comments.map((comment) => comment.id)).toEqual(["c2"]);
+      assert.isTrue(conversation.truncated);
+      assert.isTrue(conversation.reviewThreadsTruncated);
+      assert.strictEqual(mockedExecute.mock.calls.length, 2);
+      assert.strictEqual(yield* Effect.flip(cli.listReviewThreadComments(input)), failure);
     }),
   );
 

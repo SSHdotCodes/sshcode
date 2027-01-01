@@ -6,11 +6,13 @@ import { accountPinAfterPick } from "@t3tools/client-runtime/account-routes";
 import { autoModelAvailable } from "@t3tools/client-runtime/auto-model";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
+import { useConnectionIssue } from "../../state/presentation";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import {
   isFinishedOnceTask,
   openPauseQuestion,
   scheduledMessageUnavailableReason,
+  scheduleSignInHint,
   scheduledTaskRunAction,
   splitScheduledTasks,
 } from "@t3tools/client-runtime/scheduled-message";
@@ -74,10 +76,7 @@ import {
   resolveEnvironmentMachineKind,
   SCHEDULE_PAUSE_QUESTION,
 } from "@t3tools/contracts";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 
 import { useEnvironmentSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
@@ -104,6 +103,7 @@ import { environmentThreadShells, useThreadDeletedInShell } from "../../state/th
 import { useEnvironmentQuery } from "../../state/query";
 import { vcsEnvironment } from "../../state/vcs";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
 import { runScheduleOnce, sendOnce } from "../../state/sendOnce";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { WorktreeBaseBranchPicker } from "../WorktreeBaseBranchPicker";
@@ -383,6 +383,9 @@ function ScheduledTaskEnvironmentSection({
   const name = usePrivacyLabel()("Computer", environment.environmentId, environment.label);
   const connected =
     environment.connection.phase === "connected" && environment.serverConfig !== null;
+  const signIn = scheduleSignInHint(
+    useConnectionIssue(environment.connection.phase === "error" ? environment.environmentId : null),
+  );
   const tasksQuery = useEnvironmentQuery(
     connected
       ? serverEnvironment.scheduledTasksLive({
@@ -433,8 +436,8 @@ function ScheduledTaskEnvironmentSection({
     >
       {!connected ? (
         <SettingsRow
-          title="Computer disconnected"
-          description={`Reconnect ${name} to view its scheduled tasks.`}
+          title={signIn ? "Sign-in needed" : "Computer disconnected"}
+          description={signIn ?? `Reconnect ${name} to view its scheduled tasks.`}
         />
       ) : tasksQuery.error ? (
         <SettingsRow
@@ -534,7 +537,7 @@ function failedForDeletedChat(task: ScheduledTask | null) {
 
 export function ScheduledTaskRow({
   environmentId,
-  task,
+  task: listedTask,
   attention,
   finished = false,
   onHistory,
@@ -548,6 +551,17 @@ export function ScheduledTaskRow({
   readonly onHistory: (id: ScheduledTaskId) => void;
   readonly onEdit: (action?: "duplicate") => void;
 }) {
+  // The list can skip a switch change entirely when another window reverses it.
+  // Use the receipt only while the list still has the revision the switch was changed on.
+  // Any other revision is newer, also when the computer's clock was set back in between.
+  const [receipt, setReceipt] = useState<{ task: ScheduledTask; replaces: string } | null>(null);
+  const task =
+    receipt?.task.id === listedTask.id &&
+    receipt.replaces === listedTask.updatedAt &&
+    receipt.task.updatedAt !== listedTask.updatedAt
+      ? receipt.task
+      : listedTask;
+  if (receipt && task === listedTask) setReceipt(null);
   const nowMs = useNowMinuteMs();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const privateLabel = usePrivacyLabel();
@@ -604,9 +618,7 @@ export function ScheduledTaskRow({
   const remove = useAtomCommand(serverEnvironment.deleteScheduledTask, {
     label: "scheduled task delete",
   });
-  // The switch moves on the click and stays there until the task list agrees or the server refuses.
   const [pickedEnabled, setPickedEnabled] = useState<boolean | null>(null);
-  if (pickedEnabled === task.enabled) setPickedEnabled(null);
   const question = openPauseQuestion(task);
   const act = async (action: "toggle" | "pause" | "run" | "delete") => {
     if (busy || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return;
@@ -638,13 +650,17 @@ export function ScheduledTaskRow({
             input: { id: task.id, expectedEditMark: task.editMark },
           });
     setBusy(false);
-    // Another window's "Keep running" that came first stands.
-    if (
-      result._tag === "Failure" ||
-      (switches && "task" in result.value && result.value.task.enabled !== enabled)
-    )
+    if (switches) {
       setPickedEnabled(null);
-    toastCommandFailure(result, `Could not ${switches ? "update" : action} scheduled task`);
+      if (result._tag === "Success" && "task" in result.value)
+        setReceipt({ task: result.value.task, replaces: listedTask.updatedAt });
+    }
+    toastCommandFailure(result, `Could not ${switches ? "update" : action} scheduled task`, {
+      unconfirmed:
+        action === "run"
+          ? "Check run history before trying again."
+          : "Check the task before trying again.",
+    });
   };
   const missed = missedRunLabel(task, timestampFormat, nowMs);
   const next = !task.enabled
@@ -1016,7 +1032,7 @@ function WebhookDeliveriesDialog({
                   {hidden ? "The delivery failed." : selected.error}
                 </p>
               ) : null}
-              <DeliveryBlock title="Prompt sent to the agent">
+              <DeliveryBlock title="Prompt">
                 {selected.renderedPrompt ?? "No run was started for this request."}
               </DeliveryBlock>
               {selected.missingFields.length > 0 ? (
@@ -1141,7 +1157,9 @@ function WebhookEndpointField({
     const result = await rotate({ environmentId, input: { id: task.id } });
     setRotating(false);
     if (result._tag === "Success") onRotated?.(task, result.value.task);
-    toastCommandFailure(result, "Could not rotate webhook URL");
+    toastCommandFailure(result, "Could not rotate webhook URL", {
+      unconfirmed: "Check the webhook URL before trying again.",
+    });
   };
   return (
     <div className="space-y-1.5">
@@ -1286,6 +1304,9 @@ function ScheduledTaskEditorDialog({
   const privateLabel = usePrivacyLabel();
   const connected =
     environment?.connection.phase === "connected" && environment.serverConfig !== null;
+  const signIn = scheduleSignInHint(
+    useConnectionIssue(environment?.connection.phase === "error" ? environmentId : null),
+  );
   const tasksQuery = useEnvironmentQuery(
     connected ? serverEnvironment.scheduledTasksLive({ environmentId, input: {} }) : null,
   );
@@ -1347,6 +1368,7 @@ function ScheduledTaskEditorDialog({
     () => liveTask && taskToDraft(liveTask, base.onceAt),
     [liveTask, base.onceAt],
   );
+  const [disputed, setDisputed] = useState<readonly string[]>([]);
   let conflict = false;
   // While this window saves, a change can be its own save on the way back.
   if (!saving && tasksQuery.data && liveTask && incoming) {
@@ -1370,7 +1392,8 @@ function ScheduledTaskEditorDialog({
     ) {
       conflict = true;
     } else if (!Equal.equals(incoming, base)) {
-      const merged = mergeTaskDraft(base, draft, incoming);
+      const { draft: merged, conflicts } = mergeTaskDraft(base, draft, incoming, disputed);
+      if (!Equal.equals(conflicts, disputed)) setDisputed(conflicts);
       if (merged) {
         setBase(incoming);
         setDraft(merged);
@@ -1378,11 +1401,14 @@ function ScheduledTaskEditorDialog({
       } else {
         conflict = true;
       }
-    } else if (liveTask.editMark !== undefined && liveTask.editMark !== baseEditMark) {
-      setBaseEditMark(liveTask.editMark);
+    } else {
+      if (disputed.length) setDisputed([]);
+      if (liveTask.editMark !== undefined && liveTask.editMark !== baseEditMark)
+        setBaseEditMark(liveTask.editMark);
     }
   }
-  // Until it is switched here, a pause from elsewhere stays: saving must not start the task again.
+  // Once the switch agrees with the saved task, a later pause or resume elsewhere wins.
+  if (enabledChoice === liveTask?.enabled) setEnabledChoice(null);
   const enabled = enabledChoice ?? liveTask?.enabled ?? draft.enabled;
   const supportsCatchUp = environment?.serverConfig?.scheduledTaskCatchUp === true;
   const supportsIntervalLimits = environment?.serverConfig?.scheduledTaskIntervalLimits === true;
@@ -1666,9 +1692,9 @@ function ScheduledTaskEditorDialog({
     setSaving(false);
     if (result._tag === "Failure") {
       submissionPending.current = false;
-      if (!isAtomCommandInterrupted(result)) {
-        reportFailure("Could not save scheduled task", squashAtomCommandFailure(result));
-      }
+      if (isUnconfirmed(result)) {
+        reportFailure("Could not confirm the save", "Check Scheduled tasks before trying again.");
+      } else reportFailure("Could not save scheduled task", squashAtomCommandFailure(result));
       return;
     }
     if (blankTask) keepUnfinishedTask(null);
@@ -1682,7 +1708,8 @@ function ScheduledTaskEditorDialog({
         if (open || submissionPending.current) return;
         if (
           !blankTask &&
-          !Equal.equals(comparableTaskDraft(base), comparableTaskDraft({ ...draft, enabled }))
+          (conflict ||
+            !Equal.equals(comparableTaskDraft(base), comparableTaskDraft({ ...draft, enabled })))
         ) {
           const message = "Discard changes to this scheduled task?";
           const discard =
@@ -1720,7 +1747,9 @@ function ScheduledTaskEditorDialog({
 
         <DialogPanel>
           <fieldset disabled={saving} className="min-w-0 space-y-3">
-            {!connected ? <p className="text-sm text-destructive">{SCHEDULED_TASK_AWAY}</p> : null}
+            {!connected ? (
+              <p className="text-sm text-destructive">{signIn ?? SCHEDULED_TASK_AWAY}</p>
+            ) : null}
             {tasksQuery.error ? (
               <p className="text-sm text-destructive" role="status">
                 {hidden ? "Could not load scheduled tasks." : tasksQuery.error}
@@ -2029,7 +2058,9 @@ function ScheduledTaskEditorDialog({
                     value="once"
                     disabled={environment?.serverConfig?.scheduledMessages !== true}
                     title={
-                      scheduledMessageUnavailableReason(environment?.serverConfig) ?? undefined
+                      signIn ??
+                      scheduledMessageUnavailableReason(environment?.serverConfig) ??
+                      undefined
                     }
                   >
                     Once
@@ -2040,7 +2071,8 @@ function ScheduledTaskEditorDialog({
                 </ToggleGroup>
               </div>
 
-              {draft.scheduleMode === "once" &&
+              {connected &&
+              draft.scheduleMode === "once" &&
               environment?.serverConfig?.scheduledMessages !== true ? (
                 <p role="alert" className="text-sm text-muted-foreground">
                   Update SSHCode on this computer to edit scheduled messages.

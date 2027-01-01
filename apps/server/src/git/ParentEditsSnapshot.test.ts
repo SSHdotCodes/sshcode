@@ -48,6 +48,22 @@ const fixture = Effect.gen(function* () {
   return { fs, driver, root, git };
 });
 
+it.effect("capturing a new link keeps the parent's split index readable", () =>
+  Effect.gen(function* () {
+    const { fs, driver, root, git } = yield* fixture;
+    yield* git(["config", "core.splitIndex", "true"]);
+    yield* git(["config", "splitIndex.sharedIndexExpire", "now"]);
+    yield* git(["config", "splitIndex.maxPercentChange", "0"]);
+    yield* git(["update-index", "--split-index"]);
+    yield* fs.symlink("tracked.txt", `${root}/linked.txt`);
+    const snapshot = yield* driver.captureParentEdits(root);
+    yield* Effect.addFinalizer(() =>
+      fs.remove(snapshot.directory, { recursive: true }).pipe(Effect.orDie),
+    );
+    assert.equal(yield* git(["status", "--porcelain"]), "?? linked.txt");
+  }).pipe(Effect.provide(layer)),
+);
+
 it.effect(
   "captures tracked, staged, deleted, binary and untracked edits without touching the parent",
   () =>

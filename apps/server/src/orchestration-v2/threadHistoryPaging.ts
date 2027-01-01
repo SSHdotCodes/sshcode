@@ -70,6 +70,8 @@ export type ThreadHistoryCursorPayload = {
   readonly st: string;
   readonly si: string;
   readonly p: number;
+  /** Position within the source chat, even if the item moves to another chat. */
+  readonly o?: number;
 };
 
 type HistoryRow = Pick<
@@ -80,6 +82,8 @@ type HistoryRow = Pick<
   readonly startsTurn?: boolean;
   readonly item: Pick<OrchestrationV2TurnItem, "type"> & {
     readonly id?: string;
+    readonly threadId?: string;
+    readonly ordinal?: number;
     readonly messageId?: string;
     readonly inputIntent?: string;
     readonly createdBy?: string;
@@ -147,6 +151,7 @@ export function encodeThreadHistoryCursor(input: {
   readonly sourceThreadId: ThreadId | string;
   readonly sourceItemId: TurnItemId | string;
   readonly position: number;
+  readonly ordinal?: number | undefined;
 }): string {
   return encodeCursorPayload({
     v: 1,
@@ -154,6 +159,7 @@ export function encodeThreadHistoryCursor(input: {
     st: String(input.sourceThreadId),
     si: String(input.sourceItemId),
     p: input.position,
+    ...(input.ordinal !== undefined && { o: input.ordinal }),
   });
 }
 
@@ -186,7 +192,9 @@ export function decodeThreadHistoryCursor(cursor: string): ThreadHistoryCursorPa
     !("p" in parsed) ||
     typeof (parsed as { p: unknown }).p !== "number" ||
     !Number.isInteger((parsed as { p: number }).p) ||
-    (parsed as { p: number }).p < 0
+    (parsed as { p: number }).p < 0 ||
+    ("o" in parsed &&
+      (typeof parsed.o !== "number" || !Number.isSafeInteger(parsed.o) || parsed.o < 0))
   ) {
     throw new InvalidThreadHistoryCursorError();
   }
@@ -296,6 +304,14 @@ function selectOlderTimelinePage<Row extends HistoryRow>(input: {
           sourceThreadId: oldest.sourceThreadId,
           sourceItemId: oldest.sourceItemId,
           position: oldest.position,
+          // Messages can disappear and a subagent can move. A tool step
+          // stays at its source even when an undo hides the whole run.
+          ordinal:
+            oldest.item.type === "user_message" ||
+            oldest.item.type === "assistant_message" ||
+            oldest.item.type === "subagent"
+              ? oldest.item.ordinal
+              : undefined,
         })
       : null;
 
@@ -325,20 +341,33 @@ export function selectRecentTimelineWindow<Row extends HistoryRow>(input: {
 }
 
 function findCursorIndex(
-  items: ReadonlyArray<Pick<HistoryRow, "sourceThreadId" | "sourceItemId">>,
+  items: ReadonlyArray<HistoryRow>,
   cursor: ThreadHistoryCursorPayload,
 ): number {
+  const ordinal = cursor.o;
   const byIdentity = items.findIndex(
-    (row) => String(row.sourceThreadId) === cursor.st && String(row.sourceItemId) === cursor.si,
+    (row) =>
+      String(row.sourceThreadId) === cursor.st &&
+      String(row.sourceItemId) === cursor.si &&
+      // A subagent card that moved away can come back further down.
+      (ordinal === undefined || row.item.ordinal === ordinal),
   );
   if (byIdentity !== -1) {
     return byIdentity;
   }
-  // Identity miss can happen if the cursor item was deleted; fall back to the
-  // recorded position clamped into the current timeline so pagination can
-  // continue from a stable-ish anchor rather than failing hard. Clamp to
-  // items.length (exclusive end) so a shrunken timeline never 400s forever.
-  // decodeThreadHistoryCursor already guarantees p is a non-negative integer.
+  if (ordinal !== undefined) {
+    // A fork marker starts its child's segment, even if all the child's rows are gone.
+    return (
+      items.findLastIndex((row) => {
+        if (row.item.type === "fork") return row.item.threadId === cursor.st;
+        if (row.sourceThreadId !== cursor.st || row.item.ordinal === undefined) return false;
+        return row.item.ordinal === ordinal
+          ? Buffer.compare(Buffer.from(row.sourceItemId), Buffer.from(cursor.si)) < 0
+          : row.item.ordinal < ordinal;
+      }) + 1
+    );
+  }
+  // Legacy cursors only have the recorded position.
   return Math.min(cursor.p, items.length);
 }
 

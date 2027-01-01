@@ -1,6 +1,8 @@
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type * as Cause from "effect/Cause";
+import { isUnconfirmed } from "@t3tools/client-runtime/state/send-once";
+import type { AsyncResult } from "effect/reactivity";
+import { isTagged } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import {
@@ -1310,12 +1312,29 @@ export function readableFailure(failure: unknown, hint: string): string {
   return bounded;
 }
 
-/** A post the host refused, with its reason: the text is kept, so that is what decides what next. */
-export function refusedPostToast(title: string, result: { readonly cause: Cause.Cause<unknown> }) {
+/** The host can have accepted the change before the connection dropped. */
+export function unconfirmedPullRequestChange(result: AsyncResult.Failure<unknown, unknown>) {
+  return isUnconfirmed(result) || isTagged(squashAtomCommandFailure(result), "SchemaError");
+}
+
+export function refusedPostToast(
+  title: string,
+  result: AsyncResult.Failure<unknown, unknown>,
+  hint = "The host gave no reason.",
+) {
+  if (unconfirmedPullRequestChange(result)) {
+    return {
+      type: "warning",
+      title: "Could not confirm the change",
+      description: "Check the pull request before trying again.",
+    } as const;
+  }
   return {
     type: "error",
     title,
-    description: readableFailure(squashAtomCommandFailure(result), "The host gave no reason."),
+    description: readableFailure(squashAtomCommandFailure(result), hint),
+    // The host's reason can quote a repository, a branch or a person.
+    data: { whenNamesHidden: { description: "Error details hidden." } },
   } as const;
 }
 

@@ -10,17 +10,34 @@ import {
 export interface KeptSendIds {
   /**
    * By the words as JSON. Read once, before the first thing is sent. The map stays the list of
-   * unanswered tries: words deleted from it are something new when they are sent again.
+   * unanswered tries. Fill in the original times too so a reload never extends a retry window.
    */
-  readonly load: () => Map<string, string>;
+  readonly load: (unansweredSince: Map<string, number>) => Map<string, string>;
   /** Told before something leaves as well: an app closed now never hears its answer. */
-  readonly save: (ids: ReadonlyMap<string, string>) => void;
+  readonly save: (
+    ids: ReadonlyMap<string, string>,
+    unansweredSince: ReadonlyMap<string, number>,
+  ) => void;
 }
 
 /** Whether a try ended without the server's answer, so what it asked for can have been done. */
 export const isUnanswered = (result: AtomCommandResult<unknown, unknown>): boolean =>
   isAtomCommandInterrupted(result) ||
   (result._tag === "Failure" && gotNoAnswer(squashAtomCommandFailure(result)));
+
+/**
+ * `isUnanswered`, except for a request that certainly never left this device. For what a person
+ * is told: an id is kept by `isUnanswered`, as an earlier try with it can have arrived.
+ */
+export const isUnconfirmed = (result: AtomCommandResult<unknown, unknown>): boolean => {
+  if (!isUnanswered(result)) return false;
+  const error = result._tag === "Failure" ? squashAtomCommandFailure(result) : null;
+  return !(
+    typeof error === "object" &&
+    error !== null &&
+    ("notSent" in error || ("_tag" in error && error._tag === "EnvironmentNotRegisteredError"))
+  );
+};
 
 /**
  * Sends something under an id by which the server knows it again. A try without an answer can
@@ -37,8 +54,8 @@ export function makeSendOnce(newId: () => string, kept?: KeptSendIds, rememberMs
     words: readonly unknown[],
     send: (id: string) => Promise<R>,
   ): Promise<R> => {
-    const unanswered = (known ??= kept?.load() ?? new Map<string, string>());
-    const save = () => kept?.save(new Map([...unanswered, ...leaving]));
+    const unanswered = (known ??= kept?.load(unansweredSince) ?? new Map<string, string>());
+    const save = () => kept?.save(new Map([...unanswered, ...leaving]), unansweredSince);
     const key = JSON.stringify(words);
     const now = Date.now();
     if (now - (unansweredSince.get(key) ?? now) > rememberMs) unanswered.delete(key);

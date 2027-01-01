@@ -104,8 +104,10 @@ export const pruneLocalManagedTools = Effect.fn("ManagedToolStartup.pruneLocalMa
     const results: Array<readonly [string, ManagedToolPruneResult]> = [];
     for (const [name, task] of Object.entries(tasks)) {
       const result = yield* task.pipe(
-        Effect.catch(() =>
-          Effect.logDebug("Could not prune managed tool", { name }).pipe(Effect.as(null)),
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not look for old versions of a tool", { name, cause }).pipe(
+            Effect.as(null),
+          ),
         ),
       );
       if (result !== null) results.push([name, result]);
@@ -113,3 +115,30 @@ export const pruneLocalManagedTools = Effect.fn("ManagedToolStartup.pruneLocalMa
     return results;
   },
 );
+
+/** One line that says what went and what stayed: nobody else reads the results of a pass. */
+export const logManagedToolPrune = (
+  results: ReadonlyArray<readonly [string, ManagedToolPruneResult]>,
+) => {
+  const count = (pick: (result: ManagedToolPruneResult) => number) => {
+    let total = 0;
+    const tools: string[] = [];
+    for (const [name, result] of results) {
+      const size = pick(result);
+      total += size;
+      if (size && tools.length < 8) tools.push(name.slice(0, 80));
+    }
+    return { total, tools };
+  };
+  const failed = count((result) => result.failed.length);
+  const unclear = count((result) => Number(result.processScanFailed));
+  const details = {
+    removed: count((result) => result.candidates.length),
+    inUse: count((result) => result.skippedInUse.length),
+    ...(failed.total > 0 ? { failed } : {}),
+    ...(unclear.total > 0 ? { runningProgramsUnknown: unclear } : {}),
+  };
+  return failed.total + unclear.total > 0
+    ? Effect.logWarning("Some old tool versions could not be removed", details)
+    : Effect.logInfo("looked for old tool versions", details);
+};

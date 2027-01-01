@@ -2086,6 +2086,35 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    it.effect("cancelling auto-resume gives the failed task back to the lead immediately", () =>
+      Effect.gen(function* () {
+        const task = yield* setup("cancel-auto-resume");
+        const resetAt = yield* task.fail((yield* task.read()).runs[0]!);
+        const update = (autoResume: boolean, commandId: string) =>
+          task.orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make(commandId),
+            threadId: task.childThreadId,
+            limitRecovery: { runId: task.childRunId, resetAt, autoResume },
+          });
+        const current = () =>
+          task
+            .parent()
+            .pipe(Effect.map((lead) => lead.subagents.find((row) => row.id === task.taskId)!));
+        yield* update(true, "keep-resume");
+        assert.equal((yield* current()).usageLimitPause?.resetAt, resetAt);
+        yield* update(false, "cancel-resume");
+        assert.equal((yield* current()).status, "failed");
+        assert.isUndefined((yield* current()).usageLimitPause);
+        yield* update(false, "cancel-resume");
+        const transfers = (yield* task.parent()).contextTransfers.filter(
+          (transfer) =>
+            transfer.type === "subagent_result" && transfer.sourcePoint.runId === task.childRunId,
+        );
+        assert.lengthOf(transfers, 1);
+      }),
+    );
+
     it.effect.each(["stop", "interrupt", "cancel", "message", "archive", "settle"] as const)(
       "%s invalidates even an already-read resume command",
       (action) =>

@@ -338,6 +338,14 @@ function projectedItemCreatedAt(row: OrchestrationV2ProjectedTurnItem): string {
 function projectedWorkEntryStatus(
   item: OrchestrationV2TurnItem,
 ): NonNullable<WorkLogEntry["toolLifecycleStatus"]> {
+  // Codex records a refusal as cancelled and Claude records it as failed.
+  switch (item.toolNonExecutionKind) {
+    case "declined":
+    case "denied":
+    case "permission_denied":
+    case "permission-rule":
+      return "declined";
+  }
   switch (item.status) {
     case "pending":
     case "running":

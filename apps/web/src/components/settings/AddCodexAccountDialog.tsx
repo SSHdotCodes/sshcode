@@ -38,9 +38,13 @@ export function AddCodexAccountDialog({
   const update = useAtomCommand(serverEnvironment.updateSettings, "Add ChatGPT account");
   const [name, setName] = useState("Personal");
   const displayName = `ChatGPT - ${name.trim()}`;
-  const [instanceId, setInstanceId] = useState<ProviderInstanceId | null>(null);
+  // A retry in this dialog must target the same account if the first reply was lost.
+  const [id] = useState(() => ProviderInstanceId.make(`codex_${randomUUID()}`));
+  const [created, setCreated] = useState(false);
   const [pending, setPending] = useState(false);
-  const provider = providers?.find((candidate) => candidate.instanceId === instanceId);
+  const provider = providers?.find((candidate) => candidate.instanceId === id);
+  // Listed after a lost reply, the account exists. The computer would refuse to create it again.
+  const instanceId = created || (provider && !onAccountCreated) ? id : null;
   const connected = usesChatGptSharing(provider);
   const closeAfterConnection = useEffectEvent(onClose);
   useEffect(() => {
@@ -51,9 +55,14 @@ export function AddCodexAccountDialog({
   const createAccount = async () => {
     if (pending || !name.trim() || !readEnvironmentScope(environmentId, AuthProvidersManageScope))
       return;
+    const finish = (shownName: string) => {
+      if (!onAccountCreated) return setCreated(true);
+      onAccountCreated(id, shownName);
+      onClose();
+    };
+    if (provider) return finish(provider.displayName ?? displayName);
     setPending(true);
     // The ID is routing identity; the name is editable and need not be unique.
-    const id = ProviderInstanceId.make(`codex_${randomUUID()}`);
     const result = await update({
       environmentId,
       input: {
@@ -70,15 +79,10 @@ export function AddCodexAccountDialog({
         },
       },
     });
-    if (result._tag === "Success") {
-      if (onAccountCreated) {
-        onAccountCreated(id, displayName);
-        onClose();
-      } else {
-        setInstanceId(id);
-      }
-    }
-    toastCommandFailure(result, "Could not add the ChatGPT account");
+    if (result._tag === "Success") finish(displayName);
+    toastCommandFailure(result, "Could not add the ChatGPT account", {
+      unconfirmed: "Check the provider list before adding another account.",
+    });
     setPending(false);
   };
 
@@ -91,7 +95,7 @@ export function AddCodexAccountDialog({
     >
       <WizardPopup size="wide">
         <WizardHeader
-          title={instanceId ? displayName : "Add ChatGPT account"}
+          title={instanceId ? (provider?.displayName ?? displayName) : "Add ChatGPT account"}
           description="Each account has its own Codex instance and sign-in. Choose the other account on the sign-in page."
         />
         <WizardPanel>

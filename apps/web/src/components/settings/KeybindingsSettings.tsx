@@ -22,6 +22,7 @@ import {
   useId,
   useMemo,
   useReducer,
+  useRef,
   useState,
 } from "react";
 import {
@@ -35,6 +36,7 @@ import {
 } from "@t3tools/contracts";
 import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
 import {
+  type AtomCommandResult,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
@@ -45,6 +47,7 @@ import { privateNameNow } from "../../hooks/usePrivacyMode";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
+import { settingSaveFailure, settingSaveNotice } from "../../state/settingSaveNotice";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -1276,12 +1279,12 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
 interface KeybindingsGroupsProps extends KeybindingRowActions {
   groups: ReadonlyArray<KeybindingGroup>;
   anchorIds: ReadonlyMap<string, string>;
-  savingCommand: KeybindingCommand | null;
+  savingCommands: ReadonlySet<KeybindingCommand>;
 }
 
 /** One titled section per command area, each holding its binding rows. */
 function KeybindingsGroups(props: KeybindingsGroupsProps) {
-  const { groups, anchorIds, savingCommand, ...rowActions } = props;
+  const { groups, anchorIds, savingCommands, ...rowActions } = props;
   return groups.map((group) => (
     <SettingsSection key={group.id} id={`keybindings-${group.id}`} title={group.title}>
       {group.rows.map((row) => (
@@ -1289,7 +1292,7 @@ function KeybindingsGroups(props: KeybindingsGroupsProps) {
           key={row.id}
           row={row}
           anchorId={anchorIds.get(row.id)}
-          isSaving={savingCommand === row.command}
+          isSaving={savingCommands.has(row.command)}
           {...rowActions}
         />
       ))}
@@ -1319,16 +1322,33 @@ function BrowserKeybindingNotice() {
   );
 }
 
-/** With several computers set together, the ones that did not take the change. */
-function failedOn(
+/** A missing reply on one computer must not hide a refusal from another. */
+function reportKeybindingFailures(
+  action: "save" | "remove",
   targets: ReadonlyArray<{ readonly environmentId: string; readonly label: string }>,
-  results: ReadonlyArray<{ readonly _tag: string }>,
-): string {
-  const failed = targets.filter((_, index) => results[index]?._tag === "Failure");
-  const names = failed.map((target) =>
-    privateNameNow("Computer", target.environmentId, target.label),
+  results: ReadonlyArray<AtomCommandResult<unknown, unknown>>,
+) {
+  const failed = results.flatMap((result, index) =>
+    result._tag === "Failure"
+      ? [{ ...targets[index]!, message: settingSaveFailure(result.cause) }]
+      : [],
   );
-  return targets.length > 1 ? ` on ${names.join(", ")}` : "";
+  const first = failed[0];
+  if (!first) return false;
+  if (failed.length > 1 || first.message === null) {
+    const saved = targets.filter((_, index) => results[index]?._tag === "Success");
+    toastManager.add(settingSaveNotice(failed, saved));
+  } else {
+    const computer = privateNameNow("Computer", first.environmentId, first.label);
+    const title = `Could not ${action} keybinding`;
+    toastManager.add({
+      type: "error",
+      title: targets.length > 1 ? `${title} on ${computer}` : title,
+      description: first.message,
+      data: { whenNamesHidden: { title, description: "Error details hidden." } },
+    });
+  }
+  return true;
 }
 
 export function KeybindingsSettingsPanel() {
@@ -1362,7 +1382,21 @@ export function KeybindingsSettingsPanel() {
     availableEditors,
   );
   const [query, setQuery] = useState("");
-  const [savingCommand, setSavingCommand] = useState<KeybindingCommand | null>(null);
+  const pending = useRef(new Set<KeybindingCommand>());
+  const [savingCommands, setSavingCommands] = useState<ReadonlySet<KeybindingCommand>>(
+    () => new Set(),
+  );
+  // A new save or a late reply for one shortcut must not unlock another.
+  const beginSave = useCallback((command: KeybindingCommand) => {
+    const active = pending.current;
+    if (active.has(command)) return;
+    active.add(command);
+    setSavingCommands(new Set(active));
+    return () => {
+      active.delete(command);
+      setSavingCommands(new Set(active));
+    };
+  }, []);
   const [isAddingBinding, setIsAddingBinding] = useState(false);
   const rows = useMemo(() => buildKeybindingRows(keybindings, query), [keybindings, query]);
   // A shortcut can clash with one the filter hides.
@@ -1423,7 +1457,8 @@ export function KeybindingsSettingsPanel() {
         )
       )
         return;
-      setSavingCommand(input.command);
+      const finish = beginSave(input.command);
+      if (!finish) return;
       const payload: ServerUpsertKeybindingInput = {
         command: input.command,
         key: input.key.trim(),
@@ -1441,25 +1476,13 @@ export function KeybindingsSettingsPanel() {
                   : keybindingForOtherComputer(payload, target.serverConfig.keybindings),
             }),
           ),
-        );
-        setSavingCommand(null);
-        const failed = results.find((result) => result._tag === "Failure");
-        if (!failed) {
-          // Saving an existing row leaves a half-filled new one open.
-          if (!input.replace) setIsAddingBinding(false);
-          return;
-        }
-        if (!isAtomCommandInterrupted(failed)) {
-          const error = squashAtomCommandFailure(failed);
-          toastManager.add({
-            title: `Could not save keybinding${failedOn(connectedEnvironments, results)}`,
-            description: error instanceof Error ? error.message : "The keybinding was not saved.",
-            type: "error",
-          });
-        }
+        ).finally(finish);
+        if (reportKeybindingFailures("save", connectedEnvironments, results)) return;
+        // Saving an existing row leaves a half-filled new one open.
+        if (!input.replace) setIsAddingBinding(false);
       })();
     },
-    [connectedEnvironments, primaryEnvironment, upsertKeybinding],
+    [beginSave, connectedEnvironments, primaryEnvironment, upsertKeybinding],
   );
 
   const removeKeybinding = useCallback(
@@ -1471,7 +1494,8 @@ export function KeybindingsSettingsPanel() {
         )
       )
         return;
-      setSavingCommand(row.command);
+      const finish = beginSave(row.command);
+      if (!finish) return;
       void (async () => {
         const results = await Promise.all(
           connectedEnvironments.map((target) =>
@@ -1480,20 +1504,11 @@ export function KeybindingsSettingsPanel() {
               input: rowKeybindingTarget(row),
             }),
           ),
-        );
-        setSavingCommand(null);
-        const result = results.find((entry) => entry._tag === "Failure") ?? results[0];
-        if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          toastManager.add({
-            title: `Could not remove keybinding${failedOn(connectedEnvironments, results)}`,
-            description: error instanceof Error ? error.message : "The keybinding was not removed.",
-            type: "error",
-          });
-        }
+        ).finally(finish);
+        reportKeybindingFailures("remove", connectedEnvironments, results);
       })();
     },
-    [connectedEnvironments, primaryEnvironment, removeKeybindingMutation],
+    [beginSave, connectedEnvironments, primaryEnvironment, removeKeybindingMutation],
   );
 
   const resetKeybinding = useCallback(
@@ -1579,7 +1594,7 @@ export function KeybindingsSettingsPanel() {
               commandOptions={commandOptions}
               allRows={allRows}
               variables={whenVariables}
-              isSaving={savingCommand !== null}
+              isSaving={savingCommands.size > 0}
               onSave={saveKeybinding}
               onCancel={cancelAdd}
             />
@@ -1590,7 +1605,7 @@ export function KeybindingsSettingsPanel() {
           <KeybindingsGroups
             groups={groups}
             anchorIds={anchorIds}
-            savingCommand={savingCommand}
+            savingCommands={savingCommands}
             {...rowActions}
           />
         ) : (

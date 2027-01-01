@@ -9,6 +9,7 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
+  RunId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -84,6 +85,7 @@ const item = {
 };
 const projection: OrchestrationV2ThreadProjection = {
   ...v2Projection,
+  rolledBackRuns: { count: 2, lastId: RunId.make("undone") },
   messages: [message],
   turnItems: [item],
   visibleTurnItems: [

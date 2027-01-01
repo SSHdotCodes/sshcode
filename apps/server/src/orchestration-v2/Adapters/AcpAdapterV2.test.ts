@@ -380,6 +380,27 @@ describe("acpToolCallDiffPatch", () => {
     );
   });
 
+  it("keeps edits at the v1 boundary, empty sides and other files beside an oversized edit", () => {
+    const patch = (oldText: string | null, newText: string) => ({
+      type: "diff",
+      path: "data.txt",
+      oldText,
+      newText,
+    });
+    const header = "name,code\r\n";
+    const full = header + "item,1\r\n".repeat(999) + "last,2";
+    const larger = full + "\r\nextra,3\r\n";
+    const sibling = { type: "diff", path: "note.txt", oldText: "a", newText: "b" };
+    assert.include(acpToolCallDiffPatch([patch(header, full)])!, "+last,2");
+    assert.include(acpToolCallDiffPatch([patch(full, header)])!, "-last,2");
+    assert.include(acpToolCallDiffPatch([patch(null, larger)])!, "+extra,3");
+    assert.include(acpToolCallDiffPatch([patch(larger, "")])!, "-extra,3");
+    assert.equal(
+      acpToolCallDiffPatch([patch(header, larger), sibling, patch(larger, header)]),
+      acpToolCallDiffPatch([sibling]),
+    );
+  });
+
   it("drops the patch for a rewrite too large to diff cheaply", () => {
     const lines = (prefix: string) =>
       Array.from({ length: 2_000 }, (_, index) => `${prefix} ${index}`).join("\n");
@@ -1178,8 +1199,12 @@ const openScriptedTurn = Effect.fnUntraced(function* (
             Effect.sync(() => {
               notify = handler;
             }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-          prompt: () =>
-            Deferred.succeed(prompted, undefined).pipe(Effect.andThen(Deferred.await(promptEnds))),
+          prompt: (_payload, options) =>
+            Effect.gen(function* () {
+              if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+              yield* Deferred.succeed(prompted, undefined);
+              return yield* Deferred.await(promptEnds);
+            }),
           cancel: Effect.suspend(() => updateTool("tool_call_update", "failed")).pipe(
             Effect.andThen(Deferred.succeed(promptEnds, { stopReason: "cancelled" })),
             Effect.asVoid,
@@ -9922,6 +9947,15 @@ describe("AcpAdapterV2", () => {
       assert.deepEqual(webItem("grok-web-fetch", "completed")?.results, [
         { url: "https://t3.codes", snippet: "SSHCode page" },
       ]);
+      assert.deepEqual(webItem("web-search-empty", "completed")?.results, [
+        { snippet: "No results matched the query." },
+      ]);
+      assert.deepEqual(webItem("web-search-failure", "failed")?.results, [
+        { snippet: "The search timed out." },
+      ]);
+      assert.deepEqual(webItem("web-fetch-failure", "failed")?.results, [
+        { snippet: "Page unavailable." },
+      ]);
       const completedCompaction = items.find(
         (item) =>
           item.type === "compaction" &&
@@ -10161,15 +10195,39 @@ describe("AcpAdapterV2", () => {
         const mockAgentPath = acpMockAgentPath;
         const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
         const instanceId = ProviderInstanceId.make("acp-test-eager-resume");
+        const warning = "An old connection warning";
+        const commands: string[] = [];
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           flavor: {
             driver: ACP_TEST_DRIVER,
             capabilities: AcpProviderCapabilitiesV2,
+            harnessNotice: (text) => (text === warning ? warning : undefined),
+            onAvailableCommandsUpdate: (available) =>
+              Effect.sync(() => {
+                commands.push(...available.map((entry) => entry.name));
+              }),
             makeRuntime: makeMockRuntime({
               childProcessSpawner,
               mockAgentPath,
               protocolEvents,
+              environment: { T3_ACP_LOADED_COMMANDS: "compact" },
+              // A load-only agent replays old warnings as unmarked assistant text.
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  runtime.handleSessionUpdate((notification) =>
+                    notification.update.sessionUpdate === "user_message_chunk"
+                      ? handler({
+                          sessionId: notification.sessionId,
+                          update: {
+                            sessionUpdate: "agent_message_chunk",
+                            content: { type: "text", text: warning },
+                          },
+                        }).pipe(Effect.andThen(handler(notification)))
+                      : handler(notification),
+                  ),
+              }),
             }),
           },
           selfInvocation,
@@ -10218,12 +10276,22 @@ describe("AcpAdapterV2", () => {
             ordinal: 1,
           }),
         );
-        const terminal = Array.from(
+        const events = Array.from(
           yield* runtime.events.pipe(
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runCollect,
           ),
-        ).find((event) => event.type === "turn.terminal");
+        );
+        assert.include(commands, "compact");
+        assert.isFalse(
+          events.some(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "system_notice" &&
+              event.turnItem.message === warning,
+          ),
+        );
+        const terminal = events.find((event) => event.type === "turn.terminal");
         assert.equal(
           terminal?.providerTurnId,
           idAllocator.derive.providerTurn({

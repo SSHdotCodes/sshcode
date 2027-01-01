@@ -5434,6 +5434,31 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 }),
             ),
           ),
+        hasRestartPrompt: ({ providerThread, turn }) =>
+          Effect.gen(function* () {
+            // Writing the prompt to stdin precedes Pi saving it. Only the active branch
+            // since the last settled turn can tell us whether it made it to the session.
+            const file = turn.nativeThreadRef?.nativeId;
+            const state = threadState;
+            if (
+              file == null ||
+              file !== providerThread.nativeThreadRef?.nativeId ||
+              file !== state?.providerThread.nativeThreadRef?.nativeId ||
+              state.activeTurn !== null
+            )
+              return;
+            const head = providerThread.nativeConversationHeadRef?.nativeId ?? null;
+            const listing = yield* listSessionEntries(head, PI_REQUEST_TIMEOUT_MS);
+            if (
+              !listing ||
+              threadState !== state ||
+              state.activeTurn !== null ||
+              state.providerThread.nativeThreadRef?.nativeId !== file
+            )
+              return;
+            const branch = walkPiBranch(listing.entries, listing.leafId, head);
+            return branch?.reachedStop ? branch.userEntryIds.length > 0 : undefined;
+          }),
         readThreadSnapshot: (snapshotInput) =>
           Effect.gen(function* () {
             const state = threadState;

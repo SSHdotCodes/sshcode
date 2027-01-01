@@ -96,7 +96,7 @@ export const OVERVIEW_LIST_CLASS = "-mx-3 divide-y divide-border/60";
 export function OverviewDigestSection(props: {
   readonly initiallyShowAll?: boolean;
   readonly title: "Recently finished" | "In progress";
-  readonly rows: ReadonlyArray<OverviewScopedRow>;
+  readonly rows: ReadonlyArray<OverviewScopedRow | OverviewScopedStuckRow>;
   readonly now: number;
   readonly since: number | null;
   readonly opened: number;
@@ -128,6 +128,26 @@ export function OverviewDigestSection(props: {
     [dense, projectName, rows],
   );
   if (!rows.length) return null;
+  const renderJob = (row: OverviewScopedRow | OverviewScopedStuckRow, index: number) => {
+    const key = row.environmentId + ":" + row.shell.id;
+    if (!hidden && "kind" in row && row.kind === "no-progress")
+      return <OverviewStuckChat key={key} row={row} namesComputers={namesComputers} />;
+    return (
+      <OverviewJob
+        key={key}
+        row={row}
+        entry={provider(row)}
+        project={dense ? undefined : projectName(row)}
+        working={title === "In progress"}
+        dense={dense}
+        now={now}
+        since={since}
+        opened={opened}
+        namesComputers={namesComputers}
+        readHistory={!dense && index < OVERVIEW_FINISHED_LIMIT}
+      />
+    );
+  };
   if (dense) {
     return (
       <section aria-label={title} className="flex flex-col gap-1">
@@ -150,20 +170,7 @@ export function OverviewDigestSection(props: {
               </h3>
             ) : null}
             <ul className={OVERVIEW_LIST_CLASS + " border-y border-border/60"}>
-              {group.rows.map((row) => (
-                <OverviewJob
-                  key={row.environmentId + ":" + row.shell.id}
-                  row={row}
-                  entry={provider(row)}
-                  working
-                  dense
-                  now={now}
-                  since={since}
-                  opened={opened}
-                  namesComputers={namesComputers}
-                  readHistory={false}
-                />
-              ))}
+              {group.rows.map(renderJob)}
             </ul>
           </div>
         ))}
@@ -188,20 +195,7 @@ export function OverviewDigestSection(props: {
         </span>
       </h2>
       <ul className={OVERVIEW_LIST_CLASS}>
-        {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map((row, index) => (
-          <OverviewJob
-            key={row.environmentId + ":" + row.shell.id}
-            row={row}
-            entry={provider(row)}
-            project={projectName(row)}
-            working={title === "In progress"}
-            now={now}
-            since={since}
-            opened={opened}
-            namesComputers={namesComputers}
-            readHistory={index < OVERVIEW_FINISHED_LIMIT}
-          />
-        ))}
+        {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map(renderJob)}
       </ul>
       {limited ? (
         <div>
@@ -498,9 +492,8 @@ export function OverviewStuckChat({
   return (
     <li className="flex items-center justify-between gap-2 px-3 py-3">
       <div className="flex min-w-0 flex-1 gap-2 text-sm">
-        {/* A quiet or stuck chat is the owner's call; a stop is only a state. */}
         <OverviewStateMark
-          tone={kind === "failed" ? "stopped" : "act"}
+          tone={kind === "failed" ? "stopped" : kind === "no-progress" ? "working" : "act"}
           entry={entry}
           modelSelection={shell.modelSelection}
         />

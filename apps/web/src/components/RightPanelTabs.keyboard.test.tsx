@@ -14,6 +14,7 @@ import {
 import { RightPanelTabs } from "./RightPanelTabs";
 import { RightPanelSheet } from "./RightPanelSheet";
 import { PreviewChromeRow } from "./preview/PreviewChromeRow";
+import { Dialog, DialogPopup, DialogTrigger } from "./ui/dialog";
 import { Popover, PopoverPopup } from "./ui/popover";
 
 vi.mock("~/hooks/useTheme", () => ({ useResolvedTheme: () => "light" }));
@@ -27,6 +28,7 @@ vi.mock("~/localApi", async (load) => ({
 let root: Root;
 let container: HTMLDivElement;
 const addFiles = vi.fn();
+const closePanel = vi.fn();
 const noop = () => undefined;
 
 beforeEach(() => {
@@ -46,6 +48,7 @@ beforeEach(() => {
   });
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   addFiles.mockClear();
+  closePanel.mockClear();
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -65,13 +68,14 @@ async function renderPanel(
 ) {
   const render = (panel: ReactNode) =>
     root.render(
-      inSheet ? (
-        <RightPanelSheet open onClose={noop} animationDurationMs={0}>
-          {panel}
-        </RightPanelSheet>
-      ) : (
-        panel
-      ),
+      <RightPanelSheet
+        sheet={inSheet}
+        open={overrides.open ?? true}
+        onClose={closePanel}
+        animationDurationMs={0}
+      >
+        {panel}
+      </RightPanelSheet>,
     );
   await act(() =>
     render(
@@ -426,6 +430,127 @@ describe("right panel launcher", () => {
     address.setSelectionRange(4, 4);
     await openBlankTab("first", 2);
     expect(address.value.slice(address.selectionStart!, address.selectionEnd!)).toBe("deli");
+  });
+
+  it("keeps the same search, selection and focus as the panel becomes a sheet and back", async () => {
+    const render = (sheet: boolean) =>
+      renderPanel(
+        {
+          mode: sheet ? "sheet" : "inline",
+          surfaces: [filesTab],
+          activeSurfaceId: "files",
+          children: <input aria-label="Find file" />,
+        },
+        sheet,
+      );
+    await render(false);
+    const search = document.querySelector<HTMLInputElement>('[aria-label="Find file"]')!;
+    search.value = "src/chat.ts";
+    search.focus();
+    search.setSelectionRange(4, 8, "backward");
+    for (const sheet of [true, false, true]) {
+      await render(sheet);
+      expect(document.activeElement === search).toBe(true);
+      expect(search.closest("[hidden], [inert]")).toBeNull();
+      expect(search.value.slice(search.selectionStart!, search.selectionEnd!)).toBe("chat");
+      expect(search.selectionDirection).toBe("backward");
+    }
+  });
+
+  it("stays in the Tab order and lets arrow keys through beside the chat", async () => {
+    const composer = document.body.appendChild(document.createElement("textarea"));
+    const keys = vi.fn();
+    const listen = (event: KeyboardEvent) => keys(event.key);
+    window.addEventListener("keydown", listen);
+    try {
+      await renderPanel({
+        surfaces: [filesTab],
+        activeSurfaceId: "files",
+        children: <input aria-label="Find file" />,
+      });
+      const search = document.querySelector<HTMLInputElement>('[aria-label="Find file"]')!;
+      await act(() => search.focus());
+      await act(() => composer.focus());
+      expect(search.tabIndex).toBe(0);
+      await act(() => search.focus());
+      await press("ArrowDown");
+      expect(keys).toHaveBeenCalledExactlyOnceWith("ArrowDown");
+    } finally {
+      window.removeEventListener("keydown", listen);
+      composer.remove();
+    }
+  });
+
+  it("keeps an existing chat dialog above the side panel as it becomes a sheet", async () => {
+    const render = async (sheet: boolean) => {
+      await act(() =>
+        root.render(
+          <>
+            <Dialog>
+              <DialogTrigger>Commit</DialogTrigger>
+              <DialogPopup aria-label="Commit changes">
+                <textarea aria-label="Commit message" />
+              </DialogPopup>
+            </Dialog>
+            <RightPanelSheet sheet={sheet} open onClose={closePanel} animationDurationMs={0}>
+              <button data-right-panel-activate-tab aria-current="true">
+                Diff
+              </button>
+            </RightPanelSheet>
+          </>,
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => vi.advanceTimersToNextFrame());
+    };
+    await render(false);
+    await act(() =>
+      document.querySelector<HTMLButtonElement>('[data-slot="dialog-trigger"]')!.click(),
+    );
+    const message = document.querySelector("textarea")!;
+    await act(() => message.focus());
+    await render(true);
+    expect(document.activeElement === message).toBe(true);
+    expect(message.closest('[aria-hidden="true"], [inert]')).toBeNull();
+    await press("Escape");
+    expect(message.isConnected).toBe(false);
+    expect(closePanel).not.toHaveBeenCalled();
+    await press("Escape");
+    expect(closePanel).toHaveBeenCalledOnce();
+  });
+
+  it("does not take focus or Escape from a dialog on a tab when switching layouts", async () => {
+    const render = (sheet: boolean) =>
+      renderPanel(
+        {
+          mode: sheet ? "sheet" : "inline",
+          surfaces: [filesTab],
+          activeSurfaceId: "files",
+          children: (
+            <Dialog>
+              <DialogTrigger>Commit</DialogTrigger>
+              <DialogPopup aria-label="Commit changes">
+                <textarea aria-label="Commit message" />
+              </DialogPopup>
+            </Dialog>
+          ),
+        },
+        sheet,
+      );
+    await render(false);
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-slot="dialog-trigger"]')!.click(),
+    );
+    const message = document.querySelector("textarea")!;
+    await act(async () => message.focus());
+    await render(true);
+    expect(document.activeElement === message).toBe(true);
+    expect(message.closest('[aria-hidden="true"], [inert]')).toBeNull();
+    await press("Escape");
+    expect(message.isConnected).toBe(false);
+    expect(closePanel).not.toHaveBeenCalled();
+    await press("Escape");
+    expect(closePanel).toHaveBeenCalledOnce();
   });
 
   it("returns the keyboard to where it entered a closing panel, unless the user moved on", async () => {

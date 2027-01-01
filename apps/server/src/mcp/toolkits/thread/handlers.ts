@@ -40,6 +40,11 @@ import { PendingRequestToolkit, ThreadSearchToolkit, ThreadToolkit } from "./too
 const MAX_OWNED_SUBAGENT_QUESTION_CHECKS = 20;
 const AMBIGUOUS_PENDING_REQUEST_MESSAGE =
   "More than one subagent has that pending request id. Pass `threadId` to pick one.";
+const incompleteLookup = () =>
+  new OrchestratorMcpFailure({
+    code: "orchestration_error",
+    message: "Could not check every subagent. Pass threadId to pick one.",
+  });
 /**
  * Best-effort prioritization hint for legacy `runtime-request:ask-user:<threadId>:<key>` ids
  * when a lead has more than `MAX_OWNED_SUBAGENT_QUESTION_CHECKS` children. Current `q<hex>`
@@ -59,10 +64,13 @@ function extractLegacyAskUserThreadId(requestId: RuntimeRequestId): ThreadId | u
   }
 }
 
-const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
-  threadId?: OrchestratorMcpThreadReference | undefined;
-  requestId: RuntimeRequestId;
-}) {
+const readQuestion = Effect.fn("mcp.readQuestion")(function* (
+  input: {
+    threadId?: OrchestratorMcpThreadReference | undefined;
+    requestId: RuntimeRequestId;
+  },
+  answering = false,
+) {
   const context = yield* readThread(input.threadId, ["runtimeRequests", "turnItems"], {
     pendingRuntimeRequestControls: true,
     turnItemTypes: ["user_input_request"],
@@ -82,7 +90,7 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
     .getThreadRecords(context.caller.id, ["subagents"])
     .pipe(
       Effect.map((records) => records.subagents),
-      Effect.orElseSucceed(() => []),
+      Effect.mapError(incompleteLookup),
     );
   const ownedLocal = parentSubagents.filter(
     (candidate) =>
@@ -126,7 +134,11 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
           turnItemTypes: ["user_input_request"],
         }),
       );
-      if (Result.isFailure(child)) return undefined;
+      if (Result.isFailure(child)) {
+        if (answering && child.failure.code === "orchestration_error")
+          return yield* incompleteLookup();
+        return undefined;
+      }
       const item = yield* Effect.result(
         pendingUserQuestion(child.success.projection, input.requestId),
       );
@@ -208,8 +220,10 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
   ),
   t3_pending_request_respond: writesThread((input) =>
     Effect.gen(function* () {
-      const { threads, projection, caller, item, resolvedFromOwnedSubagent } =
-        yield* readQuestion(input);
+      const { threads, projection, caller, item, resolvedFromOwnedSubagent } = yield* readQuestion(
+        input,
+        true,
+      );
       if (resolvedFromOwnedSubagent) {
         yield* assertWritableResolvedTarget(projection.thread.id);
       }

@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -1413,6 +1414,7 @@ describe("environment shell synchronization", () => {
 
   it.effect("resumes the synchronized shell cursor on foreground and socket reconnect", () =>
     Effect.gen(function* () {
+      yield* TestClock.setTime(600_000);
       const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
       const wakeups = yield* Queue.unbounded<ConnectionWakeups.ConnectionWakeup>();
       const loaderCalls = yield* Ref.make(0);
@@ -1476,11 +1478,15 @@ describe("environment shell synchronization", () => {
         afterSequence: 10,
         decorationCursor: decorationCursor(1),
       });
-      yield* Queue.offer(events, { kind: "synchronized" });
+      yield* Queue.offer(events, {
+        kind: "synchronized",
+        serverTimeMs: (yield* Clock.currentTimeMillis) + 90_000,
+      });
       yield* SubscriptionRef.changes(shellState).pipe(
         Stream.filter((value) => value.status === "live"),
         Stream.runHead,
       );
+      expect((yield* SubscriptionRef.get(shellState)).serverClockOffsetMs).toBe(90_000);
 
       // A newer snapshot arrives on the stream and advances the cursor.
       yield* Queue.offer(events, {
@@ -1509,6 +1515,7 @@ describe("environment shell synchronization", () => {
         kind: "synchronized",
         decorationCursor: decorationCursor(4),
         throughSequence: 44,
+        serverTimeMs: (yield* Clock.currentTimeMillis) - 60_000,
       });
       yield* SubscriptionRef.changes(shellState).pipe(
         Stream.filter(
@@ -1553,9 +1560,31 @@ describe("environment shell synchronization", () => {
         Stream.runHead,
         Effect.map(Option.getOrThrow),
       );
+      expect(updated.serverClockOffsetMs).toBe(-60_000);
       expect(Option.getOrThrow(updated.snapshot).threads[0]?.title).toBe(
         "changed while disconnected",
       );
+
+      // A server from before the clock sample still sends a completion marker.
+      yield* Queue.offer(events, { kind: "synchronized", throughSequence: 46 });
+      const legacy = yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter((value) => Option.getOrNull(value.snapshot)?.snapshotSequence === 46),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(legacy.serverClockOffsetMs).toBeUndefined();
+
+      // Seconds apart are the time the list took to arrive, not a clock that is off.
+      yield* Queue.offer(events, {
+        kind: "synchronized",
+        serverTimeMs: (yield* Clock.currentTimeMillis) - 9_000,
+      });
+      const late = yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter((value) => value.serverClockOffsetMs !== undefined),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(late.serverClockOffsetMs).toBe(0);
 
       // An older server without a completion marker keeps the authoritative refresh.
       yield* SubscriptionRef.set(activeSession, Option.some(session(client, false)));

@@ -258,6 +258,10 @@ export const make = Effect.gen(function* () {
     const processScope = yield* Scope.fork(scope);
     const pending = new Map<MessageId, Deferred.Deferred<Message, CommandServerError>>();
     const stopped = Deferred.makeUnsafe<void>();
+    const clock = yield* Clock.Clock;
+    // Clients discover tools, prompts and resources in parallel. One timeout
+    // must not send the other stalled requests straight back to the process.
+    const silentLists = new Map<string, bigint>();
     let closed = false;
     let errors = "";
     const command = yield* resolveSpawnCommand(transport.command, transport.args, { env });
@@ -333,6 +337,7 @@ export const make = Effect.gen(function* () {
       const reply = message.id == null ? undefined : pending.get(message.id);
       if (reply === undefined) return;
       pending.delete(message.id!);
+      silentLists.clear();
       Deferred.doneUnsafe(reply, Effect.succeed(message));
     };
     yield* Stream.fromQueue(outbox).pipe(
@@ -370,10 +375,19 @@ export const make = Effect.gen(function* () {
         Effect.suspend(() => {
           const id = message.id!;
           if (closed) return Effect.fail(failed("stopped"));
+          const method = message.method ?? "";
+          const noList = () =>
+            Effect.fail(
+              new CommandServerError({
+                message: `The MCP server "${name}" did not answer ${method} within 60 seconds. Try again in a few seconds.`,
+              }),
+            );
+          const until = silentLists.get(method);
+          if (until !== undefined && clock.monotonicTimeNanosUnsafe() < until) return noList();
           const reply = Deferred.makeUnsafe<Message, CommandServerError>();
           pending.set(id, reply);
           send(message);
-          return Deferred.await(reply).pipe(
+          const wait = Deferred.await(reply).pipe(
             Effect.onInterrupt(() =>
               Effect.sync(() => {
                 if (!pending.delete(id)) return;
@@ -384,6 +398,18 @@ export const make = Effect.gen(function* () {
                 });
               }),
             ),
+          );
+          // A list can stall even after initialize succeeded. Cancel only that request,
+          // never an agent's tool call or the process its other calls are using.
+          if (!LISTS.has(method)) return wait;
+          return wait.pipe(
+            Effect.timeoutOrElse({
+              duration: START_TIMEOUT,
+              orElse: () => {
+                silentLists.set(method, clock.monotonicTimeNanosUnsafe() + 5_000_000_000n);
+                return noList();
+              },
+            }),
           );
         }),
       answer: (id, message) => {
@@ -708,9 +734,15 @@ export const make = Effect.gen(function* () {
                 .pipe(Effect.tap((response) => record(address, client, message, response)))
             : Effect.succeed(failure(id, "Cancelled.", -32800)),
         ),
-        Effect.catch((error) =>
-          Effect.succeed(failure(id, `${error.message} The next call starts it again.`)),
-        ),
+        Effect.catch((error) => {
+          const restart = client.connection === undefined || client.connection.closed();
+          return Effect.succeed(
+            failure(
+              id,
+              restart ? `${error.message} The next call starts it again.` : error.message,
+            ),
+          );
+        }),
         Effect.flatMap((response) =>
           Effect.sync(() => {
             Queue.offerUnsafe(outbox, event(response));

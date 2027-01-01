@@ -27,6 +27,7 @@ vi.mock("./useWorkflows", () => ({
 }));
 vi.mock("./workflowModels", () => ({ useWorkflowModelCatalog: () => ({ describe: () => null }) }));
 
+import { toastManager } from "../ui/toast";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { setComposerWorkflow, useStartComposerWorkflow } from "./ComposerWorkflow";
 
@@ -115,4 +116,41 @@ it("takes the sent task out of the box when the app moved the draft to another a
   });
   expect(useComposerDraftStore.getState().getComposerDraft(draft)?.prompt ?? "").toBe("");
   expect(router.navigate).toHaveBeenCalledOnce();
+});
+
+it("keeps the prompt and points to Runs if the workflow might have started", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    const done = send({ targetKey: "box", target: draft, chatThreadId: null });
+    answer({ ok: false, interrupted: true, issues: [], message: "No answer" });
+    await done;
+    expect(useComposerDraftStore.getState().getComposerDraft(draft)?.prompt).toBe("Ship it");
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(add).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        description: expect.stringContaining("before trying again"),
+      }),
+    );
+  } finally {
+    add.mockRestore();
+  }
+});
+
+it("keeps the workflow's name and the reason out of a recording", async () => {
+  const add = vi.spyOn(toastManager, "add").mockReturnValue("notice");
+  try {
+    const done = send({ targetKey: "box", target: draft, chatThreadId: null });
+    answer({ ok: false, interrupted: false, issues: [], message: "No folder /work/secret" });
+    await done;
+    const notice = add.mock.calls[0]![0] as {
+      title: string;
+      data: { whenNamesHidden: { title: string; description: string } };
+    };
+    expect(notice.title).toBe("Couldn't start Team");
+    expect(JSON.stringify(notice.data.whenNamesHidden)).not.toMatch(/Team|secret/);
+    expect(Object.keys(notice.data.whenNamesHidden)).toEqual(["title", "description"]);
+  } finally {
+    add.mockRestore();
+  }
 });

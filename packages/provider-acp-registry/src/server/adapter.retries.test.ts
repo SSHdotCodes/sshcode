@@ -188,6 +188,7 @@ it.effect("gives Kimi Code, and no other program, longer to connect its tools", 
     const path = yield* Path.Path;
     for (const [agentId, wait] of [
       ["kimi", "15000"],
+      ["kimi-code", "15000"],
       ["qwen-code", "its own"],
     ] as const) {
       const turn = yield* openTurn({ agentId });
@@ -199,22 +200,21 @@ it.effect("gives Kimi Code, and no other program, longer to connect its tools", 
 );
 
 describe("retries an ACP agent makes on its own", () => {
-  it.effect.each([
-    [
-      "kimi",
-      {
-        method: "session/update",
-        params: {
-          sessionId: SESSION,
-          update: {
-            sessionUpdate: "notice",
-            severity: "warning",
-            title: "Model request failed; retrying (attempt 2)",
-            description: "in 1s · overloaded · 503 · The server is overloaded",
-          },
-        },
+  const kimiRetry = {
+    method: "session/update",
+    params: {
+      sessionId: SESSION,
+      update: {
+        sessionUpdate: "notice",
+        severity: "warning",
+        title: "Model request failed; retrying (attempt 2)",
+        description: "in 1s · overloaded · 503 · The server is overloaded",
       },
-    ],
+    },
+  };
+  it.effect.each([
+    ["kimi", kimiRetry],
+    ["kimi-code", kimiRetry],
     [
       "qwen-code",
       {

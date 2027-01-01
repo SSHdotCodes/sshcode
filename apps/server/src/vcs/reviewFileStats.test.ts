@@ -124,7 +124,10 @@ describe("reviewFileStats", () => {
       assert.strictEqual(edited.find((file) => file.path === "base/1.txt")?.status, "deleted");
       assert.strictEqual(edited.find((file) => file.path === "moved.txt")?.status, "renamed");
       assert.strictEqual(edited.find((file) => file.path === "base/0.txt")?.status, "modified");
-      assert.deepStrictEqual(repo.commands.splice(0), ["--no-renames --raw", "--numstat some"]);
+      assert.deepStrictEqual(repo.commands.splice(0), [
+        "--no-renames --raw",
+        "--raw --numstat some",
+      ]);
 
       // Edited files are remembered too, and so are they once committed.
       assert.deepStrictEqual(yield* repo.read, edited);
@@ -132,7 +135,10 @@ describe("reviewFileStats", () => {
       yield* repo.git(["add", "-A"]);
       yield* repo.git(["commit", "-qm", "edits"]);
       assert.deepStrictEqual(yield* repo.read, edited);
-      assert.deepStrictEqual(repo.commands.splice(0), ["--no-renames --raw", "--numstat some"]);
+      assert.deepStrictEqual(repo.commands.splice(0), [
+        "--no-renames --raw",
+        "--raw --numstat some",
+      ]);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

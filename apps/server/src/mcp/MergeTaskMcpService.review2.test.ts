@@ -8,6 +8,7 @@ import {
   DEFAULT_AGENT_BEHAVIOR,
   EnvironmentId,
   NodeId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -21,6 +22,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -449,6 +452,61 @@ it.effect.each(["plan", "approval-required"] as const)(
     }),
 );
 
+it.effect(
+  "merge_task overlaps remote status reads and lists skipped tasks once in input order",
+  () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const deps = Layer.mergeAll(
+        Layer.succeed(McpInvocationContext.McpInvocationContext, scopeFor(leadId)),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(liveThreadShell(leadId)),
+        }),
+        Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({
+          taskStatus: (_scope, taskId, _wait, options) => {
+            assert.isFalse(options?.acknowledge);
+            return taskId === "near"
+              ? Effect.succeed(taskDetails("task/one", "/fixture", "running"))
+              : Effect.gen(function* () {
+                  yield* Deferred.succeed(started, undefined);
+                  yield* Effect.sleep("35 seconds");
+                  return yield* new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "The other computer did not answer.",
+                  });
+                });
+          },
+        }),
+        mockServiceLayer(tempDir("merge-status-")),
+      );
+      const toolkit = yield* MergeTaskToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layerMergeTask).pipe(
+            Layer.provide(deps),
+          ),
+        ),
+      );
+      const run = yield* toolkit
+        .handle("merge_task", {
+          taskId: ["first", "near", "last", "first"].map((id) => NodeId.make(id)),
+        })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(deps),
+          Effect.timed,
+          Effect.forkChild,
+        );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("71 seconds");
+      const [elapsed, items] = yield* Fiber.join(run);
+      assert.deepEqual(items.at(-1)?.result, {
+        text: "Nothing to apply.\nLeft out:\nfirst: The other computer did not answer.\nnear: The task is still running. Merge it once its result arrives.\nlast: The other computer did not answer.",
+      });
+      assert.equal(Duration.toMillis(elapsed), 35_000);
+    }),
+);
+
 // --- Finding 9a (MEDIUM, Ruling 3): unstaged modification filename must not be truncated ---
 
 it.effect(
@@ -495,6 +553,55 @@ it.effect("area 4: compound mergeCheck command preserves stderr from earlier fai
       );
     }).pipe(Effect.provide(mockServiceLayer(repo)));
     assert.include(result.text, "boom-stderr");
+  }),
+);
+
+it.effect.each(["replacement repository", "new detached commit"] as const)(
+  "keeps a %s at the temporary merge path",
+  (what) =>
+    Effect.gen(function* () {
+      const place = NodePath.join(tempDir("merge-swapped-"), "checkout.txt");
+      const repo = makeRepo({
+        mergeChecks: [
+          what === "replacement repository"
+            ? `pwd > '${place}' && cd .. && mv checkout old && git init -q checkout && echo mine > checkout/draft; exit 1`
+            : `pwd > '${place}' && echo mine > draft && git add draft && git -c user.name=Test -c user.email=test@example.test commit -m result; exit 1`,
+        ],
+      });
+      const worktree = makeTask(repo);
+      yield* Effect.gen(function* () {
+        const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+        return yield* service.merge(
+          scopeFor(leadId),
+          { taskId: NodeId.make("task-1") },
+          taskDetails("task/one", worktree),
+        );
+      }).pipe(Effect.provide(mockServiceLayer(repo)));
+      const checkout = NodeFS.readFileSync(place, "utf8").trim();
+      assert.equal(NodeFS.readFileSync(NodePath.join(checkout, "draft"), "utf8"), "mine\n");
+    }),
+);
+
+it.effect("leaves no checkout behind when a check made a read-only folder", () =>
+  Effect.gen(function* () {
+    const place = NodePath.join(tempDir("merge-read-only-"), "checkout.txt");
+    const repo = makeRepo({
+      mergeChecks: [`pwd > '${place}' && mkdir mod && touch mod/go.mod && chmod 555 mod; exit 1`],
+    });
+    const worktree = makeTask(repo);
+    yield* Effect.gen(function* () {
+      const service = yield* MergeTaskMcpService.MergeTaskMcpService;
+      return yield* service.merge(
+        scopeFor(leadId),
+        { taskId: NodeId.make("task-1") },
+        taskDetails("task/one", worktree),
+      );
+    }).pipe(Effect.provide(mockServiceLayer(repo)));
+    const checkout = NodeFS.readFileSync(place, "utf8").trim();
+    const modules = NodePath.join(checkout, "mod");
+    const left = NodeFS.existsSync(NodePath.dirname(checkout));
+    if (NodeFS.existsSync(modules)) NodeFS.chmodSync(modules, 0o755);
+    assert.isFalse(left);
   }),
 );
 

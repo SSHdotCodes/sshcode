@@ -16,7 +16,6 @@ import { SidebarProvider } from "../components/ui/sidebar";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast";
 import { APP_DISPLAY_NAME } from "../branding";
-import { environmentCatalog } from "../connection/catalog";
 import { isElectron } from "../env";
 import { useEnvironmentThemeSync } from "../hooks/useEnvironmentTheme";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
@@ -32,16 +31,13 @@ import { isTerminalFocused } from "../lib/terminalFocus";
 import { markServerReached } from "../lib/serverRetry";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { usePanelAnimationSettings } from "../panelAnimations";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readThreadShell, setActiveEnvironmentId, useThreadShell } from "../state/entities";
-import { environmentPresentations } from "../state/presentation";
 import { startHostEnvironmentLookup } from "../state/primaryEnvironment";
 import { primaryServerConfigAtom, primaryServerKeybindingsAtom } from "../state/server";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { openInMainWindow } from "./chatWindows";
 import { KeepOnTopToggle } from "./KeepOnTopToggle";
 import { tellPopupPresence } from "./popupPresence";
-import { onWindowMessage } from "./windowMessages";
 
 /**
  * The whole page of a window that shows one chat. What the app does once, however many windows
@@ -112,7 +108,6 @@ function ChatWindow({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
         <ThemeSync />
         <TitleSync threadRef={threadRef} />
         <ActiveEnvironmentSync threadRef={threadRef} />
-        <ConnectionChanges threadRef={threadRef} />
         {isElectron ? null : <PopupPresence threadRef={threadRef} />}
         <ScreenReaderAnnouncer />
         <AppDialogHosts />
@@ -157,24 +152,6 @@ function ActiveEnvironmentSync({ threadRef }: { readonly threadRef: ScopedThread
   useEffect(() => {
     setActiveEnvironmentId(primary ?? threadRef.environmentId);
   }, [primary, threadRef.environmentId]);
-  return null;
-}
-
-/** Only the main window adds computers and signs in to them, so start over with its new list. */
-function ConnectionChanges({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
-  const { environmentId } = threadRef;
-  useEffect(
-    () =>
-      onWindowMessage((message) => {
-        if (message.type !== "connections-changed") return;
-        const catalog = appAtomRegistry.get(environmentCatalog.catalogValueAtom);
-        const connection = appAtomRegistry.get(
-          environmentPresentations.presentationAtom(environmentId),
-        )?.connection;
-        if (catalog.isReady && connection?.phase !== "connected") window.location.reload();
-      }),
-    [environmentId],
-  );
   return null;
 }
 

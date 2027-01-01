@@ -30,6 +30,8 @@ export function ZoomableImage({
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [naturalSize, setNaturalSize] = useState({ width: 0, height: 0 });
+  const lastScroll = useRef<{ left: number; top: number } | null>(null);
+  const centerRef = useRef({ x: 0.5, y: 0.5 });
   const [windowSize, setWindowSize] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -107,24 +109,56 @@ export function ZoomableImage({
     setZoom(clamped);
   }, []);
 
+  const rememberCenter = useCallback((viewport: HTMLDivElement) => {
+    const { scrollWidth, scrollHeight, clientWidth, clientHeight, scrollLeft, scrollTop } =
+      viewport;
+    const previous = lastScroll.current;
+    lastScroll.current = { left: scrollLeft, top: scrollTop };
+    centerRef.current = {
+      x:
+        scrollWidth > clientWidth && scrollLeft !== previous?.left
+          ? (scrollLeft + clientWidth / 2) / scrollWidth
+          : centerRef.current.x,
+      y:
+        scrollHeight > clientHeight && scrollTop !== previous?.top
+          ? (scrollTop + clientHeight / 2) / scrollHeight
+          : centerRef.current.y,
+    };
+  }, []);
+
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
+    if (!viewport) return;
     const anchor = anchorRef.current;
-    if (!viewport || !anchor) return;
-    const bounds = viewport.getBoundingClientRect();
-    viewport.scrollLeft = anchor.x * zoom - (anchor.clientX - bounds.left);
-    viewport.scrollTop = anchor.y * zoom - (anchor.clientY - bounds.top);
-    anchorRef.current = null;
-  }, [zoom]);
+    if (anchor) {
+      const bounds = viewport.getBoundingClientRect();
+      viewport.scrollLeft = anchor.x * zoom - (anchor.clientX - bounds.left);
+      viewport.scrollTop = anchor.y * zoom - (anchor.clientY - bounds.top);
+      anchorRef.current = null;
+      centerRef.current = { x: 0.5, y: 0.5 };
+      lastScroll.current = null;
+      rememberCenter(viewport);
+    } else if (zoom > 1) {
+      // By the resize event the CSS viewport has already changed. Use the
+      // image point at the old center, including any pan since the last zoom.
+      const center = centerRef.current;
+      viewport.scrollLeft = center.x * viewport.scrollWidth - viewport.clientWidth / 2;
+      viewport.scrollTop = center.y * viewport.scrollHeight - viewport.clientHeight / 2;
+      // A clamped or rounded scroll event from this resize isn't a new pan.
+      lastScroll.current = { left: viewport.scrollLeft, top: viewport.scrollTop };
+    }
+  }, [zoom, windowSize, rememberCenter]);
 
   useEffect(() => {
     const resize = () => {
-      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
-      changeZoom(1);
+      setWindowSize({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
     };
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
-  }, [changeZoom]);
+  }, []);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -158,6 +192,12 @@ export function ZoomableImage({
           height: height || undefined,
           maxHeight,
           cursor: zoom > 1 ? (dragging ? "grabbing" : "grab") : "zoom-in",
+        }}
+        onScroll={(event) => {
+          // A wider CSS viewport can clamp the old image before this resize renders.
+          if (window.innerWidth === windowSize.width && window.innerHeight === windowSize.height) {
+            rememberCenter(event.currentTarget);
+          }
         }}
         onClick={(event) => {
           // Pointer capture also produces a click after dragging; leave the image zoomed.

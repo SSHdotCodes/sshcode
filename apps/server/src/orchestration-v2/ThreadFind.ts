@@ -1,4 +1,5 @@
 import {
+  NodeId,
   OrchestrationV2TurnItemJson,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2SearchThreadInput,
@@ -16,6 +17,7 @@ import {
 } from "@t3tools/client-runtime/state/subagent-display";
 import { getQuestionAnswerText } from "@t3tools/client-runtime/work-log/user-input";
 import { ANSWER_CHANGE_CONTEXT_KIND, readAnswerChange } from "@t3tools/shared/answerChange";
+import { splitReport } from "@t3tools/shared/markdownBlocks";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
 import {
   countThreadSearchOccurrences,
@@ -91,6 +93,8 @@ interface FindItem {
   candidate?: { readonly key: TextKey; readonly letters: string } | undefined;
   /** The displayed fields of a question card, before Markdown is parsed. */
   answer?: { readonly messageId: string; texts: readonly string[] };
+  /** First segment of each page after the title cell. */
+  reportStarts?: readonly number[] | undefined;
   /** What the message shows. */
   segments: readonly ThreadSearchSegment[] | undefined;
 }
@@ -110,6 +114,7 @@ interface FindDocument {
   readonly entryId: string;
   readonly runId: OrchestrationV2TurnItem["runId"];
   readonly count: number;
+  readonly matchesBefore?: readonly number[];
 }
 class TextKey extends Data.Class<{
   text: string;
@@ -130,19 +135,39 @@ const StoredText = Schema.Struct({
 
 /** The fields of a subagent's stored item that decide what its card says. */
 const StoredSubagent = Schema.Struct({
+  subagentId: NodeId,
   title: Schema.NullOr(Schema.String),
   status: OrchestrationV2TurnItemStatus,
+  prompt: Schema.String,
   progress: Schema.optional(Schema.String),
   result: Schema.NullOr(Schema.String),
 });
 
 /** The name on a subagent's card and what came of it, in the card's own words. */
-function subagentSegments(item: typeof StoredSubagent.Type): readonly string[] {
-  const outcome = subagentOutcome(item);
-  return [
-    formatSubagentDisplayTitle(item.title ?? "Subagent"),
-    ...(outcome === null ? [] : [outcome]),
-  ];
+function subagentSegments(
+  item: typeof StoredSubagent.Type,
+  openReports: ReadonlySet<NodeId> | undefined,
+) {
+  const title = formatSubagentDisplayTitle(item.title ?? "Subagent");
+  const text = item.result || item.progress || item.prompt;
+  const parts = text && openReports?.has(item.subagentId) ? splitReport(text) : [];
+  const segments: ThreadSearchSegment[] = [title];
+  if (!parts.length) {
+    const outcome = subagentOutcome(item);
+    if (outcome !== null) segments.push(outcome);
+  }
+  const reportStarts: number[] = [];
+  // The SQLite search yields between pages of a long report, like it does between messages.
+  const readPart = (index: number) => {
+    if (index > 0) reportStarts.push(segments.length);
+    const body = searchableMessageSegments({
+      role: "assistant",
+      text: parts[index]!,
+      streaming: false,
+    });
+    if (body) for (const segment of body) segments.push(segment);
+  };
+  return { segments, reportStarts, parts, readPart };
 }
 
 function textKey(
@@ -223,8 +248,38 @@ function possibleLetters(text: string, cwd: string | undefined): string | undefi
   return text.includes("![") && cwd ? letters + " " + cwd.toLowerCase() : letters;
 }
 
-function countSegments(segments: readonly ThreadSearchSegment[], query: string) {
-  return segments.reduce((sum, text) => sum + countThreadSearchOccurrences(text, query), 0);
+function countDocument(
+  entryId: string,
+  runId: FindDocument["runId"],
+  segments: readonly ThreadSearchSegment[],
+  query: string,
+  starts?: readonly number[],
+): FindDocument {
+  if (!starts?.length)
+    return {
+      entryId,
+      runId,
+      count: segments.reduce((sum, text) => sum + countThreadSearchOccurrences(text, query), 0),
+    };
+  // Translate the Markdown boundaries into occurrence numbers while counting this query.
+  const matchesBefore: number[] = [];
+  let count = 0;
+  for (const [i, text] of segments.entries()) {
+    while (starts[matchesBefore.length] === i) matchesBefore.push(count);
+    count += countThreadSearchOccurrences(text, query);
+  }
+  return { entryId, runId, count, matchesBefore };
+}
+
+function matchIn(document: FindDocument, occurrence: number) {
+  const before = document.matchesBefore;
+  const index = before?.findLastIndex((start) => start <= occurrence) ?? -1;
+  return {
+    entryId: document.entryId,
+    runId: document.runId,
+    occurrence,
+    ...(before && index >= 0 ? { report: { index: index + 1, before: before[index]! } } : {}),
+  };
 }
 
 function selectMatch(
@@ -269,6 +324,7 @@ export function findProjectedThreadItems(
     }
   }
   const skills = input.skills ?? [];
+  const openReports = input.openReports && new Set(input.openReports);
   const searchable = items
     .map(({ item }) => item)
     .filter(
@@ -283,17 +339,20 @@ export function findProjectedThreadItems(
       item.type === "user_message"
         ? (answers.get(item.messageId) ?? changedCardText(item))
         : undefined;
-    const segments =
-      item.type === "subagent"
-        ? subagentSegments(item)
-        : answer
-          ? cardSegments(answer, cwd, skills)
-          : parseText(textKey(item.type, item, cwd, skills));
-    return {
-      entryId: item.type === "proposed_plan" || item.type === "subagent" ? item.id : item.messageId,
-      runId: item.runId,
-      count: countSegments(segments, input.query),
-    };
+    if (item.type === "subagent") {
+      const card = subagentSegments(item, openReports);
+      for (let i = 0; i < card.parts.length; i++) card.readPart(i);
+      return countDocument(item.id, item.runId, card.segments, input.query, card.reportStarts);
+    }
+    const segments = answer
+      ? cardSegments(answer, cwd, skills)
+      : parseText(textKey(item.type, item, cwd, skills));
+    return countDocument(
+      item.type === "proposed_plan" ? item.id : item.messageId,
+      item.runId,
+      segments,
+      input.query,
+    );
   });
   return resultForSelection(selectMatch(docs, input), docs, snapshotSequence);
 }
@@ -322,14 +381,7 @@ function resultForSelection(
     totalMatches: selected.totalMatches,
     activeIndex: selected.activeIndex,
     navigation,
-    match:
-      selected.document === null
-        ? null
-        : {
-            entryId: selected.document.entryId,
-            runId: selected.document.runId,
-            occurrence: selected.occurrence,
-          },
+    match: selected.document === null ? null : matchIn(selected.document, selected.occurrence),
   };
 }
 
@@ -396,6 +448,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         cwd: Schema.optional(Schema.String),
         skills: OrchestrationV2SearchThreadInput.fields.skills,
         subagents: Schema.Boolean,
+        openReports: OrchestrationV2SearchThreadInput.fields.openReports,
       }),
     ),
   );
@@ -548,7 +601,13 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
       const cwd = active[0].cwd ?? undefined;
       const subagents = input.subagents === true;
-      const key = yield* encodeChatKey({ threadId, cwd, skills: input.skills ?? [], subagents });
+      const key = yield* encodeChatKey({
+        threadId,
+        cwd,
+        skills: input.skills ?? [],
+        subagents,
+        ...(subagents && input.openReports?.length ? { openReports: input.openReports } : {}),
+      });
       const known = chats.get(key);
       if (known && known.sequence === (yield* readRevision(known.sourceThreadIds))) {
         const counted = known.counts.get(input.query);
@@ -650,6 +709,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         }
         const { cwd, chat } = result;
         const { messages } = chat;
+        const openReports = input.openReports && new Set(input.openReports);
         const word = input.query.match(/[a-zA-Z]{3,}/)?.[0].toLowerCase();
         const showing = Effect.fnUntraced(function* (item: FindItem) {
           if (item.segments !== undefined) return item.segments;
@@ -660,9 +720,19 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             segments = cardSegments(item.answer.texts, cwd, input.skills ?? []);
             item.answer.texts = [];
           } else if (item.type === "subagent") {
-            segments = subagentSegments(
+            const card = subagentSegments(
               yield* decodeSubagent(item.payload).pipe(Effect.mapError(readError)),
+              openReports,
             );
+            for (let i = 0; i < card.parts.length; i++) {
+              card.readPart(i);
+              if (performance.now() - sliceStartedAt > WORK_SLICE_MS) {
+                yield* Effect.yieldNow;
+                sliceStartedAt = performance.now();
+              }
+            }
+            segments = card.segments;
+            item.reportStarts = card.reportStarts;
           } else {
             const changed =
               item.type === "user_message" &&
@@ -717,11 +787,13 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             word && source.candidate && !source.candidate.letters.includes(word)
               ? []
               : (source.segments ?? (yield* showing(source)));
-          const document: FindDocument = {
-            entryId: message.entryId,
-            runId: message.runId,
-            count: countSegments(segments, input.query),
-          };
+          const document = countDocument(
+            message.entryId,
+            message.runId,
+            segments,
+            input.query,
+            source.reportStarts,
+          );
           documents.set(message, document);
           if (performance.now() - sliceStartedAt > WORK_SLICE_MS) {
             yield* Effect.yieldNow;
@@ -761,7 +833,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             snapshotSequence: sequence,
             totalMatches: 1,
             activeIndex: 0,
-            match: { entryId: document.entryId, runId: document.runId, occurrence },
+            match: matchIn(document, occurrence),
           };
           // The remainder is pulled only after the first frame has been delivered.
           return Stream.concat(Stream.succeed(first), Stream.fromEffect(finish));

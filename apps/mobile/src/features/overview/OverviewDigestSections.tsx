@@ -90,13 +90,14 @@ export function OverviewDigestSection({
 }: {
   readonly embedded?: boolean;
   readonly title: "Recently finished" | "In progress";
-  readonly rows: ReadonlyArray<OverviewScopedRow>;
+  readonly rows: ReadonlyArray<OverviewScopedRow | OverviewScopedStuckRow>;
   readonly now: number;
   readonly since: number | null;
   readonly opened: number;
   readonly namesComputers: boolean;
 }) {
   const [showAll, setShowAll] = useState(false);
+  const hidden = usePrivacyMode();
   if (!rows.length) return null;
   const limited = rows.length > OVERVIEW_FINISHED_LIMIT && !showAll;
   return (
@@ -105,20 +106,33 @@ export function OverviewDigestSection({
         {title}
       </Text>
       <View>
-        {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map((row, index) => (
-          <OverviewJob
-            key={row.environmentId + ":" + row.shell.id}
-            row={row}
-            first={index === 0}
-            working={title === "In progress"}
-            embedded={!!embedded}
-            now={now}
-            since={since}
-            opened={opened}
-            namesComputers={namesComputers}
-            readHistory={index < OVERVIEW_FINISHED_LIMIT}
-          />
-        ))}
+        {(limited ? rows.slice(0, OVERVIEW_FINISHED_LIMIT) : rows).map((row, index) => {
+          const key = row.environmentId + ":" + row.shell.id;
+          if (!hidden && "kind" in row && row.kind === "no-progress")
+            return (
+              <OverviewStuckChat
+                key={key}
+                row={row}
+                embedded={embedded}
+                first={index === 0}
+                namesComputers={namesComputers}
+              />
+            );
+          return (
+            <OverviewJob
+              key={key}
+              row={row}
+              first={index === 0}
+              working={title === "In progress"}
+              embedded={!!embedded}
+              now={now}
+              since={since}
+              opened={opened}
+              namesComputers={namesComputers}
+              readHistory={index < OVERVIEW_FINISHED_LIMIT}
+            />
+          );
+        })}
       </View>
       {limited ? (
         <Pressable
@@ -323,8 +337,10 @@ export function OverviewStuckChat({
   return (
     <View className={cn("gap-2.5 py-4", !first && "border-t border-border-subtle")}>
       <View className="flex-row gap-2">
-        {/* A quiet or stuck chat is the owner's call; a stop is only a state. */}
-        <OverviewStateMark tone={kind === "failed" ? "stopped" : "act"} lineClassName="text-sm" />
+        <OverviewStateMark
+          tone={kind === "failed" ? "stopped" : kind === "no-progress" ? "working" : "act"}
+          lineClassName="text-sm"
+        />
         <View className="min-w-0 flex-1 gap-0.5">
           <Text className="text-sm font-t3-semibold text-foreground">
             {shell.title}

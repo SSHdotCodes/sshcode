@@ -1,11 +1,6 @@
 import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts";
 import { readEnvironmentScope } from "../../state/session";
-import {
-  isAtomCommandInterrupted,
-  mapAtomCommandResult,
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
   type ProjectId,
@@ -16,6 +11,7 @@ import {
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import * as Cause from "effect/Cause";
+import * as Equal from "effect/Equal";
 import { AsyncResult } from "effect/reactivity";
 import { useRef, useState } from "react";
 
@@ -31,37 +27,68 @@ import {
 } from "../../projectScripts";
 import { useProjects } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
+import { settingSaveFailure } from "../../state/settingSaveNotice";
 import { useAtomCommand } from "../../state/use-atom-command";
-import type { NewProjectScriptInput } from "../projectScriptEditor";
+import type { NewProjectScriptInput, ProjectScriptEditorRequest } from "../projectScriptEditor";
 import { toastManager } from "../ui/toast";
 
-function reportScriptFailure(result: AtomCommandResult<unknown, unknown>) {
-  if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-    const error = squashAtomCommandFailure(result);
-    toastManager.add({
-      type: "error",
-      title: "Could not save project actions",
-      description: error instanceof Error ? error.message : "An error occurred.",
-    });
-  }
-  return mapAtomCommandResult(result, () => undefined);
+function reportScriptFailure(
+  cause: unknown,
+  computer?: string,
+  saved: readonly string[] = [],
+  shortcut = false,
+): AtomCommandResult<void, unknown> {
+  const reason = settingSaveFailure(cause);
+  const title = shortcut
+    ? reason === null
+      ? "Actions saved, shortcut not confirmed"
+      : "Actions saved, shortcut not saved"
+    : reason === null
+      ? "Action save not confirmed"
+      : saved.length > 0
+        ? "Actions saved on some computers"
+        : "Could not save project actions";
+  const description = [
+    (computer ? `${computer}: ` : "") + (reason ?? "Check before trying again."),
+    saved.length ? `Actions saved on ${saved.join(", ")}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  toastManager.add({
+    type: "error",
+    title,
+    description,
+    data: { whenNamesHidden: { description: "Check your project actions before trying again." } },
+  });
+  return AsyncResult.failure(Cause.fail(new Error(`${title}. ${description}`)));
+}
+
+interface ActionTarget {
+  environmentId: EnvironmentId;
+  label: string;
+  settings: ServerSettings;
+  keybindings: ResolvedKeybindingsConfig;
+  project?: { id: ProjectId; scripts: readonly ProjectScript[] };
+}
+
+function currentScripts({ settings, project }: ActionTarget) {
+  return project ? resolveProjectScripts(settings, project) : settings.defaultProjectScripts;
 }
 
 /**
  * Edits the action list on every target: the environment default when there is
  * no project, else that project's override entry, then saves changed shortcuts.
  */
-export function useProjectScriptSettings(
-  targets: readonly {
-    environmentId: EnvironmentId;
-    settings: ServerSettings;
-    keybindings: ResolvedKeybindingsConfig;
-    project?: { id: ProjectId; scripts: readonly ProjectScript[] };
-  }[],
-) {
+export function useProjectScriptSettings(targets: readonly ActionTarget[]) {
   const projects = useProjects();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const lastAdd = useRef<{
+    request: ProjectScriptEditorRequest;
+    id: string;
+    /** Every version sent so far: a computer can have kept any of them. */
+    sent: readonly ProjectScript[];
+  } | null>(null);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, "project actions update");
   const upsertKeybinding = useAtomCommand(
     serverEnvironment.upsertKeybinding,
@@ -88,23 +115,19 @@ export function useProjectScriptSettings(
       )
     ) {
       return reportScriptFailure(
-        AsyncResult.failure(
-          Cause.fail(
-            new EnvironmentAuthorizationError({
-              requiredScope: AuthSettingsWriteScope,
-              message: "This connection cannot change this computer's settings.",
-            }),
-          ),
-        ),
+        new EnvironmentAuthorizationError({
+          requiredScope: AuthSettingsWriteScope,
+          message: "This connection cannot change this computer's settings.",
+        }),
       );
     }
     savingRef.current = true;
     setSaving(true);
     try {
-      for (const { environmentId, settings, keybindings, project } of targets) {
-        const current = project
-          ? resolveProjectScripts(settings, project)
-          : settings.defaultProjectScripts;
+      const saved: string[] = [];
+      for (const target of targets) {
+        const { environmentId, settings, keybindings, project } = target;
+        const current = currentScripts(target);
         const nextScripts = transform(current);
         const effectiveScripts = nextScripts ?? settings.defaultProjectScripts;
         const result = await updateSettings({
@@ -128,7 +151,9 @@ export function useProjectScriptSettings(
               : { defaultProjectScripts: nextScripts ?? [] },
           },
         });
-        if (result._tag === "Failure") return reportScriptFailure(result);
+        if (result._tag === "Failure")
+          return reportScriptFailure(result.cause, target.label, saved);
+        saved.push(target.label);
         // Editing one action omits an untouched shortcut. Clearing it sends null.
         if (scriptId !== undefined && keybinding === undefined) continue;
         const changedIds = scriptId
@@ -168,7 +193,8 @@ export function useProjectScriptSettings(
             : previous && !retainedElsewhere
               ? await removeKeybinding({ environmentId, input: previous })
               : null;
-          if (bindingResult?._tag === "Failure") return reportScriptFailure(bindingResult);
+          if (bindingResult?._tag === "Failure")
+            return reportScriptFailure(bindingResult.cause, target.label, saved, true);
         }
       }
       return AsyncResult.success(undefined);
@@ -178,7 +204,20 @@ export function useProjectScriptSettings(
     }
   }
 
-  function submit(scriptId: string | null, input: NewProjectScriptInput) {
+  async function submit(
+    scriptId: string | null,
+    input: NewProjectScriptInput,
+    request?: ProjectScriptEditorRequest | null,
+  ) {
+    // Check every computer before transferring a setup or settle role from another action.
+    if (
+      scriptId !== null &&
+      targets.some((target) => !currentScripts(target).some((script) => script.id === scriptId))
+    ) {
+      return reportScriptFailure(
+        new Error("This action is gone. Check the project actions and try again."),
+      );
+    }
     const existingIds = [
       ...projects.flatMap((project) => project.scripts.map((script) => script.id)),
       ...targets.flatMap(({ settings, project }) =>
@@ -191,18 +230,40 @@ export function useProjectScriptSettings(
         ].map((script) => script.id),
       ),
     ];
-    const id = scriptId ?? nextProjectScriptId(input.name, existingIds);
+    // A shortcut or a later computer can fail after the action was already saved.
+    // Retry that same Add, without taking over an action another window has changed.
+    const retry = request && lastAdd.current?.request === request ? lastAdd.current : null;
+    const id = scriptId ?? retry?.id ?? nextProjectScriptId(input.name, existingIds);
     const next = buildProjectScript(id, input);
-    return persist(
+    if (
+      retry &&
+      targets.some((target) =>
+        currentScripts(target).some(
+          (script) =>
+            script.id === id &&
+            !Equal.equals(script, next) &&
+            !retry.sent.some((sent) => Equal.equals(script, sent)),
+        ),
+      )
+    ) {
+      return reportScriptFailure(new Error("This action changed. Reopen it before saving."));
+    }
+    if (scriptId === null && request && !savingRef.current)
+      lastAdd.current = { request, id, sent: [...(retry?.sent ?? []), next] };
+    const result = await persist(
       (current) => {
         const updated = current.map((script) =>
           script.id === id ? next : releaseClaimedRoles(script, input),
         );
-        return scriptId === null ? [...updated, next] : updated;
+        return scriptId === null && !current.some((script) => script.id === id)
+          ? [...updated, next]
+          : updated;
       },
       id,
       input.keybinding,
     );
+    if (result._tag === "Success") lastAdd.current = null;
+    return result;
   }
 
   return { saving, persist, submit };

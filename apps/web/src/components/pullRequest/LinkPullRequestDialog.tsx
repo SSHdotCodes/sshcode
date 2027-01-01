@@ -111,6 +111,7 @@ function LinkPullRequestDialog({
   );
 
   const submit = useCallback(async () => {
+    if (pending) return;
     setDirty(true);
     if (resolved === null || "error" in resolved) return;
     setSubmitError(null);
@@ -124,7 +125,7 @@ function LinkPullRequestDialog({
       setPending(false);
     }
     onOpenChange(false);
-  }, [linking, onOpenChange, resolved, threadRef]);
+  }, [linking, onOpenChange, pending, resolved, threadRef]);
 
   const validation = !dirty
     ? null
@@ -151,14 +152,16 @@ function LinkPullRequestDialog({
             ref={inputRef}
             placeholder="Pull request URL or #42"
             value={reference}
+            readOnly={pending}
             onChange={(event) => {
               setDirty(true);
               setReference(event.target.value);
             }}
             onKeyDown={(event) => {
-              if (event.key !== "Enter") return;
+              if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
               event.preventDefault();
-              void submit();
+              if (!event.repeat) void submit();
             }}
           />
           {resolved !== null && "link" in resolved ? (

@@ -78,6 +78,7 @@ const MUST_COMPILE: ReadonlyArray<readonly [file: string, functions: ReadonlyArr
   ["components/bots/BotChat.tsx", ["BotChatHeader", "BotInfoPanel"]],
   ["components/chat/useChatTranscript.ts", ["useChatTranscript", "useChatHasMedia"]],
   ["components/chat/useBranchMismatchBanner.ts", ["useBranchMismatchBanner"]],
+  ["components/settings/ProviderModelsSection.tsx", ["ProviderModelsSection"]],
   ["components/chat/useLocalDispatchState.ts", ["useLocalDispatchState"]],
   // ChatView itself (~13k lines in one function) OOMs Babel's 4 GB V8 heap if its BuildHIR
   // try/finally blockers are removed without splitting; keep all its inner hooks/components covered.

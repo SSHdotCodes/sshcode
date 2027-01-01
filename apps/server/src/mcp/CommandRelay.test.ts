@@ -53,6 +53,7 @@ const extra = fs.existsSync(home + "/extra");
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 let asking;
 let gate;
+let cancelled;
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { id, method, params, result } = JSON.parse(line);
   if (method === "initialize") {
@@ -64,7 +65,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       send({ id, error: { code: -32001, message: "rejected ghp_1234567890abcdef1234567890abcdef1234" } });
       continue;
     }
-    const reply = () => send({ id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: "fake", version: "1" }, capabilities: { tools: { listChanged: true } } } });
+    const reply = () => send({ id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: "fake", version: "1" }, capabilities: { tools: { listChanged: true }, ...(mode === "paused" ? { prompts: {} } : {}) } } });
     if (mode.startsWith("hold-init:")) {
       gate = net.connect(Number(mode.split(":")[1]), "127.0.0.1");
       gate.once("end", reply);
@@ -72,6 +73,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   }
   else if (method === "notifications/initialized" && mode === "talks")
     setTimeout(() => send({ method: "notifications/fake/news", params: { text: "hello" } }), 20);
+  else if (mode === "paused" && method === "tools/call" && params.name === "resume") {
+    send({ id: asking, result: { content: [{ type: "text", text: "done" }] } });
+    send({ id, result: {} });
+    asking = undefined;
+  }
+  else if (mode === "paused" && (method === "tools/call" || (asking && method?.endsWith("/list")))) {
+    if (method === "tools/call") asking = id;
+    send({ method: "notifications/progress", params: { progressToken: params._meta.progressToken, progress: 1 } });
+  }
+  else if (mode === "silent-list" && method === "notifications/cancelled")
+    cancelled = params.requestId;
+  else if (mode === "silent-list" && method === "tools/list" && !cancelled)
+    send({ method: "notifications/progress", params: { progress: 1 } });
+  else if (mode === "silent-list" && method === "tools/call")
+    send({ id, result: { content: [{ type: "text", text: String(cancelled) }] } });
   else if (method === "tools/list")
     send({ id, result: { tools: [{ name: "echo", inputSchema: { type: "object" } }, ...(extra ? [{ name: "new", inputSchema: { type: "object" } }] : [])] } });
   else if (method === "tools/call" && params.name === "ask") {
@@ -340,6 +356,72 @@ describe("CommandRelay", () => {
           "stopped",
         );
         expect(text(yield* Effect.promise(() => client.call("echo")))).toContain("chat-two");
+      }),
+    ),
+  );
+
+  it.effect("a silent server can finish its tool while both lists remember their timeout", () =>
+    run(
+      Effect.gen(function* () {
+        const { chat, command, starts } = yield* setup;
+        const [address] = yield* chat("chat-silent", { sample: command("paused") });
+        const client = yield* Effect.promise(() => agent(address!));
+        const start = (method: string) => {
+          const progress = Promise.withResolvers<void>();
+          const reply = client.ask(
+            method,
+            {
+              name: "pause",
+              _meta: { progressToken: method },
+            },
+            () => progress.resolve(),
+          );
+          return { reply, progress: progress.promise };
+        };
+        const call = start("tools/call");
+        yield* Effect.promise(() => call.progress);
+        const methods = ["tools/list", "prompts/list"];
+        const lists = methods.map(start);
+        yield* Effect.promise(() => Promise.all(lists.map((list) => list.progress)));
+        yield* TestClock.adjust("60 seconds");
+        for (const list of lists)
+          expect((yield* Effect.promise(() => list.reply))?.error?.message).toContain("60 seconds");
+        for (const method of methods) {
+          const retry = start(method);
+          // A request reaching the still-silent process gives progress instead of an error.
+          const answer = yield* Effect.promise(() =>
+            Promise.race([retry.reply, retry.progress.then(() => undefined)]),
+          );
+          expect(answer?.error?.message ?? "sent again").toContain("60 seconds");
+        }
+        yield* Effect.promise(() => client.call("resume"));
+        expect(text(yield* Effect.promise(() => call.reply))).toBe("done");
+        expect(yield* Effect.promise(() => client.tools())).toEqual(["echo"]);
+        expect(yield* starts).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect("cancels silent discovery while leaving other tools and the next list usable", () =>
+    run(
+      Effect.gen(function* () {
+        const { chat, command, relay, starts } = yield* setup;
+        const [address] = yield* chat("chat-list", { sample: command("silent-list") });
+        const client = yield* Effect.promise(() => agent(address!));
+        const started = Promise.withResolvers<void>();
+        const reading = client.ask("tools/list", {}, () => started.resolve());
+        yield* Effect.promise(() => started.promise);
+        yield* TestClock.adjust("60 seconds");
+        const timeout = (yield* Effect.promise(() => reading))?.error?.message;
+        expect(timeout).toContain("60 seconds");
+        expect((yield* Effect.promise(() => client.ask("tools/list")))?.error?.message).toBe(
+          timeout,
+        );
+        // The command reports the id that was cancelled, in stdin order.
+        expect(text(yield* Effect.promise(() => client.call("echo")))).toBe("2");
+        expect(yield* Effect.promise(() => client.tools())).toEqual(["echo"]);
+        expect(yield* starts).toBe(1);
+        yield* relay.close("chat-list");
       }),
     ),
   );

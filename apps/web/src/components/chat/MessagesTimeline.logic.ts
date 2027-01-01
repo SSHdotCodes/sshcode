@@ -1,4 +1,5 @@
 import { privacyLabel } from "@t3tools/client-runtime/privacy";
+import { webSearchPatternHref } from "./externalLinkContextMenu";
 import { formatWorkDuration } from "@t3tools/shared/orchestrationTiming";
 import { selectSteerReasoningReplies, type SteerReasoningReply } from "@t3tools/shared/casualVoice";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
@@ -306,7 +307,7 @@ function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefin
   );
 }
 
-/** Change only the generated filename, keeping e.g. "Read" and "+2 more". */
+/** Mask the target of an activity, keeping its verb and count. */
 export function privateWorkFileLabel(
   hidden: boolean,
   entry: WorkLogEntry,
@@ -314,7 +315,24 @@ export function privateWorkFileLabel(
   workspaceRoot: string | undefined,
 ) {
   if (!hidden || entry.questionAnswer || entry.command) return label;
-  const item = entry.projectedItem?.item;
+  const item = entry.projectedItem?.item ?? entry.structuredPayload;
+  if (
+    item?.type === "dynamic_tool" &&
+    resolveT3McpToolDefinition(item.toolName)?.summaryAction === "x-post-read"
+  ) {
+    const { input } = item;
+    const url = input !== null && typeof input === "object" && "url" in input ? input.url : null;
+    if (typeof url === "string" && url) {
+      return label.replace(url, privacyLabel(true, "Site", url, url));
+    }
+  }
+  if (item?.type === "web_search" && item.patterns) {
+    // A page can be both the target of a search and part of its live heading.
+    const pages = item.patterns.filter(webSearchPatternHref).sort((a, b) => b.length - a.length);
+    for (const page of pages)
+      label = label.replaceAll(page, privacyLabel(true, "Site", page, page));
+    return label;
+  }
   if (item?.type === "notification")
     return item.source.kind === "monitor"
       ? privateMonitorSummary(item)
@@ -366,7 +384,12 @@ export function workEntryDisplayLabel(entry: WorkLogEntry, workspaceRoot: string
   }
   const toolPresentation = resolveWorkEntryToolPresentation(entry);
   if (toolPresentation) return toolPresentation.displayName;
-  if (entry.command?.trim()) return commandDisplayText(entry.command);
+  if (entry.command?.trim()) {
+    const command = commandDisplayText(entry.command);
+    if (entry.toolLifecycleStatus === "declined") return `Declined ${command}`;
+    if (entry.toolLifecycleStatus === "stopped") return `Stopped ${command}`;
+    return command;
+  }
   const commandless = commandlessCommandLabel(entry);
   if (commandless !== null) return commandless;
   const action = toolGroupAction(entry);

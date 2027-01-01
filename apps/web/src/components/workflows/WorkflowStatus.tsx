@@ -8,6 +8,7 @@ import type {
   WorkflowRunAgent,
   WorkflowRunStatus,
 } from "@t3tools/contracts";
+import { isWorkflowIncomplete } from "@t3tools/client-runtime/workflow-run";
 import { memo } from "react";
 
 import { cn } from "../../lib/utils";
@@ -26,13 +27,7 @@ import {
   SKETCH_SMALL_SCALE,
   wrapPreviewText,
 } from "@t3tools/shared/workflowSketch";
-import {
-  agentTitle,
-  countCapacity,
-  firstLine,
-  isWorkflowIncomplete,
-  RUN_STATUS_LABEL,
-} from "./workflowGraph";
+import { agentTitle, countCapacity, firstLine, RUN_STATUS_LABEL } from "./workflowGraph";
 import type { ModelDescription } from "./workflowModels";
 import styles from "./workflows.module.css";
 

@@ -1,3 +1,8 @@
+import {
+  connectionWorkLabel,
+  connectionWorkStatus,
+  type EnvironmentConnectionPhase,
+} from "@t3tools/client-runtime/connection";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -11,6 +16,7 @@ import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { useThreadShell } from "../../state/entities";
+import { useEnvironment } from "../../state/environments";
 import { RelativeTimeLabel } from "../RelativeTimeLabel";
 import { AgentElapsed } from "./AgentElapsed";
 
@@ -26,6 +32,7 @@ interface SubagentChatStateLabel {
 /** What a subagent's own chat says about it in the header, in the words its card uses. */
 export function subagentChatState(
   shell: Pick<EnvironmentThreadShell, "latestRun" | "runtime" | "source">,
+  phase?: EnvironmentConnectionPhase,
 ): SubagentChatStateLabel | null {
   const needs = subagentNeedsYou(shell.source);
   if (needs !== null)
@@ -34,28 +41,31 @@ export function subagentChatState(
     return { label: SUBAGENT_WAITS_ON_LEAD, tone: "plain", since: null, at: null };
   const run = shell.latestRun;
   if (run === null) return null;
+  const recovery = shell.source.limitRecovery;
+  if (recovery?.autoResume && recovery.delegated && recovery.runId === run.runId)
+    return { label: "Paused", tone: "plain", since: null, at: null };
   const since = run.startedAt ?? run.requestedAt;
-  if (!isTerminalRunStatus(run.status)) {
-    return run.status === "running"
-      ? { label: "Running", tone: "working", since, at: null }
-      : {
-          label: run.status === "waiting" ? "Waiting" : "Starting",
-          tone: "plain",
-          since,
-          at: null,
-        };
-  }
+  const work = (
+    label: "Running" | "Waiting" | "Starting",
+    started = since,
+  ): SubagentChatStateLabel => {
+    const away = connectionWorkStatus(phase);
+    return away === null
+      ? { label, tone: label === "Running" ? "working" : "plain", since: started, at: null }
+      : { label: connectionWorkLabel(away), tone: "plain", since: null, at: null };
+  };
+  if (!isTerminalRunStatus(run.status))
+    return work(
+      run.status === "running" ? "Running" : run.status === "waiting" ? "Waiting" : "Starting",
+    );
   // Its turn ended, and a command or subagent of its own still runs.
   if (shell.runtime?.waitingOnBackgroundWork || shell.runtime?.status === "idle")
-    return {
-      label: "Waiting",
-      tone: "plain",
-      since: shell.source.backgroundWaitStartedAt ?? shell.runtime.activityStartedAt ?? since,
-      at: null,
-    };
+    return work(
+      "Waiting",
+      shell.source.backgroundWaitStartedAt ?? shell.runtime.activityStartedAt ?? since,
+    );
   // Its turn failed and is about to be tried again by itself.
-  if (run.status === "failed" && shell.runtime?.retryAt !== undefined)
-    return { label: "Running", tone: "working", since, at: null };
+  if (run.status === "failed" && shell.runtime?.retryAt !== undefined) return work("Running");
   return run.status === "failed"
     ? { label: "Failed", tone: "failed", since: null, at: run.completedAt }
     : {
@@ -72,7 +82,8 @@ export function SubagentChatState(props: {
   readonly threadId: ThreadId;
 }) {
   const shell = useThreadShell(scopeThreadRef(props.environmentId, props.threadId));
-  const state = shell === null ? null : subagentChatState(shell);
+  const phase = useEnvironment(props.environmentId)?.connection.phase;
+  const state = shell === null ? null : subagentChatState(shell, phase);
   // The shell changes with every step; the words beside the title rarely do.
   return state === null ? null : <SubagentChatStateText {...state} />;
 }

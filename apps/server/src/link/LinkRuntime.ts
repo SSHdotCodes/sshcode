@@ -133,7 +133,7 @@ export interface LinkMessageSeam {
   readonly onOutboxDropped?: (
     linkId: string,
     droppedCount: number,
-    reason: "expired",
+    reason: "expired" | "ended",
   ) => Effect.Effect<void>;
   readonly onFacts?: (
     linkId: string,
@@ -583,9 +583,12 @@ export const makeLinkRuntime = (
         const nowMs = yield* Clock.currentTimeMillis;
         // Ended before the socket closes, so whoever sees the close (or ends it again) finds it
         // ended, and the host revokes the invitation first (M1).
-        const updated = yield* mutateLink(linkId, (existing) =>
-          compactEndedLink(existing, reason, nowMs),
-        ).pipe(
+        // Acknowledgments may have arrived while we were revoking the credential.
+        let dropped = 0;
+        const updated = yield* mutateLink(linkId, (existing) => {
+          dropped = existing.outbox.length;
+          return compactEndedLink(existing, reason, nowMs);
+        }).pipe(
           Effect.catchCause(() =>
             Effect.sync(() => {
               const kept = linksCache.get(linkId);
@@ -612,6 +615,12 @@ export const makeLinkRuntime = (
         if (endingHandle) {
           yield* endingHandle
             .close(opts.closeCode ?? 1000, "Link ended")
+            .pipe(Effect.catchCause(() => Effect.void));
+        }
+        // Whoever wrote them was told that they go out by themselves.
+        if (updated && dropped > 0 && options.messageSeam.onOutboxDropped) {
+          yield* options.messageSeam
+            .onOutboxDropped(linkId, dropped, "ended")
             .pipe(Effect.catchCause(() => Effect.void));
         }
         if (updated && options.messageSeam.onLinkEnded) {
@@ -1705,16 +1714,25 @@ export const makeLinkRuntime = (
           // until delivered or 401 or 7 days elapse, then delete credential.
           yield* failPendingFileOps(linkId);
           const nowMs = yield* Clock.currentTimeMillis;
-          yield* mutateLink(linkId, (existing) => ({
-            ...existing,
-            state: "unlinking" as const,
-            endedReason: "local-unlinked" as const,
-            outbox: [],
-            pendingUnlink: {
-              ...(reason !== undefined ? { reason } : {}),
-              queuedAt: nowMs,
-            },
-          })).pipe(Effect.ignore);
+          let dropped = 0;
+          const updated = yield* mutateLink(linkId, (existing) => {
+            dropped = existing.outbox.length;
+            return {
+              ...existing,
+              state: "unlinking",
+              endedReason: "local-unlinked",
+              outbox: [],
+              pendingUnlink: {
+                ...(reason !== undefined ? { reason } : {}),
+                queuedAt: nowMs,
+              },
+            };
+          }).pipe(Effect.orElseSucceed(() => undefined));
+          if (updated && dropped > 0 && options.messageSeam.onOutboxDropped) {
+            yield* options.messageSeam
+              .onOutboxDropped(linkId, dropped, "ended")
+              .pipe(Effect.catchCause(() => Effect.void));
+          }
           if (options.messageSeam.onLinkEnded) {
             yield* options.messageSeam
               .onLinkEnded(linkId, "local-unlinked")

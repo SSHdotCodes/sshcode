@@ -11,6 +11,7 @@ import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { cn } from "../../lib/utils";
 import { displayLabelsAtom } from "../../state/environmentLabels";
 import { environmentSummaries, useConnectionIssue } from "../../state/presentation";
+import { useTodayStartMs } from "../../hooks/useNowMinute";
 import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import { serverEnvironment } from "../../state/server";
 import { computerRecovery } from "../chat/EnvironmentRecovery";
@@ -54,6 +55,7 @@ function ConnectionLink({ unavailable }: { unavailable: readonly Unavailable[] }
   const labels = useAtomValue(displayLabelsAtom);
   const primaryId = useAtomValue(primaryEnvironmentIdAtom);
   const issue = useConnectionIssue(id);
+  const today = useTodayStartMs(!!issue);
   const names = unavailable.map(({ id }) =>
     privateLabel("Computer", id, labels.get(id) ?? "Computer"),
   );
@@ -75,7 +77,7 @@ function ConnectionLink({ unavailable }: { unavailable: readonly Unavailable[] }
   const note = multiple
     ? names.join(", ")
     : issue
-      ? `Since ${formatConnectionTime(issue.since)}`
+      ? `Since ${formatConnectionTime(issue.since, today)}`
       : "Saved chats";
   return (
     <Tooltip>

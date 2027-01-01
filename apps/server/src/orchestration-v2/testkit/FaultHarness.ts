@@ -1685,6 +1685,8 @@ const layerServer = (
       Layer.mergeAll(
         RuntimeLayer.layer,
         RuntimeLayer.layerEventSink,
+        // Socket tests must subscribe to the same publisher as the event sink.
+        RuntimeLayer.layerEventInfrastructure,
         ProjectionStore.layer,
         EffectOutbox.layer,
       ),
@@ -1833,9 +1835,10 @@ let databases = 0;
 
 /** Starts the server, as `serverRuntimeStartup` does: recovery, delegated tasks, worker, queues. */
 export const bootServer = Effect.fnUntraced(function* (options: BootOptions) {
-  const path = NodePath.join(options.folder, `db-${databases++}.sqlite`);
   const workspace = NodePath.join(options.folder, "workspace");
   NodeFS.mkdirSync(workspace, { recursive: true });
+  // SQLite reports the resolved path to the fault tap, even when TMPDIR is a symlink.
+  const path = NodePath.join(NodeFS.realpathSync(options.folder), `db-${databases++}.sqlite`);
   // A real date: many rules compare against the age of a chat.
   if (options.from === undefined) yield* TestClock.setTime(Date.parse("2026-12-01T12:00:00.000Z"));
   if (options.from === undefined) NodeFS.writeFileSync(path, yield* migratedTemplate);

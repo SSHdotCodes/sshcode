@@ -11,7 +11,9 @@ import {
 } from "@t3tools/contracts";
 import { ServerProviderUpdateError } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -19,9 +21,12 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -30,6 +35,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
@@ -303,15 +310,45 @@ describe("providerMaintenanceRunner", () => {
         ...base,
         phase: "failed",
         sourceRefused: true,
-        reason: "Steering patch 0001-steer.patch no longer applies (git exited with code 1).",
+        reason: "SSHCode's steering patch doesn't fit this release yet (session.ts changed).",
       },
       "Example",
     );
     assert.strictEqual(
       explained.message,
-      "Couldn't install Example 1.1.0: Steering patch 0001-steer.patch no longer applies (git exited with code 1). Kept 1.0.0.",
+      "Couldn't install Example 1.1.0: SSHCode's steering patch doesn't fit this release yet (session.ts changed). Kept 1.0.0.",
     );
   });
+  it("says what happens next, which depends on whether updates are automatic", () => {
+    const failed = {
+      at: "2026-12-17T15:30:00.000Z",
+      id: "receipt",
+      before: "old",
+      after: "new",
+      from: "1.0.0",
+      to: "1.1.0",
+      phase: "failed",
+      reason: "Could not reach the npm registry.",
+    } as const;
+    const say = (record: Parameters<typeof ProviderMaintenanceRunner.checkedState>[0]) => [
+      ProviderMaintenanceRunner.checkedState(record, "Example", true).message,
+      ProviderMaintenanceRunner.checkedState(record, "Example").message,
+    ];
+    assert.deepStrictEqual(say({ ...failed, retryFetch: true }), [
+      "Couldn't install Example 1.1.0: Could not reach the npm registry. Kept 1.0.0. SSHCode tries again by itself.",
+      "Couldn't install Example 1.1.0: Could not reach the npm registry. Kept 1.0.0.",
+    ]);
+    assert.deepStrictEqual(say({ ...failed, reason: "It refused to start: too old" }), [
+      "Couldn't install Example 1.1.0: It refused to start: too old. Kept 1.0.0 until the next version.",
+      "Couldn't install Example 1.1.0: It refused to start: too old. Kept 1.0.0.",
+    ]);
+    const slow = "it took too long and is tried again later";
+    assert.deepStrictEqual(say({ ...failed, retryFetch: true, reason: slow }), [
+      "Couldn't install Example 1.1.0: it took too long and is tried again later. Kept 1.0.0.",
+      "Couldn't install Example 1.1.0: it took too long. Kept 1.0.0.",
+    ]);
+  });
+
   it.effect("runs the allowlisted provider update command and records success", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
     return Effect.gen(function* () {
@@ -872,6 +909,12 @@ describe("providerMaintenanceRunner", () => {
         assert.deepStrictEqual(calls, []);
         assert.strictEqual(result.providers[0]?.updateState?.status, status);
         assert.strictEqual(result.providers[0]?.updateState?.message, message);
+        // An up-to-date replacement cannot satisfy an Undo of the previous installation.
+        const undo = yield* updater.updateProvider({
+          provider: CODEX_DRIVER,
+          undoId: "old-receipt",
+        });
+        assert.strictEqual(undo.providers[0]?.updateState?.status, "failed");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -1919,8 +1962,21 @@ it.effect("updating one of two accounts on the same program settles both", () =>
       concurrency: "unbounded",
     });
     assert.deepStrictEqual([first?.status, second?.status], ["succeeded", "succeeded"]);
-    // A replacement by hand at the same version is no longer the verified installation.
     assert.ok(first?.undoId && second?.undoId);
+    const undone = yield* runner.updateProvider({
+      provider: CODEX_DRIVER,
+      instanceId: other,
+      undoId: second.undoId,
+    });
+    assert.strictEqual(yield* fs.readFileString(entry), "0.0.0");
+    assert.deepStrictEqual(
+      undone.providers.map((p) => p.updateState?.undoId),
+      [undefined, undefined],
+    );
+    // Repeat the update before testing a replacement by hand.
+    yield* update(CODEX_INSTANCE_ID);
+    yield* update(other);
+    // A replacement by hand at the same version is no longer the verified installation.
     yield* fs.remove(entry);
     yield* fs.writeFileString(entry, "0.0.1");
     yield* ProviderMaintenanceRunner.checkInstalledHarnesses(shared, runner, {
@@ -1956,6 +2012,179 @@ it.effect("updating one of two accounts on the same program settles both", () =>
       }),
     ]),
   ),
+);
+
+/** Two accounts on one program whose download goes wrong until `download` says otherwise. */
+const unreachableRelease = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const other = ProviderInstanceId.make("codex_second");
+  const mine = { ...baseProvider, displayName: "Codex", automaticUpdates: true };
+  const { registry, updateStatesRef } = yield* makeRegistry([mine, { ...mine, instanceId: other }]);
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "runner-offline-" }));
+  const entry = path.join(root, "tool");
+  yield* fs.writeFileString(entry, "0.0.0");
+  const downloads: string[] = [];
+  const trouble = { error: new Error("Could not reach the npm registry.") };
+  const installation: ProviderInstallation = {
+    key: "offline",
+    root: path.join(root, "releases"),
+    entry,
+    stage: async (_folder, version) => {
+      downloads.push(version);
+      throw trouble.error;
+    },
+    check: async () => {},
+  };
+  const caps = lifecycleFor(CODEX_DRIVER);
+  const shared: ProviderRegistry.ProviderRegistry["Service"] = {
+    ...registry,
+    getProviderMaintenanceCapabilitiesForInstance: () =>
+      Effect.succeed({
+        ...caps,
+        installedVersion: "0.0.0",
+        latestVersion: "0.0.1",
+        update: { ...caps.update!, allowDuringUse: true, installation },
+      }),
+  };
+  const record = path.join(installation.root, "offline.json");
+  return {
+    other,
+    updateStatesRef,
+    record,
+    downloads,
+    trouble,
+    shared,
+    /** As if the last try was that long ago. */
+    age: (minutes: number) =>
+      fs.readFileString(record).pipe(
+        Effect.flatMap((text) => {
+          const saved = JSON.parse(text);
+          const at = DateTime.formatIso(
+            DateTime.subtract(DateTime.makeUnsafe(saved.at), { minutes }),
+          );
+          return fs.writeFileString(record, JSON.stringify({ ...saved, at }), { mode: 0o600 });
+        }),
+      ),
+    told: registry.getProviders.pipe(
+      Effect.map((providers) => providers.map(({ updateState }) => updateState?.message)),
+    ),
+  };
+});
+const layerOffline = Layer.mergeAll(
+  NodeServices.layer,
+  layerNonWindowsPlatform,
+  ProviderLatestVersions.layer,
+  layerLatestVersionHttpClient("0.0.1"),
+).pipe(
+  Layer.merge(
+    layerMockSpawner(() => {
+      throw new Error("unexpected command");
+    }),
+  ),
+);
+
+it.effect("a manual check with an offline publisher does not claim there is no update", () =>
+  Effect.gen(function* () {
+    const { shared, downloads } = yield* unreachableRelease();
+    const runner = yield* makeTestRunner({
+      ...shared,
+      getProviderMaintenanceCapabilitiesForInstance: (...args) =>
+        shared
+          .getProviderMaintenanceCapabilitiesForInstance(...args)
+          .pipe(Effect.map((caps) => ({ ...caps, latestVersion: null }))),
+    });
+    const { providers } = yield* runner.updateProvider(CODEX_DRIVER);
+    assert.strictEqual(providers[0]?.updateState?.status, "failed");
+    assert.include(providers[0]?.updateState?.message ?? "", "check the latest");
+    assert.deepStrictEqual(downloads, []);
+  }).pipe(Effect.scoped, Effect.provide(layerOffline)),
+);
+
+it.effect("an unreadable receipt tells the owner once and the warning clears after repair", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { shared, record, updateStatesRef, told, downloads } = yield* unreachableRelease();
+    const runner = yield* makeTestRunner(shared);
+    const pass = ProviderMaintenanceRunner.checkInstalledHarnesses(shared, runner, {
+      enabled: Effect.succeed(true),
+      automatic: Effect.succeed(true),
+    });
+    yield* pass;
+    const saved = yield* fs.readFileString(record);
+    yield* fs.writeFileString(record, "{");
+    yield* pass;
+    const first = yield* Ref.get(updateStatesRef);
+    assert.include((yield* told)[0] ?? "", "update record");
+    yield* pass;
+    assert.strictEqual((yield* Ref.get(updateStatesRef)).length, first.length);
+    assert.deepStrictEqual(downloads, ["0.0.1"]);
+    assert.strictEqual(yield* fs.readFileString(record), "{");
+    yield* fs.writeFileString(record, saved);
+    yield* pass;
+    assert.deepStrictEqual(yield* told, [undefined, undefined]);
+  }).pipe(Effect.scoped, Effect.provide(layerOffline)),
+);
+
+it.effect("shows a permissions failure on the first automatic download", () =>
+  Effect.gen(function* () {
+    const { shared, trouble, told } = yield* unreachableRelease();
+    trouble.error = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const runner = yield* makeTestRunner(shared);
+    yield* ProviderMaintenanceRunner.checkInstalledHarnesses(shared, runner, {
+      enabled: Effect.succeed(true),
+      automatic: Effect.succeed(true),
+    });
+    assert.include((yield* told)[0] ?? "", "permission");
+  }).pipe(Effect.scoped, Effect.provide(layerOffline)),
+);
+
+it.effect("an automatic update that heals by itself is told only once it failed again", () =>
+  Effect.gen(function* () {
+    const { shared, downloads, trouble, age, told } = yield* unreachableRelease();
+    const pass = Effect.gen(function* () {
+      // A new runner each time: what was told does not depend on one server's memory.
+      const runner = yield* makeTestRunner(shared);
+      yield* ProviderMaintenanceRunner.checkInstalledHarnesses(shared, runner, {
+        enabled: Effect.succeed(true),
+        automatic: Effect.succeed(true),
+      });
+    });
+    yield* pass;
+    yield* pass;
+    assert.deepStrictEqual(downloads, ["0.0.1"]);
+    assert.deepStrictEqual(yield* told, [undefined, undefined]);
+    yield* age(31);
+    yield* pass;
+    assert.deepStrictEqual(downloads, ["0.0.1", "0.0.1"]);
+    assert.include((yield* told)[0] ?? "", "SSHCode tries again by itself.");
+
+    // A full disk does not heal without the owner.
+    yield* age(24 * 60 + 1);
+    trouble.error = Object.assign(new Error("write"), { code: "ENOSPC" });
+    yield* pass;
+    assert.include((yield* told)[0] ?? "", "Free some space");
+  }).pipe(Effect.scoped, Effect.provide(layerOffline)),
+);
+
+it.effect(
+  "a release that fails for one account is not tried again for the next on that program",
+  () =>
+    Effect.gen(function* () {
+      const { shared, downloads, told, other } = yield* unreachableRelease();
+      const runner = yield* makeTestRunner(shared);
+      const update = (instanceId: ProviderInstanceId) =>
+        runner.updateProvider({ provider: CODEX_DRIVER, instanceId });
+      // "Update all" sends both at once.
+      yield* Effect.all([update(CODEX_INSTANCE_ID), update(other)], { concurrency: "unbounded" });
+      assert.deepStrictEqual(downloads, ["0.0.1"]);
+      const [first, second] = yield* told;
+      assert.include(first ?? "", "Could not reach the npm registry");
+      assert.strictEqual(second, first);
+      // Asked for afterwards, it is a new try.
+      yield* update(other);
+      assert.deepStrictEqual(downloads, ["0.0.1", "0.0.1"]);
+    }).pipe(Effect.scoped, Effect.provide(layerOffline)),
 );
 
 it.effect.each([{ latestVersion: null }, { latestVersion: "0.0.1" }, { latestVersion: "0.0.2" }])(
@@ -2191,6 +2420,138 @@ it.effect("defers an automatic update without failing when staging reports busy"
       layerMockSpawner(() => {
         throw new Error("unexpected command");
       }),
+    ]),
+  ),
+);
+
+it.effect.each([true, false])(
+  "the Mac app checks for new releases only when enabled (%s) and never starts an install",
+  (enabled) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "runner-releases-" });
+      const config = yield* ServerConfig.ServerConfig.pipe(
+        Effect.provide(ServerConfig.layerTest(home, home)),
+      );
+      const { registry } = yield* makeRegistry();
+      const caps = lifecycleFor(CODEX_DRIVER);
+      const releases: Array<string | null> = [];
+      const checked = yield* Queue.unbounded<void>();
+      const awaitCheck = Queue.take(checked).pipe(Effect.timeout("5 seconds"), TestClock.withLive);
+      let attempts = 0;
+      yield* ProviderMaintenanceRunner.startProviderUpdateChecks({
+        updateProvider: () =>
+          Effect.sync(() => {
+            attempts++;
+            return { providers: [baseProvider] };
+          }),
+      }).pipe(
+        Effect.provideService(ProviderRegistry.ProviderRegistry, {
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () =>
+            Effect.succeed({
+              ...caps,
+              installedVersion: "0.0.0",
+              latestVersion: "0.0.1",
+              update: {
+                ...caps.update!,
+                installation: {
+                  key: "stub",
+                  root: home,
+                  entry: home + "/unused",
+                  check: async () => {},
+                },
+              },
+            }),
+          refreshModelMetadata: Queue.offer(checked, undefined).pipe(Effect.asVoid),
+          noteRelease: (_id, _source, latest) =>
+            Effect.sync(() => {
+              releases.push(latest);
+            }),
+        }),
+        Effect.provideService(ServerConfig.ServerConfig, { ...config, mode: "desktop" }),
+        Effect.provide([
+          ModelManifest.layerTest,
+          ServerSettings.layerTest({ enableProviderUpdateChecks: enabled }),
+        ]),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      yield* TestClock.adjust("30 seconds");
+      if (enabled) yield* awaitCheck;
+      yield* TestClock.adjust("30 minutes");
+      if (enabled) yield* awaitCheck;
+      assert.deepStrictEqual(releases, enabled ? ["0.0.1", "0.0.1"] : []);
+      assert.strictEqual(attempts, 0);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeServices.layer,
+        ProviderLatestVersions.layer,
+        layerLatestVersionHttpClient("0.0.1"),
+      ]),
+    ),
+);
+
+it.effect.each([0, 86_400_000])("keeps polling after an error and a %i ms clock setback", (back) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "runner-loop-" });
+    const { registry } = yield* makeRegistry([]);
+    const looks = yield* Queue.unbounded<number>();
+    const server = yield* Scope.make();
+    let count = 0;
+    const clock = yield* Clock.Clock;
+    const wall = () => clock.currentTimeMillisUnsafe() - (count === 0 ? 0 : back);
+    const config = yield* ServerConfig.ServerConfig.pipe(
+      Effect.provide(ServerConfig.layerTest(home, home)),
+    );
+    yield* ProviderMaintenanceRunner.startProviderUpdateChecks({
+      updateProvider: () => Effect.die("nothing to update"),
+    }).pipe(
+      Effect.provideService(ProviderRegistry.ProviderRegistry, {
+        ...registry,
+        getProviders: Effect.suspend(() => {
+          Queue.offerUnsafe(looks, ++count);
+          return count === 1 ? Effect.die(new Error("unreadable")) : Effect.succeed([]);
+        }),
+      }),
+      Effect.provideService(ServerConfig.ServerConfig, {
+        ...config,
+        mode: "desktop",
+      }),
+      Effect.provide([ModelManifest.layerTest, ServerSettings.layerTest()]),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(HostProcess.HomeDirectory, home),
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        currentTimeMillisUnsafe: wall,
+        currentTimeMillis: Effect.sync(wall),
+      }),
+      Scope.provide(server),
+    );
+    yield* TestClock.adjust("30 seconds");
+    assert.strictEqual(
+      yield* Queue.take(looks).pipe(Effect.timeout("5 seconds"), TestClock.withLive),
+      1,
+    );
+    yield* TestClock.adjust("31 minutes");
+    const next = yield* Queue.take(looks).pipe(
+      Effect.timeoutOption("5 seconds"),
+      TestClock.withLive,
+    );
+    assert.deepStrictEqual(next, Option.some(2));
+    // Stopping the server ends it.
+    yield* Scope.close(server, Exit.void);
+    yield* TestClock.adjust("2 hours");
+    assert.strictEqual(yield* Queue.size(looks), 0);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide([
+      NodeServices.layer,
+      ProviderLatestVersions.layer,
+      layerLatestVersionHttpClient("0.0.1"),
     ]),
   ),
 );

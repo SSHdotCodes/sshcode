@@ -1,3 +1,4 @@
+import { resolveT3McpToolId } from "../t3McpToolPresentation.ts";
 import { commandLine } from "./command.ts";
 import type { HashedLinearModel } from "./model.ts";
 import { hashedLinearPredict } from "./model.ts";
@@ -128,6 +129,9 @@ export function sessionBoxActivity(input: SessionBoxActivityInput): SessionBoxAc
       return "thinking";
     case "dynamic_tool":
     case "mcp_tool_call": {
+      // The generic search and read labels both refer to files.
+      const tool = resolveT3McpToolId(detail);
+      if (tool === "search_x" || tool === "read_x_post") return "browsing";
       for (const [activity, pattern] of TOOL_RULES) if (pattern.test(detail)) return activity;
       return "running";
     }

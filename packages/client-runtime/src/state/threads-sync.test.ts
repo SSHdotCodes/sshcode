@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   RunId,
   ThreadId,
@@ -2701,6 +2702,119 @@ describe("EnvironmentThreads", () => {
         const data = Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data);
         expect(data.visibleTurnItems.map((row) => row.sourceItemId)).toEqual(["item:2"]);
       }),
+  );
+
+  it.effect.each([
+    { ending: "stays away", rows: ["kept", "notice"] },
+    { ending: "comes back during the same load", rows: ["kept", "notice", "moved"] },
+  ])("an older page shows a moved subagent only where it is now: $ending", ({ ending, rows }) =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const base = {
+        threadId: THREAD_ID,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        status: "completed" as const,
+        title: null,
+        startedAt: v2Now,
+        completedAt: v2Now,
+        updatedAt: v2Now,
+      };
+      const cards = ["kept", "moved"].map((id, position) => ({
+        position,
+        visibility: "local",
+        sourceThreadId: THREAD_ID,
+        sourceItemId: id,
+        item: {
+          ...base,
+          id,
+          ordinal: position + 1,
+          type: "subagent",
+          subagentId: id,
+          origin: "app_owned",
+          driver: "codex",
+          providerInstanceId: "codex",
+          childThreadId: null,
+          prompt: "Check",
+          result: "Done",
+        },
+      }));
+      const harness = yield* makeHarness({
+        historyHttpClient: HttpClient.make((request) =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                snapshotSequence: 14,
+                items: cards,
+                nextCursor: null,
+                hasMoreHistory: false,
+              }),
+            );
+          }),
+        ),
+      });
+      yield* Queue.offer(harness.inputs, {
+        ...snapshot(BASE_PROJECTION, 14),
+        historyCursor: "earlier",
+        hasMoreHistory: true,
+        latestLocalTurnOrdinal: 3,
+      });
+      yield* awaitThreadState(
+        harness.observed,
+        (state) => state.history.historyCursor === "earlier",
+      );
+      const load = yield* harness.loadEarlier().pipe(Effect.forkScoped);
+      yield* Deferred.await(started);
+      yield* Queue.offer(harness.inputs, {
+        kind: "event",
+        sequence: 15,
+        event: {
+          type: "turn-item.updated",
+          threadId: THREAD_ID,
+          id: EventId.make("move"),
+          occurredAt: v2Now,
+          payload: {
+            ...base,
+            id: TurnItemId.make("notice"),
+            ordinal: 4,
+            type: "system_notice",
+            message: "Moved one subagent.",
+            movedSubagents: {
+              threadId: ThreadId.make("new-lead"),
+              taskIds: [NodeId.make("moved")],
+            },
+          },
+        },
+      });
+      yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 15);
+      if (ending !== "stays away") {
+        yield* Queue.offer(harness.inputs, {
+          kind: "event",
+          sequence: 16,
+          event: {
+            type: "turn-item.updated",
+            threadId: THREAD_ID,
+            id: EventId.make("return"),
+            occurredAt: v2Now,
+            payload: { ...cards[1]!.item, ordinal: 5 } as never,
+          },
+        });
+        yield* awaitThreadState(harness.observed, (state) => state.appliedSequence === 16);
+      }
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(load)).toEqual({ _tag: "loaded" });
+      const data = Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data);
+      expect(data.visibleTurnItems.map((row) => row.sourceItemId)).toEqual(rows);
+      expect(data.turnItems.filter((item) => item.id === "moved")).toHaveLength(rows.length - 2);
+    }),
   );
 
   it.effect("restores compact socket snapshot turnItems before reducing and caching", () =>

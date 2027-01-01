@@ -14,6 +14,7 @@ import {
   type TerminalSessionState,
 } from "@t3tools/client-runtime/state/terminal";
 import { AsyncResult } from "effect/reactivity";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import * as Cause from "effect/Cause";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
@@ -752,4 +753,86 @@ it("does not finish a full-screen redraw in a replacement shell", async () => {
     await vi.runAllTimersAsync();
   });
   expect(sizes()).toEqual([]);
+});
+
+it("warns once for unanswered typing in a surviving terminal, without echoing or repeating it", async () => {
+  await show({ ...running(["$ "]), shellId: "same" });
+  const terminal = state.createSurface.mock.calls.at(-1)![1];
+  state.write.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+  await act(async () => terminal.onReply("\x1b[0n"));
+  expect(state.notice).not.toHaveBeenCalled();
+  await act(async () => {
+    terminal.onData("private input");
+    terminal.onData("\r");
+  });
+  expect(state.write).toHaveBeenCalledTimes(3);
+  expect(state.notice).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      description: expect.stringMatching(/check the terminal/i),
+    }),
+  );
+  expect(JSON.stringify(state.notice.mock.calls) + shown).not.toContain("private input");
+  await show({ ...running(["$ "]), shellId: "other" });
+  expect(state.notice).toHaveBeenCalledOnce();
+});
+
+it("still warns if the shell changes before the lost reply is reported", async () => {
+  await show({ ...running(["$ "]), shellId: "one" });
+  const terminal = state.createSurface.mock.calls.at(-1)![1];
+  let interrupt!: () => void;
+  state.write.mockReturnValueOnce(
+    new Promise((resolve) => {
+      interrupt = () => resolve(AsyncResult.failure(Cause.interrupt()));
+    }),
+  );
+  await act(async () => terminal.onData("ls\r"));
+  await show({ ...running(["$ "]), shellId: "two" });
+  await act(async () => interrupt());
+  expect(state.notice).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      type: "warning",
+      description: expect.stringMatching(/may have arrived/i),
+    }),
+  );
+});
+
+it("says once that typing was not sent while offline, and that a restarted shell never got it", async () => {
+  await show({ ...running(["$ "]), shellId: "one" });
+  const terminal = state.createSurface.mock.calls.at(-1)![1];
+  const offline = new EnvironmentRpcUnavailableError({
+    environmentId: "mac",
+    message: "Mac was not connected.",
+    notSent: true,
+  });
+  state.write.mockResolvedValue(AsyncResult.failure(Cause.fail(offline)));
+  for (const key of ["l", "s", "\r"]) await act(async () => terminal.onData(key));
+  expect(JSON.stringify(state.notice.mock.calls)).not.toMatch(/may have arrived/);
+  expect(shown.match(/Mac was not connected\./g)).toHaveLength(1);
+  await show({ ...running(["$ "]), shellId: "two" });
+  expect(state.notice).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      title: "The terminal restarted",
+      description: "What you typed meanwhile was not sent.",
+    }),
+  );
+});
+
+it("shows one notice when the connection drops halfway through a line", async () => {
+  await show({ ...running(["$ "]), shellId: "one" });
+  const terminal = state.createSurface.mock.calls.at(-1)![1];
+  const offline = new EnvironmentRpcUnavailableError({
+    environmentId: "mac",
+    message: "Mac was not connected.",
+    notSent: true,
+  });
+  state.write
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+    .mockResolvedValue(AsyncResult.failure(Cause.fail(offline)));
+  for (const key of ["l", "s", "\r"]) await act(async () => terminal.onData(key));
+  expect(state.notice).toHaveBeenCalledOnce();
+  expect(shown).not.toContain("Mac was not connected.");
+  await show({ ...running(["$ "]), shellId: "two" });
+  // The same notice, brought up to date.
+  expect(new Set(state.notice.mock.calls.map(([notice]) => notice.id)).size).toBe(1);
 });

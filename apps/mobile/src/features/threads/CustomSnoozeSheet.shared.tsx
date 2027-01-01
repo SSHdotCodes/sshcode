@@ -163,7 +163,9 @@ export function CustomSnoozeSheet(props: {
                   setError(
                     mode === "date"
                       ? "Choose a date and time in the future."
-                      : "Enter a positive duration.",
+                      : Number(amount.replace(",", ".")) > 0
+                        ? "Choose a shorter time."
+                        : "Enter a time above zero.",
                   );
                   return;
                 }

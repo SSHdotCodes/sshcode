@@ -70,7 +70,7 @@ vi.mock("./useWorkflows", () => ({
 
 import { exampleWorkflow } from "./workflowExamples";
 import { WorkflowEditorPage } from "./WorkflowEditor";
-import { unsavedDrawings } from "./workflowProposals";
+import { unsavedDrawings } from "./pendingWorkflows";
 
 const environmentId = EnvironmentId.make("mac");
 const original = exampleWorkflow("2026-12-24T00:00:00.000Z", true);

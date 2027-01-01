@@ -13,6 +13,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunId,
   ThreadId,
@@ -30,6 +32,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import { nodePayloadSql, shortenNodePayloads, shortNodePayloadSql } from "./nodePayload.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 
 const layerTest = EventSink.layer.pipe(
   Layer.provideMerge(EventStore.layerFromOrchestrationEventStore),
@@ -368,6 +371,130 @@ const created = (id: string, title: string): OrchestrationV2DomainEvent => ({
     deletedAt: null,
   },
 });
+
+it.effect("one activity time shared by several events only writes the chat row once", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    yield* projections.apply(created(threadId, "Activity"));
+    yield* sql`CREATE TEMP TABLE touches (stamp TEXT)`;
+    yield* sql`
+      CREATE TEMP TRIGGER count_touches AFTER UPDATE ON orchestration_v2_projection_threads
+      BEGIN
+        INSERT INTO touches VALUES (new.updated_at);
+      END
+    `;
+    yield* projections.apply({ ...nodeEvent(node(2)), occurredAt: at(2) });
+    yield* projections.apply({ ...itemEvent(item(2)), occurredAt: at(2) });
+    // A clock moving back still wins in event order.
+    yield* projections.apply({ ...messageEvent(message(1)), occurredAt: at(1) });
+    const rows = yield* sql<{ stamp: string }>`SELECT stamp FROM touches ORDER BY rowid`;
+    assert.deepEqual(
+      rows.map((row) => row.stamp),
+      [DateTime.formatIso(at(2)), DateTime.formatIso(at(1))],
+    );
+    assert.deepEqual((yield* projections.getThread(threadId)).updatedAt, at(1));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = json_remove(payload_json, '$.updatedAt')`;
+    yield* projections.apply({ ...itemEvent(item(1)), occurredAt: at(1) });
+    assert.deepEqual((yield* projections.getThread(threadId)).updatedAt, at(1));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("repeating a session after attaching it leaves the row alone until it changes", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const session = {
+      id: ProviderSessionId.make("session:writes"),
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      status: "ready" as const,
+      cwd: "/workspace",
+      model: "test-model",
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: at(0),
+      updatedAt: at(0),
+      lastError: null,
+    };
+    yield* projections.apply({
+      ...envelope(),
+      type: "provider-session.attached",
+      payload: session,
+    });
+    const changes = sql`SELECT total_changes() AS n`;
+    const before = yield* changes;
+    yield* projections.apply({ ...envelope(), type: "provider-session.updated", payload: session });
+    assert.deepEqual(yield* changes, before);
+    // The payload can change within the same millisecond, as can the chat using it.
+    const moved = { ...session, cwd: "/next" };
+    yield* projections.apply({ ...envelope(), type: "provider-session.updated", payload: moved });
+    const read = sql`
+      SELECT thread_id, json_extract(payload_json, '$.cwd') AS cwd
+      FROM orchestration_v2_projection_provider_sessions
+    `;
+    assert.deepEqual(yield* read, [{ thread_id: threadId, cwd: "/next" }]);
+    const other = ThreadId.make("other");
+    yield* projections.apply({
+      ...envelope(),
+      threadId: other,
+      type: "provider-session.attached",
+      payload: moved,
+    });
+    assert.deepEqual(yield* read, [{ thread_id: other, cwd: "/next" }]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("only a new provider binding rewrites its ownership indexes", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const initial = {
+      id: ProviderThreadId.make("provider:one"),
+      appThreadId: threadId,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerSessionId: null,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "idle" as const,
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: at(0),
+      updatedAt: at(0),
+    };
+    yield* projections.apply({ ...envelope(), type: "provider-thread.updated", payload: initial });
+    yield* sql`CREATE TEMP TABLE bindings (session TEXT)`;
+    yield* sql`
+      CREATE TEMP TRIGGER note_binding AFTER UPDATE OF thread_id, owner_node_id, provider_session_id
+      ON orchestration_v2_projection_provider_threads
+      BEGIN
+        INSERT INTO bindings VALUES (new.provider_session_id);
+      END
+    `;
+    const active = { ...initial, status: "active" as const, lastRunOrdinal: 2, updatedAt: at(1) };
+    yield* projections.apply({ ...envelope(), type: "provider-thread.updated", payload: active });
+    const read = sql`
+      SELECT status, last_run_ordinal, provider_session_id
+      FROM orchestration_v2_projection_provider_threads
+    `;
+    assert.deepEqual(yield* read, [
+      { status: "active", last_run_ordinal: 2, provider_session_id: null },
+    ]);
+    const session = ProviderSessionId.make("session:next");
+    yield* projections.apply({
+      ...envelope(),
+      type: "provider-thread.updated",
+      payload: { ...active, providerSessionId: session },
+    });
+    assert.deepEqual(yield* read, [
+      { status: "active", last_run_ordinal: 2, provider_session_id: session },
+    ]);
+    assert.deepEqual(yield* sql`SELECT * FROM bindings`, [{ session }]);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("lists every chat as stored now, however its row was changed", () =>
   Effect.gen(function* () {

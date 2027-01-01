@@ -24,6 +24,10 @@ import * as Schema from "effect/Schema";
 import * as ServerConfig from "../config.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  finishTemporaryCheckout,
+  makeTemporaryCheckout,
+} from "../retention/unfinishedCheckouts.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { MERGE_TASK_REFS_PREFIX } from "../retention/gitLeftovers.ts";
@@ -178,6 +182,7 @@ const make = Effect.gen(function* () {
     args: ReadonlyArray<string>,
     options: {
       readonly timeout?: ProcessRunner.ProcessRunInput["timeout"];
+      readonly stdin?: string;
       readonly projectRoot?: string;
       readonly worktreePath?: string;
       readonly env?: NodeJS.ProcessEnv;
@@ -187,6 +192,7 @@ const make = Effect.gen(function* () {
       .run({
         command: "git",
         args: [...GIT_HOOKS_OFF, ...args],
+        stdin: options.stdin,
         cwd,
         timeout: options.timeout ?? "60 seconds",
         maxOutputBytes: 1024 * 1024,
@@ -535,18 +541,14 @@ const make = Effect.gen(function* () {
         projectRoot: input.projectRoot,
         worktreePath: mergePath,
       } as const;
-      const cleanup = Effect.gen(function* () {
-        yield* runGit(
-          input.repositoryCwd,
-          ["worktree", "remove", "--force", mergePath],
-          inMergeWorktree,
-        ).pipe(Effect.ignore);
-        yield* fileSystem.remove(mergeHome, { recursive: true, force: true }).pipe(Effect.ignore);
-        yield* runGit(input.repositoryCwd, ["worktree", "prune"], inMergeWorktree).pipe(
-          Effect.ignore,
-        );
-      });
+      const cleanup = finishTemporaryCheckout(mergeHome, mergeCommit, () =>
+        runGit(input.repositoryCwd, ["worktree", "remove", "--force", mergePath], inMergeWorktree),
+      ).pipe(Effect.ignore({ log: true }));
       return yield* Effect.gen(function* () {
+        yield* makeTemporaryCheckout(mergeHome, mergeCommit).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.mapError((error) => orchestrationError("prepare the merge checkout", error)),
+        );
         const added = yield* runGit(
           input.repositoryCwd,
           ["worktree", "add", "--detach", mergePath, mergeCommit],
@@ -574,7 +576,7 @@ const make = Effect.gen(function* () {
           if (result.timedOut || result.code !== 0) return checkFailureText(label, result);
         }
         return null;
-      }).pipe(Effect.ensuring(cleanup));
+      }).pipe(Effect.ensuring(cleanup), Effect.scoped);
     });
 
   /** `several` answers for tasks merged together, else for the only one. */
@@ -696,11 +698,35 @@ const make = Effect.gen(function* () {
         { concurrency: 4, discard: true },
       );
       const mergeRef = `${MERGE_TASK_REFS_PREFIX}/${refFragment(merged.at(-1)!.input.taskId)}`;
-      const written = yield* runGit(repositoryCwd, ["update-ref", mergeRef, mergeCommit]);
+      // A commit can land during the final worktree checks. Publish the merge only
+      // in the same Git transaction that verifies all of its input commits.
+      const verifiedRefs = new Map<string, string>([[`refs/heads/${baseBranch}`, baseCommit]]);
+      for (const { input, taskCommit } of merged) {
+        verifiedRefs.set(`refs/heads/${input.taskBranch}`, taskCommit);
+      }
+      const written = yield* runGit(repositoryCwd, ["update-ref", "--stdin", "-z"], {
+        stdin: [
+          ...Array.from(verifiedRefs, ([ref, commit]) => `verify ${ref}\0${commit}\0`),
+          `update ${mergeRef}\0${mergeCommit}\0\0`,
+        ].join(""),
+      });
       if (written.code !== 0) {
+        const detail = commandText(written.stdout, written.stderr);
+        if (/\bbut expected\b/i.test(detail)) {
+          return yield* failure(
+            "orchestration_error",
+            "A branch moved before the merge was saved. Call merge_task again.",
+          );
+        }
+        if (/Unable to create .*\.lock|cannot lock ref/i.test(detail)) {
+          return yield* failure(
+            "orchestration_error",
+            "Another Git operation holds a ref lock. Wait and call merge_task again.",
+          );
+        }
         return yield* failure(
           "orchestration_error",
-          `Unable to keep the validated merge: ${commandText(written.stdout, written.stderr)}`,
+          `Unable to keep the validated merge: ${detail}`,
         );
       }
       const ids = [

@@ -25,6 +25,7 @@ import {
   ContextHandoffBudgetError,
   providerFailureReport,
   providerFailureRootCause,
+  SELECTION_CHANGED,
   UNREADABLE_OUTPUT,
 } from "./failure.ts";
 import { DISK_FULL_REASON } from "@t3tools/shared/diskFull";
@@ -744,6 +745,21 @@ it("knows a request that never got out as a lost connection", () => {
       class: "provider_error",
     }),
   ).toMatchObject({ class: "transport_error", retryable: true });
+});
+
+it("explains why SSHCode closed a session without quoting arbitrary release details", () => {
+  const released = (cause: unknown) =>
+    makeProviderFailure({
+      cause: { _tag: "ProviderAdapterEventStreamError", raisedByT3: true, cause },
+    }).message;
+  // A chat that moves to another account closes its session for the same reason.
+  assert.include(released(SELECTION_CHANGED), "agent, account or model changed");
+  // The same reason is given when the account is removed.
+  assert.include(released("Provider sign-in changed."), "signed out, changed or removed");
+  assert.include(released("Tools changed."), "tools changed");
+  assert.notInclude(released("other /private/path"), "/private/path");
+  assert.notInclude(released("other /private/path"), "connection");
+  assert.equal(released({ code: "SQLITE_FULL" }), DISK_FULL_REASON);
 });
 
 it("does not expose defect text nested inside a known error category", () => {

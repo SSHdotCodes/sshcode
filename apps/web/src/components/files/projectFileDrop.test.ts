@@ -3,6 +3,8 @@ import {
   EnvironmentId,
   type ProjectSaveFileInput,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { beforeEach, afterEach, expect, it, vi } from "vite-plus/test";
 
 const mock = vi.hoisted(() => ({
@@ -35,9 +37,9 @@ vi.mock("~/state/session", () => ({
   readPreparedConnection: () => ({ httpBaseUrl: "https://computer.invalid" }),
 }));
 vi.mock("~/lib/attachmentUploadQueue", () => ({ uploadBytes: mock.transfer }));
-vi.mock("@t3tools/client-runtime/state/runtime", () => ({
+vi.mock("@t3tools/client-runtime/state/runtime", async (original) => ({
+  ...(await original<typeof import("@t3tools/client-runtime/state/runtime")>()),
   runAtomCommand: async (_: unknown, _command: unknown, target: unknown) => mock.write(target),
-  squashAtomCommandFailure: (x: unknown) => x,
 }));
 vi.mock("@t3tools/client-runtime/state/attachments", () => ({
   streamedFileUploadBytes: (n: number) => n,
@@ -153,16 +155,18 @@ it("does not accept a guest, a read-only window, an oversized file or revoked ac
   expect(mock.remove).toHaveBeenCalledOnce();
 });
 it("checks the exact destination after losing the save reply and keeps the upload until then", async () => {
-  mock.write.mockReturnValueOnce({ _tag: "RpcClientError" }).mockImplementationOnce(({ input }) => {
-    expect(mock.remove).not.toHaveBeenCalled();
-    expect(input).toMatchObject({
-      relativePath: "docs/notes.txt",
-      checkOnly: true,
-      resendAfterSocketLoss: true,
-      upload: { attachmentId: "pending-file" },
+  mock.write
+    .mockReturnValueOnce(AsyncResult.fail({ _tag: "RpcClientError" }))
+    .mockImplementationOnce(({ input }) => {
+      expect(mock.remove).not.toHaveBeenCalled();
+      expect(input).toMatchObject({
+        relativePath: "docs/notes.txt",
+        checkOnly: true,
+        resendAfterSocketLoss: true,
+        upload: { attachmentId: "pending-file" },
+      });
+      return { _tag: "Success", value: { relativePath: input.relativePath } };
     });
-    return { _tag: "Success", value: { relativePath: input.relativePath } };
-  });
   expect(await copyFilesIntoProject(destination, [file])).toEqual(["docs/notes.txt"]);
   expect(mock.transfer).toHaveBeenCalledOnce();
   expect(mock.remove).toHaveBeenCalledOnce();
@@ -170,8 +174,8 @@ it("checks the exact destination after losing the save reply and keeps the uploa
 });
 it("does not claim a failure if the computer still cannot confirm the copy", async () => {
   mock.write
-    .mockReturnValueOnce({ _tag: "RpcClientError" })
-    .mockReturnValueOnce({ _tag: "EnvironmentRpcUnavailableError" });
+    .mockReturnValueOnce(AsyncResult.fail({ _tag: "RpcClientError" }))
+    .mockReturnValueOnce(AsyncResult.fail({ _tag: "EnvironmentRpcUnavailableError" }));
   expect(await copyFilesIntoProject(destination, [file])).toEqual([]);
   expect(mock.add).toHaveBeenLastCalledWith(expect.objectContaining({ type: "warning" }));
   expect(mock.remove).toHaveBeenCalledOnce();
@@ -203,3 +207,73 @@ it("an empty file at the root needs no attachment", async () => {
     upload: null,
   });
 });
+
+it.each([
+  ["interrupted", Cause.interrupt()],
+  ["unreadable", Cause.fail({ _tag: "SchemaError" })],
+] as const)(
+  "checks the copy on disk after an %s reply instead of reporting a failure",
+  async (_, cause) => {
+    const stored = new Set<string>();
+    mock.write.mockImplementation(({ input }) => {
+      if (!input.checkOnly) {
+        stored.add(input.relativePath);
+        return AsyncResult.failure(cause);
+      }
+      expect(mock.remove).not.toHaveBeenCalled();
+      return AsyncResult.success({
+        relativePath: input.relativePath,
+        ...(!stored.has(input.relativePath) ? { conflict: {} } : {}),
+      });
+    });
+    expect(await copyFilesIntoProject(destination, [file])).toEqual([...stored]);
+    expect(mock.write).toHaveBeenCalledTimes(2);
+    expect(mock.add).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Copied docs/notes.txt" }),
+    );
+    expect(mock.remove).toHaveBeenCalledOnce();
+  },
+);
+
+it("ends a partial drop with the number confirmed out of all files", async () => {
+  mock.write.mockReturnValueOnce(AsyncResult.fail(new Error("Disk full")));
+  const saved = await copyFilesIntoProject(destination, [
+    file,
+    new File([], "one"),
+    new File([], "two"),
+  ]);
+  expect(saved).toEqual(["docs/one", "docs/two"]);
+  expect(mock.add).toHaveBeenCalledWith(expect.objectContaining({ description: "Disk full" }));
+  expect(mock.add).toHaveBeenLastCalledWith(
+    expect.objectContaining({ type: "warning", title: "Confirmed 2 of 3 copies" }),
+  );
+});
+
+it.each(["Skip", "Stop"])(
+  "does not count a file left out with %s as a missing copy",
+  async (choice) => {
+    const other = new File(["data"], "plan.txt");
+    if (choice === "Skip") {
+      mock.write.mockImplementation(({ input }: { input: ProjectSaveFileInput }) =>
+        input.relativePath === "docs/plan.txt"
+          ? conflict("theirs")
+          : { _tag: "Success", value: { relativePath: input.relativePath } },
+      );
+      mock.add.mockImplementation((t) => {
+        if (t.title === "That name is taken")
+          queueMicrotask(() => t.data.secondaryActionProps.onClick());
+      });
+    } else {
+      mock.config.environment.capabilities.fileAttachments.maxUploadBytes = 2 * 1024 * 1024;
+      Object.defineProperty(other, "size", { value: 1024 * 1024 });
+      mock.add.mockImplementation((t) => {
+        if (t.title === "Copying plan.txt…") queueMicrotask(() => t.actionProps.onClick());
+        return "progress";
+      });
+    }
+    expect(await copyFilesIntoProject(destination, [file, other])).toEqual(["docs/notes.txt"]);
+    expect(mock.add).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "success", title: "Copied docs/notes.txt" }),
+    );
+  },
+);
